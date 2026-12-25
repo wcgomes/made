@@ -5,12 +5,14 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use made_platform::AppPaths;
 use made_terminal::{ProtocolApp, ProtocolEvent, ProtocolState};
 use serde::Deserialize;
 
 use crate::integrations::shared::process_ancestry::process_belongs_to_with;
+use crate::integrations::SubmittedInput;
 use crate::session_map::SessionActivity;
 
 /// Maximum JSONL line accepted from the shared event log.
@@ -182,6 +184,9 @@ pub(crate) struct AntigravityTab {
     protocol_observed: bool,
     sessions: HashMap<String, OwnedSession>,
     seq: u64,
+    /// The conversation the user last started or prompted.
+    shown: Option<String>,
+    submitted: SubmittedInput,
 }
 
 impl AntigravityTab {
@@ -195,6 +200,8 @@ impl AntigravityTab {
             protocol_observed: false,
             sessions: HashMap::new(),
             seq: 0,
+            shown: None,
+            submitted: SubmittedInput::default(),
         }
     }
 
@@ -278,6 +285,17 @@ impl AntigravityTab {
             } else {
                 record.root_conversation_id.clone()
             };
+            // Antigravity reports no prompt: the turn that starts after the
+            // user submitted input is its answer.
+            let starts_turn = record.event == "PreInvocation"
+                && self
+                    .sessions
+                    .get(&record.conversation_id)
+                    .is_none_or(|session| session.activity == AgyActivity::Idle);
+            if !nested && (record.event == "SessionStart" || (starts_turn && self.submitted.take()))
+            {
+                self.shown = Some(record.conversation_id.clone());
+            }
             if let Some(existing) = self.sessions.get_mut(&record.conversation_id) {
                 existing.anchor_pid = anchor_pid;
                 if cwd.is_some() {
@@ -347,6 +365,20 @@ impl AntigravityTab {
             .filter(|s| !s.nested)
             .max_by_key(|s| s.recency)
             .or_else(|| self.sessions.values().max_by_key(|s| s.recency))
+    }
+
+    /// Record when the user last submitted input in the terminal.
+    pub(crate) fn note_submitted(&mut self, at: Option<Instant>) {
+        self.submitted.note(at);
+    }
+
+    /// The live conversation the user last started or prompted, else the
+    /// current one.
+    pub(crate) fn displayed_id(&self) -> Option<&str> {
+        self.shown
+            .as_deref()
+            .filter(|shown| self.sessions.contains_key(*shown))
+            .or_else(|| self.latest_id())
     }
 
     /// The identifier of [`Self::latest`].
@@ -473,6 +505,44 @@ mod tests {
         });
         assert_eq!(tab.dots(), vec![SessionActivity::Attention]);
         assert_eq!(tab.tooltip_title().as_deref(), Some("Fix login"));
+    }
+
+    #[test]
+    fn a_conversation_in_the_background_never_becomes_the_shown_one() {
+        let mut tab = AntigravityTab::new(100, true);
+        let send = |tab: &mut AntigravityTab, id: &str, root: &str, event: &str| {
+            let status = match event {
+                "SessionStart" | "Stop" => "idle",
+                _ => "working",
+            };
+            let record = HookRecord {
+                ts: String::new(),
+                conversation_id: id.into(),
+                root_conversation_id: root.into(),
+                event: event.into(),
+                status: status.into(),
+                cwd: String::new(),
+                pids: vec![100],
+            };
+            tab.ingest(vec![record], |_| Some(1));
+        };
+        send(&mut tab, "a", "a", "SessionStart");
+        tab.note_submitted(Some(Instant::now()));
+        send(&mut tab, "a", "a", "PreInvocation");
+        send(&mut tab, "b", "b", "SessionStart");
+        assert_eq!(tab.displayed_id(), Some("b"));
+        // `a` goes on, also with a new turn and a subagent of its own.
+        for event in ["PostToolUse", "Stop", "PreInvocation"] {
+            send(&mut tab, "a", "a", event);
+        }
+        send(&mut tab, "a-child", "a", "SessionStart");
+        assert_eq!(tab.latest_id(), Some("a"));
+        assert_eq!(tab.displayed_id(), Some("b"));
+        // The user goes back to `a` and writes there.
+        send(&mut tab, "a", "a", "Stop");
+        tab.note_submitted(Some(Instant::now()));
+        send(&mut tab, "a", "a", "PreInvocation");
+        assert_eq!(tab.displayed_id(), Some("a"));
     }
 
     #[test]

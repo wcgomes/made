@@ -292,6 +292,46 @@ pub fn read_sessions_within(
     list
 }
 
+/// The OpenCode session that `id` belongs to, for the user of `environment`:
+/// the one that started it when `id` is a subagent's, else `id` itself. `None`
+/// when the store does not hold it. Blocks up to `limit`.
+pub fn opencode_root_session(
+    environment: &Environment,
+    id: &str,
+    limit: Duration,
+) -> Result<Option<String>, SourceFailure> {
+    if !valid_session_id(id) {
+        return Ok(None);
+    }
+    let context = ReadContext {
+        environment: environment.clone(),
+        home: home_directory(environment).ok_or(SourceFailure::Unreadable)?,
+        deadline: Instant::now() + limit,
+    };
+    opencode::root_of(&context, id)
+}
+
+/// When the latest turn of the Codex thread `id` began, for the user of
+/// `environment`. `None` when the store does not hold it, when it was not begun
+/// in a terminal of Made, and when another thread began a turn within `apart`
+/// of it. Blocks up to `limit`.
+pub fn codex_turn_in_made(
+    environment: &Environment,
+    id: &str,
+    apart: Duration,
+    limit: Duration,
+) -> Result<Option<SystemTime>, SourceFailure> {
+    if !valid_session_id(id) {
+        return Ok(None);
+    }
+    let context = ReadContext {
+        environment: environment.clone(),
+        home: home_directory(environment).ok_or(SourceFailure::Unreadable)?,
+        deadline: Instant::now() + limit,
+    };
+    codex::turn_in_made(&context, id, apart)
+}
+
 /// What `read` gives for each of `sources`, in their order. Each has a thread
 /// of its own, and one that gives nothing by the deadline has timed out.
 fn on_own_threads<S: Send + 'static, T: Send + 'static>(

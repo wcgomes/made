@@ -20,9 +20,13 @@ plugins/opencode-made/
   src/integration.ts    testable core; no OpenCode or Solid imports
   src/protocol.ts       wire types, option validation, loopback URL check
   tests/lifecycle.test.ts
+  tests/browser.test.ts
   tests/view-directory.test.ts
   types/runtime.d.ts    ambient declarations for runtime-supplied modules
 ```
+
+The desktop build adds `skills/made-browser/`, the skill for Made's browser. The copy that Made sends
+to SSH servers has none.
 
 `src/integration.ts` exports `createIntegration(context, effect)`. The real entrypoint injects
 OpenCode's `createEffect`; tests inject a fake effect and a fake context.
@@ -110,7 +114,11 @@ tabs. Made forces those settings for the launch; this package does not write any
   the handshake and then rejects state cannot be tight-looped.
 - Reports non-fatal integration failures as `error` messages. Error text is truncated and any
   occurrence of the token is replaced with `[redacted]`.
-- Never throws into the TUI, never logs the token, and never reads files or runs commands.
+- When the package has the browser skill, attaches one instruction entry (`made-browser`) to each
+  conversation shown in OpenCode, through OpenCode's own client. It tells the agent when to use
+  Made's browser and where the skill is. OpenCode keeps the entry with the conversation, also after
+  Made is closed; a refused call is tried again a few times, then given up in silence.
+- Never throws into the TUI, never logs the token, and never runs commands or reads a file's content.
 
 ### Protocol messages
 
@@ -160,8 +168,9 @@ approximation for the session-map unread indicator, not a new OpenCode capabilit
 - `viewDirectory` is validated before sending. Empty, relative, NUL-bearing, traversal-bearing,
   and oversized values are omitted and reported as non-fatal redacted errors; paths are never
   truncated to fit.
-- The plugin uses only the OpenCode plugin context, WebSocket, timers, and `process.pid` /
-  `process.cwd()`. It does not execute shell commands, read arbitrary files, or modify user
+- The plugin uses only the OpenCode plugin context, WebSocket, timers, `process.pid` /
+  `process.cwd()`, and a check that its own skill file exists. The instruction entry holds only that
+  file's path and fixed text. The plugin does not execute shell commands, read arbitrary files, or modify user
   configuration.
 - Same-user processes can still inspect the token through the child environment/plugin options.
   This is the documented v1 residual risk; the bridge is loopback-only and the token rotates per
@@ -174,7 +183,7 @@ Requires Node 24.
 ```sh
 cd plugins/opencode-made
 npm install
-npm test          # node --test tests/lifecycle.test.ts tests/view-directory.test.ts
+npm test          # node --test, with the files of tests/
 npm run typecheck # tsc --noEmit
 ```
 

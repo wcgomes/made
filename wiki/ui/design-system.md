@@ -25,7 +25,7 @@ Made uses the implemented **Calm Editor** visual system: quiet dark chrome, one 
 | `BG_HEADER` | `#14171C` | Opaque non-glass headers. |
 | `BG_DEEP` | `#12151A` | Diagnostics log, preview gutter. |
 | `BG_ELEVATED` | `#1B1F26` | Secondary buttons, chips, tooltips. |
-| `BG_HOVER` | `#1D2129` | Unified row/button hover; not workspace tabs. |
+| `BG_HOVER` | `#1D2129` | Row, icon and ghost-button hover; not outlined buttons or workspace tabs. |
 | `BG_SELECTED` | `#222A35` | Selected row/icon/path-chip fill; not workspace tabs. |
 | `BG_TAB_IDLE` | `rgba(0,0,0,84)` | Inactive workspace-tab fill. |
 | `BG_TAB_HOVER` | `#151C18` | Workspace-tab hover fill; selected tabs keep their selected fill. |
@@ -45,10 +45,10 @@ Made uses the implemented **Calm Editor** visual system: quiet dark chrome, one 
 | `ACCENT_HOVER` | `#A3E3BA` | Accent hover. |
 | `ACCENT_PRESSED` | `#72BF8E` | Accent pressed. |
 | `ACCENT_TEXT` | `#08140D` | Text on accent. |
-| `ACCENT_TINT` | `#26352C` | Accent-tinted inset surfaces. |
+| `ACCENT_TINT` | `#26352C` | Accent-tinted inset surfaces; hover of outlined and launch buttons. |
 | `SUCCESS` | `#4FCFA8` | Connected, running, read-only; cool teal, distinct from the mint accent. |
 | `WARNING` | `#E9B872` | Degraded, busy, attention, exited. |
-| `ERROR` | `#E58A8A` | Error, workspace-tab close hover, unsupported, failed. |
+| `ERROR` | `#E58A8A` | Error, workspace-tab close hover, hover of an icon that removes, cancels or ends something (`icon_action_toned`; one that confirms takes `ACCENT`), unsupported, failed. |
 | `INFO` | `#8FB8E8` | Unread, informational. |
 | `FOCUS` | `#B8F0C9` | Focus ring. |
 | `TERMINAL_CURSOR` | `#D7DDE7` | Terminal cursor; neutral terminal foreground, not the accent. |
@@ -135,7 +135,7 @@ No text below 10px. `Style.text_styles`: Small 10.0, Body 12.5, Button 12.0, Hea
 - Header geometry: the row spans gutter..width-gutter with no extra horizontal padding; tabs start at the card/window content left edge (macOS: after the traffic lights; Windows/Linux: the icon group ends before the caption buttons, see [Layout and Controls](layout-and-controls.md#integrated-title-bar)); the wordmark sits before the right icon group with a reserved 24/18 strip-side gap and an exact 24/18 icon-side gap; the last icon’s 26/24 target, selected/hover fill, and focus ring all end exactly at the card right (`content.right`) with no gutter overhang on macOS; the 14px glyph stays centered in its target with normal optical padding.
 - Floating scrollbars are overlay-only: 8px expanded bar, 3px thin thumb, 24px minimum handle, and zero allocated width. They are hidden at rest, fade in on scroll-area hover, and expand with a faint track only on bar hover or drag.
 - Shadows: `SHADOW_FLOAT` for floating overlays, `SHADOW_POPUP`, `SHADOW_TOAST`, and `GLASS_SHADOW` for the Explorer card/header. `GLASS_SHADOW` matches the card's edges and radius with only a 2 px band below, and the glass header is inset 0.5 px: the translucent fill made the earlier offset shadow bleed at the corners. The floating header/selected tab and terminal/preview cards have no shadow.
-- Motion is limited to spinners, the terminal cursor blink (~530 ms on/off only while focused and when the terminal reports a blinking style), hover-triggered scrollbar fades (~120–160 ms), the Explorer splitter fade (~0.14 s), the Explorer hide/show width transition (~150 ms, quadratic ease-out), the About diagnostics fade/height reveal (~220 ms), the tab-drag ghost lift (~0.12 s), the group-drop preview fade (~0.12 s), the group focus-swap crossfade (~0.18 s), and standard control animation. Tabs never animate width; the close X is hidden at rest, appears on hover/focus at a fixed size, and never changes its 24×24 hit rect. No essential information exists only in motion.
+- Motion is limited to spinners, the terminal cursor blink (~530 ms on/off only while focused and when the terminal reports a blinking style), hover-triggered scrollbar fades (~120–160 ms), the Explorer splitter fade (~0.14 s), the Explorer hide/show width transition (~150 ms, quadratic ease-out), the About diagnostics fade/height reveal (~220 ms), the tab-drag ghost lift (~0.12 s), the group-drop preview fade (~0.12 s), the group focus-swap crossfade (~0.18 s), the turning globe and pulsing dot while an agent uses its browser, the arrival of the words that say so (0.2 s), and standard control animation. Tabs never animate width; the close X is hidden at rest, appears on hover/focus at a fixed size, and never changes its 24×24 hit rect. No essential information exists only in motion.
 - The terminal cursor uses `TERMINAL_FOREGROUND` `#D7DDE7`, not the mint accent, so mint stays interaction chrome. A steady reported style or an unfocused pane keeps the cursor steady and visible; input resets the pane's stable blink epoch to the on phase, and the view schedules a repaint only at the next phase boundary instead of adding an idle 16 ms loop.
 
 ## Contrast and interaction
@@ -153,7 +153,8 @@ Key opaque-surface ratios: primary/card 14.21:1; secondary/card 9.73:1; tertiary
 | Explorer splitter | paints nothing; 6 px hit area centered on the 4 px gap | filled, fully rounded 2×32 capsule fades in at partial-opacity `BORDER_CONTROL` over 0.14 s | drag: same capsule in restrained `ACCENT` |
 | Open workspace launch button | borderless `BG_SELECTED`; secondary label | `ACCENT_TINT`; primary label | pressed `BG_HOVER`; all buttons share this style, no accent fill |
 | File view `Rendered`/`Source` toggle (`row_segmented`) | one 16 px outlined box in the 24 px row, radius 5; outline and divider `BORDER_CONTROL`; 10 px labels, tertiary | soft fill of that half at half the selected strength; secondary label | selected half `BG_SELECTED`; primary label; inside 1.5 px `FOCUS` ring |
-| Primary action | `ACCENT` | `ACCENT_HOVER` | `ACCENT_PRESSED` |
+| Outlined button (`secondary_*`, plain `egui::Button`) | `BG_ELEVATED`; `BORDER_CONTROL` outline; secondary label | `ACCENT_TINT`; `BORDER_CONTROL_HOVER` outline; primary label. `BG_HOVER` is too close to `BG_ELEVATED` to be seen there | `BG_SELECTED` |
+| Primary action | `ACCENT`; disabled `BG_CARD` with a `TEXT_DISABLED` label | `ACCENT_HOVER` | `ACCENT_PRESSED` |
 
 - Focus is a 2px surface-colored gap plus 1.5px `FOCUS` outside ring; inside clipped scroll areas use a 1.5px inside ring. Never rely on fill change alone. Rings paint only after a keyboard move of focus (`:focus-visible` style, `track_focus_visible` in [`theme.rs`](../../crates/made-app/src/theme.rs)): focus given by a click or set by Made when a dialog or form opens shows none. Decided 2026-12-04 because the always-on ring around a dialog's default button read as a heavy green border; tests that focus a widget directly call `note_keyboard_focus` first. Deliberate exception: Explorer tree rows/container and Open workspace folder/worktree rows paint no focus ring; their focus/selection is the inset `BG_SELECTED` fill plus primary text. All other controls keep their rings; the workspace-tab close uses an inside ring.
 - Keyboard focus entering the Explorer with no prior selection selects the first visible row without opening a preview.

@@ -1,6 +1,33 @@
 //! Codex: the `threads` table of its state database.
 use super::sqlite::{first_text, listable_directory, read_database, text, valid_id};
 use super::{FoundSession, FoundSessions, ReadContext, SourceFailure};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// When the latest turn of thread `id`, a valid identifier, began, if the user
+/// runs it in a terminal of Made and no other thread began one within
+/// `apart`. Codex names the terminal program as the thread's originator.
+pub(super) fn turn_in_made(
+    context: &ReadContext,
+    id: &str,
+    apart: Duration,
+) -> Result<Option<SystemTime>, SourceFailure> {
+    let directory = context.data_directory("CODEX_HOME", ".codex");
+    let query = format!(
+        "SELECT recency_at_ms FROM threads AS mine
+         WHERE id = '{id}' AND thread_source = 'user' AND lower(originator) = 'made'
+           AND NOT EXISTS (
+             SELECT 1 FROM threads AS other
+             WHERE other.id <> mine.id AND other.thread_source = 'user'
+               AND abs(other.recency_at_ms - mine.recency_at_ms) <= {apart})",
+        apart = apart.as_millis(),
+    );
+    let found = read_database(context, &directory, "state_5.sqlite", &[&query], |row| {
+        row.get::<_, i64>(0)
+    })?;
+    let began = found.rows.into_iter().next();
+    let began = began.and_then(|began| u64::try_from(began).ok());
+    Ok(began.and_then(|began| UNIX_EPOCH.checked_add(Duration::from_millis(began))))
+}
 
 pub(super) fn read(context: &ReadContext) -> Result<FoundSessions, SourceFailure> {
     let directory = context.data_directory("CODEX_HOME", ".codex");

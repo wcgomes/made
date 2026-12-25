@@ -1,0 +1,17 @@
+{
+  "version": "0.45.1",
+  "assets": {
+    "aarch64-apple-darwin": {
+      "name": "agent-browser-darwin-arm64",
+      "sha256": "2d066f18d715ef7e89eb5bd4026cd2a266e9532c9e1dcd07fe018bdf87183fc7"
+    },
+    "x86_64-unknown-linux-gnu": {
+      "name": "agent-browser-linux-x64",
+      "sha256": "02a8212b11c45807eea77cee4dd3cd394f5b7574106d3b7f9d289fc23b934603"
+    },
+    "x86_64-pc-windows-msvc": {
+      "name": "agent-browser-win32-x64.exe",
+      "sha256": "a90d64f8b010b0fcba570b4835ccbf8e5b6ca3b0ac9bc325ecb03fa96b19fa29"
+    }
+  }
+}

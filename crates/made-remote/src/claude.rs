@@ -223,9 +223,12 @@ pub struct AgentCwd {
     /// The session name normalized by [`normalize_title`]; kept only for
     /// background sessions. Untrusted display text, never logged.
     pub name: String,
+    /// The session identifier; kept only for background sessions, to show the
+    /// browser of the one on screen. Never logged.
+    pub session_id: String,
 }
 
-/// Leaves out the untrusted `cwd` and `name`.
+/// Leaves out the untrusted `cwd`, `name` and `session_id`.
 impl fmt::Debug for AgentCwd {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -246,6 +249,8 @@ struct RawAgent {
     kind: Option<String>,
     #[serde(default)]
     name: Option<String>,
+    #[serde(default, rename = "sessionId")]
+    session_id: Option<String>,
 }
 
 /// Parse `claude agents --json` output, or `None` when it is not a JSON array.
@@ -263,11 +268,16 @@ pub fn parse_agents(json: &[u8]) -> Option<Vec<AgentCwd>> {
                     Some(name) if background => normalize_title(name),
                     _ => String::new(),
                 };
+                let session_id = agent
+                    .session_id
+                    .filter(|id| background && crate::sessions::valid_session_id(id))
+                    .unwrap_or_default();
                 Some(AgentCwd {
                     pid,
                     cwd,
                     background,
                     name,
+                    session_id,
                 })
             })
             .collect(),
@@ -301,11 +311,11 @@ pub fn normalize_title(text: &str) -> String {
         .to_owned()
 }
 
-/// The directory of the one background session whose name equals `name`, a
+/// The one background session whose name equals `name`, a
 /// window title already normalized by [`normalize_title`]. An empty name, no
 /// match or more than one background session with that name gives `None`;
 /// interactive sessions never match.
-pub fn background_cwd_for_name<'a>(entries: &'a [AgentCwd], name: &str) -> Option<&'a str> {
+pub fn background_for_name<'a>(entries: &'a [AgentCwd], name: &str) -> Option<&'a AgentCwd> {
     if name.is_empty() {
         return None;
     }
@@ -313,7 +323,7 @@ pub fn background_cwd_for_name<'a>(entries: &'a [AgentCwd], name: &str) -> Optio
         .iter()
         .filter(|entry| entry.background && entry.name == name);
     let first = matches.next()?;
-    matches.next().is_none().then_some(first.cwd.as_str())
+    matches.next().is_none().then_some(first)
 }
 
 // ---- companion: launch environment ---------------------------------------------
@@ -1465,6 +1475,9 @@ impl ListingWorker {
                     cwd: entry.cwd,
                     background: entry.background,
                     name: entry.name,
+                    // A server's tabs have no browser, so its shared listing
+                    // leaves the identifiers out.
+                    session_id: String::new(),
                 })
                 .collect(),
         })

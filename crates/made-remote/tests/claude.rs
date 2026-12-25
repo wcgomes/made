@@ -179,7 +179,8 @@ mod shared_helpers {
         let entries = parse_agents(
             br#"[{"pid":7,"cwd":"/work/a","kind":"interactive","name":"x","sessionId":"MARKER"},
                  {"pid":"bad","cwd":"/work/bad"},
-                 {"pid":8,"cwd":"/work/b","kind":"background","name":"  \u2733 Spec task ","state":"MARKER"},
+                 {"pid":8,"cwd":"/work/b","kind":"background","name":"  \u2733 Spec task ","state":"MARKER","sessionId":"b-1"},
+                 {"pid":10,"cwd":"/work/c","kind":"background","name":"Odd id","sessionId":"--flag"},
                  {"pid":9,"kind":"interactive"},
                  5]"#,
         )
@@ -192,16 +193,26 @@ mod shared_helpers {
                     cwd: "/work/a".to_owned(),
                     background: false,
                     name: String::new(),
+                    session_id: String::new(),
                 },
                 AgentCwd {
                     pid: 8,
                     cwd: "/work/b".to_owned(),
                     background: true,
                     name: "Spec task".to_owned(),
+                    session_id: "b-1".to_owned(),
+                },
+                AgentCwd {
+                    pid: 10,
+                    cwd: "/work/c".to_owned(),
+                    background: true,
+                    name: "Odd id".to_owned(),
+                    session_id: String::new(),
                 },
             ]
         );
-        assert!(!format!("{entries:?}").contains("work"));
+        let shown = format!("{entries:?}");
+        assert!(!shown.contains("work") && !shown.contains("b-1"));
         assert_eq!(parse_agents(b"{}"), None);
     }
 

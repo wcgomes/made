@@ -409,3 +409,36 @@ fn windows_detach_preflight_fails_without_a_multiplexer_fallback() {
     assert!(text.contains("no multiplexer fallback"), "{text}");
     assert!(remote_target().is_err());
 }
+
+#[test]
+fn an_app_directory_can_be_made_and_removed_on_every_desktop_family() {
+    use std::fs;
+    let temp = tempfile::tempdir().unwrap();
+    let nested = temp.path().join("app").join("browser");
+    made_platform::ensure_app_directory(&nested).unwrap();
+    // On Windows the second call must not take the rights to what is there.
+    fs::create_dir(nested.join("profile")).unwrap();
+    for file in ["file", "profile/file"] {
+        fs::write(nested.join(file), "x").unwrap();
+    }
+    made_platform::ensure_app_directory(&nested).unwrap();
+    for file in ["file", "profile/file"] {
+        assert_eq!(fs::read(nested.join(file)).unwrap(), b"x");
+    }
+    assert!(made_platform::ensure_app_directory(&nested.join("file")).is_err());
+
+    // One that was there before.
+    let before = temp.path().join("before");
+    fs::create_dir(&before).unwrap();
+    fs::write(before.join("note"), "x").unwrap();
+    let made = made_platform::ensure_app_directory(&before);
+    // Unix refuses one that others may enter.
+    assert!(made.is_ok() || cfg!(unix), "{made:?}");
+    fs::write(before.join("note"), "y").unwrap();
+    for folder in [nested, before] {
+        // Fails for a folder that others may enter.
+        let read = made_platform::read_private_metadata(&folder, "none", 1);
+        assert!(read.is_ok() || (cfg!(unix) && made.is_err()), "{read:?}");
+        fs::remove_dir_all(&folder).unwrap();
+    }
+}

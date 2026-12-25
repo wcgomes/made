@@ -7,9 +7,10 @@ Usage: upgrade-check.py --form setup|pkg|zip|appimage --assets DIR
 Installs the previous release from DIR per-user (as smoke-installed.py does),
 seeds app data (an SSH server record and the REL-10 choice), runs the
 installed build's `--update` (check and download only), then
-`--update --apply` with no Made window open, and fails unless the installed
+`--update --apply` with no Made window but an Agent Browser of the previous
+release open (from the first release that has one), and fails unless the installed
 build then reports the latest version, the seeded app data is byte-for-byte
-unchanged, the REL-03 layout is complete and the smoke line shows the
+unchanged, the REL-03 layout is complete (on macOS also signed) and the smoke line shows the
 production update location.
 """
 
@@ -25,6 +26,7 @@ import platform
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -133,6 +135,19 @@ def wait_for_latest(form: str, latest: str, timeout: float = 600) -> None:
     smoke.check(False, f"GitHub's latest feed resolves to v{latest} (last: {location})")
 
 
+def open_browser(exe_dir: Path) -> tuple[Path, dict[str, str]] | None:
+    """Run the browser of the installed release, as an open tab would."""
+    cli = exe_dir / ("agent-browser.exe" if os.name == "nt" else "agent-browser")
+    if not cli.is_file():
+        print("the previous release has no Agent Browser", flush=True)
+        return None
+    folder = tempfile.mkdtemp(prefix="mb", dir=None if os.name == "nt" else "/tmp")
+    env = dict(os.environ, AGENT_BROWSER_SOCKET_DIR=folder, AGENT_BROWSER_SESSION="upgrade")
+    opened = smoke.run([cli, "open", "about:blank"], timeout=120, env=env)
+    smoke.check(opened.returncode == 0, "a browser of the previous release is open")
+    return cli, env
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--form", required=True, choices=["setup", "pkg", "zip", "appimage"])
@@ -142,7 +157,7 @@ def main() -> int:
     parser.add_argument("--automatic", required=True, choices=["on", "off"])
     args = parser.parse_args()
 
-    command, _, _ = smoke.install(args.form, args.assets, args.previous)
+    command, exe_dir, _ = smoke.install(args.form, args.assets, args.previous)
     version = smoke.run(command + ["--version"])
     smoke.check(version.stdout.strip() == f"Made {args.previous}", f"the previous release {args.previous} is installed")
     digests = seed(args.automatic == "on")
@@ -163,6 +178,7 @@ def main() -> int:
     after_download = smoke.run(command + ["--version"])
     smoke.check(after_download.stdout.strip() == f"Made {args.previous}", "a download alone changes nothing installed")
 
+    browser = open_browser(exe_dir)
     apply = smoke.run(command + ["--update", "--apply"], timeout=900)
     smoke.check(apply.returncode == 0, "the command-line apply succeeds with no Made window open")
     records_outcome = tuple(int(part) for part in args.previous.split(".")) >= RECORDS_APPLY_OUTCOME_SINCE
@@ -191,6 +207,11 @@ def main() -> int:
         path = data_dir() / name
         smoke.check(path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == digest, f"{name} is preserved")
 
+    if browser is not None:
+        # The update may have ended it, as it does on Windows.
+        cli, env = browser
+        smoke.run([cli, "close"], timeout=120, env=env)
+
     # The updated install must be the complete REL-03 layout.
     if args.form == "appimage":
         image = Path(command[0])
@@ -202,6 +223,7 @@ def main() -> int:
     elif args.form in ("pkg", "zip"):
         exe = Path(command[0])
         smoke.check_layout(exe.parent, exe.parent.parent / "Resources")
+        smoke.check_signature(exe.parents[2])
     else:
         exe = Path(command[0])
         smoke.check_layout(exe.parent, exe.parent)

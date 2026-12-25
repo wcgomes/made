@@ -14,7 +14,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::integrations::ANTIGRAVITY;
+use crate::integrations::{lacks_browser_skill, ANTIGRAVITY};
 use made_bridge::config::CONFIG_CONTENT_ENV;
 use made_platform::{find_executable_on_path, host_platform, Platform};
 
@@ -80,7 +80,7 @@ fn ensure_shipped_plugin() -> EnsureOutcome {
         return EnsureOutcome::Unavailable;
     };
     if let Some(installed) = installed_version(&home) {
-        if cmp_dotted(&installed, &shipped) != Ordering::Less {
+        if is_current(&installed, &installed_plugin_dir(&home), &shipped, &package) {
             return EnsureOutcome::Skipped;
         }
     }
@@ -88,6 +88,15 @@ fn ensure_shipped_plugin() -> EnsureOutcome {
         EnsureOutcome::Installed
     } else {
         EnsureOutcome::Unavailable
+    }
+}
+
+/// A copy of the shipped version can come from a Made without the browser.
+fn is_current(installed: &[u64], copy: &Path, shipped: &[u64], package: &Path) -> bool {
+    match cmp_dotted(installed, shipped) {
+        Ordering::Less => false,
+        Ordering::Equal => !lacks_browser_skill(package, copy),
+        Ordering::Greater => true,
     }
 }
 
@@ -191,6 +200,23 @@ mod tests {
         assert_eq!(cmp_dotted(&a, &b), Ordering::Equal);
         assert_eq!(cmp_dotted(&b, &c), Ordering::Less);
         assert_eq!(cmp_dotted(&c, &a), Ordering::Greater);
+    }
+
+    #[test]
+    fn a_copy_of_the_same_version_without_the_skill_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let (package, copy) = (dir.path().join("package"), dir.path().join("copy"));
+        let skill = "skills/made-browser";
+        std::fs::create_dir_all(package.join(skill)).unwrap();
+        std::fs::write(package.join(skill).join("SKILL.md"), "skill").unwrap();
+        std::fs::create_dir(&copy).unwrap();
+        let current = |installed: &[u64]| is_current(installed, &copy, &[1, 2, 3], &package);
+        assert!(!current(&[1, 2, 2]));
+        assert!(!current(&[1, 2, 3]));
+        assert!(current(&[1, 2, 4]), "a newer one stays");
+        std::fs::create_dir_all(copy.join(skill)).unwrap();
+        std::fs::write(copy.join(skill).join("SKILL.md"), "skill").unwrap();
+        assert!(current(&[1, 2, 3]));
     }
 
     #[test]

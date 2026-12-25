@@ -1247,7 +1247,7 @@ pub struct Workbench {
     tab_states: Slots<Box<dyn TabState>>,
     instrumentation: RuntimeInstrumentation,
     pane_id: String,
-    visible: bool,
+    pub(crate) visible: bool,
     left_surface: LeftSurface,
     explorer_visible: bool,
     /// The document a pending document link card belongs to.
@@ -1271,7 +1271,7 @@ pub struct Workbench {
     frame_ctx: Option<egui::Context>,
     /// Makes the window run a frame; workers hold clones and call it after
     /// the result they deliver. Bound by the first tick.
-    wake: AppWake,
+    pub(crate) wake: AppWake,
     /// Whether this tab's terminal is shown, for the wake of its output.
     terminal_shown: Arc<AtomicBool>,
     pub(crate) last_activity: Instant,
@@ -1336,6 +1336,26 @@ pub struct Workbench {
     pub(crate) remote_preview_focus_pending: bool,
     /// The pane's URL request endpoint, launch token and confirmation card.
     url_open: crate::url_open::PaneUrlOpen,
+    /// The tab's own browser, shared by its agent and the user.
+    browser: crate::browser::PaneBrowser,
+    /// The conversations that the tab's programs showed last, the one the
+    /// browser follows first.
+    conversations: Vec<crate::browser::Conversation>,
+}
+
+/// `now` with the conversation used last first: one that was not there
+/// `before`, or else the one that was first then.
+fn latest_first(
+    before: &[crate::browser::Conversation],
+    mut now: Vec<crate::browser::Conversation>,
+) -> Vec<crate::browser::Conversation> {
+    now.sort_by_key(
+        |shown| match before.iter().position(|known| known == shown) {
+            None => 0,
+            Some(place) => place + 1,
+        },
+    );
+    now
 }
 
 impl std::fmt::Debug for Workbench {
@@ -1770,6 +1790,8 @@ impl Workbench {
             remote_explorer_cache: crate::explorer_view::RemoteExplorerCache::default(),
             remote_preview_focus_pending: false,
             url_open: crate::url_open::PaneUrlOpen::default(),
+            browser: crate::browser::PaneBrowser::default(),
+            conversations: Vec::new(),
         };
 
         if let Some(error) = path_error {
@@ -2067,6 +2089,13 @@ impl Workbench {
         };
         let mut contributions = Vec::new();
         let mut configured = false;
+        // Remote tabs have no browser.
+        if !target.is_remote() {
+            self.browser.join(self.paths.as_ref(), &self.wake);
+            if let Some(reason) = self.browser.take_failure() {
+                ctx.log.record(LogLevel::Warn, reason);
+            }
+        }
         for (index, entry) in self.integrations.iter().enumerate() {
             let Some(state) = self.tab_states.get_mut(index) else {
                 continue;
@@ -2107,6 +2136,7 @@ impl Workbench {
         for state in self.tab_states.iter_mut() {
             state.on_spawned(pid);
         }
+        self.browser.set_root(pid);
     }
 
     /// Tell every integration state that its terminal is gone.
@@ -2648,6 +2678,79 @@ impl Workbench {
     pub fn left_surface(&self) -> LeftSurface {
         self.left_surface
     }
+    /// Whether the left area shows the terminal: no file or diff is open over
+    /// it, and the browser does not take the whole area.
+    pub fn terminal_on_screen(&self) -> bool {
+        self.browser.shows_terminal(self.left_surface)
+    }
+    /// The tab's own browser.
+    pub fn browser(&self) -> &crate::browser::PaneBrowser {
+        &self.browser
+    }
+    pub(crate) fn browser_mut(&mut self) -> &mut crate::browser::PaneBrowser {
+        &mut self.browser
+    }
+    /// The conversations that the tab's programs show, as far as they reveal
+    /// them. A shell can have run several.
+    pub(crate) fn displayed_conversations(&self) -> Vec<crate::browser::Conversation> {
+        if self.remote.is_some() {
+            return Vec::new();
+        }
+        crate::integrations::rank_order(self.integrations)
+            .into_iter()
+            .filter_map(|index| {
+                let entry = self.integrations[index];
+                let id = if entry.follow() == FollowKind::SessionChannel {
+                    self.active_session()?.session_id.clone()
+                } else {
+                    self.tab_states.get(index)?.displayed_conversation()?
+                };
+                Some(crate::browser::Conversation {
+                    agent: entry.descriptor().key,
+                    id,
+                })
+            })
+            .collect()
+    }
+
+    /// See [`TerminalPane::paste_image_and_text`].
+    pub(crate) fn paste_image_and_text(&mut self, path: &str, text: &str) -> bool {
+        let log = self.diag.log_mut();
+        let terminal = self.terminal.as_mut();
+        terminal.is_some_and(|terminal| terminal.paste_image_and_text(path, text, log))
+    }
+
+    /// The conversation whose browser the panel shows.
+    pub(crate) fn browser_conversation(&self) -> Option<&crate::browser::Conversation> {
+        self.conversations.first()
+    }
+
+    /// Let the panel follow the conversation on screen, and stream the
+    /// browser's page only while this tab shows it.
+    pub(crate) fn sync_browser(&mut self) {
+        // While the program reveals nothing, the panel keeps the last one.
+        let shown = self.displayed_conversations();
+        let opened_for = match self.terminal_target {
+            TerminalTarget::Tui(entry) => Some(entry.descriptor().key),
+            _ => None,
+        };
+        let nameless = opened_for.filter(|agent| shown.iter().all(|shown| shown.agent != *agent));
+        let enter = self
+            .terminal
+            .as_ref()
+            .and_then(TerminalPane::input_submitted_at);
+        self.browser.note(nameless, enter);
+        if !shown.is_empty() {
+            self.conversations = latest_first(&self.conversations, shown);
+            self.browser.show(self.conversations[0].clone());
+        }
+        self.browser.set_watching(
+            self.visible
+                && !self.browser.window_hidden
+                && self.left_surface == LeftSurface::Terminal
+                && self.browser.layout() != crate::browser::BrowserLayout::Hidden,
+        );
+    }
     /// Whether the explorer should allocate a visible panel.
     pub fn explorer_visible(&self) -> bool {
         self.explorer_visible
@@ -2708,7 +2811,7 @@ impl Workbench {
             self.left_surface = surface;
         }
         if let Some(terminal) = self.terminal.as_mut() {
-            terminal.set_visible(self.visible && surface == LeftSurface::Terminal);
+            terminal.set_visible(self.visible && self.browser.shows_terminal(surface));
         }
         if let Some(explorer) = self.explorer.as_mut() {
             explorer.set_preview_hidden(surface != LeftSurface::Preview);
@@ -2998,7 +3101,7 @@ impl Workbench {
             }
         }
         if let Some(terminal) = self.terminal.as_mut() {
-            terminal.set_visible(visible && self.left_surface == LeftSurface::Terminal);
+            terminal.set_visible(visible && self.browser.shows_terminal(self.left_surface));
         }
     }
     /// Whether this workspace can paint or receive UI input.
@@ -3447,7 +3550,10 @@ impl Workbench {
         Some((url, origin))
     }
 
-    fn apply_url_effect(&mut self, effect: crate::url_open::UrlEffect) -> Option<String> {
+    pub(crate) fn apply_url_effect(
+        &mut self,
+        effect: crate::url_open::UrlEffect,
+    ) -> Option<String> {
         match effect {
             crate::url_open::UrlEffect::Open(url) => {
                 if made_platform::open_url(&url).is_err() {
@@ -8224,6 +8330,12 @@ impl Workbench {
     }
 
     pub fn tick(&mut self, ctx: &egui::Context) {
+        // Nobody sees a page behind a minimized or covered window.
+        self.show_browser_question(ctx);
+        self.browser.window_hidden = ctx.input(|input| input.viewport().visible()) == Some(false);
+        self.browser.set_density(ctx.pixels_per_point());
+        self.sync_browser();
+        self.finish_feedback(ctx);
         let now = Instant::now();
         let frame_time = now.saturating_duration_since(self.last_frame);
         self.last_frame = now;
@@ -8248,7 +8360,7 @@ impl Workbench {
         }
         let mut active = false;
 
-        let terminal_visible = self.visible && self.left_surface == LeftSurface::Terminal;
+        let terminal_visible = self.visible && self.terminal_on_screen();
         self.terminal_shown
             .store(terminal_visible, Ordering::Relaxed);
         let mut hidden_output_bytes = 0_u64;
@@ -9823,6 +9935,8 @@ impl Workbench {
         if let Some(mut terminal) = self.terminal.take() {
             terminal.terminate(self.diag.log_mut());
         }
+        // Closing the tab closes its browser and discards its sign-ins.
+        self.browser.shutdown();
         // Closing the tab deletes its spool.
         self.teardown_tab_states();
         for state in self.tab_states.iter_mut() {
@@ -11344,6 +11458,1419 @@ mod tests {
         );
     }
 
+    /// A reason carries paths of any length: it is cut, and never widens About.
+    #[test]
+    fn long_reasons_stay_inside_about() {
+        if crate::isolated_home::isolated("workbench::tests::long_reasons_stay_inside_about") {
+            return;
+        }
+        let long = format!("no plugin at /{}", "folder/".repeat(60));
+        let (mut workbench, _) = recording_workbench();
+        workbench.config_failure = Some(long.clone());
+        workbench.integration.note_config_composition_failed(&long);
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let frame = |workbench: &mut Workbench| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600.0, 900.0),
+                )),
+                ..Default::default()
+            };
+            let mut updates = crate::updates::UpdatePanel {
+                status_line: long.clone(),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| {
+                workbench.ui(ui, &mut true, &mut updates, false);
+            });
+            output.textures_delta.clear();
+            output
+        };
+        frame(&mut workbench);
+        workbench.about_diagnostics_visible = true;
+        for _ in 0..40 {
+            frame(&mut workbench);
+        }
+        let output = frame(&mut workbench);
+        let id = egui::Id::unique(("made-about-window", workbench.pane_id()));
+        let window = ctx.memory(|memory| memory.area_rect(id)).unwrap();
+        assert!(window.width() <= 720.0, "{window:?}");
+        for text in [
+            "could not compose its",
+            "configuration: no plugin",
+            "no plugin",
+        ] {
+            let (rect, elided) = text_rect(&output, text).expect(text);
+            assert!(elided && window.contains_rect(rect), "{text}: {rect:?}");
+        }
+        for button in ["Copy diagnostics", "Copy log path"] {
+            let (rect, _) = text_rect(&output, button).expect(button);
+            assert!(window.contains_rect(rect), "{button}: {rect:?}");
+        }
+    }
+
+    /// A tab that can have a browser, whose tools are never started.
+    fn browser_workbench() -> (tempfile::TempDir, Workbench, Arc<Mutex<Vec<u8>>>) {
+        use crate::browser::BrowserTools;
+        // Short, because the session's socket path has a length limit.
+        let temp = tempfile::Builder::new().prefix("mb").tempdir_in("/tmp");
+        let temp = temp.or_else(|_| tempfile::tempdir()).unwrap();
+        let (mut workbench, writes) = recording_workbench();
+        assert!(!workbench.browser().is_available());
+        workbench.paths = Some(url_test_paths(temp.path()));
+        let places = crate::browser::Places {
+            tools: BrowserTools {
+                cli: temp.path().join("agent-browser"),
+            },
+            run: temp.path().join("run"),
+            notes: temp.path().join("notes"),
+            home: temp.path().join("home"),
+        };
+        // The user answered already, so nothing takes the page's place.
+        std::fs::create_dir(&places.notes).unwrap();
+        std::fs::write(places.notes.join("choice"), "installed").unwrap();
+        let pool = crate::browser::Pool::new(places, workbench.wake.clone());
+        workbench.browser_mut().join_pool(pool);
+        (temp, workbench, writes)
+    }
+
+    #[test]
+    fn the_browser_icon_fills_the_area_and_the_header_splits_or_hides_it() {
+        use crate::browser::BrowserLayout;
+        if crate::isolated_home::isolated(
+            "workbench::tests::the_browser_icon_fills_the_area_and_the_header_splits_or_hides_it",
+        ) {
+            return;
+        }
+        let (_temp, mut workbench, writes) = browser_workbench();
+        assert!(workbench.browser().is_available());
+
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let frame = |workbench: &mut Workbench, events| {
+            workbench_frame(&ctx, workbench, 1280.0, events);
+        };
+        // A plain shell has no icon; an agent's tab does.
+        let card = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        assert_eq!(workbench.browser_button_rect(card), None);
+        workbench.terminal_target = TerminalTarget::Tui(crate::integrations::CLAUDE_CODE);
+        assert!(workbench.browser_button_rect(card).is_some());
+        frame(&mut workbench, Vec::new());
+        frame(&mut workbench, Vec::new());
+        writes.lock().unwrap().clear();
+        let click = |workbench: &mut Workbench, part: &str| {
+            let id = workbench.browser_id(part);
+            let at = ctx
+                .read_response(id)
+                .expect("a painted control")
+                .rect
+                .center();
+            for pressed in [true, false] {
+                frame(
+                    workbench,
+                    vec![
+                        egui::Event::PointerMoved(at),
+                        egui::Event::PointerButton {
+                            pos: at,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+            for _ in 0..3 {
+                frame(workbench, Vec::new());
+            }
+        };
+
+        click(&mut workbench, "open");
+        assert_eq!(workbench.browser().layout(), BrowserLayout::Full);
+        assert!(!workbench.terminal_on_screen());
+        let address = workbench.browser_id("address");
+        assert!(ctx.memory(|memory| memory.has_focus(address)));
+        assert!(
+            !workbench.browser().page().running,
+            "opening starts nothing"
+        );
+
+        // An address moves the keyboard to the page at once, not when a page
+        // arrives: the user may be back in the terminal by then. F6 leaves.
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let typed = |text: &str| vec![egui::Event::Text(text.to_owned())];
+        frame(&mut workbench, typed("localhost:2"));
+        // The first click on the address selects it, so that typing replaces
+        // it; a later one places the cursor.
+        ctx.memory_mut(|memory| memory.surrender_focus(address));
+        frame(&mut workbench, Vec::new());
+        let selected = || {
+            let state = egui::text_edit::TextEditState::load(&ctx, address).unwrap();
+            state.cursor.char_range().unwrap().as_sorted_char_range()
+        };
+        click(&mut workbench, "address");
+        assert_eq!(selected().end.0 - selected().start.0, 11);
+        for _ in 0..40 {
+            // Not a double click.
+            frame(&mut workbench, Vec::new());
+        }
+        click(&mut workbench, "address");
+        assert!(selected().is_empty());
+        frame(
+            &mut workbench,
+            vec![egui::Event::Key {
+                key: egui::Key::A,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+        );
+        frame(&mut workbench, typed("localhost:1"));
+        assert_eq!(workbench.browser().view.address, "localhost:1");
+        frame(&mut workbench, vec![key(egui::Key::Enter)]);
+        frame(&mut workbench, Vec::new());
+        let page = workbench.browser_id("page");
+        assert!(ctx.memory(|memory| memory.has_focus(page)));
+        assert_eq!(workbench.browser().page().size, egui::Vec2::ZERO);
+        frame(&mut workbench, vec![key(egui::Key::F6)]);
+        frame(&mut workbench, Vec::new());
+        assert!(!ctx.memory(|memory| memory.has_focus(page)));
+
+        // The page is streamed only while it can be seen.
+        assert!(workbench.browser().is_watching());
+        for hidden in [true, false] {
+            let mut input = egui::RawInput::default();
+            let viewport = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+            viewport.minimized = Some(hidden);
+            viewport.occluded = Some(false);
+            let mut output = ctx.run_ui(input, |_| {});
+            output.textures_delta.clear();
+            workbench.tick(&ctx);
+            assert_eq!(workbench.browser().is_watching(), !hidden);
+        }
+        // Paint the controls again.
+        frame(&mut workbench, Vec::new());
+        frame(&mut workbench, Vec::new());
+
+        click(&mut workbench, "split");
+        assert_eq!(workbench.browser().layout(), BrowserLayout::Split);
+        assert!(workbench.terminal_on_screen());
+        click(&mut workbench, "full");
+        assert_eq!(workbench.browser().layout(), BrowserLayout::Full);
+        assert!(!workbench.terminal_on_screen());
+        // A file opened meanwhile covers both, and the browser stays behind it.
+        assert!(!workbench.browser().shows_terminal(LeftSurface::Preview));
+
+        click(&mut workbench, "split");
+        assert!(workbench.terminal_on_screen());
+        click(&mut workbench, "terminal");
+        assert_eq!(workbench.browser().layout(), BrowserLayout::Hidden);
+        assert!(!workbench.browser().is_watching());
+        assert!(workbench.terminal.as_ref().unwrap().is_focused());
+        assert!(
+            writes.lock().unwrap().is_empty(),
+            "no click reached the program"
+        );
+    }
+
+    /// A page of 100 by 100 points in the panel of `workbench`.
+    fn pretend_page() -> crate::browser::Pretend {
+        let tab = |id: &str, active| crate::browser::PageTab {
+            id: id.to_owned(),
+            title: format!("Page {id}"),
+            active,
+            ..crate::browser::PageTab::empty()
+        };
+        crate::browser::Pretend {
+            page: crate::browser::PageState {
+                running: true,
+                url: "https://example.com/".to_owned(),
+                size: egui::Vec2::splat(100.0),
+                tabs: vec![tab("1", true), tab("2", false)],
+                ..Default::default()
+            },
+            image: Some(Arc::new(egui::ColorImage::filled(
+                [100, 100],
+                egui::Color32::WHITE,
+            ))),
+            elements: None,
+            input: Mutex::default(),
+            in_use: false,
+            sizing: Mutex::default(),
+        }
+    }
+
+    /// The panel of an agent's tab over a page of 100 by 100 points, whose
+    /// upper left quarter is a button.
+    struct Commenting {
+        _temp: tempfile::TempDir,
+        ctx: egui::Context,
+        bench: Workbench,
+        writes: Arc<Mutex<Vec<u8>>>,
+        size: egui::Vec2,
+    }
+
+    impl Commenting {
+        fn new(layout: crate::browser::BrowserLayout) -> Self {
+            let (temp, mut bench, writes) = browser_workbench();
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            bench.terminal_target = TerminalTarget::Tui(crate::integrations::CLAUDE_CODE);
+            bench.browser_mut().set_layout(layout);
+            bench.browser_mut().pretend = Some(crate::browser::Pretend {
+                elements: Some(crate::browser::two_elements("Pay")),
+                ..pretend_page()
+            });
+            let mut this = Self {
+                _temp: temp,
+                ctx,
+                bench,
+                writes,
+                size: egui::vec2(1000.0, 600.0),
+            };
+            this.idle();
+            this.press("comment");
+            assert!(this.bench.browser().feedback.is_some());
+            this
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+            workbench_frame_sized(&self.ctx, &mut self.bench, self.size, events)
+        }
+
+        fn idle(&mut self) -> egui::FullOutput {
+            self.frame(Vec::new());
+            self.frame(Vec::new())
+        }
+
+        fn point(&mut self, from: egui::Pos2, to: egui::Pos2) {
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.frame(vec![egui::Event::PointerMoved(from)]);
+            self.frame(vec![button(from, true)]);
+            if from != to {
+                self.frame(vec![egui::Event::PointerMoved(from.lerp(to, 0.5))]);
+                self.frame(vec![egui::Event::PointerMoved(to)]);
+            }
+            self.frame(vec![button(to, false)]);
+            self.idle();
+        }
+
+        /// Click a control by the last part of its identifier.
+        fn press(&mut self, part: &str) {
+            let id = self.bench.browser_id(part);
+            let at = self.ctx.read_response(id).expect(part).rect.center();
+            self.point(at, at);
+        }
+
+        /// The page has this size now, and the panel is drawn with it.
+        fn told(&mut self, size: (u32, u32)) {
+            let browser = self.bench.browser();
+            browser.sizing(|sizing| sizing.tell(size)).unwrap();
+            self.idle();
+        }
+
+        /// The page took the size that it was given last.
+        fn obeyed(&mut self) -> (u32, u32) {
+            self.idle();
+            let browser = self.bench.browser();
+            let size = browser.sizing(|sizing| sizing.obey()).unwrap().unwrap();
+            self.idle();
+            size
+        }
+
+        fn press_text(&mut self, label: &str) {
+            let output = self.idle();
+            let at = text_rect(&output, label).expect(label).0.center();
+            self.point(at, at);
+        }
+
+        fn press_cancel(&mut self) {
+            let id = self.bench.browser_id("cancel-comments");
+            let at = self.ctx.read_response(id).unwrap().rect.center();
+            self.point(at, at);
+        }
+
+        /// Where a point of the page is on screen.
+        fn on_page(&self, x: f32, y: f32) -> egui::Pos2 {
+            let page = self.ctx.read_response(self.bench.browser_id("page"));
+            let rect = page.unwrap().rect;
+            rect.min + egui::vec2(x, y) / 100.0 * rect.size()
+        }
+
+        fn click_page(&mut self, x: f32, y: f32) {
+            let at = self.on_page(x, y);
+            self.point(at, at);
+        }
+
+        fn key(&mut self, key: egui::Key) {
+            self.frame(vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            self.idle();
+        }
+
+        fn write(&mut self, text: &str) {
+            self.frame(vec![egui::Event::Text(text.to_owned())]);
+            self.idle();
+        }
+
+        fn comments(&self) -> Vec<&str> {
+            let feedback = self.bench.browser().feedback.as_ref();
+            let marks = &feedback.expect("the mode ended").marks;
+            marks.iter().map(|mark| mark.comment.as_str()).collect()
+        }
+
+        fn focused(&self, part: &str) -> bool {
+            let id = self.bench.browser_id(part);
+            self.ctx.memory(|memory| memory.has_focus(id))
+        }
+
+        fn press_mark(&mut self, index: usize) {
+            let id = self.bench.browser_id("mark").with(index);
+            let at = self.ctx.read_response(id).unwrap().rect.center();
+            self.point(at, at);
+        }
+
+        fn set_open(&mut self, open: Option<usize>) {
+            self.bench.browser_mut().feedback.as_mut().unwrap().open = open;
+            self.idle();
+        }
+
+        fn set_comment(&mut self, index: usize, text: &str) {
+            let feedback = self.bench.browser_mut().feedback.as_mut().unwrap();
+            text.clone_into(&mut feedback.marks[index].comment);
+            self.idle();
+        }
+
+        /// What the terminal got, once the picture was saved or not.
+        fn add(&mut self) -> String {
+            self.writes.lock().unwrap().clear();
+            self.press_text("Add to message");
+            let started = Instant::now();
+            loop {
+                self.bench.tick(&self.ctx.clone());
+                self.idle();
+                let feedback = self.bench.browser().feedback.as_ref();
+                if feedback.is_none_or(|feedback| feedback.saving.is_none()) {
+                    break;
+                }
+                assert!(started.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            String::from_utf8(self.writes.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    #[test]
+    fn the_user_comments_on_a_frozen_page() {
+        use crate::browser::BrowserLayout;
+        if crate::isolated_home::isolated("workbench::tests::the_user_comments_on_a_frozen_page") {
+            return;
+        }
+        for (layout, size) in [
+            (BrowserLayout::Full, egui::vec2(1000.0, 600.0)),
+            (BrowserLayout::Split, egui::vec2(720.0, 480.0)),
+        ] {
+            let mut panel = Commenting::new(layout);
+            panel.size = size;
+            panel.idle();
+            // An element, whose comment is typed right away.
+            panel.click_page(10.0, 10.0);
+            assert!(panel.focused("comment-field"));
+            panel.write("too low");
+            panel.key(egui::Key::Enter);
+            assert_eq!(panel.comments(), ["too low"]);
+            assert!(panel.focused("page"));
+            // An area.
+            let (from, to) = (panel.on_page(50.0, 60.0), panel.on_page(95.0, 95.0));
+            panel.point(from, to);
+            assert_eq!(panel.comments(), ["too low", ""]);
+            panel.write("empty");
+            let area = panel.bench.browser().feedback.as_ref().unwrap().marks[1].rect;
+            assert!((area.width() - 45.0).abs() < 2.0, "{area:?}");
+            // Escape keeps the text, asks before the marks go, and takes it back.
+            panel.key(egui::Key::Escape);
+            assert_eq!(panel.comments(), ["too low", "empty"]);
+            let output = panel.idle();
+            assert!(text_rect(&output, "Discard these").is_none());
+            panel.key(egui::Key::Escape);
+            let output = panel.idle();
+            assert!(text_rect(&output, "Discard these 2 comments?").is_some());
+            panel.key(egui::Key::Escape);
+            let output = panel.idle();
+            assert!(text_rect(&output, "Discard these").is_none());
+            assert_eq!(panel.comments().len(), 2);
+
+            // The agent shows another page, and the panel changes and goes.
+            let pretend = panel.bench.browser_mut().pretend.as_mut().unwrap();
+            pretend.page.url = "https://example.com/other".to_owned();
+            pretend.page.running = false;
+            panel.size.x += 80.0;
+            panel.idle();
+            panel.press("terminal");
+            assert_eq!(panel.bench.browser().layout(), BrowserLayout::Hidden);
+            panel.press("open");
+            panel.bench.set_left_surface(LeftSurface::Preview);
+            panel.idle();
+            panel.bench.set_left_surface(LeftSurface::Terminal);
+            panel.idle();
+            assert_eq!(panel.comments(), ["too low", "empty"]);
+
+            // An open comment stays open meanwhile, and nothing resizes the page.
+            let sizing = |panel: &Commenting| {
+                let browser = panel.bench.browser();
+                browser.sizing(|sizing| format!("{sizing:?}")).unwrap()
+            };
+            panel.told((1280, 720));
+            let before = sizing(&panel);
+            panel.press_mark(1);
+            panel.press("terminal");
+            panel.press("open");
+            panel.size.x += 40.0;
+            panel.idle();
+            let feedback = panel.bench.browser().feedback.as_ref().unwrap();
+            assert_eq!(feedback.open, Some(1));
+            assert_eq!(sizing(&panel), before);
+            // The arrows move its cursor, and F6 leaves from there too.
+            let field = panel.bench.browser_id("comment-field");
+            panel.ctx.memory_mut(|memory| memory.request_focus(field));
+            panel.idle();
+            for (key, text) in [(egui::Key::ArrowLeft, "1"), (egui::Key::ArrowUp, "")] {
+                panel.key(key);
+                panel.write(text);
+                assert!(panel.focused("comment-field"));
+            }
+            panel.key(egui::Key::ArrowDown);
+            panel.key(egui::Key::Backspace);
+            panel.write("y");
+            assert_eq!(panel.comments()[1].len(), "empt1y".len());
+            panel.set_comment(1, "empty");
+            let terminal_seen = panel.bench.terminal_on_screen();
+            panel.key(egui::Key::F6);
+            assert!(!panel.focused("comment-field"));
+            assert_eq!(
+                panel.bench.terminal.as_ref().unwrap().is_focused(),
+                terminal_seen
+            );
+            panel.set_open(None);
+
+            // By keyboard: from the page to the marks, and into a comment.
+            let page = panel.bench.browser_id("page");
+            panel.ctx.memory_mut(|memory| memory.request_focus(page));
+            panel.idle();
+            panel.key(egui::Key::Tab);
+            let mark = panel.bench.browser_id("mark");
+            let on = |panel: &Commenting, index: usize| {
+                panel
+                    .ctx
+                    .memory(|memory| memory.has_focus(mark.with(index)))
+            };
+            assert!(on(&panel, 0));
+            panel.key(egui::Key::Tab);
+            assert!(on(&panel, 1));
+            panel.key(egui::Key::Enter);
+            assert!(panel.focused("comment-field"));
+            panel.write("!");
+            assert_eq!(panel.comments(), ["too low", "empty!"]);
+            // On through its buttons to the first control, not to the terminal.
+            panel.key(egui::Key::Tab);
+            assert!(panel.focused("close-comment"));
+            panel.key(egui::Key::Tab);
+            assert!(panel.focused("remove-mark"));
+            panel.key(egui::Key::Tab);
+            let add = panel.bench.browser().feedback.as_ref().unwrap().controls[0];
+            assert!(panel.ctx.memory(|memory| memory.has_focus(add)));
+            assert!(panel.writes.lock().unwrap().is_empty(), "a Tab got there");
+            panel.set_open(None);
+            // Removing the first makes the second the first.
+            let first = panel.ctx.read_response(mark.with(0_usize)).unwrap();
+            let at = first.rect.center();
+            panel.point(at, at);
+            panel.press("remove-mark");
+            assert_eq!(panel.comments(), ["empty!"]);
+
+            panel.press_cancel();
+            panel.press_text("Discard");
+            assert!(panel.bench.browser().feedback.is_none());
+            let pretend = panel.bench.browser().pretend.as_ref().unwrap();
+            let input = pretend.input.lock().unwrap();
+            let pressed = input
+                .iter()
+                .any(|event| event["eventType"] == "mousePressed");
+            assert!(!pressed, "the page got a click: {input:?}");
+            let written = panel.writes.lock().unwrap().clone();
+            assert_eq!(String::from_utf8_lossy(&written), "");
+        }
+    }
+
+    #[test]
+    fn comments_go_into_the_message_and_are_not_sent() {
+        use crate::browser::BrowserLayout;
+        if crate::isolated_home::isolated(
+            "workbench::tests::comments_go_into_the_message_and_are_not_sent",
+        ) {
+            return;
+        }
+        for bracketed in [true, false] {
+            let mut panel = Commenting::new(BrowserLayout::Full);
+            let modes: &[u8] = if bracketed {
+                b"\x1b[?2004h"
+            } else {
+                b"\x1b[?2004l"
+            };
+            let terminal = panel.bench.terminal.as_mut().unwrap();
+            terminal.apply_resnapshot(modes);
+            terminal.resume_input();
+            assert_eq!(panel.add(), "", "nothing is marked");
+            panel.click_page(10.0, 10.0);
+            panel.write("too low");
+
+            // Nothing is lost when the image cannot be saved.
+            let temp = panel.bench.paths.as_ref().unwrap().temp_dir.clone();
+            std::fs::write(&temp, "a file").unwrap();
+            assert_eq!(panel.add(), "");
+            assert_eq!(panel.comments(), ["too low"]);
+            let output = panel.idle();
+            assert!(text_rect(&output, "The image could not be saved").is_some());
+            std::fs::remove_file(&temp).unwrap();
+
+            let sent = panel.add();
+            let folder = temp.join("clipboard-images");
+            let mut images = std::fs::read_dir(folder).unwrap();
+            let image = images.next().unwrap().unwrap().path();
+            let image = image.to_str().unwrap();
+            let png = std::fs::read(image).unwrap();
+            assert_eq!(&png[1..4], b"PNG");
+            let (one, two) = (
+                "Comments on https://example.com/ (the numbers are in the image):",
+                "1. too low",
+            );
+            let expected = if bracketed {
+                format!("\x1b[200~{image}\x1b[201~\x1b[200~{one}\n{two}\x1b[201~")
+            } else {
+                format!("{image} {one} {two}")
+            };
+            assert_eq!(sent, expected);
+            let terminal = panel.bench.terminal.as_ref().unwrap();
+            assert_eq!(terminal.input_submitted_at(), None, "not an Enter");
+            assert!(terminal.is_focused());
+            assert!(panel.bench.browser().feedback.is_none());
+            assert_eq!(panel.bench.browser().layout(), BrowserLayout::Split);
+        }
+
+        // Agents attach a path with a space only in quotes. A terminal that
+        // takes no input gets nothing, and nothing is lost.
+        let mut panel = Commenting::new(BrowserLayout::Split);
+        let paths = panel.bench.paths.as_mut().unwrap();
+        paths.temp_dir = paths.temp_dir.with_file_name("a user");
+        panel.click_page(10.0, 10.0);
+        let terminal = panel.bench.terminal.as_mut().unwrap();
+        terminal.pause_input();
+        assert_eq!(panel.add(), "");
+        assert_eq!(panel.comments(), [""]);
+        let output = panel.idle();
+        assert!(text_rect(&output, "did not take the comments").is_some());
+        let terminal = panel.bench.terminal.as_mut().unwrap();
+        terminal.resume_input();
+        let sent = panel.add();
+        assert!(
+            sent.starts_with('"') && sent.contains(".png\" Comments on"),
+            "{sent}"
+        );
+
+        // While the page asks something, the mode neither starts nor ends.
+        let mut panel = Commenting::new(BrowserLayout::Split);
+        let ask = |panel: &mut Commenting, dialog| {
+            panel
+                .bench
+                .browser_mut()
+                .pretend
+                .as_mut()
+                .unwrap()
+                .page
+                .dialog = dialog;
+            panel.idle()
+        };
+        let dialog = crate::browser::PageDialog {
+            message: "Really?".to_owned(),
+            prompt: None,
+        };
+        let output = ask(&mut panel, Some(dialog));
+        assert!(text_rect(&output, "Really?").is_none());
+        assert!(text_rect(&output, "The page waits for an answer").is_some());
+        panel.press_cancel();
+        let output = panel.idle();
+        assert!(text_rect(&output, "Really?").is_some());
+        panel.press("comment");
+        assert!(panel.bench.browser().feedback.is_none());
+
+        // Only the tab of the frozen page stays, whatever the agent opens.
+        let tab = |name: &str, active| crate::browser::PageTab {
+            id: name.to_owned(),
+            target: name.to_owned(),
+            title: name.to_owned(),
+            url: String::new(),
+            icon: None,
+            active,
+        };
+        let show = |panel: &mut Commenting, tabs| {
+            let pretend = panel.bench.browser_mut().pretend.as_mut().unwrap();
+            pretend.page.tabs = tabs;
+            panel.idle()
+        };
+        ask(&mut panel, None);
+        show(&mut panel, vec![tab("Docs", true), tab("Shop", false)]);
+        panel.press("comment");
+        let output = show(&mut panel, vec![tab("Docs", false), tab("Shop", true)]);
+        assert!(text_rect(&output, "Docs").is_some());
+        assert!(text_rect(&output, "Shop").is_none());
+        for part in ["new-tab", "close-Docs"] {
+            let id = panel.bench.browser_id(part);
+            let left = panel.ctx.read_response(id);
+            assert!(left.is_none(), "{part}");
+        }
+        panel.press_cancel();
+        assert!(text_rect(&panel.idle(), "Shop").is_some());
+
+        // The globe turns only while the agent uses the browser.
+        let mut panel = Commenting::new(BrowserLayout::Split);
+        panel.press_cancel();
+        panel.press("terminal");
+        for in_use in [true, false] {
+            panel.bench.browser_mut().pretend.as_mut().unwrap().in_use = in_use;
+            // It ends where it began, within one step.
+            let output = (0..90).map(|_| panel.idle()).last().unwrap();
+            let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            assert_eq!(delay.is_zero(), in_use);
+        }
+        // Who sees the page is told in words.
+        let mut panel = Commenting::new(BrowserLayout::Split);
+        panel.press_cancel();
+        for in_use in [true, false] {
+            panel.bench.browser_mut().pretend.as_mut().unwrap().in_use = in_use;
+            let output = (0..90).map(|_| panel.idle()).last().unwrap();
+            assert_eq!(text_rect(&output, "In use by the agent").is_some(), in_use);
+            let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            assert_eq!(delay.is_zero(), in_use);
+        }
+
+        // Before the first mark the button says why it waits, and F6 leaves it.
+        let mut panel = Commenting::new(BrowserLayout::Split);
+        let add = panel.bench.browser_id("add-comments");
+        panel.ctx.memory_mut(|memory| memory.request_focus(add));
+        panel.idle();
+        assert!(text_rect(&panel.idle(), "Click an element or drag over an area first").is_some());
+        panel.key(egui::Key::F6);
+        assert!(!panel.focused("add-comments"));
+
+        // By keyboard alone, beside the terminal. Nothing of it is recorded.
+        let mut panel = Commenting::new(BrowserLayout::Split);
+        panel.click_page(10.0, 10.0);
+        panel.write("private words");
+        // Done, Remove, Cancel and then Add to message.
+        for _ in 0..4 {
+            panel.key(egui::Key::Tab);
+        }
+        panel.key(egui::Key::Enter);
+        let started = Instant::now();
+        while panel.bench.browser().feedback.is_some() {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            panel.bench.tick(&panel.ctx.clone());
+            panel.idle();
+        }
+        let sent = String::from_utf8(panel.writes.lock().unwrap().clone()).unwrap();
+        assert!(
+            sent.contains("private words") && !sent.contains('\t'),
+            "{sent:?}"
+        );
+        let report = panel.bench.sanitized_diagnostics_text();
+        for secret in ["private words", "example.com", "clipboard-"] {
+            assert!(!report.contains(secret), "{secret} in {report}");
+        }
+
+        // A hidden panel does not hold the message back, and Discard stops it.
+        for discards in [false, true] {
+            let mut panel = Commenting::new(BrowserLayout::Split);
+            panel.click_page(10.0, 10.0);
+            panel.key(egui::Key::Enter);
+            panel.press_text("Add to message");
+            if discards {
+                panel.press_cancel();
+                let controls = &panel.bench.browser().feedback.as_ref().unwrap().controls;
+                let discard = controls[controls.len() - 2];
+                let at = panel.ctx.read_response(discard).unwrap().rect.center();
+                panel.point(at, at);
+            } else {
+                panel.press("terminal");
+            }
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_secs(if discards { 1 } else { 20 }) {
+                panel.bench.tick(&panel.ctx.clone());
+                if !panel.writes.lock().unwrap().is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(panel.writes.lock().unwrap().is_empty(), discards);
+            assert!(panel.bench.browser().feedback.is_none());
+        }
+
+        // The program ended.
+        let mut panel = Commenting::new(BrowserLayout::Split);
+        panel.click_page(10.0, 10.0);
+        let ended = TerminalPane::open_remote(TerminalTarget::Shell, 24, 80);
+        panel.bench.terminal = Some(ended);
+        assert_eq!(panel.add(), "");
+        let feedback = panel.bench.browser().feedback.as_ref().unwrap();
+        assert!(feedback.problem.is_none(), "the button is disabled");
+        assert_eq!(panel.comments(), [""]);
+
+        // Without an agent there is no message.
+        let mut panel = Commenting::new(BrowserLayout::Split);
+        panel.click_page(10.0, 10.0);
+        panel.bench.terminal_target = TerminalTarget::Shell;
+        assert_eq!(panel.add(), "");
+        assert_eq!(panel.comments(), [""]);
+    }
+
+    #[test]
+    fn a_shell_tab_shows_the_browser_icon_only_while_something_waits_there() {
+        use crate::browser::{chrome::Setup, PageState, Pretend};
+        if crate::isolated_home::isolated(
+            "workbench::tests::a_shell_tab_shows_the_browser_icon_only_while_something_waits_there",
+        ) {
+            return;
+        }
+        let (_temp, mut workbench, _) = browser_workbench();
+        let card = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        for (page, shown) in [
+            (PageState::default(), false),
+            (
+                PageState {
+                    setup: Some(Setup::Ask),
+                    ..Default::default()
+                },
+                true,
+            ),
+            (
+                PageState {
+                    setup: Some(Setup::Download(1, 200)),
+                    ..Default::default()
+                },
+                true,
+            ),
+            (
+                PageState {
+                    error: Some("failed".to_owned()),
+                    ..Default::default()
+                },
+                true,
+            ),
+            (
+                PageState {
+                    running: true,
+                    ..Default::default()
+                },
+                true,
+            ),
+        ] {
+            let what = format!("{page:?}");
+            workbench.browser_mut().pretend = Some(Pretend {
+                page,
+                ..Default::default()
+            });
+            assert_eq!(
+                workbench.browser_button_rect(card).is_some(),
+                shown,
+                "{what}"
+            );
+        }
+    }
+
+    /// Codex names a new conversation only after its first reply, so its first
+    /// command is matched with the Enter that sent the message.
+    #[test]
+    fn codex_gets_the_browser_of_the_tab_where_its_first_message_was_sent() {
+        use crate::browser::{Conversation, Known};
+        if crate::isolated_home::isolated(
+            "workbench::tests::codex_gets_the_browser_of_the_tab_where_its_first_message_was_sent",
+        ) {
+            return;
+        }
+        assert_eq!(std::env::var_os("CODEX_HOME"), None, "never a real store");
+        let store = std::env::home_dir().unwrap().join(".codex");
+        std::fs::create_dir_all(&store).unwrap();
+        let store = rusqlite::Connection::open(store.join("state_5.sqlite")).unwrap();
+        store
+            .execute_batch(
+                "CREATE TABLE threads (id TEXT, thread_source TEXT, originator TEXT,
+                 recency_at_ms INTEGER)",
+            )
+            .unwrap();
+        let begin_turn = |id: &str| {
+            let now = SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            let now = i64::try_from(now.unwrap().as_millis()).unwrap();
+            // Earlier turns are long over.
+            store
+                .execute("UPDATE threads SET recency_at_ms = 0", [])
+                .unwrap();
+            store
+                .execute(
+                    "INSERT INTO threads VALUES (?1, 'user', 'made', ?2)",
+                    rusqlite::params![id, now],
+                )
+                .unwrap();
+        };
+        let talk = |id: &str| Conversation {
+            agent: "codex",
+            id: id.to_owned(),
+        };
+
+        let (_temp, mut workbench, _writes) = browser_workbench();
+        let known = |workbench: &Workbench, id: &str| {
+            let (pool, _) = workbench.browser().joined().unwrap();
+            pool.known(&talk(id), &[], Instant::now())
+        };
+        let on_screen = |workbench: &Workbench| {
+            let (pool, tab) = workbench.browser().joined().unwrap();
+            pool.shown(*tab)
+        };
+        let enter = |workbench: &mut Workbench| {
+            let key = made_terminal::Key::Enter;
+            let pane = workbench.terminal.as_mut().unwrap();
+            pane.send_key(key, Default::default(), &mut crate::DiagnosticLog::new());
+            workbench.sync_browser();
+        };
+
+        // Typed in a shell tab, it is not known whose it is.
+        enter(&mut workbench);
+        begin_turn("in-a-shell");
+        assert_eq!(known(&workbench, "in-a-shell"), Known::No);
+
+        workbench.terminal_target = TerminalTarget::Tui(crate::integrations::CODEX);
+        // The tab showed another one, which the program names no more.
+        workbench.conversations = vec![talk("before")];
+        workbench.browser().show(talk("before"));
+        enter(&mut workbench);
+        begin_turn("first");
+        assert_ne!(known(&workbench, "first"), Known::No);
+        for _ in 0..3 {
+            workbench.sync_browser();
+            assert_eq!(on_screen(&workbench), Some(talk("first")));
+        }
+    }
+
+    #[test]
+    fn a_file_over_the_browser_covers_it_and_leaves_it_as_it_was() {
+        use crate::browser::BrowserLayout;
+        if crate::isolated_home::isolated(
+            "workbench::tests::a_file_over_the_browser_covers_it_and_leaves_it_as_it_was",
+        ) {
+            return;
+        }
+        let (_temp, mut workbench, writes) = browser_workbench();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        workbench.browser_mut().set_layout(BrowserLayout::Full);
+        assert!(workbench.browser_mut().open("localhost:1"));
+        workbench.sync_browser();
+        assert!(workbench.browser().is_watching());
+
+        workbench.set_left_surface(LeftSurface::Preview);
+        workbench.sync_browser();
+        assert!(!workbench.browser().is_watching());
+        assert!(!workbench.terminal_on_screen());
+
+        workbench.set_left_surface(LeftSurface::Terminal);
+        workbench.sync_browser();
+        assert!(workbench.browser().is_watching());
+        assert_eq!(workbench.browser().layout(), BrowserLayout::Full);
+        assert!(
+            !workbench.terminal_on_screen(),
+            "the browser still covers it"
+        );
+        // What is typed meanwhile is not for the terminal.
+        writes.lock().unwrap().clear();
+        for text in ["a", "b"] {
+            let events = vec![egui::Event::Text(text.to_owned())];
+            workbench_frame(&ctx, &mut workbench, 1280.0, events);
+        }
+        assert!(writes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn nothing_about_a_page_reaches_the_log_or_the_diagnostics() {
+        use crate::browser::BrowserLayout;
+        if crate::isolated_home::isolated(
+            "workbench::tests::nothing_about_a_page_reaches_the_log_or_the_diagnostics",
+        ) {
+            return;
+        }
+        let (_temp, mut workbench, _) = browser_workbench();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        workbench.browser_mut().set_layout(BrowserLayout::Full);
+        // One that fails for real, then a page with everything filled in.
+        assert!(workbench
+            .browser_mut()
+            .open("http://localhost:3000/secret?token=abc"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while workbench.browser().page().error.is_none() {
+            assert!(Instant::now() < deadline, "the missing program fails");
+            workbench_frame(&ctx, &mut workbench, 1280.0, Vec::new());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut pretend = pretend_page();
+        pretend.page.url = "http://localhost:3000/secret?token=abc".to_owned();
+        pretend.page.error = Some("secret: refused".to_owned());
+        pretend.page.tabs[0].title = "secret title".to_owned();
+        workbench.browser_mut().pretend = Some(pretend);
+        for _ in 0..3 {
+            workbench.tick(&ctx);
+            workbench_frame(&ctx, &mut workbench, 1280.0, Vec::new());
+        }
+        let log: Vec<String> = workbench
+            .diag
+            .log_mut()
+            .entries()
+            .map(|entry| format!("{entry:?}"))
+            .collect();
+        for text in [log.join("\n"), workbench.sanitized_diagnostics_text()] {
+            for private in ["secret", "token=abc", "localhost:3000"] {
+                assert!(!text.contains(private), "{private}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn composed_text_reaches_the_page_and_not_the_terminal() {
+        use crate::browser::BrowserLayout;
+        if crate::isolated_home::isolated(
+            "workbench::tests::composed_text_reaches_the_page_and_not_the_terminal",
+        ) {
+            return;
+        }
+        let (_temp, mut workbench, writes) = browser_workbench();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        workbench.browser_mut().set_layout(BrowserLayout::Split);
+        workbench.browser_mut().pretend = Some(pretend_page());
+        let mut frame = |events| workbench_frame(&ctx, &mut workbench, 1280.0, events);
+        // A new tab gives its terminal the keyboard for a few frames.
+        for _ in 0..8 {
+            frame(Vec::new());
+        }
+        let page = frame(Vec::new());
+        assert!(page
+            .platform_output
+            .ime
+            .is_none_or(|ime| ime.purpose == egui::IMEPurpose::Terminal));
+        let id = egui::Id::unique((
+            "made-browser",
+            workbench.pane_id().to_owned(),
+            "page".to_owned(),
+        ));
+        assert_eq!(id, workbench.browser_id("page"));
+        ctx.memory_mut(|memory| memory.request_focus(id));
+        writes.lock().unwrap().clear();
+        let mut frame = |events| workbench_frame(&ctx, &mut workbench, 1280.0, events);
+        let output = frame(Vec::new());
+        let ime = output.platform_output.ime.expect("the page takes text");
+        assert_eq!(ime.purpose, egui::IMEPurpose::Normal);
+        let composing = frame(vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+            text: "~".to_owned(),
+            active_range_chars: None,
+        })]);
+        assert!(text_rect(&composing, "~").is_some());
+        let done = frame(vec![egui::Event::Ime(egui::ImeEvent::Commit(
+            "ã".to_owned(),
+        ))]);
+        assert!(text_rect(&done, "~").is_none());
+        let sent = workbench.browser().pretend.as_ref().unwrap();
+        let sent = sent.input.lock().unwrap();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["text"], "ã");
+        assert!(writes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_page_gets_the_size_that_the_user_chooses() {
+        use crate::browser::BrowserLayout;
+        if crate::isolated_home::isolated(
+            "workbench::tests::the_page_gets_the_size_that_the_user_chooses",
+        ) {
+            return;
+        }
+        let mut panel = Commenting::new(BrowserLayout::Full);
+        panel.press_cancel();
+        // Unknown until the page tells it.
+        let size = panel.bench.browser_id("size");
+        assert!(panel.ctx.read_response(size).is_none());
+        panel.told((1280, 720));
+        let auto = panel.obeyed();
+        let shows = |panel: &mut Commenting, text: &str| {
+            // Until the tooltip of what was pressed is gone.
+            panel.frame(vec![egui::Event::PointerGone]);
+            let output = panel.idle();
+            text_rect(&output, text).is_some()
+        };
+        let named = format!("Auto · {}×{}", auto.0, auto.1);
+        assert!(shows(&mut panel, &named));
+
+        panel.press("size");
+        assert!(panel.focused("size-auto"));
+        assert!(shows(&mut panel, "412×923") && shows(&mut panel, "Screens"));
+        panel.press("size-Pixel 9");
+        assert_eq!(panel.obeyed(), (412, 923));
+        assert!(shows(&mut panel, "412×923") && !shows(&mut panel, "Screens"));
+        // It stays when the panel changes, and turns there and back.
+        panel.size.x += 100.0;
+        panel.idle();
+        std::thread::sleep(crate::browser::VIEWPORT_SETTLE);
+        assert_eq!(panel.obeyed(), (412, 923));
+        panel.press("size");
+        assert!(panel.focused("size-Pixel 9"));
+        panel.press("size-rotate");
+        assert!(shows(&mut panel, "923") && panel.obeyed() == (923, 412));
+        panel.press("size-rotate");
+        assert_eq!(panel.obeyed(), (412, 923));
+        // Also before the page took the first one.
+        panel.press("size-rotate");
+        panel.press("size-rotate");
+        assert_eq!(panel.obeyed(), (412, 923));
+
+        // The user's own, by keyboard.
+        let write = |panel: &mut Commenting, part: &str, text: &str| {
+            let id = panel.bench.browser_id(part);
+            panel.ctx.memory_mut(|memory| memory.request_focus(id));
+            panel.idle();
+            for _ in 0..4 {
+                panel.key(egui::Key::End);
+                panel.key(egui::Key::Backspace);
+            }
+            panel.write(text);
+        };
+        write(&mut panel, "size-width", "600");
+        write(&mut panel, "size-height", "100");
+        panel.key(egui::Key::Enter);
+        // The menu stays, with what is allowed.
+        assert!(shows(&mut panel, "Custom, 240 to 3840"));
+        assert_eq!(panel.obeyed(), (412, 923));
+        write(&mut panel, "size-height", "900");
+        panel.key(egui::Key::Enter);
+        assert_eq!(panel.obeyed(), (600, 900));
+        assert!(!shows(&mut panel, "Screens"), "the menu closed");
+        assert!(panel.focused("size"));
+        // A click reaches what is under it, and hiding the panel changes nothing.
+        let pretend = panel.bench.browser_mut().pretend.as_mut().unwrap();
+        pretend.page.size = egui::vec2(600.0, 900.0);
+        pretend.image = Some(Arc::new(egui::ColorImage::filled(
+            [600, 900],
+            egui::Color32::WHITE,
+        )));
+        panel.idle();
+        let page = panel.on_page(0.0, 0.0);
+        let far = panel.on_page(100.0, 100.0);
+        assert!(((far - page).x / (far - page).y - 600.0 / 900.0).abs() < 0.01);
+        panel.click_page(50.0, 50.0);
+        let pretend = panel.bench.browser().pretend.as_ref().unwrap();
+        let input = pretend.input.lock().unwrap().clone();
+        let pressed = input
+            .iter()
+            .find(|event| event["eventType"] == "mousePressed");
+        let at = |side: &str| pressed.expect("no click")[side].as_f64().unwrap();
+        assert!((at("x") - 300.0).abs() < 2.0 && (at("y") - 450.0).abs() < 2.0);
+        panel.press("terminal");
+        panel.press("open");
+        assert_eq!(panel.obeyed(), (600, 900));
+
+        // The agent's stays, and says so, until the user takes over.
+        panel.told((390, 844));
+        assert!(shows(&mut panel, "390×844 · agent"));
+        panel.size.x -= 100.0;
+        panel.idle();
+        panel.press("size");
+        assert!(shows(&mut panel, "Set by the agent"));
+        assert!(shows(&mut panel, "Changing it may affect its work"));
+        panel.press("size-auto");
+        assert_eq!(panel.obeyed(), auto);
+        assert!(shows(&mut panel, &named) && !shows(&mut panel, "agent"));
+        // Rotating what follows the panel does nothing.
+        panel.press("size");
+        panel.press("size-rotate");
+        assert_eq!(panel.obeyed(), auto);
+        panel.key(egui::Key::Escape);
+        assert!(!shows(&mut panel, "Screens"));
+    }
+
+    #[test]
+    fn the_size_menu_is_used_by_keyboard_in_a_small_window() {
+        use crate::browser::BrowserLayout;
+        if crate::isolated_home::isolated(
+            "workbench::tests::the_size_menu_is_used_by_keyboard_in_a_small_window",
+        ) {
+            return;
+        }
+        for size in [egui::vec2(1000.0, 600.0), egui::vec2(720.0, 480.0)] {
+            let mut panel = Commenting::new(BrowserLayout::Split);
+            panel.press_cancel();
+            panel.size = size;
+            panel.told((1280, 720));
+            panel.obeyed();
+            let button = panel.bench.browser_id("size");
+            panel.ctx.memory_mut(|memory| memory.request_focus(button));
+            panel.idle();
+            panel.key(egui::Key::Enter);
+            for part in [
+                "size-auto",
+                "size-iPhone 15, 16",
+                "size-iPhone 16 Pro, 17",
+                "size-Pixel 9",
+                "size-Galaxy S25",
+                "size-iPad",
+                "size-iPad Pro",
+                "size-Laptop",
+                "size-Desktop",
+                "size-width",
+                "size-height",
+            ] {
+                assert!(panel.focused(part), "{part}");
+                panel.key(egui::Key::Tab);
+            }
+            panel.key(egui::Key::Escape);
+            assert!(panel.focused("size"));
+            // `Rotate` is there once the size does not follow the panel, and
+            // no part of it is cut off.
+            panel.told((390, 844));
+            panel.key(egui::Key::Enter);
+            for _ in 0..20 {
+                if panel.focused("size-rotate") {
+                    break;
+                }
+                panel.key(egui::Key::Tab);
+            }
+            assert!(panel.focused("size-rotate"));
+            for _ in 0..60 {
+                panel.frame(Vec::new());
+            }
+            let rotate = panel.bench.browser_id("size-rotate");
+            let rotate = panel.ctx.read_response(rotate).unwrap();
+            assert_eq!(rotate.interact_rect, rotate.rect, "{size}");
+            panel.key(egui::Key::Enter);
+            assert_eq!(panel.obeyed(), (844, 390));
+        }
+    }
+
+    #[test]
+    fn every_control_of_the_browser_is_reached_by_keyboard_in_a_small_window() {
+        use crate::browser::BrowserLayout;
+        if crate::isolated_home::isolated(
+            "workbench::tests::every_control_of_the_browser_is_reached_by_keyboard_in_a_small_window",
+        ) {
+            return;
+        }
+        let (_temp, mut workbench, _) = browser_workbench();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        workbench.browser_mut().set_layout(BrowserLayout::Split);
+        workbench.browser_mut().pretend = Some(pretend_page());
+        let small = egui::vec2(720.0, 480.0);
+        let mut left: Vec<&str> = vec![
+            "tab-1", "close-1", "tab-2", "close-2", "new-tab", "quit", "terminal", "split", "full",
+            "back", "forward", "reload", "address", "size", "external", "splitter",
+        ];
+        let sizing = |workbench: &Workbench, size| {
+            let browser = workbench.browser();
+            browser.sizing(|sizing| sizing.tell(size)).unwrap();
+        };
+        sizing(&workbench, (1280, 720));
+        for _ in 0..3 {
+            workbench_frame_sized(&ctx, &mut workbench, small, Vec::new());
+        }
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, small);
+        for part in &left {
+            let id = workbench.browser_id(part);
+            let rect = ctx
+                .read_response(id)
+                .unwrap_or_else(|| panic!("{part}"))
+                .rect;
+            assert!(window.contains_rect(rect), "{part}: {rect:?}");
+        }
+        let first = workbench.browser_id("back");
+        ctx.memory_mut(|memory| memory.request_focus(first));
+        for _ in 0..80 {
+            let focused = ctx.memory(|memory| memory.focused());
+            left.retain(|part| Some(workbench.browser_id(part)) != focused);
+            // The page and the terminal keep Tab for themselves; F6 leaves.
+            let terminal = workbench.terminal.as_ref().unwrap().is_focused();
+            let key = if terminal || focused == Some(workbench.browser_id("page")) {
+                egui::Key::F6
+            } else {
+                egui::Key::Tab
+            };
+            let press = egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            workbench_frame_sized(&ctx, &mut workbench, small, vec![press]);
+        }
+        assert_eq!(left, Vec::<&str>::new());
+
+        // The agent's use of the narrowest panel leaves the address in place.
+        workbench.browser_mut().view.split = 0.9;
+        workbench.browser_mut().pretend.as_mut().unwrap().in_use = true;
+        for _ in 0..30 {
+            workbench_frame_sized(&ctx, &mut workbench, small, Vec::new());
+        }
+        let part = |part| ctx.read_response(workbench.browser_id(part)).expect(part);
+        let (address, dot) = (part("address").rect, part("in-use-dot").rect);
+        assert!(window.contains_rect(address) && address.width() >= 15.0);
+        assert!(!address.intersects(dot.shrink(1.0)), "{address:?} {dot:?}");
+    }
+
+    #[test]
+    fn the_browser_follows_the_conversation_that_appeared_last() {
+        let talk = |agent, id: &str| crate::browser::Conversation {
+            agent,
+            id: id.to_owned(),
+        };
+        let (a, b, c) = (talk("a", "1"), talk("b", "1"), talk("a", "2"));
+        let first = latest_first(&[], vec![a.clone()]);
+        let second = latest_first(&first, vec![a.clone(), b.clone()]);
+        assert_eq!(second, [b.clone(), a]);
+        // It stays, until another one does something new.
+        let third = latest_first(&second, vec![c.clone(), b.clone()]);
+        assert_eq!(third, [c.clone(), b.clone()]);
+        assert_eq!(latest_first(&third, vec![c.clone(), b.clone()]), [c, b]);
+    }
+
+    /// Every state that asks something fits beside the explorer and the
+    /// terminal in the smallest window.
+    #[test]
+    fn browser_notices_fit_a_small_window() {
+        use crate::browser::BrowserLayout;
+        if crate::isolated_home::isolated("workbench::tests::browser_notices_fit_a_small_window") {
+            return;
+        }
+        let (temp, mut workbench, _writes) = browser_workbench();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let small = egui::vec2(720.0, 480.0);
+        workbench.explorer = Some(local_explorer(
+            temp.path(),
+            RootGeneration::INITIAL,
+            workbench.wake.clone(),
+        ));
+        workbench.explorer_visible = true;
+        workbench.browser_mut().set_layout(BrowserLayout::Full);
+        workbench.browser_mut().pretend = Some(pretend_page());
+        // It slides in, on the real clock.
+        let sliding = Instant::now();
+        while sliding.elapsed() < Duration::from_millis(400) {
+            workbench_frame_sized(&ctx, &mut workbench, small, Vec::new());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let close = ctx.read_response(workbench.browser_id("terminal")).unwrap();
+        assert!(close.rect.right() < small.x - 150.0, "{:?}", close.rect);
+        let reason = "The browser did not start: this computer lacks the library libnss3.so";
+        let refused = "The browser could not be downloaded: macOS 12.7 is too old.";
+        let question = &["Accept and download", "Use my installed Chrome"][..];
+        for layout in [BrowserLayout::Split, BrowserLayout::Full] {
+            workbench.browser_mut().set_layout(layout);
+            for (state, texts) in [
+                ("question", question),
+                ("dialog", &["The page asks: Leave?", "OK", "Cancel"]),
+                (
+                    "failure",
+                    &[reason, "Download browser", "Use my installed Chrome"],
+                ),
+                (
+                    "failed download",
+                    &[refused, "No Chrome was found", "Download browser"],
+                ),
+            ] {
+                let mut shown = pretend_page();
+                let page = &mut shown.page;
+                let repair = |installed| crate::browser::chrome::Repair {
+                    download: true,
+                    installed,
+                };
+                page.running = state == "dialog";
+                match state {
+                    "question" => page.setup = Some(crate::browser::chrome::Setup::Ask),
+                    "dialog" => {
+                        page.dialog = Some(crate::browser::PageDialog {
+                            message: "Leave?".to_owned(),
+                            prompt: Some("yes".to_owned()),
+                        });
+                    }
+                    "failure" => {
+                        page.error = Some(reason.to_owned());
+                        page.repair = Some(repair(true));
+                    }
+                    _ => {
+                        page.notice = Some(refused.to_owned());
+                        page.error = Some("No Chrome was found on this computer.".to_owned());
+                        page.repair = Some(repair(false));
+                    }
+                }
+                workbench.browser_mut().pretend = Some(shown);
+                for _ in 0..3 {
+                    workbench_frame_sized(&ctx, &mut workbench, small, Vec::new());
+                }
+                let output = workbench_frame_sized(&ctx, &mut workbench, small, Vec::new());
+                let window = egui::Rect::from_min_size(egui::Pos2::ZERO, small);
+                for text in texts {
+                    let found = shown_text(&output, text);
+                    let (rect, clip, elided) =
+                        found.unwrap_or_else(|| panic!("{layout:?} {state}: {text}"));
+                    assert!(
+                        !elided
+                            && window.contains_rect(rect)
+                            && clip.expand(1.0).contains_rect(rect),
+                        "{layout:?} {state}: {text} at {rect:?} in {clip:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Where a text that has `part` is, what it is cut to, and whether it is
+    /// shortened.
+    fn shown_text(output: &egui::FullOutput, part: &str) -> Option<(egui::Rect, egui::Rect, bool)> {
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.job.text.contains(part) => Some((
+                    text.galley.rect.translate(text.pos.to_vec2()),
+                    clipped.clip_rect,
+                    text.galley.elided,
+                )),
+                _ => None,
+            })
+    }
+
     #[test]
     fn clicks_on_the_url_card_never_reach_a_mouse_reporting_terminal() {
         if crate::isolated_home::isolated(
@@ -11727,6 +13254,8 @@ mod tests {
             remote_explorer_cache: crate::explorer_view::RemoteExplorerCache::default(),
             remote_preview_focus_pending: false,
             url_open: crate::url_open::PaneUrlOpen::default(),
+            browser: crate::browser::PaneBrowser::default(),
+            conversations: Vec::new(),
         }
     }
 

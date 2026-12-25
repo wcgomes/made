@@ -192,6 +192,7 @@ pub fn file_inode(metadata: &std::fs::Metadata) -> Option<u64> {
 
 #[cfg(feature = "desktop")]
 pub mod image_fetch;
+mod installed_chrome;
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "macos")]
@@ -1995,6 +1996,27 @@ fn create_private_dir_all(path: &Path) -> Result<(), PlatformError> {
     }
 }
 
+/// Create a directory of Made that only this user may enter, with its missing
+/// parents, or make an existing one so. Other programs may fill it. Works on
+/// every desktop family, unlike [`ensure_private_directory`], which a
+/// companion's host must support.
+///
+/// # Errors
+///
+/// Fails when the directory cannot be created, is not a directory or a link to
+/// one, or belongs to another user.
+pub fn ensure_app_directory(path: &Path) -> Result<(), PlatformError> {
+    #[cfg(unix)]
+    {
+        ensure_private_directory(path)
+    }
+    #[cfg(not(unix))]
+    {
+        private_metadata::create_or_tighten_private_tree(path)
+            .map_err(|error| PlatformError::io("create app directory", error))
+    }
+}
+
 /// Maximum RGBA byte length accepted from the clipboard before encoding.
 ///
 /// 128 MiB covers 8K screenshots (7680x4320 RGBA is about 127 MiB) while still
@@ -3239,6 +3261,8 @@ fn map_exit_status(status: portable_pty::ExitStatus) -> ExitStatus {
 pub fn in_memory_clipboard() -> InMemoryClipboard {
     InMemoryClipboard::new()
 }
+pub mod browser_endpoint;
+pub mod browser_helper;
 mod detach;
 mod entry_state;
 mod file_lock;
@@ -3249,6 +3273,7 @@ mod open_regular;
 pub mod open_url;
 mod os_bytes;
 mod private_input;
+mod private_socket;
 mod process;
 pub mod shell_integration;
 mod spawn_gate;
@@ -3275,8 +3300,9 @@ pub use private_input::{private_input_file, remove_leftover_private_inputs};
 /// Path of the operating system's null device: reading it is empty and nothing
 /// can be created below it, so a hooks directory set to it holds no hook.
 pub const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+pub use installed_chrome::installed_chrome;
 pub use open_url::{open_url, url_helper_file_name};
-pub use process::{process_parent, process_parent_map};
+pub use process::{end_browser_processes, process_parent, process_parent_map};
 pub use shell_integration::{
     local_cmd_prompt_cwd, local_cwd_path, ShellCwdCapability, ShellLaunchPlan,
 };

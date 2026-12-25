@@ -130,6 +130,17 @@ A child's `$BROWSER <url>` is untrusted terminal content and never opens anythin
 - **Logging:** diagnostics record counts only, never a URL.
 - **Limit:** a `BROWSER` assigned in the user's shell rc files bypasses the card; that is the user's own browser command, not a Made path.
 
+## Agent Browser
+
+- **Who may command it:** the `made-browser` helper finds Made through a file in Made's private data folder and a private socket (a pipe limited to the user on Windows). Made runs a command only for a conversation that an open tab shows, and answers with the exact variables of that conversation's browser; variables of the CLI that the caller had are dropped.
+- **Agents' own limits stay:** Made never loosens an agent's sandbox or approvals. Codex asks the user before a browser command leaves its sandbox.
+- **Isolation:** each conversation has its own Chrome and temporary profile in a private folder, removed when it ends. Chrome's sandbox is never turned off.
+- **Page content:** addresses, titles and page text reach neither the log nor the diagnostics. Page icons are loaded by the page's own Chrome, never by Made.
+- **Page text in a message:** when the user comments on a page, labels that the page chose are cut, cleaned of control and direction characters, and quoted; the kind of an element comes from a fixed list. The user sees them in the message field; Made never sends it. What the user typed into fields and editors is not read, but the image shows what the page shows.
+- **Downloads:** only Chrome for Testing, by the pinned `agent-browser`, after the user agreed. Made updates and removes only what it downloaded itself.
+
+Contract: AB-12 in [`agent-browser`](../specs/agent-browser.md).
+
 ## Private state and lifecycle
 
 - App temp is per-user (Linux `$XDG_RUNTIME_DIR/made-<uid>` or data-dir fallback; macOS/Windows temp under `made-<user>`), created/validated `0700` on Unix, rejecting pre-existing symlinks/non-directories. Diagnostics logs use a `0600` active file (`integration.log`), one `0600` previous file (`integration.log.1`), and a persistent `0600` lock (`integration.log.lock`) in the `0700` log directory. A startup preflight tightens an existing regular `.1`, warns about an unsafe `.1` or lock path, and every successful append re-tightens a regular `.1` under the lock. An unsafe lock path refuses every append; an unsafe `.1` refuses only when rotation is required. Current-version cooperative appends keep the active log at most 1 MiB; a mixed-version or non-cooperating writer can exceed that bound. Rotation never truncates, rewrites, copies, or deletes existing log content; `.1` may exceed 1 MiB only when it preserves a legacy oversized active file. On POSIX the replacement rename is atomic; Windows replacement/lock behavior is cross-compiled but unverified. `write_all` is one call but not failure-atomic on partial I/O; the previous log is preserved after rotation and the active bound still holds for cooperative appends. A lock wait is bounded to one second per workspace; closing N tabs can wait up to roughly N seconds. The Diagnostics card does not stat `.1` per frame; it stats on cache rebuilds and in a one-second probe while open. Final-exit write/rotation failures are reported on stderr only; Diagnostics cannot show an issue raised after the last UI frame. Symlink and non-regular paths are rejected for the active, previous, and lock paths.
@@ -163,6 +174,7 @@ Installed builds (not `cargo run` or development artifacts) check GitHub Release
 | Windows Job Object cleanup | Implemented/cross-compiled, native runtime evidence pending; immediate-child-only is not claimed as full descendant cleanup. |
 | Native macOS/Windows backdrop | Compile-checked only; no runtime effect/contrast claim. |
 | Hardened git read gaps | Scope-read timing, git before 2.45/2.26, repo-local LFS, C-locale detection, non-enumerated config; see [Hardened git reads](#hardened-git-reads). Branch and discard writes share them and never run hooks. |
+| Loopback ports of a running Agent Browser | `agent-browser` serves its page stream, and Chrome its debugging port, on 127.0.0.1 without a password: other programs and other users of the same computer could connect while a browser runs. Pages of other origins are refused by the stream. The browser keeps no sign-ins after it ends, and none runs until it is used. |
 | Same-user hostile session title | Sanitized when it reaches the plugin; a real control+newline title blocked before hello in one probe, exact blocker not isolated. |
 
 The bridge is not defended against a same-user attacker who can inspect process memory or ptrace the process. It does defend against accidental connections, other local users on a multi-user machine, and non-loopback access.

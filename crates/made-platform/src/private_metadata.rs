@@ -255,6 +255,13 @@ pub(crate) fn create_or_tighten_private_directory(path: &Path) -> io::Result<()>
     backend::create_or_tighten(path)
 }
 
+/// As [`create_or_tighten_private_directory`], with the same rights for all
+/// that is in the directory, now or later.
+#[cfg(windows)]
+pub(crate) fn create_or_tighten_private_tree(path: &Path) -> io::Result<()> {
+    backend::create_or_tighten_tree(path)
+}
+
 /// Give an existing regular file an owner-only DACL before a Windows rename
 /// needs DELETE rights on it.
 #[cfg(windows)]
@@ -395,12 +402,13 @@ mod backend {
     use windows_sys::Win32::Security::Authorization::SetSecurityInfo;
     use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{
-        AclSizeInformation, AddAccessAllowedAce, CreateWellKnownSid, EqualSid, GetAce,
-        GetAclInformation, GetLengthSid, GetSecurityDescriptorControl, GetTokenInformation,
-        InitializeAcl, IsValidSid, TokenUser, WinCreatorOwnerRightsSid, ACCESS_ALLOWED_ACE, ACL,
-        ACL_REVISION, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, INHERITED_ACE,
-        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID,
-        SECURITY_MAX_SID_SIZE, SE_DACL_PRESENT, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
+        AclSizeInformation, AddAccessAllowedAce, AddAccessAllowedAceEx, CreateWellKnownSid,
+        EqualSid, GetAce, GetAclInformation, GetLengthSid, GetSecurityDescriptorControl,
+        GetTokenInformation, InitializeAcl, IsValidSid, TokenUser, WinCreatorOwnerRightsSid,
+        ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, ACL_SIZE_INFORMATION, CONTAINER_INHERIT_ACE,
+        DACL_SECURITY_INFORMATION, INHERITED_ACE, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSID, SECURITY_MAX_SID_SIZE, SE_DACL_PRESENT,
+        SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
     };
     use windows_sys::Win32::Storage::FileSystem::{FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT};
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -652,6 +660,10 @@ mod backend {
     }
 
     fn assign_owner_only_path(wide: &[u16]) -> io::Result<()> {
+        assign_owner_only_with(wide, 0)
+    }
+    /// `inherit` says to what in a directory its entry also applies.
+    fn assign_owner_only_with(wide: &[u16], inherit: u32) -> io::Result<()> {
         let user = current_user_sid()?;
         let mut acl = AclBuf([0; 256]);
         // SAFETY: same owner-only ACL as `assign_owner_only`. The path is
@@ -662,9 +674,10 @@ mod backend {
             return Err(io::Error::last_os_error());
         }
         if unsafe {
-            AddAccessAllowedAce(
+            AddAccessAllowedAceEx(
                 acl.0.as_mut_ptr().cast(),
                 ACL_REVISION,
+                inherit,
                 FILE_ALL_ACCESS,
                 user.as_psid(),
             )
@@ -886,7 +899,7 @@ mod backend {
     pub fn create_or_tighten(path: &Path) -> io::Result<()> {
         match std::fs::symlink_metadata(path) {
             Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-                tighten_existing(path)
+                tighten_existing(path, 0)
             }
             Ok(_) => Err(refuse("path is not a directory")),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -903,7 +916,7 @@ mod backend {
                     // assignment may still be in flight, so reuse the retrying
                     // existing-directory path instead of reporting AlreadyExists.
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                        tighten_existing(path)
+                        tighten_existing(path, 0)
                     }
                     other => other,
                 }
@@ -911,21 +924,30 @@ mod backend {
             Err(error) => Err(error),
         }
     }
+    /// As [`create_or_tighten`], for a directory that other programs fill: what
+    /// is in it, now or later, is this user's as well. Without that, a file
+    /// whose rights are all inherited has none, not even for its owner.
+    pub fn create_or_tighten_tree(path: &Path) -> io::Result<()> {
+        if !std::fs::symlink_metadata(path).is_ok_and(|it| it.is_dir()) {
+            create_or_tighten(path)?;
+        }
+        tighten_existing(path, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)
+    }
     /// Tighten a directory that already exists. App-owned directories can be
     /// created by installers, tests, or a previous elevated process that left
     /// Administrators as owner, so re-owning a pre-existing path is allowed
     /// when the process has the privilege to do it. Without that privilege the
     /// assignment fails and the directory is refused.
-    fn tighten_existing(path: &Path) -> io::Result<()> {
+    fn tighten_existing(path: &Path, inherit: u32) -> io::Result<()> {
         let wide_path = wide(path)?;
-        match assign_owner_only_path(&wide_path) {
+        match assign_owner_only_with(&wide_path, inherit) {
             Ok(()) => Ok(()),
             Err(error) => {
                 // A concurrent creator may still be assigning the owner. Retry
                 // briefly so a race does not surface as a permission failure.
                 for _ in 0..100 {
                     std::thread::sleep(std::time::Duration::from_millis(1));
-                    if assign_owner_only_path(&wide_path).is_ok() {
+                    if assign_owner_only_with(&wide_path, inherit).is_ok() {
                         return Ok(());
                     }
                 }

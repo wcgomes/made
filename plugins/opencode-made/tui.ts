@@ -8,11 +8,16 @@
 
 import { Plugin } from "@opencode/plugin/tui";
 import { createEffect } from "solid-js";
-import { createIntegration, type TuiPluginContext } from "./src/integration.ts";
+import { createIntegration, findBrowserSkill, type TuiPluginContext } from "./src/integration.ts";
 
 export default Plugin.define({
   id: "made.opencode.bridge",
   setup(context) {
-    return createIntegration(context as TuiPluginContext, createEffect);
+    return createIntegration(
+      context as TuiPluginContext,
+      createEffect,
+      {},
+      { browserSkill: findBrowserSkill(import.meta.url) },
+    );
   },
 });

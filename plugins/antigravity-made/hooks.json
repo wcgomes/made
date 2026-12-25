@@ -3,7 +3,7 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "${extensionPath}/bin/made-antigravity-status",
+        "command": "bin/made-antigravity-status",
         "timeout": 5,
         "async": true
       }
@@ -11,7 +11,7 @@
     "PreInvocation": [
       {
         "type": "command",
-        "command": "${extensionPath}/bin/made-antigravity-status",
+        "command": "bin/made-antigravity-status",
         "timeout": 5,
         "async": true
       }
@@ -19,7 +19,7 @@
     "PostInvocation": [
       {
         "type": "command",
-        "command": "${extensionPath}/bin/made-antigravity-status",
+        "command": "bin/made-antigravity-status",
         "timeout": 5,
         "async": true
       }
@@ -30,7 +30,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "${extensionPath}/bin/made-antigravity-status",
+            "command": "bin/made-antigravity-status",
             "timeout": 5,
             "async": true
           }
@@ -43,7 +43,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "${extensionPath}/bin/made-antigravity-status",
+            "command": "bin/made-antigravity-status",
             "timeout": 5,
             "async": true
           }
@@ -53,7 +53,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "${extensionPath}/bin/made-antigravity-status",
+        "command": "bin/made-antigravity-status",
         "timeout": 5,
         "async": true
       }

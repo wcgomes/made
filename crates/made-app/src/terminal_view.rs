@@ -235,6 +235,8 @@ pub struct TerminalPane {
     /// Whether user input containing a line break was written since the last
     /// [`TerminalPane::take_input_submitted`].
     input_submitted: bool,
+    /// When that last happened; stays for every reader.
+    input_submitted_at: Option<Instant>,
     pending_input: PendingInput,
     input_notice: Option<String>,
     /// Whether keys refused while input is closed leave a notice. A silent
@@ -380,6 +382,7 @@ impl TerminalPane {
             protocol_log: std::collections::VecDeque::new(),
             protocol_seq: 0,
             input_submitted: false,
+            input_submitted_at: None,
             pending_input: PendingInput::default(),
             input_notice: None,
             input_notices: true,
@@ -459,6 +462,7 @@ impl TerminalPane {
             protocol_log: std::collections::VecDeque::new(),
             protocol_seq: 0,
             input_submitted: false,
+            input_submitted_at: None,
             pending_input: PendingInput::default(),
             input_notice: None,
             input_notices: true,
@@ -673,6 +677,11 @@ impl TerminalPane {
     /// has a single consumer.
     pub fn take_input_submitted(&mut self) -> bool {
         std::mem::take(&mut self.input_submitted)
+    }
+
+    /// When user input containing a line break was last written.
+    pub fn input_submitted_at(&self) -> Option<Instant> {
+        self.input_submitted_at
     }
 
     /// Whether an OSC 7 report arrived since the caller's `seen` count.
@@ -1115,6 +1124,7 @@ impl TerminalPane {
         let written = self.write_raw(bytes, log);
         if written && bytes.iter().any(|byte| matches!(byte, b'\r' | b'\n')) {
             self.input_submitted = true;
+            self.input_submitted_at = Some(Instant::now());
         }
         written
     }
@@ -1234,6 +1244,34 @@ impl TerminalPane {
         let bytes = self.encoder.encode_paste(text);
         self.note_user_input(text);
         self.write(&bytes, log)
+    }
+
+    /// Whether the program takes line breaks in a paste as part of its text.
+    pub(crate) fn takes_paste_lines(&self) -> bool {
+        self.core.input_modes().bracketed_paste
+    }
+
+    /// Paste the image at `path`, which agents attach, and then `text`: both or
+    /// nothing. Unlike a paste of the user, it never counts as a sent line.
+    pub(crate) fn paste_image_and_text(
+        &mut self,
+        path: &str,
+        text: &str,
+        log: &mut DiagnosticLog,
+    ) -> bool {
+        if self.input_paused {
+            return false;
+        }
+        self.clear_selection_for_input();
+        let mut bytes = self.encoder.encode_paste(path);
+        if !self.takes_paste_lines() {
+            bytes.push(b' ');
+        }
+        bytes.extend(self.encoder.encode_paste(text));
+        self.note_user_input(text);
+        // A program that ended in the meantime says so there.
+        self.input_notice = None;
+        self.write_raw(&bytes, log) && self.input_notice.is_none()
     }
 
     /// Run a command line Made composed at the shell prompt: Ctrl+U first
@@ -2374,7 +2412,13 @@ impl TerminalPane {
         if history == 0 {
             return;
         }
-        let track = scrollbar_track_rect(pane_rect);
+        let mut track = scrollbar_track_rect(pane_rect);
+        // A button over its top must not hide the thumb.
+        if let Some(button) = self.pointer_exclusion {
+            if button.intersects(track) && button.bottom() < track.center().y {
+                track.min.y = button.bottom() + SCROLLBAR_EDGE_GAP;
+            }
+        }
         if track.height() <= 1.0 {
             return;
         }

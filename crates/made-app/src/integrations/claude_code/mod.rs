@@ -47,6 +47,10 @@ impl Integration for ClaudeCode {
         Some(SessionProgram::Claude)
     }
 
+    fn conversation_variable(&self) -> Option<&'static str> {
+        Some("CLAUDE_CODE_SESSION_ID")
+    }
+
     fn follow(&self) -> FollowKind {
         FollowKind::Directory(FollowPolicy {
             on_unusable: OnUnusable::Reject("Claude Code directory is not usable"),

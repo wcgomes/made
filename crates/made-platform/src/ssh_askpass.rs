@@ -401,7 +401,7 @@ pub(crate) mod windows_pipe {
     };
     use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{
-        GetLastError, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
+        GetLastError, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Foundation::{LocalFree, GENERIC_READ, GENERIC_WRITE};
     use windows_sys::Win32::Security::Authorization::{
@@ -416,7 +416,8 @@ pub(crate) mod windows_pipe {
     };
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-        PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+        GetNamedPipeServerProcessId, PeekNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
     };
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -442,7 +443,26 @@ pub(crate) mod windows_pipe {
         pipe.as_raw_handle() as HANDLE
     }
 
-    pub(crate) fn create(name: &str) -> io::Result<OwnedHandle> {
+    /// The only instance of the pipe `name`: the serve loop reuses it after
+    /// DisconnectNamedPipe.
+    pub(super) fn create(name: &str) -> io::Result<OwnedHandle> {
+        create_with(name, FILE_FLAG_FIRST_PIPE_INSTANCE, 1)
+    }
+
+    /// One of any number of instances of the pipe `name`, each for one client.
+    /// The first one fails when the name is taken. Later ones join a pipe that
+    /// only this user can create instances of, so the caller keeps at least
+    /// one of them open for as long as it uses the name.
+    pub(crate) fn create_instance(name: &str, first: bool) -> io::Result<OwnedHandle> {
+        let mode = if first {
+            FILE_FLAG_FIRST_PIPE_INSTANCE
+        } else {
+            0
+        };
+        create_with(name, mode, PIPE_UNLIMITED_INSTANCES)
+    }
+
+    fn create_with(name: &str, mode: u32, instances: u32) -> io::Result<OwnedHandle> {
         let wide = wide(std::ffi::OsStr::new(name));
         // SDDL has no alias for the current user: name its SID explicitly.
         let sddl = wide_literal(&format!("D:P(A;;GA;;;{})", current_user_sid()?));
@@ -468,14 +488,13 @@ pub(crate) mod windows_pipe {
         // SAFETY: name and attributes are valid for the call. PIPE_REJECT_REMOTE_CLIENTS
         // refuses a remote client. FILE_FLAG_FIRST_PIPE_INSTANCE fails instead
         // of joining a pipe someone else already created under this name (and
-        // its DACL). This is the only instance: the serve loops reuse it after
-        // DisconnectNamedPipe. The returned handle is uniquely owned.
+        // its DACL). The returned handle is uniquely owned.
         let handle = unsafe {
             CreateNamedPipeW(
                 wide.as_ptr(),
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_ACCESS_DUPLEX | mode,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_REJECT_REMOTE_CLIENTS,
-                1,
+                instances,
                 8192,
                 8192,
                 0,
@@ -579,6 +598,55 @@ pub(crate) mod windows_pipe {
         // `owner` drops here and is the only closer of the server pipe.
     }
 
+    /// Block until a client is connected to this instance.
+    pub(crate) fn wait_for_client(pipe: &OwnedHandle) -> io::Result<()> {
+        // SAFETY: the borrowed handle stays open for the call. A null
+        // overlapped pointer makes it synchronous.
+        if unsafe { ConnectNamedPipe(as_handle(pipe), std::ptr::null_mut()) } != 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error().map(|code| code as u32) {
+            // It connected first, or it even left again: its read fails then.
+            Some(ERROR_PIPE_CONNECTED | ERROR_NO_DATA) => Ok(()),
+            _ => Err(error),
+        }
+    }
+
+    /// Drop the client of this instance, which can then wait for another one.
+    pub(crate) fn disconnect(pipe: &OwnedHandle) {
+        // SAFETY: the borrowed handle is a live server pipe.
+        unsafe {
+            DisconnectNamedPipe(as_handle(pipe));
+        }
+    }
+
+    /// How many bytes can be read without waiting. Fails once the other end
+    /// has closed the pipe and everything it sent was read.
+    pub(crate) fn available(pipe: HANDLE) -> io::Result<usize> {
+        let mut ready = 0u32;
+        // SAFETY: the caller keeps the pipe open. Only the count is asked for.
+        let ok = unsafe {
+            PeekNamedPipe(
+                pipe,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                &mut ready,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(ready as usize)
+        }
+    }
+
+    pub(crate) fn read(pipe: HANDLE, buffer: &mut [u8]) -> io::Result<usize> {
+        PipeIo(pipe).read(buffer)
+    }
+
     pub(crate) fn cancel(pipe: &PipeInterrupt) {
         let handle = pipe.0 as HANDLE;
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
@@ -633,7 +701,25 @@ pub(crate) mod windows_pipe {
         let mut pid = 0u32;
         // SAFETY: pipe is a connected server handle. The pid is written only
         // on success. A failed query rejects the client.
-        if unsafe { GetNamedPipeClientProcessId(pipe, &mut pid) } == 0 || pid == 0 {
+        if unsafe { GetNamedPipeClientProcessId(pipe, &mut pid) } == 0 {
+            return false;
+        }
+        same_user_process(pid)
+    }
+
+    /// The client's side of [`same_user`]: who created the pipe.
+    pub(crate) fn same_user_server(pipe: HANDLE) -> bool {
+        let mut pid = 0u32;
+        // SAFETY: pipe is a connected client handle. The pid is written only
+        // on success. A failed query rejects the server.
+        if unsafe { GetNamedPipeServerProcessId(pipe, &mut pid) } == 0 {
+            return false;
+        }
+        same_user_process(pid)
+    }
+
+    fn same_user_process(pid: u32) -> bool {
+        if pid == 0 {
             return false;
         }
         let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
@@ -792,7 +878,6 @@ pub(crate) mod windows_pipe {
     mod tests {
         use super::*;
         use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
-        use windows_sys::Win32::System::Pipes::PIPE_UNLIMITED_INSTANCES;
 
         #[test]
         fn create_refuses_a_name_another_pipe_already_holds() {
@@ -824,6 +909,11 @@ pub(crate) mod windows_pipe {
             let own = create(&name).expect("a free name is created");
             assert!(create(&name).is_err(), "our own name is not joined either");
             drop(own);
+
+            let first = create_instance(&name, true).expect("a free name is created");
+            assert!(create_instance(&name, true).is_err());
+            drop(create_instance(&name, false).expect("our own pipe takes another instance"));
+            drop(first);
         }
     }
 }

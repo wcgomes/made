@@ -12,6 +12,9 @@
  * the limits keeps that from becoming a reconnect loop.
  */
 
+import { existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+
 import {
   MAX_CONSECUTIVE_FATAL_CLOSURES,
   MAX_ERROR_CODE_LENGTH,
@@ -64,6 +67,7 @@ export interface TuiSessionInfo {
 }
 
 export interface TuiPluginContext {
+  client?: BrowserClient;
   options?: Record<string, unknown>;
   app?: { version?: string };
   location?: { directory?: string };
@@ -95,6 +99,12 @@ export interface IntegrationTuning {
   stableConnectionMs?: number;
   /** Consecutive 1008/1009 closes tolerated before reconnecting stops. */
   maxConsecutiveFatalClosures?: number;
+}
+
+/** What the package brings besides the bridge. */
+export interface IntegrationFiles {
+  /** Path of the browser skill. */
+  browserSkill?: string;
 }
 
 interface WebSocketLike {
@@ -347,10 +357,86 @@ function positiveInteger(value: unknown, fallback: number): number {
     : fallback;
 }
 
+export const BROWSER_ENTRY = "made-browser";
+
+/** Waits before trying again, for a service that is not ready at first. */
+const NOTE_RETRY_MS = [1_000, 5_000, 15_000];
+
+interface EntryApi {
+  put(input: { sessionID: string; key: string; value: unknown }): PromiseLike<unknown>;
+}
+
+interface SessionApi {
+  instructions?: { entry?: EntryApi };
+}
+
+export interface BrowserClient {
+  experimental?: { session?: SessionApi };
+  session?: SessionApi;
+}
+
+export function browserInstruction(skill: string): string {
+  return (
+    "While this conversation is open in Made, a terminal app, it has a real browser beside it, " +
+    "which the user sees and can use too. To open, look at, test or debug a web page, or when the " +
+    `user speaks of the browser, first read ${JSON.stringify(skill)} and use the program it ` +
+    "describes. OpenCode's own `browser` skill and `tools.browser` need its desktop app instead."
+  );
+}
+
+/**
+ * Tells the agent of the conversation on screen about Made's browser.
+ *
+ * OpenCode's shared service reads its skill folders when it starts, which is
+ * usually before Made does. An instruction entry reaches one conversation of a
+ * running service, and changes no file of the user. A rejected call must not
+ * disturb the TUI: the conversation then only lacks the browser.
+ *
+ * Returns what to call with the conversation on screen, as often as it is
+ * seen. `skill` is the path of the skill, absent in packages without it.
+ */
+export function createBrowserNote(
+  client: () => BrowserClient | undefined,
+  skill: string | undefined,
+  stopped: () => boolean,
+  retryMs: readonly number[] = NOTE_RETRY_MS,
+): (sessionID: string) => void {
+  if (skill === undefined) return () => {};
+  const noted = new Set<string>();
+  const put = async (sessionID: string, attempt: number): Promise<void> => {
+    if (stopped()) return;
+    try {
+      const api = client();
+      const session = api?.experimental?.session?.instructions ? api.experimental.session : api?.session;
+      const value = browserInstruction(skill);
+      await session?.instructions?.entry?.put({ sessionID, key: BROWSER_ENTRY, value });
+    } catch {
+      const wait = retryMs[attempt];
+      if (wait !== undefined) setTimeout(() => void put(sessionID, attempt + 1), wait).unref?.();
+    }
+  };
+  return (sessionID) => {
+    if (noted.has(sessionID)) return;
+    noted.add(sessionID);
+    void put(sessionID, 0);
+  };
+}
+
+/** The skill of the package at `root`. Only the desktop build of Made adds it. */
+export function findBrowserSkill(root: string): string | undefined {
+  try {
+    const path = fileURLToPath(new URL("./skills/made-browser/SKILL.md", root));
+    return existsSync(path) ? path : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function createIntegration(
   context: TuiPluginContext,
   effect: EffectRunner,
   tuning: IntegrationTuning = {},
+  files: IntegrationFiles = {},
 ): () => void {
   let parsed;
   try {
@@ -972,6 +1058,12 @@ export function createIntegration(
     infoBySession.set(sessionID, normalizeSessionInfo(result));
   };
 
+  const noteBrowser = createBrowserNote(
+    () => context.client,
+    files.browserSkill,
+    () => unloaded,
+  );
+
   const refresh = (force: boolean): void => {
     if (unloaded) return;
     const runGeneration = ++generation;
@@ -992,6 +1084,7 @@ export function createIntegration(
     for (const tab of tabs) {
       seen.add(tab.sessionID);
       resolveSessionInfo(tab.sessionID, runGeneration);
+      if (enabled && tab.active === true) noteBrowser(tab.sessionID);
     }
     for (const sessionID of infoBySession.keys()) {
       if (!seen.has(sessionID)) infoBySession.delete(sessionID);

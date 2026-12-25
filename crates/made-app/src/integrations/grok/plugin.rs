@@ -2,8 +2,10 @@
 //!
 //! The lookup itself stays metadata-only. This worker compares `plugin.json`
 //! versions by their dotted numeric core (a prerelease or build suffix is
-//! ignored) and, when the installed copy is missing or older,
-//! runs `grok plugin install <absolute shipped path> --trust`. It never edits
+//! ignored) and, when the installed copy is missing or older, or lacks the
+//! shipped browser skill, runs `grok plugin install <absolute shipped path>
+//! --trust`. Grok refuses a path that it installed before and keeps one copy
+//! per path, so Made's own older copies are uninstalled first. It never edits
 //! `config.toml` and never runs from an explicit catalog.
 
 use std::cmp::Ordering;
@@ -16,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
-use crate::integrations::GROK;
+use crate::integrations::{lacks_browser_skill, GROK};
 use made_bridge::config::CONFIG_CONTENT_ENV;
 use made_platform::{find_executable_on_path, host_platform, Platform};
 
@@ -66,9 +68,17 @@ fn ensure_shipped_grok_plugin() -> EnsureOutcome {
     let Some(home) = grok_home_dir() else {
         return EnsureOutcome::Unavailable;
     };
-    if let Some(installed) = installed_grok_made_version(&home) {
-        if cmp_dotted(&installed, &shipped) != Ordering::Less {
-            return EnsureOutcome::Skipped;
+    let copies = installed_copies(&home);
+    if is_current(&copies, &package, &shipped) {
+        return EnsureOutcome::Skipped;
+    }
+    // Each run removes one copy.
+    for _ in &copies {
+        if !run_plugin_command(
+            &grok,
+            &["uninstall", "grok-made", "--confirm"].map(OsStr::new),
+        ) {
+            break;
         }
     }
     if install_shipped_plugin(&grok, &package) {
@@ -104,22 +114,31 @@ pub(crate) fn grok_home_dir() -> Option<PathBuf> {
     Some(std::env::home_dir()?.join(".grok"))
 }
 
-fn installed_grok_made_version(home: &Path) -> Option<Vec<u64>> {
-    let entries = std::fs::read_dir(home.join("installed-plugins")).ok()?;
-    let mut best: Option<Vec<u64>> = None;
-    for entry in entries.flatten() {
-        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            continue;
-        }
-        let Some(version) = manifest_version(&entry.path().join("plugin.json")) else {
-            continue;
-        };
-        best = Some(match best {
-            Some(current) if cmp_dotted(&current, &version) != Ordering::Less => current,
-            _ => version,
-        });
-    }
-    best
+/// Every installed copy of Made's plugin, with its version.
+fn installed_copies(home: &Path) -> Vec<(PathBuf, Vec<u64>)> {
+    std::fs::read_dir(home.join("installed-plugins"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| {
+            let version = manifest_version(&entry.path().join("plugin.json"))?;
+            Some((entry.path(), version))
+        })
+        .collect()
+}
+
+/// Whether the installed copies need nothing: one is newer than the shipped
+/// one, or all are as good as it.
+fn is_current(copies: &[(PathBuf, Vec<u64>)], package: &Path, shipped: &[u64]) -> bool {
+    let compared = |version: &Vec<u64>| cmp_dotted(version, shipped);
+    copies
+        .iter()
+        .any(|(_, version)| compared(version) == Ordering::Greater)
+        || !copies.is_empty()
+            && copies.iter().all(|(copy, version)| {
+                compared(version) == Ordering::Equal && !lacks_browser_skill(package, copy)
+            })
 }
 
 fn manifest_version(path: &Path) -> Option<Vec<u64>> {
@@ -138,21 +157,25 @@ fn read_limited(path: &Path) -> Option<String> {
 }
 
 fn install_shipped_plugin(grok: &Path, package: &Path) -> bool {
+    let arguments = [
+        OsStr::new("install"),
+        package.as_os_str(),
+        OsStr::new("--trust"),
+    ];
+    run_plugin_command(grok, &arguments)
+}
+
+fn run_plugin_command(grok: &Path, arguments: &[&OsStr]) -> bool {
     let mut command = Command::new(grok);
     command
         .arg("plugin")
-        .arg("install")
-        .arg(package)
-        .arg("--trust")
+        .args(arguments)
         .env_remove(CONFIG_CONTENT_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     made_platform::hide_console_window(&mut command);
-    match command.status() {
-        Ok(status) => status.success(),
-        Err(_) => false,
-    }
+    command.status().is_ok_and(|status| status.success())
 }
 
 fn parse_dotted_version(text: &str) -> Option<Vec<u64>> {
@@ -244,6 +267,43 @@ mod tests {
         )
         .unwrap();
         assert!(manifest_version(&manifest).is_none());
+    }
+
+    #[test]
+    fn only_copies_as_good_as_the_shipped_one_are_current() {
+        let root = tempfile::tempdir().unwrap();
+        let copy = |name: &str, skill: bool| {
+            let copy = root.path().join(name);
+            let folder = copy.join(if skill {
+                "skills/made-browser"
+            } else {
+                "hooks"
+            });
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("SKILL.md"), "").unwrap();
+            copy
+        };
+        let (with, without) = (copy("with", true), copy("without", false));
+        let shipped = vec![0, 10, 0];
+        let current = |copies: &[(&PathBuf, [u64; 3])], package: &Path| {
+            let copies: Vec<_> = copies
+                .iter()
+                .map(|(copy, version)| ((*copy).clone(), version.to_vec()))
+                .collect();
+            is_current(&copies, package, &shipped)
+        };
+        assert!(!current(&[], &with));
+        assert!(current(&[(&with, [0, 10, 0])], &with));
+        assert!(!current(&[(&without, [0, 10, 0])], &with));
+        // A package without the skill asks for none.
+        assert!(current(&[(&without, [0, 10, 0])], &without));
+        assert!(!current(&[(&with, [0, 9, 0])], &with));
+        // An older copy beside the current one would still run.
+        assert!(!current(
+            &[(&with, [0, 10, 0]), (&without, [0, 9, 0])],
+            &with
+        ));
+        assert!(current(&[(&without, [0, 11, 0])], &with));
     }
 
     const CHILD: &str = "MADE_TEST_GROK_HOME_CHILD";

@@ -9,8 +9,9 @@ Made produces **unsigned development builds** on every push and **unsigned, inst
 | [`ci.yml`](../../.github/workflows/ci.yml) | Push to main, PR, manual | Format/clippy; workspace build/test on macOS arm64, Linux x64, Windows x64; plugin tests/typecheck. |
 | [`ci-artifacts.yml`](../../.github/workflows/ci-artifacts.yml) | Push to main, manual | Debug development artifact packaging for every target. |
 | [`ci-linux-display.yml`](../../.github/workflows/ci-linux-display.yml) | Push/PR/manual | `made-app --smoke-test` under Xvfb X11 and headless Weston Wayland; uploads logs. |
-| [`ci-macos.yml`](../../.github/workflows/ci-macos.yml) | Push/PR/manual | macOS arm64 build, platform contract tests, app smoke, attempted native OpenCode install; TUI interaction manual. |
+| [`ci-macos.yml`](../../.github/workflows/ci-macos.yml) | Push/PR/manual | macOS arm64 build, platform contract tests, app smoke, the live browser tests of `ci-browser.yml`, attempted native OpenCode install; TUI interaction manual. The browser tests share this job because GitHub cancels a job that gets no macOS machine within about 15 minutes, so a PR should ask for few. |
 | [`ci-windows.yml`](../../.github/workflows/ci-windows.yml) | Push/PR/manual | Windows build, platform/PTY contract tests, app smoke, attempted native OpenCode install; TUI interaction manual. |
+| [`ci-browser.yml`](../../.github/workflows/ci-browser.yml) | Push to main, PR, manual | The ignored live browser tests with the pinned `agent-browser` and a real Chrome on Windows and Linux (macOS: `ci-macos.yml`), and once on Linux with unprivileged user namespaces restricted. |
 | [`release.yml`](../../.github/workflows/release.yml) | `v*` tag push | Gate, release build and Velopack pack per target, installed smoke, publish (protected `release` environment), post-publish upgrade check. |
 | [`upgrade-check.yml`](../../.github/workflows/upgrade-check.yml) | Manual, called by `release.yml` | Installs the previous published release per target/form and updates it in place to the latest. |
 
@@ -26,6 +27,8 @@ CI jobs deliberately record “manual validation required” instead of claiming
 | `made-macos-arm64-smoke-logs`, `made-windows-smoke-logs` | Platform smoke/OpenCode-install logs. |
 
 The development artifact stages the plugin at `<artifact_root>/plugins/opencode-made`, matching release `AppPaths` resolution. It removes `node_modules` and includes no `/plugin` directory. CI assembled these artifacts at the 2026-10-28 snapshot, but the staged layout has not been launched end-to-end.
+
+Desktop packages also carry the pinned `agent-browser`, its notices and the `made-browser` helper with the skill in each agent plugin. Staging refuses a program whose hash is not the pinned one; updating it is a [procedure of its own](update-agent-browser.md).
 
 ## Release limits
 

@@ -168,6 +168,10 @@ impl TabState for AntigravityTabState {
         Some(self.tab.as_ref()?.latest_id()?.to_owned())
     }
 
+    fn displayed_conversation(&self) -> Option<String> {
+        Some(self.tab.as_ref()?.displayed_id()?.to_owned())
+    }
+
     fn row(&self, remote: bool) -> Option<RowReport> {
         Some(self.effective_diagnostics(remote))
     }
@@ -219,6 +223,7 @@ impl TabState for AntigravityTabState {
             if let Some(pid) = terminal.pid() {
                 tab.set_root(pid);
             }
+            tab.note_submitted(terminal.input_submitted_at());
             let prompt_reported = terminal.cwd_report_since(&mut self.cwd_reports_seen);
             tab.apply_terminal_reports(
                 terminal.protocol_events_since(&mut self.protocol_cursor),

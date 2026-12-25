@@ -28,6 +28,11 @@ const MARKETPLACE_FILE: &str = ".agents/plugins/marketplace.json";
 const PLUGIN_MANIFEST: &str = "plugins/made-codex/plugin.json";
 const HOOKS_FILE: &str = "plugins/made-codex/hooks/hooks.json";
 const HOOK_BINARY: &str = "plugins/made-codex/bin/made-codex-status";
+/// The browser skill, below a plugin's folder. Only a desktop package has it.
+const SKILL: &str = "skills/made-browser/SKILL.md";
+const SKILL_AGENT: &str = "skills/made-browser/bin/agent";
+const SKILL_BINARY: &str = "skills/made-browser/bin/made-browser";
+const PLUGIN: &str = "plugins/made-codex";
 
 pub const ARTIFACTS: &[&str] = &[
     "plugins/codex-made/.agents/plugins/marketplace.json",
@@ -72,7 +77,11 @@ fn install_inner(program: &Path, source: &Path, data: &Path) -> Option<CodexSetu
         }
     }
     let shipped_version = manifest_version(&source.join(PLUGIN_MANIFEST))?;
-    if manifest_version(&market.join(PLUGIN_MANIFEST)).is_none_or(|v| v < shipped_version) {
+    let lacks_skill =
+        |plugin: &Path| source.join(PLUGIN).join(SKILL).is_file() && !plugin.join(SKILL).is_file();
+    if manifest_version(&market.join(PLUGIN_MANIFEST)).is_none_or(|v| {
+        v < shipped_version || v == shipped_version && lacks_skill(&market.join(PLUGIN))
+    }) {
         stage_marketplace(source, &market).ok()?;
     }
     let list = || {
@@ -105,7 +114,12 @@ fn install_inner(program: &Path, source: &Path, data: &Path) -> Option<CodexSetu
         if !installed["enabled"].as_bool()? {
             return Some(CodexSetup::Disabled);
         }
-        if version(installed["version"].as_str()?)? >= shipped_version {
+        let raw = installed["version"].as_str()?;
+        let version = version(raw)?;
+        let outdated = version < shipped_version
+            || version == shipped_version
+                && installed_copy(raw).is_some_and(|copy| lacks_skill(&copy));
+        if !outdated {
             return Some(CodexSetup::Available);
         }
     }
@@ -114,6 +128,20 @@ fn install_inner(program: &Path, source: &Path, data: &Path) -> Option<CodexSetu
     }
     run_command(program, &["plugin", "add", "--json", PLUGIN_ID], None)?;
     Some(CodexSetup::Available)
+}
+
+/// Codex's own copy of the installed plugin, if it is where Codex keeps it.
+fn installed_copy(version: &str) -> Option<PathBuf> {
+    let home = std::env::var_os("CODEX_HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| Some(std::env::home_dir()?.join(".codex")))?;
+    let copy = home
+        .join("plugins/cache")
+        .join(MARKETPLACE)
+        .join("made-codex")
+        .join(version);
+    copy.is_dir().then_some(copy)
 }
 
 fn version(raw: &str) -> Option<[u64; 3]> {
@@ -134,29 +162,39 @@ fn manifest_version(path: &Path) -> Option<[u64; 3]> {
 }
 
 fn stage_marketplace(source: &Path, market: &Path) -> io::Result<()> {
-    let binary =
-        if made_platform::PlatformFamily::current() == made_platform::PlatformFamily::Windows {
-            format!("{HOOK_BINARY}.exe")
-        } else {
-            HOOK_BINARY.to_owned()
-        };
+    let exe = if made_platform::PlatformFamily::current() == made_platform::PlatformFamily::Windows
+    {
+        ".exe"
+    } else {
+        ""
+    };
+    let hook = format!("{HOOK_BINARY}{exe}");
+    let helper = format!("{PLUGIN}/{SKILL_BINARY}{exe}");
+    let skill = [
+        helper.clone(),
+        format!("{PLUGIN}/{SKILL_AGENT}"),
+        format!("{PLUGIN}/{SKILL}"),
+    ];
+    let has_skill = source.join(PLUGIN).join(SKILL).is_file();
     // Publish the manifest last so Codex does not pick up a new version until
     // the hook and its configuration are in place.
-    for relative in [
-        binary.as_str(),
-        HOOKS_FILE,
-        PLUGIN_MANIFEST,
-        MARKETPLACE_FILE,
-    ] {
+    for relative in skill
+        .iter()
+        .filter(|_| has_skill)
+        .map(String::as_str)
+        .chain([hook.as_str(), HOOKS_FILE, PLUGIN_MANIFEST, MARKETPLACE_FILE])
+    {
         let target = market.join(relative);
         let temporary = target.with_extension("made-stage");
         let mut input = made_platform::open_regular_file_nofollow(&source.join(relative), false)?;
-        let mut file = made_platform::open_private_log(&temporary).map_err(io::Error::other)?;
+        drop(made_platform::open_private_log(&temporary).map_err(io::Error::other)?);
+        // Windows locks and empties no file that is open for appending only.
+        let mut file = made_platform::open_regular_file_nofollow(&temporary, true)?;
         file.try_lock().map_err(io::Error::other)?;
         file.set_len(0)?;
         io::copy(&mut input, &mut file)?;
         file.sync_all()?;
-        if relative == binary {
+        if relative == hook || relative == helper {
             made_platform::set_private_executable(&file)?;
         }
         drop(file);
@@ -716,6 +754,74 @@ esac
             assert_eq!(install(&cli, &source, data), expected);
             assert_eq!(manifest_version(&staged), Some([release, 0, 0]));
             assert!(!cli.with_extension("added").exists());
+        }
+    }
+
+    #[test]
+    fn a_marketplace_copy_gets_the_skill_that_its_package_has() {
+        let temp = tempfile::tempdir().unwrap();
+        let (source, market) = (temp.path().join("source"), temp.path().join("market"));
+        let exe = std::env::consts::EXE_SUFFIX;
+        let write = |file: &str| {
+            let path = source.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, file).unwrap();
+        };
+        write(&format!("{HOOK_BINARY}{exe}"));
+        for file in [PLUGIN_MANIFEST, HOOKS_FILE, MARKETPLACE_FILE] {
+            write(file);
+        }
+        // An SSH companion's package has none.
+        stage_marketplace(&source, &market).unwrap();
+        assert!(!market.join(PLUGIN).join("skills").exists());
+        let helper = format!("{SKILL_BINARY}{exe}");
+        for file in [SKILL, SKILL_AGENT, &helper] {
+            write(&format!("{PLUGIN}/{file}"));
+        }
+        stage_marketplace(&source, &market).unwrap();
+        for file in [SKILL, SKILL_AGENT, &helper] {
+            let copy = market.join(PLUGIN).join(file);
+            assert_eq!(
+                fs::read_to_string(&copy).unwrap(),
+                format!("{PLUGIN}/{file}")
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(market.join(PLUGIN).join(&helper))
+                .unwrap()
+                .permissions();
+            assert_eq!(mode.mode() & 0o777, 0o700);
+        }
+    }
+
+    /// Run with `CODEX_HOME` set to an empty folder, and `MADE_TEST_PACKAGES`
+    /// to the `plugins` folder that `scripts/stage-browser.sh` made.
+    #[test]
+    #[ignore = "needs codex, a throwaway CODEX_HOME and staged packages"]
+    fn live_an_equal_version_without_the_skill_is_installed_again() {
+        let home = PathBuf::from(std::env::var_os("CODEX_HOME").unwrap());
+        assert_eq!(fs::read_dir(&home).unwrap().count(), 0, "an empty folder");
+        let source = PathBuf::from(std::env::var_os("MADE_TEST_PACKAGES").unwrap());
+        let source = source.join("codex-made");
+        let codex = detect_codex(&Environment::current()).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let bare = temp.path().join("bare");
+        for file in [HOOK_BINARY, HOOKS_FILE, PLUGIN_MANIFEST, MARKETPLACE_FILE] {
+            fs::create_dir_all(bare.join(file).parent().unwrap()).unwrap();
+            fs::copy(source.join(file), bare.join(file)).unwrap();
+        }
+        let has_skill = || {
+            let copies = home.join("plugins/cache/made-local/made-codex");
+            let mut copies = fs::read_dir(copies).unwrap().flatten();
+            copies.any(|copy| copy.path().join(SKILL).is_file())
+        };
+        assert_eq!(install(&codex, &bare, temp.path()), CodexSetup::Available);
+        assert!(!has_skill());
+        for _ in 0..2 {
+            assert_eq!(install(&codex, &source, temp.path()), CodexSetup::Available);
+            assert!(has_skill());
         }
     }
 

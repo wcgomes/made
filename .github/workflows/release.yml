@@ -143,14 +143,20 @@ jobs:
           cargo build --release --locked -p made-claude-hook --target "$TARGET"
           cargo build --release --locked -p made-antigravity-hook --target "$TARGET"
           cargo build --release --locked -p made-codex-hook --target "$TARGET"
+          cargo build --release --locked -p made-platform --bin made-browser --no-default-features --target "$TARGET"
           PROFILE=release bash .github/scripts/stage-askpass.sh
+
+      # The pinned release of the browser's command line, checked by hash.
+      - name: Fetch agent-browser
+        shell: bash
+        run: '"$PY" .github/scripts/fetch-agent-browser.py --target "$TARGET" --out "dist/browser/agent-browser$EXE"'
 
       - name: Check the Linux baseline (glibc 2.35, NEEDED allowlist)
         if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
-          bins=("target/$TARGET/release/made-app" "target/$TARGET/release/made-grok-status" "target/$TARGET/release/made-claude-status" "target/$TARGET/release/made-antigravity-status" "target/$TARGET/release/made-codex-status" "dist/ssh-askpass-$TARGET/made-askpass" "dist/ssh-askpass-$TARGET/made-open")
+          bins=("target/$TARGET/release/made-app" "target/$TARGET/release/made-grok-status" "target/$TARGET/release/made-claude-status" "target/$TARGET/release/made-antigravity-status" "target/$TARGET/release/made-codex-status" "dist/ssh-askpass-$TARGET/made-askpass" "dist/ssh-askpass-$TARGET/made-open" "target/$TARGET/release/made-browser" "dist/browser/agent-browser")
           for bin in "${bins[@]}"; do bash .github/scripts/check-glibc-max.sh "$bin" 2.35; done
           "$PY" .github/scripts/check-linux-deps.py "${bins[@]}"
 
@@ -159,7 +165,8 @@ jobs:
         shell: bash
         run: |
           "$PY" .github/scripts/check-macos-minos.py "target/$TARGET/release/made-app" \
-            "target/$TARGET/release/made-grok-status" "target/$TARGET/release/made-claude-status" "target/$TARGET/release/made-antigravity-status" "target/$TARGET/release/made-codex-status" "dist/ssh-askpass-$TARGET/made-askpass" "dist/ssh-askpass-$TARGET/made-open"
+            "target/$TARGET/release/made-grok-status" "target/$TARGET/release/made-claude-status" "target/$TARGET/release/made-antigravity-status" "target/$TARGET/release/made-codex-status" "dist/ssh-askpass-$TARGET/made-askpass" "dist/ssh-askpass-$TARGET/made-open" \
+            "target/$TARGET/release/made-browser" "dist/browser/agent-browser"
 
       - name: Check the Windows imports (static CRT)
         if: runner.os == 'Windows'
@@ -168,7 +175,7 @@ jobs:
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
           $dumpbin = (Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -Last 1).FullName
           New-Item -ItemType Directory -Force -Path dist\imports | Out-Null
-          $bins = @("target\$env:TARGET\release\made-app.exe", "target\$env:TARGET\release\made-grok-status.exe", "target\$env:TARGET\release\made-claude-status.exe", "target\$env:TARGET\release\made-antigravity-status.exe", "target\$env:TARGET\release\made-codex-status.exe", "dist\ssh-askpass-$env:TARGET\made-askpass.exe", "dist\ssh-askpass-$env:TARGET\made-open.exe")
+          $bins = @("target\$env:TARGET\release\made-app.exe", "target\$env:TARGET\release\made-grok-status.exe", "target\$env:TARGET\release\made-claude-status.exe", "target\$env:TARGET\release\made-antigravity-status.exe", "target\$env:TARGET\release\made-codex-status.exe", "dist\ssh-askpass-$env:TARGET\made-askpass.exe", "dist\ssh-askpass-$env:TARGET\made-open.exe", "target\$env:TARGET\release\made-browser.exe", "dist\browser\agent-browser.exe")
           $outputs = @()
           foreach ($bin in $bins) {
             $out = "dist\imports\$([IO.Path]::GetFileName($bin)).txt"
@@ -187,6 +194,8 @@ jobs:
             --claude-hook "target/$TARGET/release/made-claude-status$EXE" \
             --antigravity-hook "target/$TARGET/release/made-antigravity-status$EXE" \
             --codex-hook "target/$TARGET/release/made-codex-status$EXE" \
+            --browser-helper "target/$TARGET/release/made-browser$EXE" \
+            --agent-browser "dist/browser/agent-browser$EXE" \
             --stage dist/stage
 
       - name: Download the companions

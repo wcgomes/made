@@ -40,6 +40,19 @@ impl Integration for OpenCode {
         Some(SessionProgram::OpenCode)
     }
 
+    fn conversation_variable(&self) -> Option<&'static str> {
+        Some("OPENCODE_SESSION_ID")
+    }
+
+    /// Subagents run in sessions of their own.
+    fn root_conversation(&self) -> Option<fn(&str) -> Option<String>> {
+        Some(|id| {
+            const LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
+            let environment = made_platform::Environment::current();
+            made_remote::sessions::opencode_root_session(&environment, id, LIMIT).ok()?
+        })
+    }
+
     fn follow(&self) -> FollowKind {
         FollowKind::SessionChannel
     }

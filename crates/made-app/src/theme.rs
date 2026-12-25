@@ -1292,6 +1292,20 @@ pub struct ActionResponse {
 /// Monochrome app-drawn glyphs for header actions and new-tab menu rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IconGlyph {
+    /// Circle with a meridian and an equator: the tab's browser.
+    Globe,
+    Power,
+    OpenExternal,
+    /// Arrow left: the previous page.
+    Back,
+    /// Arrow right: the next page.
+    Forward,
+    /// Terminal prompt beside an empty pane: browser and terminal side by side.
+    SplitTerminal,
+    /// One empty pane: the browser over the whole area.
+    FullPane,
+    /// A phone and a screen: the size of a page.
+    PageSize,
     /// Simple app-drawn plus: open another workspace.
     Plus,
     /// Outlined panel with a right column: show/hide the explorer.
@@ -1318,6 +1332,8 @@ pub enum IconGlyph {
     Refresh,
     /// Floppy disk outline: save the current document.
     Save,
+    /// Speech bubble: comment on the page.
+    Comment,
     /// Two overlapping rounded sheets: copy text to the clipboard.
     Copy,
     /// Panel with lines of text: the diff in one column.
@@ -1422,6 +1438,7 @@ pub fn icon_action(
             gap,
             enabled: true,
             spinning: false,
+            tone: None,
             rings: None,
             carets: SyncCarets::default(),
         },
@@ -1451,10 +1468,117 @@ pub fn icon_action_enabled(
             gap,
             enabled,
             spinning: false,
+            tone: None,
             rings: None,
             carets: SyncCarets::default(),
         },
     )
+}
+
+/// Icon-only ghost action whose glyph takes `tone` while hovered: `ACCENT` to
+/// confirm, `ERROR` to remove or cancel.
+pub fn icon_action_toned(
+    ui: &mut Ui,
+    id: egui::Id,
+    glyph: IconGlyph,
+    label: &str,
+    tone: Color32,
+    height: f32,
+    gap: Color32,
+) -> ActionResponse {
+    icon_action_with(
+        ui,
+        id,
+        IconActionOptions {
+            glyph,
+            label,
+            selected: false,
+            height,
+            gap,
+            enabled: true,
+            spinning: false,
+            tone: Some(tone),
+            rings: None,
+            carets: SyncCarets::default(),
+        },
+    )
+}
+
+/// The globe of a browser, slowly turning while `in_use`.
+pub fn globe_action(
+    ui: &mut Ui,
+    id: egui::Id,
+    label: &str,
+    in_use: bool,
+    height: f32,
+    gap: Color32,
+) -> ActionResponse {
+    icon_action_with(
+        ui,
+        id,
+        IconActionOptions {
+            glyph: IconGlyph::Globe,
+            label,
+            selected: false,
+            height,
+            gap,
+            enabled: true,
+            spinning: in_use,
+            tone: None,
+            rings: None,
+            carets: SyncCarets::default(),
+        },
+    )
+}
+
+/// How far apart the globe's meridians are.
+const GLOBE_STEP: f32 = std::f32::consts::FRAC_PI_3;
+const GLOBE_RADIUS: f32 = 5.75;
+
+/// How far the globe `id` turned, in steps from its still image, which every
+/// whole step shows again. It begins there, and once it is no longer `turning`
+/// it goes on to the next one, so that it never jumps.
+fn globe_turn(ui: &Ui, id: egui::Id, turning: bool) -> Option<f32> {
+    const STEP_SECONDS: f64 = 1.1;
+    let id = id.with("turn");
+    let now = ui.input(|input| input.time);
+    // When it began, and when it ends.
+    let known = ui.data(|data| data.get_temp::<(f64, Option<f64>)>(id));
+    let (began, ends) = match (known, turning) {
+        (None, false) => return None,
+        (None, true) => (now, None),
+        (Some((began, _)), true) => (began, None),
+        (Some((began, ends)), false) => {
+            let whole = ((now - began) / STEP_SECONDS).ceil() * STEP_SECONDS;
+            (began, ends.or(Some(began + whole)))
+        }
+    };
+    if ends.is_some_and(|ends| now >= ends) {
+        ui.data_mut(|data| data.remove::<(f64, Option<f64>)>(id));
+        return None;
+    }
+    ui.data_mut(|data| data.insert_temp(id, (began, ends)));
+    ui.ctx().request_repaint();
+    Some(((now - began) / STEP_SECONDS).fract() as f32)
+}
+
+/// The globe glyph, `turned` by a part of a step: its outline and equator stand
+/// still while the meridians pass, faded where they meet the outline.
+fn paint_turning_globe(painter: &egui::Painter, center: egui::Pos2, turned: f32, color: Color32) {
+    let stroke = Stroke::new(1.5, color);
+    painter.circle_stroke(center, GLOBE_RADIUS, stroke);
+    let across = egui::vec2(GLOBE_RADIUS, 0.0);
+    painter.line_segment([center - across, center + across], stroke);
+    for meridian in [-1.5, -0.5, 0.5] {
+        let longitude = (meridian + turned) * GLOBE_STEP;
+        let faded = color.gamma_multiply((longitude.cos() * 2.0).clamp(0.0, 1.0));
+        let points = (0..=16).map(|step| {
+            let latitude = (step as f32 / 16.0 - 0.5) * std::f32::consts::PI;
+            let (up, out) = latitude.sin_cos();
+            center + GLOBE_RADIUS * egui::vec2(out * longitude.sin(), up)
+        });
+        painter.add(egui::Shape::line(points.collect(), Stroke::new(1.5, faded)));
+    }
 }
 
 /// Icon-only refresh action that spins smoothly while `spinning` is true.
@@ -1478,6 +1602,7 @@ pub fn refresh_icon_action(
             gap,
             enabled,
             spinning,
+            tone: None,
             rings: None,
             carets: SyncCarets::default(),
         },
@@ -1507,6 +1632,7 @@ pub fn source_control_action(
             gap,
             enabled: true,
             spinning: false,
+            tone: None,
             rings: Some(marks.rings),
             carets: marks.carets,
         },
@@ -1520,7 +1646,10 @@ struct IconActionOptions<'a> {
     height: f32,
     gap: Color32,
     enabled: bool,
+    /// The glyph moves: a refresh or a globe that turns.
     spinning: bool,
+    /// Color of the glyph while hovered, in place of the primary text.
+    tone: Option<Color32>,
     rings: Option<SourceControlRings>,
     carets: SyncCarets,
 }
@@ -1534,6 +1663,7 @@ fn icon_action_with(ui: &mut Ui, id: egui::Id, options: IconActionOptions<'_>) -
         gap,
         enabled,
         spinning,
+        tone,
         rings,
         carets,
     } = options;
@@ -1561,6 +1691,8 @@ fn icon_action_with(ui: &mut Ui, id: egui::Id, options: IconActionOptions<'_>) -
     ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
     let color = if !enabled {
         TEXT_DISABLED
+    } else if let (true, Some(tone)) = (hovered, tone) {
+        tone
     } else if selected || hovered {
         TEXT_PRIMARY
     } else {
@@ -1572,6 +1704,11 @@ fn icon_action_with(ui: &mut Ui, id: egui::Id, options: IconActionOptions<'_>) -
         let phase = ui.input(|input| input.time) % SPIN_SECONDS;
         let angle = (phase / SPIN_SECONDS) as f32 * std::f32::consts::TAU;
         paint_refresh_glyph(ui.painter(), rect.center(), 24.0, angle, color);
+    } else if let Some(turned) = (glyph == IconGlyph::Globe)
+        .then(|| globe_turn(ui, id, spinning))
+        .flatten()
+    {
+        paint_turning_globe(ui.painter(), rect.center(), turned, color);
     } else {
         paint_icon_with(ui.painter(), rect, glyph, color, rings, hovered, selected);
     }
@@ -1879,6 +2016,61 @@ fn paint_icon_with(
                 false,
             );
         }
+        IconGlyph::Globe => {
+            paint_turning_globe(painter, center, 0.0, color);
+        }
+        IconGlyph::OpenExternal => {
+            // A box with an arrow that leaves by its corner.
+            line(vec![
+                point(0.0, -4.5),
+                point(-5.0, -4.5),
+                point(-5.0, 5.0),
+                point(4.5, 5.0),
+                point(4.5, 0.0),
+            ]);
+            line(vec![point(-0.5, 0.5), point(5.5, -5.5)]);
+            line(vec![point(1.5, -5.5), point(5.5, -5.5), point(5.5, -1.5)]);
+        }
+        IconGlyph::Power => {
+            // A ring open at the top, around a stem.
+            let ring = (0..=20).map(|step| {
+                let angle = (-55.0 + step as f32 * 14.5).to_radians();
+                point(5.5 * angle.cos(), 0.75 + 5.5 * angle.sin())
+            });
+            line(ring.collect());
+            line(vec![point(0.0, -6.0), point(0.0, 0.0)]);
+        }
+        IconGlyph::Back => {
+            line(vec![point(5.5, 0.0), point(-5.0, 0.0)]);
+            line(vec![point(-1.0, -4.0), point(-5.0, 0.0), point(-1.0, 4.0)]);
+        }
+        IconGlyph::Forward => {
+            line(vec![point(-5.5, 0.0), point(5.0, 0.0)]);
+            line(vec![point(1.0, -4.0), point(5.0, 0.0), point(1.0, 4.0)]);
+        }
+        IconGlyph::SplitTerminal => {
+            let panel = egui::Rect::from_center_size(center, egui::vec2(ICON_GLYPH_WIDTH, 11.0));
+            painter.rect_stroke(panel, CornerRadius::same(2), stroke, StrokeKind::Middle);
+            line(vec![point(0.5, -5.5), point(0.5, 5.5)]);
+            line(vec![point(-4.5, -2.0), point(-2.5, 0.0), point(-4.5, 2.0)]);
+        }
+        IconGlyph::FullPane => {
+            let panel = egui::Rect::from_center_size(center, egui::vec2(ICON_GLYPH_WIDTH, 11.0));
+            painter.rect_stroke(panel, CornerRadius::same(2), stroke, StrokeKind::Middle);
+            line(vec![point(-7.0, -2.5), point(7.0, -2.5)]);
+        }
+        IconGlyph::PageSize => {
+            // A phone in front of a screen.
+            line(vec![
+                point(-1.0, 3.5),
+                point(-7.0, 3.5),
+                point(-7.0, -5.5),
+                point(5.5, -5.5),
+                point(5.5, -3.5),
+            ]);
+            let phone = egui::Rect::from_min_max(point(1.5, -1.5), point(7.0, 6.0));
+            painter.rect_stroke(phone, CornerRadius::same(1), stroke, StrokeKind::Middle);
+        }
         IconGlyph::Up => {
             line(vec![point(0.0, 5.5), point(0.0, -5.0)]);
             line(vec![point(-4.0, -1.0), point(0.0, -5.0), point(4.0, -1.0)]);
@@ -1938,6 +2130,20 @@ fn paint_icon_with(
                 line(vec![point(-4.5, y), point(-2.25, y)]);
                 line(vec![point(2.25, y), point(4.5, y)]);
             }
+        }
+        IconGlyph::Comment => {
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    point(-5.5, -4.75),
+                    point(5.5, -4.75),
+                    point(5.5, 2.75),
+                    point(-0.5, 2.75),
+                    point(-3.25, 5.5),
+                    point(-3.25, 2.75),
+                    point(-5.5, 2.75),
+                ],
+                stroke,
+            ));
         }
         IconGlyph::OpenFile => {
             painter.add(egui::Shape::closed_line(
@@ -2531,14 +2737,16 @@ pub fn secondary_button_with(
         height,
         ButtonColors {
             rest: if enabled { BG_ELEVATED } else { BG_CARD },
-            hover: if enabled { BG_HOVER } else { BG_CARD },
+            hover: if enabled { ACCENT_TINT } else { BG_CARD },
             pressed: BG_SELECTED,
             text: if enabled {
                 TEXT_SECONDARY
             } else {
                 TEXT_DISABLED
             },
+            hover_text: TEXT_PRIMARY,
             stroke: Stroke::new(1.0, if enabled { BORDER_CONTROL } else { BORDER }),
+            hover_stroke: Stroke::new(1.0, BORDER_CONTROL_HOVER),
         },
         enabled,
     )
@@ -2551,19 +2759,13 @@ pub fn primary_button(ui: &mut Ui, label: &str, height: f32, enabled: bool) -> e
         label,
         height,
         ButtonColors {
-            rest: if enabled {
-                ACCENT
-            } else {
-                Color32::from_rgb(59, 48, 38)
-            },
+            rest: if enabled { ACCENT } else { BG_CARD },
             hover: ACCENT_HOVER,
             pressed: ACCENT_PRESSED,
-            text: if enabled {
-                ACCENT_TEXT
-            } else {
-                Color32::from_rgb(140, 122, 99)
-            },
+            text: if enabled { ACCENT_TEXT } else { TEXT_DISABLED },
+            hover_text: ACCENT_TEXT,
             stroke: Stroke::NONE,
+            hover_stroke: Stroke::NONE,
         },
         enabled,
     )
@@ -2597,19 +2799,13 @@ pub fn primary_action_sized(
         label,
         egui::vec2(min_width, height),
         ButtonColors {
-            rest: if enabled {
-                ACCENT
-            } else {
-                Color32::from_rgb(59, 48, 38)
-            },
+            rest: if enabled { ACCENT } else { BG_CARD },
             hover: ACCENT_HOVER,
             pressed: ACCENT_PRESSED,
-            text: if enabled {
-                ACCENT_TEXT
-            } else {
-                Color32::from_rgb(140, 122, 99)
-            },
+            text: if enabled { ACCENT_TEXT } else { TEXT_DISABLED },
+            hover_text: ACCENT_TEXT,
             stroke: Stroke::NONE,
+            hover_stroke: Stroke::NONE,
         },
         gap,
         enabled,
@@ -2716,14 +2912,16 @@ pub fn secondary_action_sized(
         egui::vec2(min_width, height),
         ButtonColors {
             rest: if enabled { BG_ELEVATED } else { BG_CARD },
-            hover: if enabled { BG_HOVER } else { BG_CARD },
+            hover: if enabled { ACCENT_TINT } else { BG_CARD },
             pressed: BG_SELECTED,
             text: if enabled {
                 TEXT_SECONDARY
             } else {
                 TEXT_DISABLED
             },
+            hover_text: TEXT_PRIMARY,
             stroke: Stroke::new(1.0, if enabled { BORDER_CONTROL } else { BORDER }),
+            hover_stroke: Stroke::new(1.0, BORDER_CONTROL_HOVER),
         },
         gap,
         enabled,
@@ -2746,14 +2944,16 @@ pub fn quiet_secondary_action(
         egui::vec2(0.0, height),
         ButtonColors {
             rest: if enabled { BG_ELEVATED } else { BG_CARD },
-            hover: if enabled { BG_HOVER } else { BG_CARD },
+            hover: if enabled { ACCENT_TINT } else { BG_CARD },
             pressed: BG_SELECTED,
             text: if enabled {
                 TEXT_SECONDARY
             } else {
                 TEXT_DISABLED
             },
+            hover_text: TEXT_PRIMARY,
             stroke: Stroke::NONE,
+            hover_stroke: Stroke::NONE,
         },
         gap,
         enabled,
@@ -2791,18 +2991,17 @@ fn filled_action(
     } else {
         colors.rest
     };
+    let (text, outline) = colors.label_and_outline(hovered);
     ui.painter().rect(
         rect,
         CornerRadius::same(6),
         fill,
-        colors.stroke,
+        outline,
         StrokeKind::Inside,
     );
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font, colors.text);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, text);
     ui.painter()
-        .galley(rect.center() - galley.size() / 2.0, galley, colors.text);
+        .galley(rect.center() - galley.size() / 2.0, galley, text);
     if enabled && response.has_focus() {
         paint_focus_ring(ui, rect, CornerRadius::same(6), gap);
     }
@@ -2823,7 +3022,20 @@ struct ButtonColors {
     hover: Color32,
     pressed: Color32,
     text: Color32,
+    hover_text: Color32,
     stroke: Stroke,
+    hover_stroke: Stroke,
+}
+
+impl ButtonColors {
+    /// The colors of the label and the outline.
+    fn label_and_outline(&self, hovered: bool) -> (Color32, Stroke) {
+        if hovered {
+            (self.hover_text, self.hover_stroke)
+        } else {
+            (self.text, self.stroke)
+        }
+    }
 }
 
 fn filled_button(
@@ -2853,11 +3065,12 @@ fn filled_button(
     } else {
         colors.rest
     };
+    let (text, outline) = colors.label_and_outline(hovered);
     ui.painter().rect(
         rect,
         CornerRadius::same(6),
         fill,
-        colors.stroke,
+        outline,
         StrokeKind::Inside,
     );
     let mut builder = UiBuilder::new()
@@ -2870,7 +3083,7 @@ fn filled_button(
     }
     let mut child = ui.new_child(builder);
     let response = child.add(
-        egui::Button::new(RichText::new(label).font(font).color(colors.text))
+        egui::Button::new(RichText::new(label).font(font).color(text))
             .frame(false)
             .min_size(rect.size()),
     );
@@ -3021,7 +3234,7 @@ pub fn visuals() -> Visuals {
         },
         hovered: WidgetVisuals {
             bg_fill: SCROLL_THUMB_HOVER,
-            weak_bg_fill: BG_HOVER,
+            weak_bg_fill: ACCENT_TINT,
             bg_stroke: Stroke::new(1.0, BORDER_CONTROL_HOVER),
             corner_radius: CornerRadius::same(6),
             fg_stroke: Stroke::new(1.0, TEXT_PRIMARY),

@@ -84,10 +84,15 @@ jobs:
       - name: Build the native Codex hook
         run: cargo build -p made-codex-hook --locked --release --target ${{ matrix.target }}
 
+      - name: Build the browser helper
+        run: cargo build -p made-platform --bin made-browser --no-default-features --locked --release --target ${{ matrix.target }}
+
       # Development artifacts only: debug binaries, the app-owned OpenCode
       # plugin package, the shipped Grok plugin package (staged by
       # stage-grok-plugin.sh), the shipped Claude Code plugin package (staged
-      # by stage-claude-plugin.sh), the Codex marketplace, README, LICENSE,
+      # by stage-claude-plugin.sh), the Codex marketplace, the browser skill in
+      # each of them with its helper, the pinned agent-browser release (checked
+      # by hash) with its notices, README, LICENSE,
       # and version metadata, through
       # the staging script shared with releases. Companions and the native
       # askpass are added after this step; they do not replace it.
@@ -100,19 +105,25 @@ jobs:
         run: |
           set -euo pipefail
           if command -v python3 >/dev/null 2>&1; then py=python3; else py=python; fi
+          "$py" .github/scripts/fetch-agent-browser.py --target "$TARGET" --out "dist/browser/agent-browser${EXE}"
           "$py" .github/scripts/stage-desktop-package.py --profile debug --target "$TARGET" \
             --app "target/${TARGET}/debug/made-app${EXE}" \
             --hook "target/${TARGET}/release/made-grok-status${EXE}" \
             --claude-hook "target/${TARGET}/release/made-claude-status${EXE}" \
             --antigravity-hook "target/${TARGET}/release/made-antigravity-status${EXE}" \
             --codex-hook "target/${TARGET}/release/made-codex-status${EXE}" \
+            --browser-helper "target/${TARGET}/release/made-browser${EXE}" \
+            --agent-browser "dist/browser/agent-browser${EXE}" \
             --stage "dist/made-development-${TARGET}"
           stage="dist/made-development-${TARGET}"
           test -x "$stage/plugins/grok-made/hooks/bin/made-grok-status${EXE}"
           test -x "$stage/plugins/claude-code-made/bin/made-claude-status${EXE}"
           test -x "$stage/plugins/antigravity-made/bin/made-antigravity-status${EXE}"
           test -x "$stage/plugins/codex-made/plugins/made-codex/bin/made-codex-status${EXE}"
+          test -x "$stage/plugins/claude-code-made/skills/made-browser/bin/made-browser${EXE}"
+          "$stage/agent-browser${EXE}" --version
           test -f "$stage/LICENSE"
+          test -f "$stage/THIRD-PARTY-NOTICES-browser.txt"
 
       - name: Download Linux x64 companion
         uses: actions/download-artifact@v7

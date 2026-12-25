@@ -75,6 +75,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, optional = true, 
 # Scoped ConPTY descendant cleanup through a kill-on-close Job Object.
 windows-sys = { version = "0.61", features = [
     "Wdk_System_SystemServices",
+    "Wdk_System_Threading",
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Security",
@@ -103,9 +104,20 @@ path = "src/bin/made-askpass.rs"
 name = "made-open"
 path = "src/bin/made-open.rs"
 
+# The browser command of an agent's skill: asks the running Made which browser
+# belongs to the agent's conversation and becomes its CLI.
+[[bin]]
+name = "made-browser"
+path = "src/bin/made-browser.rs"
+
 # Its own `main`: the test program is also the step that execs the PTY child.
 [[test]]
 name = "pty_exec"
+harness = false
+
+# Its own `main`: the test program is also the browser CLI that the helper runs.
+[[test]]
+name = "browser_helper"
 harness = false
 
 [dev-dependencies]

@@ -4,14 +4,14 @@ use std::any::Any;
 use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use made_platform::{
     find_executable_on_path, host_platform, AppPaths, Environment, Platform, PlatformFamily,
 };
 use made_remote::codex::{install, Spool, Tracker, SPOOL_ENV};
 use made_remote::protocol::{CodexSessionSnapshot, CodexSetup};
-use made_remote::sessions::{read_codex_status, ActiveStatus, SessionProgram};
+use made_remote::sessions::{codex_turn_in_made, read_codex_status, ActiveStatus, SessionProgram};
 use made_terminal::{ResumeToken, RESUME_TOKEN_ENV};
 
 use super::{
@@ -52,6 +52,17 @@ impl Integration for Codex {
 
     fn session_program(&self) -> Option<SessionProgram> {
         Some(SessionProgram::Codex)
+    }
+
+    fn conversation_variable(&self) -> Option<&'static str> {
+        Some("CODEX_SESSION_ID")
+    }
+
+    fn turn_start(&self) -> Option<fn(&str, Duration) -> Option<SystemTime>> {
+        Some(|id, apart| {
+            const LIMIT: Duration = Duration::from_secs(1);
+            codex_turn_in_made(&Environment::current(), id, apart, LIMIT).ok()?
+        })
     }
 
     fn follow(&self) -> FollowKind {
@@ -337,6 +348,13 @@ impl TabState for CodexTabState {
     /// A server's snapshot carries no identifier, so a remote tab reports none.
     fn reported_session(&self) -> Option<String> {
         self.tracker.as_ref()?.session_id().map(str::to_owned)
+    }
+
+    fn displayed_conversation(&self) -> Option<String> {
+        self.tracker
+            .as_ref()?
+            .displayed_session_id()
+            .map(str::to_owned)
     }
 
     fn prepare_launch(

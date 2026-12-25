@@ -1,6 +1,6 @@
 # Privacy Policy
 
-**Last updated:** 2026-12-22
+**Last updated:** 2026-12-24
 
 Made (Minimal Agentic Development Environment) is a free, MIT-licensed, local-first desktop application. It is designed to keep your code, terminals, and sessions on your machine.
 
@@ -25,6 +25,10 @@ Made only makes outbound network requests in the following cases:
 3. **Previewed documents and web links:**
    - When you open a Markdown or HTML file in the rendered preview, any remote `http`/`https` images referenced by that document are requested directly from their hosting servers.
    - External web links open in your browser only after you explicitly confirm them.
+4. **The Agent Browser:**
+   - The first time you or your agent need it, Made asks before downloading Chrome for Testing from Google (`googlechromelabs.github.io` and `storage.googleapis.com`). If you accept, Made looks there for a newer version about once a week, while you use the browser. If you refuse, it uses the Chrome installed on your computer and downloads nothing.
+   - The browser then connects to the pages that you or your agent open, and is governed by [Google's terms](https://www.google.com/chrome/terms/).
+   - When you comment on a page and choose `Add to message`, Made saves one image of the visible page with your marks in its private temporary folder, as it does with an image you paste, and removes it by the same rules: after 7 days, or earlier when there are more than 64. The image and your comments go into your agent's message field; the agent's provider receives them only when you send the message.
 
 ## Local Storage and Secrets
 
@@ -36,6 +40,8 @@ Made only makes outbound network requests in the following cases:
   - To show which sessions are active, Made asks those agents while that screen is visible: it runs the session listings of Claude Code and OpenCode, asks the local servers of Codex and OpenCode only when they already run, and reads the lists that Grok Build and Antigravity keep. It starts no service, reads no credential, and takes only each session's identifier, title, folder, process, status and times.
   - Made deletes a session only when you confirm it on its row. An active one is stopped first. It then runs that agent's own delete command, or, for Claude Code, which has none, removes that session's conversation file and data folder. This cannot be undone.
   - Stores are read when the screen opens, when you change host or press Refresh, after a deletion, and when an active session starts or ends. While the screen is visible, the store where Antigravity keeps its conversation summaries is also read about every five seconds, for their status. Reading never changes them. The list stays in memory while the screen is open and is not written to disk or logs.
+  - Two lookups happen without that screen. One: so that a subagent uses the browser of the conversation that started it, Made reads that one session's identifier, subagent marker and parent from the local store of OpenCode or Grok Build. It keeps the pair in memory only.
+  - A second one is for Codex, which names a new conversation to its terminal only after the first reply: when such a conversation uses the browser, Made reads from Codex's local session database whether you began it in Made and when its latest turn began, checks that no other Codex conversation began one at that time, and compares that with the time of the last Enter in each tab. It keeps in memory only those times and which tab shows the conversation.
   - For an SSH host, Made's helper reads the stores on that server and the list travels only over that SSH connection.
 - Optional third-party CLI agents (such as Antigravity, Claude Code, Grok Build, and OpenCode) are run inside your terminal and are governed by their own privacy policies.
 

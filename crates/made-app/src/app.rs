@@ -3115,6 +3115,7 @@ impl AppModel {
             workbench.abandon_discard_writes();
             workbench.shutdown();
         }
+        crate::browser::end_all();
         for writes in &mut self.closed_writes {
             writes.abandon_on_quit();
         }
@@ -3353,8 +3354,9 @@ impl AppModel {
             })
             .is_some_and(|path| path.is_file());
         format!(
-            "version={APP_VERSION} {markers}companions={companions}/3 askpass={} updates={} update_repo={} update_seam={}",
+            "version={APP_VERSION} {markers}companions={companions}/3 askpass={} browser={} updates={} update_repo={} update_seam={}",
             if askpass { "found" } else { "missing" },
+            if crate::browser::BrowserTools::packaged().is_some() { "found" } else { "missing" },
             if self.updates.available() { "enabled" } else { "disabled" },
             made_platform::update::UPDATE_REPOSITORY,
             u8::from(made_platform::update::TEST_SEAM_ENABLED),

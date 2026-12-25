@@ -1,0 +1,113 @@
+name: Agent Browser
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: browser-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  # The ignored tests that drive the pinned agent-browser with a real Chrome:
+  # the one of the runner image, and the Chrome for Testing that one of them
+  # downloads into the build folder. On macOS, where few machines are free, they
+  # run in the job of ci-macos.yml.
+  live:
+    name: Live browser tests (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-2025
+            tests: live_browser_is_shared live_agent_waits live_command_finds live_unused_browser live_page_names live_page_size live_narrow_page
+          - name: Linux
+            os: ubuntu-24.04
+            tests: live_browser_is_shared live_agent_waits live_command_finds live_unused_browser live_page_names live_page_size live_narrow_page live_browser_keeps live_agent_command
+            restricted: "0"
+          # As Ubuntu is installed: only programs with an AppArmor profile, like
+          # an installed Chrome, get the user namespaces that Chrome's sandbox
+          # needs. A downloaded Chrome cannot start there.
+          - name: Linux, restricted user namespaces
+            os: ubuntu-24.04
+            tests: live_agent_waits live_command_finds
+            restricted: "1"
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libegl1-mesa-dev \
+            libgl1-mesa-dev \
+            libvulkan-dev
+
+      - name: Set the restriction of unprivileged user namespaces
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=${{ matrix.restricted }}
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: browser
+
+      # No --target: the staging script and the tests use target/debug.
+      - name: Build the workspace
+        run: cargo build --workspace --locked
+
+      - name: Stage the browser
+        shell: bash
+        run: bash scripts/stage-browser.sh debug
+
+      # agent-browser turns Chrome's sandbox off when CI is set. Users have the
+      # sandbox, so these steps run without the variable.
+      - name: Check that the restriction stops a downloaded Chrome
+        if: matrix.restricted == '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset CI
+          home="$(mktemp -d)"
+          export HOME="$home" AGENT_BROWSER_SOCKET_DIR="$home/run"
+          target/debug/browser/agent-browser install
+          if target/debug/browser/agent-browser open about:blank > "$home/log" 2>&1; then
+            target/debug/browser/agent-browser close
+            echo "a downloaded Chrome started despite the restriction" >&2
+            exit 1
+          fi
+          cat "$home/log"
+          grep -Eiq 'no usable sandbox|suid sandbox' "$home/log"
+
+      # A renamed test would match nothing and pass, so the number is checked.
+      - name: Run the live tests
+        shell: bash
+        env:
+          TESTS: ${{ matrix.tests }}
+        run: |
+          set -euo pipefail
+          unset CI
+          read -r -a tests <<< "$TESTS"
+          cargo test -p made-app --lib --locked -- --ignored --test-threads=1 --nocapture "${tests[@]}" \
+            2>&1 | tee live.log
+          grep -q "test result: ok\. ${#tests[@]} passed" live.log

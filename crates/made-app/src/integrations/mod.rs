@@ -17,7 +17,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use made_bridge::security::Token;
 use made_bridge::server::BridgeHandle;
@@ -141,6 +141,27 @@ pub trait Integration: Sync + 'static {
     /// Where the integration's launch variables go.
     fn env_policy(&self) -> EnvPolicy {
         EnvPolicy::NONE
+    }
+
+    /// The variable in which the program names the conversation to the commands
+    /// it runs. The browser helper in its plugin reads it.
+    fn conversation_variable(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Finds the conversation that an identifier belongs to, when subagents
+    /// have identifiers of their own. `None` from it means that it is not
+    /// stored. It reads a file, so not for the UI thread.
+    fn root_conversation(&self) -> Option<fn(&str) -> Option<String>> {
+        None
+    }
+
+    /// When the latest turn of a conversation began in a terminal of Made, for
+    /// programs that name a new conversation to their terminal only after the
+    /// first reply. `None` from it also when another conversation began a turn
+    /// within the given time. It reads a file, so not for the UI thread.
+    fn turn_start(&self) -> Option<fn(&str, Duration) -> Option<SystemTime>> {
+        None
     }
 
     /// The integration's app-wide state, or `None` when it keeps none.
@@ -806,6 +827,13 @@ pub trait TabState: Any + Send {
         None
     }
 
+    /// The identifier of the conversation the terminal shows, as far as the
+    /// program reveals it. Unlike [`Self::reported_session`], activity of a
+    /// conversation in the background never changes it.
+    fn displayed_conversation(&self) -> Option<String> {
+        self.reported_session()
+    }
+
     /// Which of the tab's `dots` stands for that session: the last one, since
     /// dots are in the order their sessions were opened.
     fn reported_dot(&self, dots: usize) -> Option<usize> {
@@ -823,6 +851,35 @@ pub trait TabState: Any + Send {
 
     /// This state as mutable `Any`.
     fn as_any_mut(&mut self) -> &mut dyn Any;
+}
+
+/// Input the user submitted, until the turn it started takes it. It tells the
+/// conversation on screen from one that starts a turn on its own.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SubmittedInput {
+    pending: Option<Instant>,
+    seen: Option<Instant>,
+}
+
+impl SubmittedInput {
+    /// How long input waits for its turn. A command such as `/model` starts
+    /// none, and must not count for a later turn.
+    const WAIT: Duration = Duration::from_secs(10);
+
+    /// Record when input was last submitted in the terminal.
+    pub(crate) fn note(&mut self, at: Option<Instant>) {
+        if at != self.seen {
+            self.seen = at;
+            self.pending = at;
+        }
+    }
+
+    /// Whether a turn that starts now answers the input, which it then takes.
+    pub(crate) fn take(&mut self) -> bool {
+        self.pending
+            .take()
+            .is_some_and(|at| at.elapsed() < Self::WAIT)
+    }
 }
 
 /// Optional values parallel to an integration list: slot `i` belongs to entry
@@ -868,6 +925,13 @@ pub fn rank_order(list: IntegrationList) -> Vec<usize> {
     let mut order: Vec<usize> = (0..list.len()).collect();
     order.sort_by_key(|index| list[*index].descriptor().rank);
     order
+}
+
+/// Whether the installed copy of a plugin package lacks the browser skill that
+/// the shipped one has: then it is outdated, whatever its version.
+pub(crate) fn lacks_browser_skill(shipped: &Path, installed: &Path) -> bool {
+    let has = |package: &Path| package.join("skills/made-browser/SKILL.md").is_file();
+    has(shipped) && !has(installed)
 }
 
 /// The position of the session-channel owner in `list`.
@@ -991,6 +1055,8 @@ pub fn app_state_mut<S: AppState>(
 
 #[cfg(all(test, debug_assertions))]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
 
     /// A state of a type no product module expects.
@@ -1013,9 +1079,45 @@ mod tests {
         let _ = tab_state::<opencode::OpenCodeTabState>(PRODUCT, &slots, OPENCODE);
     }
 
+    /// Staging writes this table into the packages, for the browser helper.
+    #[test]
+    fn the_browser_skill_names_every_integration_and_its_variable() {
+        let table = include_str!("../../../../plugins/made-browser/agents.json");
+        let table: Vec<HashMap<String, String>> = serde_json::from_str(table).unwrap();
+        let mut staged: Vec<_> = table
+            .iter()
+            .map(|entry| (entry["agent"].as_str(), entry["variable"].as_str()))
+            .collect();
+        let mut declared: Vec<_> = PRODUCT
+            .iter()
+            .filter_map(|entry| Some((entry.descriptor().key, entry.conversation_variable()?)))
+            .collect();
+        staged.sort_unstable();
+        declared.sort_unstable();
+        assert_eq!(staged, declared);
+        assert_eq!(declared.len(), PRODUCT.len());
+    }
+
     #[test]
     fn an_empty_slot_is_none() {
         let slots = Slots::<Box<dyn TabState>>::from_list(PRODUCT, |_| None);
         assert!(tab_state::<opencode::OpenCodeTabState>(PRODUCT, &slots, OPENCODE).is_none());
+    }
+
+    #[test]
+    fn submitted_input_counts_for_one_turn_and_not_for_a_later_one() {
+        let mut input = SubmittedInput::default();
+        assert!(!input.take());
+        let now = Instant::now();
+        input.note(Some(now));
+        input.note(Some(now));
+        assert!(input.take());
+        input.note(Some(now));
+        assert!(!input.take(), "the same input is not taken twice");
+        let Some(old) = now.checked_sub(SubmittedInput::WAIT) else {
+            return;
+        };
+        input.note(Some(old));
+        assert!(!input.take(), "a command started no turn");
     }
 }
