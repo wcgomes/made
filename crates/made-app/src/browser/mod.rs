@@ -794,6 +794,28 @@ mod tests {
         }
     }
 
+    /// Wait for a page image, or fail with what is known of the stream.
+    fn image(pane: &mut PaneBrowser, what: &str) {
+        let asked = Instant::now();
+        while pane.take_frame().is_none() {
+            if asked.elapsed() > Duration::from_secs(15) {
+                let browser = pane.browser().unwrap();
+                let (frames, page) = (lock(&browser.shared.frame).0, pane.page());
+                panic!(
+                    "no image: {what}, {frames} so far, {:?}, running {}, error {:?}, size {:?}, \
+                     watched by {:?}, stream {:?}",
+                    page.url,
+                    page.running,
+                    page.error,
+                    page.size,
+                    browser.shared.watching,
+                    browser.launcher.run(&["stream", "status"])
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// Prints what `wiki/performance.md` records. Run it in a release build.
     #[test]
     #[ignore = "measures the staged agent-browser and an installed Chrome"]
@@ -1178,11 +1200,11 @@ mod tests {
             let page = first.page();
             (!page.busy && page.url.ends_with("/three")).then_some(())
         });
-        until("its image", || first.take_frame());
+        image(&mut first, "its image");
         first.show(talk("one"));
         first.set_watching(true);
         assert!(!first.page().url.ends_with("/three"));
-        until("the first one's image", || first.take_frame());
+        image(&mut first, "the first one's image");
         // Another tab with the same conversation shows the same browser, which
         // stays until both are closed.
         second.show(talk("one"));
