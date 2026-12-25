@@ -2,8 +2,7 @@ name: Agent Browser
 
 on:
   push:
-    # The branch leaves this list before the merge.
-    branches: [main, feat/agent-browser]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 

@@ -53,7 +53,7 @@ OpenCode v2.1.4 did not load a bare `.ts` path in the Phase 0 probe; it loaded t
 
 ## Configuration injection
 
-The managed service reads its configuration (`OPENCODE_CONFIG_CONTENT` included) and its skill folders only when it starts, usually before Made does, so what a later launch sets there has no effect. So the browser skill does not go through it: the plugin attaches an instruction entry to each conversation on screen (`createBrowserNote` in [`integration.ts`](../../plugins/opencode-made/src/integration.ts)), which a running service takes at once. The entry is stored with the conversation and stays after Made is closed; subagent sessions do not inherit it, but their parent passes the skill on.
+The managed service reads its configuration (`OPENCODE_CONFIG_CONTENT` included) and its skill folders only when it starts, usually before Made does, so what a later launch sets there has no effect. So the browser skill does not go through it: the plugin attaches an instruction entry to each conversation on screen (`createBrowserNote` in [`integration.ts`](../../plugins/opencode-made/src/integration.ts)), which a running service takes at once. The entry is stored with the conversation and stays after Made is closed; subagent sessions do not inherit it: they know of the browser only when their parent tells them, as it did in the one session tried.
 
 Made composes `OPENCODE_CLI_CONFIG_CONTENT` in memory for the launch; it never edits the user's `cli.json`:
 
