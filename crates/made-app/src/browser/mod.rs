@@ -228,6 +228,8 @@ struct Shared {
     elements: Mutex<Option<Answer>>,
     /// How many tabs have it on screen.
     watching: AtomicUsize,
+    /// When the agent's last command came.
+    used: Mutex<Option<Instant>>,
     /// An agent's command waits until the browser may start.
     wanted: AtomicBool,
     stop: AtomicBool,
@@ -236,6 +238,18 @@ struct Shared {
 fn integration(key: &str) -> Option<crate::integrations::IntegrationRef> {
     let mut all = crate::integrations::PRODUCT.iter().copied();
     all.find(|entry| entry.descriptor().key == key)
+}
+
+/// An agent thinks between two commands: it still uses the browser meanwhile.
+const IN_USE: Duration = Duration::from_secs(8);
+/// The same while its answer is known to go on. It may have turned to other
+/// work after that.
+const IN_USE_ANSWERING: Duration = Duration::from_secs(60);
+
+/// Whether a browser with its last command `since` ago is in use by an agent
+/// that is still `answering`.
+fn still_in_use(since: Duration, answering: bool) -> bool {
+    since < if answering { IN_USE_ANSWERING } else { IN_USE }
 }
 
 /// Whether the page is there to be commented on.
@@ -311,6 +325,7 @@ pub(crate) struct Pretend {
     pub(crate) page: PageState,
     pub(crate) image: Option<Arc<egui::ColorImage>>,
     pub(crate) elements: Option<Elements>,
+    pub(crate) in_use: bool,
     /// What the page was sent.
     pub(crate) input: Mutex<Vec<Value>>,
 }
@@ -370,6 +385,30 @@ impl PaneBrowser {
     fn browser(&self) -> Option<Arc<Browser>> {
         let (pool, tab) = self.joined.as_ref()?;
         pool.browser(*tab)
+    }
+
+    /// Whether the agent uses the browser: it gave a command a moment ago, or
+    /// still works on the answer in which it gave it. `answering` tells whether
+    /// it is at work, if known. Also returns that command once its answer
+    /// ended, for `view.answered`: a later answer may not use the browser.
+    pub(crate) fn in_use(
+        &self,
+        answering: impl FnOnce() -> Option<bool>,
+    ) -> (bool, Option<Instant>) {
+        #[cfg(test)]
+        if let Some(pretend) = &self.pretend {
+            return (pretend.in_use, None);
+        }
+        let used = self
+            .browser()
+            .and_then(|browser| *lock(&browser.shared.used));
+        let Some(used) = used.filter(|at| at.elapsed() < IN_USE_ANSWERING) else {
+            return (false, None);
+        };
+        let answering = answering();
+        let same = self.view.answered != Some(used) && answering == Some(true);
+        let ended = (answering == Some(false)).then_some(used);
+        (still_in_use(used.elapsed(), same), ended)
     }
 
     /// Why browsers are not available, once.
@@ -1027,7 +1066,7 @@ mod tests {
         }
         // What lies over the paragraph, and never what a field holds.
         let over = feedback.element_at(egui::pos2(200.0, 340.0)).unwrap();
-        assert!(over.selector.contains("modal"), "{over:?}");
+        assert_ne!(over.kind, "text", "{over:?}");
         assert!(!feedback.text(true).contains("secret-value"));
         drop(browser);
         pool.end_all();
@@ -1608,6 +1647,28 @@ mod tests {
     }
 
     #[test]
+    fn a_browser_is_in_use_until_the_answer_that_used_it_ends() {
+        let temp = tempfile::Builder::new().prefix("mb").tempdir_in("/tmp");
+        let temp = temp.or_else(|_| tempfile::tempdir()).unwrap();
+        // Never started: nothing here opens a page.
+        let pool = Pool::new(places_in(temp.path()), AppWake::new());
+        let mut pane = pane(&pool);
+        let used = Instant::now().checked_sub(Duration::from_secs(20)).unwrap();
+        assert_eq!(pane.in_use(|| Some(true)), (false, None), "no browser");
+        pane.show(talk("one"));
+        let browser = pool.obtain(pane.joined().unwrap().1).unwrap();
+        *lock(&browser.shared.used) = Some(used);
+        assert_eq!(pane.in_use(|| Some(true)), (true, None));
+        assert_eq!(pane.in_use(|| None), (false, None));
+        let ended = pane.in_use(|| Some(false));
+        assert_eq!(ended, (false, Some(used)));
+        pane.view.answered = ended.1;
+        assert_eq!(pane.in_use(|| Some(true)), (false, None), "a later answer");
+        *lock(&browser.shared.used) = Some(Instant::now());
+        assert!(pane.in_use(|| Some(true)).0);
+    }
+
+    #[test]
     fn a_tab_gets_the_browser_of_the_conversation_it_shows() {
         let temp = tempfile::Builder::new().prefix("mb").tempdir_in("/tmp");
         let temp = temp.or_else(|_| tempfile::tempdir()).unwrap();
@@ -1835,6 +1896,11 @@ mod tests {
             late.show(tab, claude("four"));
         });
         assert_eq!(ask(Some("four"), &["open", "about:blank"]).0, Some(0));
+        let used = *lock(&pool.browser(tab).unwrap().shared.used);
+        assert!(used.is_some_and(|at| still_in_use(at.elapsed(), false)));
+        let later = Duration::from_secs(20);
+        assert!(still_in_use(later, true) && !still_in_use(later, false));
+        assert!(!still_in_use(later * 4, true));
         pool.end_all();
         assert_eq!(ask(Some("two"), &["get", "url"]).0, Some(77));
         assert_eq!(folders(&run), 0);

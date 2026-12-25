@@ -58,12 +58,12 @@ impl Workbench {
         // Where the navigation begins, so the pages and the panel's own close
         // button stay apart from it.
         let mut left = row(ui, content, egui::Layout::left_to_right(Align::Center));
-        let cancel = theme::icon_action(
+        let cancel = theme::icon_action_toned(
             &mut left,
             self.browser_id("cancel-comments"),
             theme::IconGlyph::Close,
             "Cancel",
-            false,
+            theme::ERROR,
             24.0,
             theme::BG_HEADER,
         );
@@ -537,16 +537,26 @@ impl Workbench {
                 .layout(egui::Layout::left_to_right(Align::Min)),
         );
         side.spacing_mut().item_spacing.x = 2.0;
-        let mut icon = |part, glyph, label| {
+        let mut icon = |part, glyph, label, tone| {
             let id = self.browser_id(part);
             feedback.controls.push(id);
             let action =
-                theme::icon_action(&mut side, id, glyph, label, false, 24.0, theme::BG_CARD);
+                theme::icon_action_toned(&mut side, id, glyph, label, tone, 24.0, theme::BG_CARD);
             done |= holds_keys(&side, id, false);
             action.activated
         };
-        let closed = icon("close-comment", theme::IconGlyph::Check, "Done");
-        let removed = icon("remove-mark", theme::IconGlyph::Trash, "Remove");
+        let closed = icon(
+            "close-comment",
+            theme::IconGlyph::Check,
+            "Done",
+            theme::ACCENT,
+        );
+        let removed = icon(
+            "remove-mark",
+            theme::IconGlyph::Trash,
+            "Remove",
+            theme::ERROR,
+        );
         done |= closed;
         if removed {
             feedback.remove(index);

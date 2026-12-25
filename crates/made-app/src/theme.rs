@@ -1436,6 +1436,7 @@ pub fn icon_action(
             gap,
             enabled: true,
             spinning: false,
+            tone: None,
             rings: None,
             carets: SyncCarets::default(),
         },
@@ -1465,10 +1466,117 @@ pub fn icon_action_enabled(
             gap,
             enabled,
             spinning: false,
+            tone: None,
             rings: None,
             carets: SyncCarets::default(),
         },
     )
+}
+
+/// Icon-only ghost action whose glyph takes `tone` while hovered: `ACCENT` to
+/// confirm, `ERROR` to remove or cancel.
+pub fn icon_action_toned(
+    ui: &mut Ui,
+    id: egui::Id,
+    glyph: IconGlyph,
+    label: &str,
+    tone: Color32,
+    height: f32,
+    gap: Color32,
+) -> ActionResponse {
+    icon_action_with(
+        ui,
+        id,
+        IconActionOptions {
+            glyph,
+            label,
+            selected: false,
+            height,
+            gap,
+            enabled: true,
+            spinning: false,
+            tone: Some(tone),
+            rings: None,
+            carets: SyncCarets::default(),
+        },
+    )
+}
+
+/// The globe of a browser, slowly turning while `in_use`.
+pub fn globe_action(
+    ui: &mut Ui,
+    id: egui::Id,
+    label: &str,
+    in_use: bool,
+    height: f32,
+    gap: Color32,
+) -> ActionResponse {
+    icon_action_with(
+        ui,
+        id,
+        IconActionOptions {
+            glyph: IconGlyph::Globe,
+            label,
+            selected: false,
+            height,
+            gap,
+            enabled: true,
+            spinning: in_use,
+            tone: None,
+            rings: None,
+            carets: SyncCarets::default(),
+        },
+    )
+}
+
+/// How far apart the globe's meridians are.
+const GLOBE_STEP: f32 = std::f32::consts::FRAC_PI_3;
+const GLOBE_RADIUS: f32 = 5.75;
+
+/// How far the globe `id` turned, in steps from its still image, which every
+/// whole step shows again. It begins there, and once it is no longer `turning`
+/// it goes on to the next one, so that it never jumps.
+fn globe_turn(ui: &Ui, id: egui::Id, turning: bool) -> Option<f32> {
+    const STEP_SECONDS: f64 = 1.1;
+    let id = id.with("turn");
+    let now = ui.input(|input| input.time);
+    // When it began, and when it ends.
+    let known = ui.data(|data| data.get_temp::<(f64, Option<f64>)>(id));
+    let (began, ends) = match (known, turning) {
+        (None, false) => return None,
+        (None, true) => (now, None),
+        (Some((began, _)), true) => (began, None),
+        (Some((began, ends)), false) => {
+            let whole = ((now - began) / STEP_SECONDS).ceil() * STEP_SECONDS;
+            (began, ends.or(Some(began + whole)))
+        }
+    };
+    if ends.is_some_and(|ends| now >= ends) {
+        ui.data_mut(|data| data.remove::<(f64, Option<f64>)>(id));
+        return None;
+    }
+    ui.data_mut(|data| data.insert_temp(id, (began, ends)));
+    ui.ctx().request_repaint();
+    Some(((now - began) / STEP_SECONDS).fract() as f32)
+}
+
+/// The globe glyph, `turned` by a part of a step: its outline and equator stand
+/// still while the meridians pass, faded where they meet the outline.
+fn paint_turning_globe(painter: &egui::Painter, center: egui::Pos2, turned: f32, color: Color32) {
+    let stroke = Stroke::new(1.5, color);
+    painter.circle_stroke(center, GLOBE_RADIUS, stroke);
+    let across = egui::vec2(GLOBE_RADIUS, 0.0);
+    painter.line_segment([center - across, center + across], stroke);
+    for meridian in [-1.5, -0.5, 0.5] {
+        let longitude = (meridian + turned) * GLOBE_STEP;
+        let faded = color.gamma_multiply((longitude.cos() * 2.0).clamp(0.0, 1.0));
+        let points = (0..=16).map(|step| {
+            let latitude = (step as f32 / 16.0 - 0.5) * std::f32::consts::PI;
+            let (up, out) = latitude.sin_cos();
+            center + GLOBE_RADIUS * egui::vec2(out * longitude.sin(), up)
+        });
+        painter.add(egui::Shape::line(points.collect(), Stroke::new(1.5, faded)));
+    }
 }
 
 /// Icon-only refresh action that spins smoothly while `spinning` is true.
@@ -1492,6 +1600,7 @@ pub fn refresh_icon_action(
             gap,
             enabled,
             spinning,
+            tone: None,
             rings: None,
             carets: SyncCarets::default(),
         },
@@ -1521,6 +1630,7 @@ pub fn source_control_action(
             gap,
             enabled: true,
             spinning: false,
+            tone: None,
             rings: Some(marks.rings),
             carets: marks.carets,
         },
@@ -1534,7 +1644,10 @@ struct IconActionOptions<'a> {
     height: f32,
     gap: Color32,
     enabled: bool,
+    /// The glyph moves: a refresh or a globe that turns.
     spinning: bool,
+    /// Color of the glyph while hovered, in place of the primary text.
+    tone: Option<Color32>,
     rings: Option<SourceControlRings>,
     carets: SyncCarets,
 }
@@ -1548,6 +1661,7 @@ fn icon_action_with(ui: &mut Ui, id: egui::Id, options: IconActionOptions<'_>) -
         gap,
         enabled,
         spinning,
+        tone,
         rings,
         carets,
     } = options;
@@ -1575,6 +1689,8 @@ fn icon_action_with(ui: &mut Ui, id: egui::Id, options: IconActionOptions<'_>) -
     ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
     let color = if !enabled {
         TEXT_DISABLED
+    } else if let (true, Some(tone)) = (hovered, tone) {
+        tone
     } else if selected || hovered {
         TEXT_PRIMARY
     } else {
@@ -1586,6 +1702,11 @@ fn icon_action_with(ui: &mut Ui, id: egui::Id, options: IconActionOptions<'_>) -
         let phase = ui.input(|input| input.time) % SPIN_SECONDS;
         let angle = (phase / SPIN_SECONDS) as f32 * std::f32::consts::TAU;
         paint_refresh_glyph(ui.painter(), rect.center(), 24.0, angle, color);
+    } else if let Some(turned) = (glyph == IconGlyph::Globe)
+        .then(|| globe_turn(ui, id, spinning))
+        .flatten()
+    {
+        paint_turning_globe(ui.painter(), rect.center(), turned, color);
     } else {
         paint_icon_with(ui.painter(), rect, glyph, color, rings, hovered, selected);
     }
@@ -1894,13 +2015,7 @@ fn paint_icon_with(
             );
         }
         IconGlyph::Globe => {
-            painter.circle_stroke(center, 5.75, stroke);
-            line(vec![point(-5.75, 0.0), point(5.75, 0.0)]);
-            painter.add(egui::Shape::ellipse_stroke(
-                center,
-                egui::vec2(2.5, 5.75),
-                stroke,
-            ));
+            paint_turning_globe(painter, center, 0.0, color);
         }
         IconGlyph::OpenExternal => {
             // A box with an arrow that leaves by its corner.

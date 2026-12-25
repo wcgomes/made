@@ -16,7 +16,6 @@ pub(super) const ELEMENTS_SCRIPT: &str = include_str!("feedback_elements.js");
 const ELEMENTS_WAIT: Duration = Duration::from_secs(1);
 const MAX_REPLY: usize = 4 << 20;
 const MAX_LABEL: usize = 80;
-const MAX_SELECTOR: usize = 120;
 /// What an element can be called: the page chooses the rest of its answer.
 const KINDS: &[&str] = &[
     "article",
@@ -70,7 +69,6 @@ pub(crate) struct Element {
     pub(crate) rect: Rect,
     pub(crate) kind: &'static str,
     pub(crate) label: String,
-    pub(crate) selector: String,
 }
 
 /// The visible elements, and which one is on top at each cell of a grid.
@@ -108,7 +106,6 @@ impl Elements {
                     known.copied().unwrap_or("element")
                 },
                 label: text(5, MAX_LABEL)?,
-                selector: text(6, MAX_SELECTOR)?,
             })
         };
         let all = found["elements"].as_array()?.iter().map(element);
@@ -334,33 +331,25 @@ impl Feedback {
             without_login(&self.page)
         )];
         for (index, mark) in self.marks.iter().enumerate() {
-            let mut line = format!("{}. ", index + 1);
-            match &mark.target {
-                Target::Element(element) => {
-                    line.push_str(element.kind);
-                    if !element.label.is_empty() {
-                        let label = element.label.replace('"', "'");
-                        line.push_str(&format!(" \"{label}\""));
-                    }
-                    let selector = element.selector.replace('`', "'");
-                    line.push_str(&format!(" (`{selector}`)"));
-                }
-                Target::Area | Target::Point(_) => {
-                    let (rect, round) = (mark.rect, |side: f32| side.round() as i64);
-                    line.push_str(&format!(
-                        "area {}×{} at {},{}",
-                        round(rect.width()),
-                        round(rect.height()),
-                        round(rect.left()),
-                        round(rect.top()),
-                    ));
+            let mut said = Vec::new();
+            if let Target::Element(element) = &mark.target {
+                if !element.label.is_empty() {
+                    let label = element.label.replace('"', "'");
+                    said.push(match element.kind {
+                        // These words tell nothing.
+                        "div" | "element" => format!("\"{label}\""),
+                        kind => format!("{kind} \"{label}\""),
+                    });
                 }
             }
             let comment = plain(&mark.comment, usize::MAX);
             if !comment.is_empty() {
-                line.push_str(": ");
-                line.push_str(&comment);
+                said.push(comment);
             }
+            if said.is_empty() {
+                said.push("(see the image)".to_owned());
+            }
+            let line = format!("{}. {}", index + 1, said.join(": "));
             parts.push(line);
         }
         parts.join(if lines { "\n" } else { " " })
@@ -535,8 +524,8 @@ pub(crate) mod tests {
         let found = serde_json::json!({
             "address": address, "wide": 100, "high": 100, "step": 50, "columns": 2,
             "elements": [
-                [0, 0, 40, 40, "button", label, "#box button.pay-btn"],
-                [0, 0, 100, 100, "div", "", "div#box"],
+                [0, 0, 40, 40, "button", label],
+                [0, 0, 100, 100, "div", ""],
             ],
             "cells": [0, 1, 1, -1],
         });
@@ -569,17 +558,18 @@ pub(crate) mod tests {
         feedback.mark_at(egui::pos2(90.0, 90.0));
         feedback.mark_area(egui::pos2(60.0, 80.0), egui::pos2(20.0, 70.4));
         assert_eq!(feedback.open, Some(3));
+        feedback.marks[3].comment = "too much space".to_owned();
         let expected = "Comments on http://localhost:3000 (the numbers are in the image):\n\
-             1. button \"Pay\" (`#box button.pay-btn`): is misaligned\n\
-             2. div (`div#box`)\n\
-             3. div (`div#box`)\n\
-             4. area 40×10 at 20,70";
+             1. button \"Pay\": is misaligned\n\
+             2. (see the image)\n\
+             3. (see the image)\n\
+             4. too much space";
         assert_eq!(feedback.text(true), expected);
         assert_eq!(feedback.text(false), expected.replace('\n', " "));
 
         feedback.remove(1);
         assert_eq!(feedback.open, None);
-        assert!(feedback.text(true).ends_with("3. area 40×10 at 20,70"));
+        assert!(feedback.text(true).ends_with("3. too much space"));
     }
 
     #[test]
@@ -594,7 +584,7 @@ pub(crate) mod tests {
         let quoted: Vec<&str> = line.split('"').collect();
         assert_eq!(quoted.len(), 3, "{line}");
         assert_eq!(quoted[1].chars().count(), MAX_LABEL);
-        assert_eq!(quoted[2], " (`#box button.pay-btn`)");
+        assert_eq!(quoted[2], "");
     }
 
     #[test]
@@ -647,7 +637,7 @@ pub(crate) mod tests {
         let other = page(7, "http://localhost:3000/other");
         assert_eq!(other.marks[0].target, Target::Area);
         assert!(!other.waits());
-        assert!(other.text(true).ends_with("1. area 34×34 at 0,0"));
+        assert!(other.text(true).ends_with("1. (see the image)"));
         // The answer to an earlier question.
         let mut earlier = page(6, "http://localhost:3000/");
         assert!(earlier.waits());

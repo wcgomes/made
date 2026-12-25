@@ -65,6 +65,8 @@ fn answer(pool: &Pool, request: &Request, reply: Reply<Answer>) {
         let cli = pool.cli().to_path_buf();
         let env = start.launcher.env();
         reply.send(Answer::Run { cli, env });
+        *lock(&start.shared.used) = Some(Instant::now());
+        pool.wake();
     } else {
         // The helper reads this only when it still waits.
         reply.send(Answer::Refused(

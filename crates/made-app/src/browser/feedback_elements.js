@@ -1,5 +1,5 @@
 // The elements on top at the points of a grid over the visible page, once each:
-// left, top, right, bottom, kind, label, selector. Never the value of a field.
+// left, top, right, bottom, kind, label. Never the value of a field.
 (() => {
   const wide = innerWidth, high = innerHeight;
   const step = Math.max(8, Math.sqrt(wide * high / 6000));
@@ -50,18 +50,7 @@
     // What the user typed into an editor is a value too.
     const typed = element.isContentEditable || element.querySelector('[contenteditable]:not([contenteditable=false])');
     const label = plain(element.getAttribute('aria-label') || (typed ? '' : element.innerText) || element.getAttribute('alt') || element.getAttribute('placeholder') || element.getAttribute('title') || (kind === 'button' && tag === 'input' ? element.value : ''));
-    const name = (at) => {
-      const id = at.id && at.id.length < 60 ? '#' + CSS.escape(at.id) : '';
-      const test = at.getAttribute('data-testid');
-      const classes = [...at.classList].filter((one) => one.length < 40).slice(0, 2).map((one) => '.' + CSS.escape(one)).join('');
-      return at.localName + (id || (test ? `[data-testid="${CSS.escape(test)}"]` : classes));
-    };
-    let selector = name(element);
-    if (!element.id) {
-      const parent = element.parentElement && element.parentElement.closest('[id]');
-      if (parent && parent.id.length < 60) selector = '#' + CSS.escape(parent.id) + ' ' + selector;
-    }
-    return [box.left + left, box.top + up, box.right + left, box.bottom + up, plain(kind).slice(0, 40), label.slice(0, 200), selector.slice(0, 200)];
+    return [box.left + left, box.top + up, box.right + left, box.bottom + up, plain(kind).slice(0, 40), label.slice(0, 200)];
   };
   // Rows far apart come first, so that a slow page is known everywhere a little.
   for (const first of [0, 4, 2, 6, 1, 5, 3, 7]) {

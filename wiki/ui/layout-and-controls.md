@@ -73,8 +73,8 @@ Panels have no separator lines; cards and gaps do the grouping. The Explorer is 
 
 ## Agent Browser panel
 
-- A globe button sits 6 pt from the top right corner of the terminal, without a background until hovered. A shell tab shows it only while a browser runs or a question, download or failure waits. It opens the panel over the whole terminal area.
-- The panel has two rows: page tabs with the panel's own controls at the right (quit, split, full, hide), and back, forward, reload, address and "open in your browser". Hiding keeps the browser; quitting discards its sign-ins.
+- A globe button sits 6 pt from the top right corner of the terminal, without a background until hovered. A shell tab shows it only while a browser runs or a question, download or failure waits. While the agent uses the browser (until `IN_USE` after the last command, longer while its answer goes on) it turns slowly and its dot pulses, and the open panel says `In use by the agent` before the comment button; a still dot means only that one runs. It opens the panel over the whole terminal area.
+- The panel has two rows: page tabs with the panel's own controls at the right (close the browser, then the views: terminal, both, browser), and back, forward, reload, address and "open in your browser". No view closes the browser, so none is an `✕`; closing it discards its sign-ins, and its power icon stands apart and turns red.
 - The panel belongs to the terminal surface: a file view covers it and leaves it as it was. The browser shown is the one of the conversation on the terminal.
 - When an agent causes the download question while the panel is hidden, the panel opens once in the split, and the keyboard stays in the terminal.
 - F6 moves the keyboard from the page to the terminal, or to the address when the terminal is covered.
@@ -117,7 +117,7 @@ One card replaces the former folder picker, the `+` menu and the SSH server wind
 - A workspace tab is selected by its opaque `BG_TAB_SELECTED` fill and the 13.0px label versus 12.5px idle; selection never relies on color alone. The close X is hidden at rest, appears on tab/close hover or keyboard focus, keeps its inside focus ring, and uses the red glyph only as its direct-hover cue, with tab width unchanged.
 - Keyboard focus entering the Explorer tree with no prior selection selects the first visible row without opening a preview. The Open workspace folder tree keeps the former picker's keyboard model (`Tree behavior carried from the picker`).
 - Targets are at least 24×24, text at least 10px, and status never relies on color alone.
-- Motion is limited to spinners, hover-triggered scrollbar fades, the splitter fade (0.14 s), the Explorer width transition, the About diagnostics fade/height reveal (~220 ms), and standard control animation; no essential information exists only in motion. Close visibility is state-driven and never scales; splitter motion stays inside the 4px pane gap.
+- Motion is limited to spinners, hover-triggered scrollbar fades, the splitter fade (0.14 s), the Explorer width transition, the About diagnostics fade/height reveal (~220 ms), the globe and dot of a browser in use, and standard control animation; no essential information exists only in motion. Close visibility is state-driven and never scales; splitter motion stays inside the 4px pane gap.
 - `accesskit` is not enabled, so platform screen-reader exposure is not claimed. Tooltips and `Response::widget_info` accessible names are set for icon actions.
 
 ## Implementation state

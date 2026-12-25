@@ -243,7 +243,7 @@ impl Chrome {
     pub(crate) fn reinstall(&self, own: &Path) -> Result<(), String> {
         let broken = self.runs_own().then(|| self.versions().swap_remove(0));
         if broken.is_some() && self.is_in_use(Some(own)) {
-            return Err("Quit the other browsers before downloading again.".to_owned());
+            return Err("Close the other browsers before downloading again.".to_owned());
         }
         self.choose(true)?;
         if let Some(version) = broken {
@@ -586,7 +586,7 @@ fn withdraw(home: &Path, notes: &Path, run: &Path) -> Result<std::fs::File, Stri
         return Err("The browser is being downloaded. Try again when it is done.".to_owned());
     }
     if in_use(home, run, None) {
-        return Err("Quit the browser in every tab first.".to_owned());
+        return Err("Close the browser in every tab first.".to_owned());
     }
     std::fs::write(notes.join("choice"), ASK).map_err(|error| saving(&error))?;
     // Browsers that were allowed to start ask too.

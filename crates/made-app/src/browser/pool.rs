@@ -446,6 +446,11 @@ impl Pool {
         drop(ended);
     }
 
+    /// Draw what changed.
+    pub(super) fn wake(&self) {
+        self.wake.wake();
+    }
+
     /// How well a command's conversation is known, waiting until `deadline` for
     /// the report of a new one: the first command can arrive before it.
     /// `ancestors` are the processes above the command, nearest first.

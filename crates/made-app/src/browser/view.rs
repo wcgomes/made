@@ -35,6 +35,11 @@ const TAB_WIDTH: egui::Rangef = egui::Rangef {
     min: 96.0,
     max: 200.0,
 };
+/// Radius of the dot that says a browser runs.
+const DOT_RADIUS: f32 = 2.5;
+const IN_USE_LABEL: &str = "In use by the agent";
+/// The narrowest toolbar with these words.
+const IN_USE_LABEL_ROOM: f32 = 380.0;
 const ADDRESS_HEIGHT: f32 = 26.0;
 const ADDRESS_SELECTION: egui::Color32 = egui::Color32::from_rgb(58, 84, 124);
 const TERMS_URL: &str = "https://www.google.com/chrome/terms/";
@@ -60,7 +65,9 @@ pub(crate) struct BrowserView {
     icons: std::collections::HashMap<std::sync::Arc<str>, egui::TextureHandle>,
     pub(crate) fit: ViewportFit,
     /// Share of the area the terminal keeps in the split.
-    split: f32,
+    pub(crate) split: f32,
+    /// The last command of an answer that ended.
+    pub(super) answered: Option<Instant>,
     pointer: Option<Pos2>,
     held: Option<PointerButton>,
     last_press: Option<(Instant, Pos2, u32)>,
@@ -83,6 +90,7 @@ impl Default for BrowserView {
             icons: std::collections::HashMap::new(),
             fit: ViewportFit::default(),
             split: 0.5,
+            answered: None,
             pointer: None,
             held: None,
             last_press: None,
@@ -200,29 +208,54 @@ impl Workbench {
         })
     }
 
-    /// The icon that opens the browser. A dot says that one is running.
+    /// Whether the agent whose conversation the tab shows uses its browser now.
+    fn browser_in_use(&mut self) -> bool {
+        use crate::session_map::SessionActivity;
+        if !self.browser().page().running {
+            return false;
+        }
+        let activity = || {
+            let shown = self.browser_conversation()?;
+            let program = super::integration(shown.agent)?.session_program()?;
+            crate::ui::tab_session_state(self, program).0
+        };
+        let (in_use, ended) = self.browser().in_use(|| match activity() {
+            Some(SessionActivity::Busy) => Some(true),
+            Some(SessionActivity::Idle) => Some(false),
+            _ => None,
+        });
+        if ended.is_some() {
+            self.browser_mut().view.answered = ended;
+        }
+        in_use
+    }
+
+    /// The icon that opens the browser. A dot says that one is running, and the
+    /// globe turns and the dot pulses while the agent uses it.
     pub(crate) fn browser_button_ui(&mut self, ui: &mut Ui, rect: Rect) {
         let running = self.browser().page().running;
+        let in_use = self.browser_in_use();
         let mut button = ui.new_child(UiBuilder::new().max_rect(rect));
-        let action = theme::icon_action(
+        let action = theme::globe_action(
             &mut button,
             self.browser_id("open"),
-            theme::IconGlyph::Globe,
-            if running {
-                "Agent Browser (running)"
-            } else {
-                "Agent Browser"
+            match (in_use, running) {
+                (true, _) => "Agent Browser (in use by the agent)",
+                (_, true) => "Agent Browser (running)",
+                _ => "Agent Browser",
             },
-            false,
+            in_use,
             BUTTON_SIDE,
             theme::BG_HEADER,
         );
         if running {
-            ui.painter().circle_filled(
-                rect.right_top() + egui::vec2(-4.0, 4.0),
-                2.5,
-                theme::ACCENT,
-            );
+            let color = if in_use {
+                crate::ui::busy_dot_color(ui)
+            } else {
+                theme::ACCENT
+            };
+            let center = rect.right_top() + egui::vec2(-4.0, 4.0);
+            ui.painter().circle_filled(center, DOT_RADIUS, color);
         }
         if action.activated {
             let browser = self.browser_mut();
@@ -327,7 +360,6 @@ impl Workbench {
     /// The browser's tabs and, at the end, what Made does with the panel.
     fn browser_header(&mut self, ui: &mut Ui, header: Rect, layout: &Layout, page: &PageState) {
         let content = header.shrink2(egui::vec2(layout.header_padding_x, 0.0));
-        let ids = ["close", "full", "split"].map(|part| self.browser_id(part));
         let shown = self.browser().layout();
         let mut right = ui.new_child(
             UiBuilder::new()
@@ -336,30 +368,33 @@ impl Workbench {
         );
         right.spacing_mut().item_spacing.x = 4.0;
         let mut target = None;
-        let mut quit = false;
-        for (id, glyph, label, layout) in [
+        for (part, glyph, label, layout) in [
             (
-                ids[0],
-                theme::IconGlyph::Close,
-                "Hide browser",
-                BrowserLayout::Hidden,
-            ),
-            (
-                ids[1],
+                "full",
                 theme::IconGlyph::FullPane,
                 "Browser only",
                 BrowserLayout::Full,
             ),
             (
-                ids[2],
+                "split",
                 theme::IconGlyph::SplitTerminal,
-                "Split with terminal",
+                "Terminal and browser",
                 BrowserLayout::Split,
+            ),
+            (
+                "terminal",
+                theme::IconGlyph::Terminal,
+                if page.running {
+                    "Terminal only (the browser stays open)"
+                } else {
+                    "Terminal only"
+                },
+                BrowserLayout::Hidden,
             ),
         ] {
             let action = theme::icon_action(
                 &mut right,
-                id,
+                self.browser_id(part),
                 glyph,
                 label,
                 shown == layout,
@@ -369,18 +404,26 @@ impl Workbench {
             if action.activated {
                 target = Some(layout);
             }
-            if layout == BrowserLayout::Hidden && page.running {
-                quit = theme::icon_action(
-                    &mut right,
-                    self.browser_id("quit"),
-                    theme::IconGlyph::Power,
-                    "Quit browser (discards its sign-ins)",
-                    false,
-                    24.0,
-                    theme::BG_HEADER,
-                )
-                .activated;
-            }
+        }
+        let mut quit = false;
+        if page.running {
+            // Apart from the views: it ends what they only show.
+            let (line, _) = right.allocate_exact_size(egui::vec2(9.0, 16.0), Sense::hover());
+            right.painter().vline(
+                line.center().x,
+                line.y_range(),
+                egui::Stroke::new(1.0, theme::BORDER),
+            );
+            quit = theme::icon_action_toned(
+                &mut right,
+                self.browser_id("quit"),
+                theme::IconGlyph::Power,
+                "Close browser (ends its pages and sign-ins)",
+                theme::ERROR,
+                24.0,
+                theme::BG_HEADER,
+            )
+            .activated;
         }
         let tabs = Rect::from_min_max(
             egui::pos2(content.left() - 4.0, content.top()),
@@ -439,6 +482,17 @@ impl Workbench {
             super::can_comment(page) && self.browser().view.image.is_some(),
         )
         .activated;
+        let in_use = self.browser_in_use();
+        let shown = ui
+            .ctx()
+            .animate_bool_with_time(self.browser_id("in-use"), in_use, 0.2);
+        // Without room for the words the dot goes into the address field, which
+        // must stay whatever the agent does.
+        let words = content.width() >= IN_USE_LABEL_ROOM;
+        if shown > 0.0 && words {
+            right.add_space(8.0);
+            in_use_label(&mut right, shown);
+        }
         let right_edge = right.min_rect().left() - 8.0;
 
         let mut left = ui.new_child(
@@ -484,7 +538,7 @@ impl Workbench {
         if reload.activated {
             self.browser().reload();
         }
-        self.address_field(&mut left, page);
+        self.address_field(&mut left, page, in_use && !words);
 
         if commenting {
             self.browser_mut().start_feedback();
@@ -498,7 +552,7 @@ impl Workbench {
         }
     }
 
-    fn address_field(&mut self, ui: &mut Ui, page: &PageState) {
+    fn address_field(&mut self, ui: &mut Ui, page: &PageState, in_use: bool) {
         let width = ui.available_width() - 4.0;
         if width < 40.0 {
             return;
@@ -519,9 +573,23 @@ impl Workbench {
         let (field, _) = ui.allocate_exact_size(egui::vec2(width, ADDRESS_HEIGHT), Sense::hover());
         ui.painter()
             .rect_filled(field, CornerRadius::same(4), theme::BG_SELECTED);
+        let mut room = field.shrink2(egui::vec2(8.0, 0.0));
+        if in_use {
+            let dot = Rect::from_center_size(
+                egui::pos2(room.right() - DOT_RADIUS, room.center().y),
+                egui::Vec2::splat(12.0),
+            );
+            room.max.x -= 12.0;
+            let color = crate::ui::busy_dot_color(ui);
+            ui.painter().circle_filled(dot.center(), DOT_RADIUS, color);
+            let response = ui.interact(dot, self.browser_id("in-use-dot"), Sense::hover());
+            tell_in_use(response);
+        }
+        let width = room.width();
+        let view = &mut self.browser_mut().view;
         let mut inside = ui.new_child(
             UiBuilder::new()
-                .max_rect(field.shrink2(egui::vec2(8.0, 0.0)))
+                .max_rect(room)
                 .layout(egui::Layout::left_to_right(Align::Center)),
         );
         inside.spacing_mut().interact_size.y = ADDRESS_HEIGHT;
@@ -535,7 +603,7 @@ impl Workbench {
                 .align(egui::Align2::LEFT_CENTER)
                 .hint_text("Enter an address, such as localhost:3000")
                 .text_color(theme::TEXT_PRIMARY)
-                .desired_width(width - 16.0)
+                .desired_width(width)
                 .clip_text(true)
                 .font(FontId::proportional(12.5)),
         );
@@ -1287,6 +1355,34 @@ impl Workbench {
         }
         bottom
     }
+}
+
+/// Tell a user who sees the page that the agent works on it, `shown` of the
+/// way.
+fn in_use_label(ui: &mut Ui, shown: f32) {
+    const PAD: f32 = 8.0;
+    let text = ui.painter().layout_no_wrap(
+        IN_USE_LABEL.to_owned(),
+        FontId::proportional(11.5),
+        theme::TEXT_PRIMARY,
+    );
+    let full = PAD * 2.0 + DOT_RADIUS * 2.0 + 6.0 + text.size().x;
+    let size = egui::vec2(full * shown, ADDRESS_HEIGHT);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    painter.rect_filled(rect, CornerRadius::same(4), theme::ACCENT_TINT);
+    let dot = rect.left_center() + egui::vec2(PAD + DOT_RADIUS, 0.0);
+    painter.circle_filled(dot, DOT_RADIUS, crate::ui::busy_dot_color(ui));
+    let at = dot + egui::vec2(DOT_RADIUS + 6.0, -text.size().y * 0.5);
+    painter.galley(at, text, theme::TEXT_PRIMARY);
+    tell_in_use(response);
+}
+
+fn tell_in_use(response: egui::Response) {
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, IN_USE_LABEL));
+    response.on_hover_text(format!(
+        "{IN_USE_LABEL}: what you do on the page now may get in its way"
+    ));
 }
 
 /// The `part` of the page's image in `seen`, which fills the card down to its

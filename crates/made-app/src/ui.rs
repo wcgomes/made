@@ -3736,16 +3736,19 @@ fn most_urgent_status(sessions: &[SessionActivity]) -> Option<SessionActivity> {
     best
 }
 
+/// The pulsing color of what is busy now, which keeps the window repainting.
+pub(crate) fn busy_dot_color(ui: &Ui) -> Color32 {
+    ui.request_repaint();
+    let alpha = workspace_busy_status_alpha(ui.input(|input| input.time));
+    fade_color(theme::ACCENT, f32::from(alpha) / 255.0)
+}
+
 /// Paint a status dot, `fade` opaque: running pulses, the others stand still.
 pub(crate) fn paint_status_dot(ui: &Ui, center: egui::Pos2, activity: SessionActivity, fade: f32) {
     let color = match activity {
         SessionActivity::Idle => theme::TEXT_TERTIARY,
         SessionActivity::Attention => theme::WARNING,
-        SessionActivity::Busy => {
-            ui.request_repaint();
-            let alpha = workspace_busy_status_alpha(ui.input(|input| input.time));
-            fade_color(theme::ACCENT, f32::from(alpha) / 255.0)
-        }
+        SessionActivity::Busy => busy_dot_color(ui),
     };
     ui.painter().circle_filled(
         center,

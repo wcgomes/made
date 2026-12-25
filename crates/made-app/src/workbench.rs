@@ -2720,6 +2720,11 @@ impl Workbench {
         terminal.is_some_and(|terminal| terminal.paste_image_and_text(path, text, log))
     }
 
+    /// The conversation whose browser the panel shows.
+    pub(crate) fn browser_conversation(&self) -> Option<&crate::browser::Conversation> {
+        self.conversations.first()
+    }
+
     /// Let the panel follow the conversation on screen, and stream the
     /// browser's page only while this tab shows it.
     pub(crate) fn sync_browser(&mut self) {
@@ -11666,7 +11671,7 @@ mod tests {
 
         click(&mut workbench, "split");
         assert!(workbench.terminal_on_screen());
-        click(&mut workbench, "close");
+        click(&mut workbench, "terminal");
         assert_eq!(workbench.browser().layout(), BrowserLayout::Hidden);
         assert!(!workbench.browser().is_watching());
         assert!(workbench.terminal.as_ref().unwrap().is_focused());
@@ -11698,6 +11703,7 @@ mod tests {
             ))),
             elements: None,
             input: Mutex::default(),
+            in_use: false,
         }
     }
 
@@ -11901,7 +11907,7 @@ mod tests {
             pretend.page.running = false;
             panel.size.x += 80.0;
             panel.idle();
-            panel.press("close");
+            panel.press("terminal");
             assert_eq!(panel.bench.browser().layout(), BrowserLayout::Hidden);
             panel.press("open");
             panel.bench.set_left_surface(LeftSurface::Preview);
@@ -11913,7 +11919,7 @@ mod tests {
             // An open comment stays open meanwhile, and nothing resizes the page.
             let fit = format!("{:?}", panel.bench.browser().view.fit);
             panel.press_mark(1);
-            panel.press("close");
+            panel.press("terminal");
             panel.press("open");
             panel.size.x += 40.0;
             panel.idle();
@@ -12032,7 +12038,7 @@ mod tests {
             assert_eq!(&png[1..4], b"PNG");
             let (one, two) = (
                 "Comments on https://example.com/ (the numbers are in the image):",
-                "1. area 34×34 at 0,0: too low",
+                "1. too low",
             );
             let expected = if bracketed {
                 format!("\x1b[200~{image}\x1b[201~\x1b[200~{one}\n{two}\x1b[201~")
@@ -12121,6 +12127,28 @@ mod tests {
         panel.press_cancel();
         assert!(text_rect(&panel.idle(), "Shop").is_some());
 
+        // The globe turns only while the agent uses the browser.
+        let mut panel = Commenting::new(BrowserLayout::Split);
+        panel.press_cancel();
+        panel.press("terminal");
+        for in_use in [true, false] {
+            panel.bench.browser_mut().pretend.as_mut().unwrap().in_use = in_use;
+            // It ends where it began, within one step.
+            let output = (0..90).map(|_| panel.idle()).last().unwrap();
+            let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            assert_eq!(delay.is_zero(), in_use);
+        }
+        // Who sees the page is told in words.
+        let mut panel = Commenting::new(BrowserLayout::Split);
+        panel.press_cancel();
+        for in_use in [true, false] {
+            panel.bench.browser_mut().pretend.as_mut().unwrap().in_use = in_use;
+            let output = (0..90).map(|_| panel.idle()).last().unwrap();
+            assert_eq!(text_rect(&output, "In use by the agent").is_some(), in_use);
+            let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            assert_eq!(delay.is_zero(), in_use);
+        }
+
         // Before the first mark the button says why it waits, and F6 leaves it.
         let mut panel = Commenting::new(BrowserLayout::Split);
         let add = panel.bench.browser_id("add-comments");
@@ -12151,7 +12179,7 @@ mod tests {
             "{sent:?}"
         );
         let report = panel.bench.sanitized_diagnostics_text();
-        for secret in ["private words", "example.com", "clipboard-", "34×34"] {
+        for secret in ["private words", "example.com", "clipboard-"] {
             assert!(!report.contains(secret), "{secret} in {report}");
         }
 
@@ -12168,7 +12196,7 @@ mod tests {
                 let at = panel.ctx.read_response(discard).unwrap().rect.center();
                 panel.point(at, at);
             } else {
-                panel.press("close");
+                panel.press("terminal");
             }
             let started = Instant::now();
             while started.elapsed() < Duration::from_secs(if discards { 1 } else { 20 }) {
@@ -12475,7 +12503,7 @@ mod tests {
         workbench.browser_mut().pretend = Some(pretend_page());
         let small = egui::vec2(720.0, 480.0);
         let mut left: Vec<&str> = vec![
-            "tab-1", "close-1", "tab-2", "close-2", "new-tab", "quit", "split", "full", "close",
+            "tab-1", "close-1", "tab-2", "close-2", "new-tab", "quit", "terminal", "split", "full",
             "back", "forward", "reload", "address", "external", "splitter",
         ];
         for _ in 0..3 {
@@ -12512,6 +12540,17 @@ mod tests {
             workbench_frame_sized(&ctx, &mut workbench, small, vec![press]);
         }
         assert_eq!(left, Vec::<&str>::new());
+
+        // The agent's use of the narrowest panel leaves the address in place.
+        workbench.browser_mut().view.split = 0.9;
+        workbench.browser_mut().pretend.as_mut().unwrap().in_use = true;
+        for _ in 0..30 {
+            workbench_frame_sized(&ctx, &mut workbench, small, Vec::new());
+        }
+        let part = |part| ctx.read_response(workbench.browser_id(part)).expect(part);
+        let (address, dot) = (part("address").rect, part("in-use-dot").rect);
+        assert!(window.contains_rect(address) && address.width() >= 15.0);
+        assert!(!address.intersects(dot.shrink(1.0)), "{address:?} {dot:?}");
     }
 
     #[test]
@@ -12556,7 +12595,7 @@ mod tests {
             workbench_frame_sized(&ctx, &mut workbench, small, Vec::new());
             std::thread::sleep(Duration::from_millis(10));
         }
-        let close = ctx.read_response(workbench.browser_id("close")).unwrap();
+        let close = ctx.read_response(workbench.browser_id("terminal")).unwrap();
         assert!(close.rect.right() < small.x - 150.0, "{:?}", close.rect);
         let reason = "The browser did not start: this computer lacks the library libnss3.so";
         let refused = "The browser could not be downloaded: macOS 12.7 is too old.";
