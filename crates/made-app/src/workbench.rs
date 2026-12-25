@@ -12607,7 +12607,8 @@ mod tests {
         panel.size.x -= 100.0;
         panel.idle();
         panel.press("size");
-        assert!(shows(&mut panel, "Set by the agent."));
+        assert!(shows(&mut panel, "Set by the agent"));
+        assert!(shows(&mut panel, "Changing it may affect its work"));
         panel.press("size-auto");
         assert_eq!(panel.obeyed(), auto);
         assert!(shows(&mut panel, &named) && !shows(&mut panel, "agent"));

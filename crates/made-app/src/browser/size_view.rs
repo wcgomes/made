@@ -5,6 +5,7 @@ use eframe::egui::{self, Align, CornerRadius, FontId, Key, Rect, Sense, Ui, UiBu
 use super::viewport::{PageSize, SizeChoice};
 use super::PageState;
 use crate::theme::{self, IconGlyph};
+use crate::tooltip;
 use crate::workbench::Workbench;
 
 /// Known sizes, as agent-browser sets them for these devices, and common
@@ -36,7 +37,7 @@ const WORDS_ROOM: f32 = 400.0;
 const WORDS_ROOM_IN_USE: f32 = 120.0;
 const MENU_WIDTH: f32 = 212.0;
 const ROW: f32 = 24.0;
-const AGENTS: &str = "Set by the agent. Changing it may affect its work.";
+const AGENTS: [&str; 2] = ["Set by the agent", "Changing it may affect its work"];
 
 /// The user's own size while it is typed.
 #[derive(Debug, Clone, Default)]
@@ -120,6 +121,9 @@ fn row(
         font,
         faint,
     );
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
     if response.has_focus() {
         theme::paint_inside_focus_ring(ui.painter(), rect, CornerRadius::same(6));
     }
@@ -130,6 +134,35 @@ fn row(
     };
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label.trim()));
     response
+}
+
+/// What to know before changing a size that the agent set.
+fn agents_notice(ui: &mut Ui) {
+    let space = egui::vec2(MENU_WIDTH, 46.0);
+    let (rect, said) = ui.allocate_exact_size(space, Sense::hover());
+    // As far from the first item as from the menu's edge.
+    let card = rect.with_max_y(rect.bottom() - 4.0);
+    ui.painter()
+        .rect_filled(card, CornerRadius::same(6), theme::WARNING_TINT);
+    // In the columns of the items' checks and names.
+    let icon = egui::pos2(card.left() + 14.0, card.top() + 13.0);
+    let icon = Rect::from_center_size(icon, egui::Vec2::splat(14.0));
+    theme::paint_icon(ui.painter(), icon, IconGlyph::Warning, theme::WARNING);
+    let lines = [
+        (AGENTS[0], 13.0, theme::WARNING),
+        (AGENTS[1], 29.0, theme::TEXT_SECONDARY),
+    ];
+    for (line, y, color) in lines {
+        ui.painter().text(
+            card.min + egui::vec2(28.0, y),
+            egui::Align2::LEFT_CENTER,
+            line,
+            FontId::proportional(11.5),
+            color,
+        );
+    }
+    let name = AGENTS.join(". ");
+    said.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &name));
 }
 
 impl Workbench {
@@ -159,7 +192,7 @@ impl Workbench {
         };
         let words = (room >= needed).then_some(shown.as_str());
         let about = match (agents, follows) {
-            (true, _) => format!("Page size {}. {AGENTS}", text(size)),
+            (true, _) => format!("Page size {}. {}", text(size), AGENTS.join(". ")),
             (_, true) => format!("Page size {} (follows the panel)", text(size)),
             _ => format!("Page size {}", text(size)),
         };
@@ -167,7 +200,19 @@ impl Workbench {
         let menu = self.browser_id("size-menu");
         let was_open = egui::Popup::is_id_open(ui.ctx(), menu);
         ui.add_space(4.0);
-        let button = size_button(ui, id, words, agents, was_open).on_hover_text(&about);
+        let button = size_button(ui, id, words, agents, was_open).on_hover_ui(|ui| {
+            tooltip::begin(ui);
+            tooltip::title(ui, &format!("Page size {}", text(size)), |ui, icon| {
+                let color = theme::TEXT_SECONDARY;
+                theme::paint_icon(ui.painter(), icon, IconGlyph::PageSize, color);
+            });
+            if agents {
+                tooltip::warning(ui, AGENTS[0]);
+                tooltip::note(ui, AGENTS[1]);
+            } else if follows {
+                tooltip::note(ui, "Follows the panel");
+            }
+        });
         button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &about));
         let below = ui.ctx().content_rect().bottom() - button.rect.bottom() - 24.0;
         let mut choice = None;
@@ -207,15 +252,7 @@ impl Workbench {
         ui.spacing_mut().item_spacing.y = 0.0;
         let mut chosen = None;
         if agents {
-            let font = FontId::proportional(11.5);
-            let words =
-                ui.painter()
-                    .layout(AGENTS.to_owned(), font, theme::WARNING, MENU_WIDTH - 16.0);
-            let size = egui::vec2(MENU_WIDTH, words.size().y + 10.0);
-            let (rect, said) = ui.allocate_exact_size(size, Sense::hover());
-            let at = rect.min + egui::vec2(8.0, 4.0);
-            ui.painter().galley(at, words, theme::WARNING);
-            said.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, AGENTS));
+            agents_notice(ui);
         }
         let id = self.browser_id("size-auto");
         let auto = row(ui, id, ("Auto", "fits the panel"), (follows, true));

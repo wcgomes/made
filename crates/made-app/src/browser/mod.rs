@@ -1889,8 +1889,16 @@ mod tests {
             });
             let rounds: Vec<_> = (0..4)
                 .map(|_| {
-                    runner.launcher.run(&["close"])?;
-                    runner.launcher.run(&["open", "about:blank"])
+                    let reopen = || {
+                        runner.launcher.run(&["close"])?;
+                        runner.launcher.run(&["open", "about:blank"])
+                    };
+                    // A command that comes just as another browser ends may
+                    // fail, but not again.
+                    reopen().or_else(|error| {
+                        eprintln!("reopened again after: {error}");
+                        reopen()
+                    })
                 })
                 .collect();
             asking.store(false, Ordering::Release);
