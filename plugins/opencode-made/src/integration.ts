@@ -64,6 +64,7 @@ export interface TuiSessionInfo {
 }
 
 export interface TuiPluginContext {
+  client?: BrowserClient;
   options?: Record<string, unknown>;
   app?: { version?: string };
   location?: { directory?: string };
@@ -95,6 +96,12 @@ export interface IntegrationTuning {
   stableConnectionMs?: number;
   /** Consecutive 1008/1009 closes tolerated before reconnecting stops. */
   maxConsecutiveFatalClosures?: number;
+}
+
+/** What the package brings besides the bridge. */
+export interface IntegrationFiles {
+  /** Path of the browser skill. */
+  browserSkill?: string;
 }
 
 interface WebSocketLike {
@@ -347,10 +354,73 @@ function positiveInteger(value: unknown, fallback: number): number {
     : fallback;
 }
 
+export const BROWSER_ENTRY = "made-browser";
+
+/** Attempts for one conversation, whose service may not be ready at first. */
+const MAX_NOTE_ATTEMPTS = 3;
+
+interface EntryApi {
+  put(input: { sessionID: string; key: string; value: unknown }): PromiseLike<unknown>;
+}
+
+interface SessionApi {
+  instructions?: { entry?: EntryApi };
+}
+
+export interface BrowserClient {
+  experimental?: { session?: SessionApi };
+  session?: SessionApi;
+}
+
+export function browserInstruction(skill: string): string {
+  return (
+    "While this conversation is open in Made, a terminal app, it has a real browser beside it, " +
+    "which the user sees and can use too. To open, look at, test or debug a web page, or when the " +
+    `user speaks of the browser, first read ${JSON.stringify(skill)} and use the program it ` +
+    "describes. OpenCode's own `browser` skill and `tools.browser` need its desktop app instead."
+  );
+}
+
+/**
+ * Tells the agent of the conversation on screen about Made's browser.
+ *
+ * OpenCode's shared service reads its skill folders when it starts, which is
+ * usually before Made does. An instruction entry reaches one conversation of a
+ * running service, and changes no file of the user. A rejected call must not
+ * disturb the TUI: the conversation then only lacks the browser.
+ *
+ * Returns what to call with the conversation on screen, as often as it is
+ * seen. `skill` is the path of the skill, absent in packages without it.
+ */
+export function createBrowserNote(
+  client: () => BrowserClient | undefined,
+  skill: string | undefined,
+): (sessionID: string) => void {
+  const attempts = new Map<string, number>();
+  return (sessionID) => {
+    const before = attempts.get(sessionID) ?? 0;
+    if (skill === undefined || before >= MAX_NOTE_ATTEMPTS) return;
+    // Until it fails, no other attempt.
+    attempts.set(sessionID, MAX_NOTE_ATTEMPTS);
+    const failed = () => attempts.set(sessionID, before + 1);
+    try {
+      const api = client();
+      const session = api?.experimental?.session?.instructions ? api.experimental.session : api?.session;
+      const entry = session?.instructions?.entry;
+      if (!entry) return;
+      const input = { sessionID, key: BROWSER_ENTRY, value: browserInstruction(skill) };
+      Promise.resolve(entry.put(input)).catch(failed);
+    } catch {
+      failed();
+    }
+  };
+}
+
 export function createIntegration(
   context: TuiPluginContext,
   effect: EffectRunner,
   tuning: IntegrationTuning = {},
+  files: IntegrationFiles = {},
 ): () => void {
   let parsed;
   try {
@@ -373,6 +443,7 @@ export function createIntegration(
   }
 
   const options: MadeOptions = parsed.options;
+  const noteBrowser = createBrowserNote(() => context.client, files.browserSkill);
   const WebSocketCtor = getWebSocketFactory();
   if (!WebSocketCtor) {
     toast("Made bridge disabled: WebSocket unavailable");
@@ -992,6 +1063,7 @@ export function createIntegration(
     for (const tab of tabs) {
       seen.add(tab.sessionID);
       resolveSessionInfo(tab.sessionID, runGeneration);
+      if (enabled && tab.active === true) noteBrowser(tab.sessionID);
     }
     for (const sessionID of infoBySession.keys()) {
       if (!seen.has(sessionID)) infoBySession.delete(sessionID);

@@ -53,7 +53,7 @@ OpenCode v2.1.4 did not load a bare `.ts` path in the Phase 0 probe; it loaded t
 
 ## Configuration injection
 
-Two variables, two files. `OPENCODE_CONFIG_CONTENT` is the inline server configuration: Made adds the `skills` folder of its package to it, after the user's own, so that OpenCode finds the browser skill; a value that is not plain JSON is left alone. The rest of this section is about the TUI's `cli.json`.
+Nothing that a launch sets in the environment reaches the managed service, which reads `OPENCODE_CONFIG_CONTENT` and its skill folders only when it starts, usually before Made does. So the browser skill does not go through it: the plugin attaches an instruction entry to each conversation on screen (`createBrowserNote` in [`integration.ts`](../../plugins/opencode-made/src/integration.ts)), which a running service takes at once.
 
 Made composes `OPENCODE_CLI_CONFIG_CONTENT` in memory for the launch; it never edits the user's `cli.json`:
 

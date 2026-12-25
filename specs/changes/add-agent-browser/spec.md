@@ -229,7 +229,7 @@ The page MUST be drawn at the pixel density of the screen on which its browser s
 
 ### Requirement: Agents know and reach the browser (AB-10)
 
-Antigravity, Claude Code, Codex, Grok Build and OpenCode, launched directly in a local tab, MUST, except where AB-11 refuses because the agent does not reveal the conversation, each be able to use their conversation's browser after a plain request such as "open localhost:3000 and check the console", without configuration by the user. Made MUST give each of them one shared skill named `made-browser` that explains when to use the browser, the core commands for development and debugging, the rules of AB-11, and that `--help` covers the rest. The skill MUST be part of the Made plugin package of each agent in the desktop build. Claude Code and OpenCode load it only through the launch environment, keeping every user entry of the variables involved; for OpenCode this is its server configuration variable `OPENCODE_CONFIG_CONTENT`, separate from the `OPENCODE_CLI_CONFIG_CONTENT` that Made already sets. Antigravity, Codex and Grok Build have the package installed; an installed copy of the same version without the skill MUST be treated as older. In a session without a browser, including any outside Made, the command MUST answer that there is no browser, and the skill MUST tell the agent to use another tool then. For OpenCode the skill MUST be listed when that launch starts OpenCode's background service; it MAY be absent when an older service is already running. Made MUST NOT change an agent's sandbox, approval or permission settings.
+Antigravity, Claude Code, Codex, Grok Build and OpenCode, launched directly in a local tab, MUST, except where AB-11 refuses because the agent does not reveal the conversation, each be able to use their conversation's browser after a plain request such as "open localhost:3000 and check the console", without configuration by the user. Made MUST give each of them one shared skill named `made-browser` that explains when to use the browser, the core commands for development and debugging, the rules of AB-11, and that `--help` covers the rest. The skill MUST be part of the Made plugin package of each agent in the desktop build. Claude Code loads it only through the launch environment, keeping every user entry of the variable involved. For OpenCode, Made's plugin attaches to each conversation that the user sees in Made an instruction that says when to use the browser and where the skill is; this MUST work with an OpenCode background service that was already running, MUST change no file of the user, and MUST be attached once per conversation and start of OpenCode; when OpenCode refuses it, OpenCode MUST go on as without it. Antigravity, Codex and Grok Build have the package installed; an installed copy of the same version without the skill MUST be treated as older. In a session without a browser, including any outside Made, the command MUST answer that there is no browser, and the skill MUST tell the agent to use another tool then. Made MUST NOT change an agent's sandbox, approval or permission settings.
 
 #### Scenario: Each agent uses the browser
 - Given a signed-in installation of each of the five agents, launched directly in its own tab
@@ -242,9 +242,14 @@ Antigravity, Claude Code, Codex, Grok Build and OpenCode, launched directly in a
 - Then the command answers that this session has no browser, and no browser starts
 
 #### Scenario: User entries survive
-- Given a user with own Claude Code plugin folders and own OpenCode configuration in the environment
+- Given a user with own Claude Code plugin folders in the environment
 - When Made prepares a launch
 - Then every user entry is kept in order and Made's skill is added once
+
+#### Scenario: OpenCode's service already runs
+- Given an OpenCode background service that was started outside Made
+- When the user opens OpenCode in Made and asks a new conversation to open a page in the browser
+- Then the agent reads Made's skill and the page opens in that conversation's browser
 
 #### Scenario: Same version without the skill
 - Given Antigravity, Codex and Grok Build with Made's plugin of the shipped version but without the skill
@@ -290,38 +295,6 @@ Page addresses, titles, content, typed text, cookies and images MUST NOT be writ
 - Then it is refused
 
 ## MODIFIED Requirements
-
-### Requirement: Declared launch policy (AIA-07)
-Each integration MUST declare its direct-launch arguments and its launch-environment contribution: the variables it sets, the local targets that receive them (the shell target, its own direct target, or neither), the arguments that resume one of its sessions by identifier, the reader of its session list, and the variables removed from targets that do not bind them. A resume launch replaces the direct-launch arguments with the resume arguments and changes nothing else, except that it is never retried in a fallback directory. The core MUST compose a tab's launch environment only from these declarations, for the first spawn and the fallback-directory retry alike. The result for every target MUST be: a shell tab receives OpenCode's composed configuration and Made's Claude Code plugin entry and spool binding; a direct OpenCode tab receives the composed configuration and no Made Claude Code entry; a direct Grok tab runs `grok` with neither; a direct Claude Code tab receives the Claude Code entry and spool binding and no OpenCode configuration; a direct Antigravity tab declares empty `launch_args()` and `EnvPolicy::NONE` (no launch env variables injected or stripped); `MADE_CLAUDE_SPOOL` is removed from every local target that does not bind a spool; remote targets receive no host integration environment and start no host process. Local shell and direct Codex launches MUST receive a private Codex spool binding when available. Other local targets MUST strip inherited Codex spool bindings. OpenCode's contribution also carries the entry of AB-10 (`specs/agent-browser.md`) in its server configuration variable, on the same targets as its composed configuration. Remote Codex and shell tabs obtain bindings from the companion.
-
-Beside the integration declarations the core MUST add one launch contribution of its own, the `BROWSER` contribution, to every local shell and direct TUI launch, including the fallback retry; it is not an integration's and is applied after every integration contribution, so it wins. When the packaged `made-open` helper sits beside the application executable and the pane's private URL endpoint exists, it MUST set `BROWSER` to the helper's absolute path, `MADE_URL_SOCKET` to the pane's endpoint and `MADE_URL_TOKEN` to a fresh token for that launch, and MUST preserve a pre-existing user `BROWSER` as `MADE_ORIGINAL_BROWSER` unless that value is itself a Made helper; otherwise it MUST leave a user's `BROWSER` unchanged, remove `MADE_URL_SOCKET` and `MADE_URL_TOKEN`, and replace an inherited `BROWSER` that is itself a Made helper (a Made started from a Made pane) with `MADE_ORIGINAL_BROWSER`, or remove it when there is none, since it could only fail. Remote targets MUST NOT receive it: their `BROWSER` is set on the server by SSH-08 of `specs/ssh-remote-workspaces.md`.
-
-#### Scenario: Launch environment matrix
-- Given the shell, direct OpenCode, direct Grok, direct Claude Code and remote targets, with and without a shipped Claude Code plugin and a spool
-- When each target's launch is prepared, including the fallback retry
-- Then program, arguments, variables set and variables removed equal the values this requirement states, and differ from those recorded before the Agent Browser only by OpenCode's server configuration entry; the Agent Browser adds no variable of its own to any launch
-
-#### Scenario: BROWSER is a core launch contribution
-- Given local shell and direct TUI launches with and without the packaged `made-open` helper, with and without a user `BROWSER`, and remote targets
-- When each launch is prepared, including the fallback retry and a TUI replaced by its shell
-- Then with the helper `BROWSER` names it, `MADE_URL_SOCKET` and a launch-fresh `MADE_URL_TOKEN` are set and a user `BROWSER` is kept as `MADE_ORIGINAL_BROWSER`; without it the user's `BROWSER` is unchanged, an inherited Made helper `BROWSER` is restored to the original or removed, and the two URL variables are removed; remote targets receive none of these from the host
-
-#### Scenario: Grok arguments
-- Given Grok is on PATH
-- When the user chooses Grok Build from the menu
-- Then grok's absolute path starts with no arguments, and typing `grok` in a shell tab still adds no argument
-
-#### Scenario: Child environment is tab scoped
-
-- Given two shell or direct Codex tabs and a direct target for another agent
-- When the launch environments are composed
-- Then both Codex-eligible tabs get distinct bindings and the other target receives none
-
-#### Scenario: Resume arguments are declared per integration
-
-- Given the five integrations and a session identifier `abc-123`
-- When each resume launch is prepared, locally and for an SSH host
-- Then the arguments are `--resume abc-123` for Claude Code and Grok Build, `resume abc-123` for Codex, `--session abc-123` for OpenCode and `--conversation abc-123` for Antigravity, the environment equals that of the integration's direct launch, and no code outside the integrations and their remote counterparts names a program to decide this
 
 ### Requirement: Shipped Grok plugin install
 

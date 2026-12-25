@@ -41,7 +41,8 @@ The work started from a prototype for macOS with Claude Code, whose files the ta
     | Antigravity, print mode | yes | yes | not measured; a root identifier exists |
 
   - Measured on 2026-12-24 with the final code, macOS: Antigravity's interface opened the page in its conversation's browser after one approved command; a Grok subagent used the browser of the conversation that started it.
-  - Still open: a real Codex session (Codex 0.180.0 hung before starting on the test Mac, `codex --version` included), Antigravity subagents, Antigravity's shared server, Claude Code's agent view, equality with the identifiers that Made's hooks report, how soon a switch arrives, the sandbox's message, and OpenCode's skill variable next to the user's own.
+  - Measured on 2026-12-24 with the plain request "abra example.com no navegador e me diga o título": OpenCode with its service already running, Claude Code, Grok and Antigravity each read the skill and opened the page (Grok and Antigravity with the skill in the test folder, because a development build does not replace their installed plugin). Antigravity's sandbox blocked the first attempt; after the helper's message the agent ran it again outside the sandbox. An earlier pass for OpenCode was wrong: the agent had found the skill's file by searching.
+  - Still open: a real Codex session (Codex 0.180.0 hung before starting on the test Mac, `codex --version` included), Antigravity subagents, Antigravity's shared server, Claude Code's agent view, equality with the identifiers that Made's hooks report, how soon a switch arrives and Codex's sandbox message.
 
 ## Checkpoint
 - [ ] AB-10 and AB-11 hold for each agent as written, or the user decided on the difference.
@@ -60,13 +61,13 @@ The work started from a prototype for macOS with Claude Code, whose files the ta
 ## 2. Agents
 
 - [x] 2.1 Move the skill to its shared source, rename it `made-browser`, complete the rules of AB-11 (no other session or profile, sandbox approval, refusal), and stage it into the five packages in the desktop and development stages. Show the PowerShell form of the command where Windows agents need it. Remove `plugins/claude-code-browser/`. (path: `plugins/made-browser/`, `.github/scripts/stage-desktop-package.py`, `scripts/stage-browser.sh`) (executor: main)
-- [x] 2.2 Claude Code: the skill comes with the existing plugin entry; remove `add_browser_tools` and `add_plugin`. OpenCode: add the package's skill folder to `OPENCODE_CONFIG_CONTENT`, keeping the user's value. (path: `crates/made-app/src/integrations/{claude_code,opencode}/`, `crates/made-app/src/integrations/mod.rs`) (executor: main)
+- [x] 2.2 Claude Code: the skill comes with the existing plugin entry; remove `add_browser_tools` and `add_plugin`. OpenCode: the plugin attaches an instruction that names the package's skill to each conversation on screen. (path: `crates/made-app/src/integrations/claude_code/`, `plugins/opencode-made/`) (executor: main)
 - [x] 2.3 Codex: skill copied by `stage_marketplace`; reinstall of an equal version that lacks it, only when the shipped package has one, because the SSH companion shares `codex::install`. Check first that `codex plugin add` replaces an equal version; if not, remove Made's own copy first. The conversation on screen is `displayed_session_id`, not the hook's. (path: `crates/made-app/src/integrations/codex/`, `crates/made-remote/src/codex.rs`, `plugins/codex-made/`) (executor: builder, tier: scoped)
 - [x] 2.4 Antigravity: skill in the staged package, and reinstall of an equal version that lacks it. (path: `crates/made-app/src/integrations/antigravity/plugin.rs`) (executor: builder, tier: scoped) [P]
 - [x] 2.5 Grok: remove Made's own older copy with `grok plugin uninstall grok-made --confirm`, then install; reinstall of an equal version that lacks the skill. An AppImage's package path changes with each version, so check that one copy remains there too. Check whether the SSH companion's Grok install has the same defect; if so, report it, do not fix it here. (path: `crates/made-app/src/integrations/grok/plugin.rs`) (executor: builder, tier: scoped) [P]
 
 ## Checkpoint
-- [ ] AB-11 scenarios pass with real Codex sessions (consent as in 0.1); `integration_modules`, `fake_integration` and the launch matrix pass with the new values; AIA-07, `Shipped Grok plugin install` and `Automatic idempotent Antigravity plugin install` scenarios pass, the install ones with throwaway homes.
+- [ ] AB-11 scenarios pass with real Codex sessions (consent as in 0.1); `integration_modules`, `fake_integration` and the launch matrix pass; `Shipped Grok plugin install` and `Automatic idempotent Antigravity plugin install` scenarios pass, the install ones with throwaway homes.
 
 ## 3. Panel
 
