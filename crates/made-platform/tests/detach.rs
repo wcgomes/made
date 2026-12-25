@@ -436,6 +436,9 @@ fn an_app_directory_can_be_made_and_removed_on_every_desktop_family() {
     assert!(made.is_ok() || cfg!(unix), "{made:?}");
     fs::write(before.join("note"), "y").unwrap();
     for folder in [nested, before] {
+        // Fails for a folder that others may enter.
+        let read = made_platform::read_private_metadata(&folder, "none", 1);
+        assert!(read.is_ok() || (cfg!(unix) && made.is_err()), "{read:?}");
         fs::remove_dir_all(&folder).unwrap();
     }
 }

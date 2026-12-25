@@ -165,9 +165,14 @@ impl Launcher {
     }
 
     pub(super) fn run(&self, args: &[&str]) -> Result<String, String> {
-        let pid_file = self.folder.pid_file();
-        let output = made_platform::browser_helper::output_of(&mut self.command(args), &pid_file)
-            .map_err(|error| format!("The browser could not be started: {error}"))?;
+        let mut command = self.command(args);
+        let output = if PlatformFamily::current() == PlatformFamily::Windows {
+            made_platform::browser_helper::output_with_repeat(&mut command, &self.folder.0)
+        } else {
+            command.output()
+        };
+        let output =
+            output.map_err(|error| format!("The browser could not be started: {error}"))?;
         if output.status.success() {
             return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
         }

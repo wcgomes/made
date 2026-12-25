@@ -15,7 +15,7 @@ use std::{
 };
 
 use made_platform::browser_endpoint::{Answer, Claim, Endpoint, Incoming, Request};
-use made_platform::browser_helper::{output_of, AGENT_FILE, EXIT_REFUSED, EXIT_TRY_AGAIN};
+use made_platform::browser_helper::{output_with_repeat, AGENT_FILE, EXIT_REFUSED, EXIT_TRY_AGAIN};
 use made_platform::{
     os_str_to_bytes, read_private_metadata, write_private_metadata_atomic, AppPaths, PathsInputs,
     PlatformFamily,
@@ -474,9 +474,10 @@ fn a_process_left_behind() {
 
 fn a_page_dropped_at_the_start() {
     let home = Home::new();
-    let (pid_file, dropped) = (home.folder.path().join("own.pid"), home.report());
-    let dropped = dropped.with_file_name("dropped");
-    // How long ago the browser started, how many pages it drops, and then how
+    let note = home.folder.path().join("profile/DevToolsActivePort");
+    fs::create_dir(note.parent().unwrap()).unwrap();
+    let dropped = home.folder.path().join("dropped");
+    // How long ago Chrome started, how many pages it drops, and then how
     // often the command runs and whether it succeeds.
     for (ago, drops, runs, passes) in [
         (Some(0), 0, 1, true),
@@ -486,15 +487,16 @@ fn a_page_dropped_at_the_start() {
         (None, 1, 1, false),
     ] {
         let _ = fs::remove_file(&dropped);
-        let _ = fs::remove_file(&pid_file);
+        let _ = fs::remove_file(&note);
         if let Some(ago) = ago {
-            let file = fs::File::create(&pid_file).unwrap();
+            let file = fs::File::create(&note).unwrap();
             let started = std::time::SystemTime::now() - Duration::from_secs(ago);
             file.set_modified(started).unwrap();
         }
         let mut command = home.command(&std::env::current_exe().unwrap());
         command.arg("open").env(DROPPED, &dropped);
-        let output = output_of(command.env(DROPS, drops.to_string()), &pid_file).unwrap();
+        let output =
+            output_with_repeat(command.env(DROPS, drops.to_string()), home.folder.path()).unwrap();
         let case = format!("{ago:?} {drops}: {output:?}");
         assert_eq!(output.status.success(), passes, "{case}");
         let ran = fs::read_to_string(&dropped).unwrap().lines().count();
@@ -502,7 +504,7 @@ fn a_page_dropped_at_the_start() {
     }
 
     // An agent's command. Only Chrome on Windows drops pages.
-    fs::write(&pid_file, "1").unwrap();
+    fs::write(&note, "1").unwrap();
     fs::remove_file(&dropped).unwrap();
     let endpoint = home.publish();
     let mut command = home.helper();

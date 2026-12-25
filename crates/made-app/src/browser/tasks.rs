@@ -265,6 +265,10 @@ impl TaskRunner {
             }
             _ if task.is_navigation() => {
                 let failed = result.is_err();
+                if !failed {
+                    // From now on this browser keeps its Chrome.
+                    self.launcher.failed.store(false, Ordering::Release);
+                }
                 let cannot_start = result.as_ref().is_err_and(not_started)
                     || (failed && matches!(task, Task::Reinstall | Task::UseInstalled));
                 let mut page = lock(&self.shared.page);

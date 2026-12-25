@@ -36,7 +36,7 @@ pub const EXIT_REFUSED: i32 = 77;
 pub const CLAIM_LIMIT: Duration = Duration::from_secs(5);
 
 /// How long after its start a browser can still drop a page.
-const STARTING: Duration = Duration::from_secs(10);
+const STARTING: Duration = Duration::from_secs(5);
 const MAX_ANCESTORS: usize = 32;
 const MAX_CONVERSATION_BYTES: usize = 512;
 /// Most of a reason from Made that is shown, in characters.
@@ -326,9 +326,9 @@ fn become_cli(launch: &Launch, arguments: &[OsString]) -> io::Result<i32> {
     let mut command = command(launch, arguments);
     let opens = |argument: &OsString| ["open", "goto", "navigate"].iter().any(|it| argument == it);
     if arguments.iter().any(opens) {
-        let output = output_of(
+        let output = output_with_repeat(
             command.stdin(std::process::Stdio::inherit()),
-            &pid_file(launch),
+            folder(launch),
         )?;
         let _ = io::stdout().write_all(&output.stdout);
         let _ = io::stderr().write_all(&output.stderr);
@@ -338,40 +338,48 @@ fn become_cli(launch: &Launch, arguments: &[OsString]) -> io::Result<i32> {
     Ok(status.code().unwrap_or(EXIT_TRY_AGAIN))
 }
 
-/// The file that the browser of `launch` makes when it starts.
+/// The folder of the browser of `launch`.
 #[cfg(windows)]
-fn pid_file(launch: &Launch) -> PathBuf {
-    let value = |wanted: &str| {
-        let mut pairs = launch.env.iter();
-        let found = pairs.find(|(name, _)| name == wanted);
+fn folder(launch: &Launch) -> &Path {
+    let mut pairs = launch.env.iter();
+    let found = pairs.find(|(name, _)| name == "AGENT_BROWSER_SOCKET_DIR");
+    Path::new(
         found
             .map(|(_, value)| value.as_os_str())
-            .unwrap_or_default()
-    };
-    let mut name = value("AGENT_BROWSER_SESSION").to_owned();
-    name.push(".pid");
-    Path::new(value("AGENT_BROWSER_SOCKET_DIR")).join(name)
+            .unwrap_or_default(),
+    )
 }
 
-/// Run a command of the CLI and take its output.
+/// The file where the Chrome of the browser in `folder` noted its port when it
+/// started, and when that was. The CLI's own files may be older than Chrome.
+pub fn chrome_note(folder: &Path) -> Option<(SystemTime, PathBuf)> {
+    let profiles = std::fs::read_dir(folder).ok()?.flatten();
+    let notes = profiles.filter_map(|profile| {
+        let note = profile.path().join("DevToolsActivePort");
+        let written = std::fs::metadata(&note).and_then(|note| note.modified());
+        Some((written.ok()?, note))
+    });
+    // One that crashed may have left its profile.
+    notes.max()
+}
+
+/// Run a command of the CLI for the browser in `folder` and take its output.
 ///
 /// Chrome on Windows, with its sandbox, often drops the first page it is asked
 /// for while it still starts (`ERR_ABORTED`), before anything is sent. Such a
-/// command runs once more. `pid_file` is as old as the browser: later the same
-/// error means something else, such as a download, which must not run twice.
+/// command runs once more. A download gives the same error and cannot be told
+/// from it then, so this is only for Windows, and only for a Chrome that has
+/// just started.
 ///
 /// # Errors
 ///
 /// Fails when the CLI cannot be run.
-pub fn output_of(command: &mut Command, pid_file: &Path) -> io::Result<Output> {
+pub fn output_with_repeat(command: &mut Command, folder: &Path) -> io::Result<Output> {
     let asked = SystemTime::now();
     let output = command.output()?;
     let dropped =
         |text: &[u8]| String::from_utf8_lossy(text).contains("Navigation failed: net::ERR_ABORTED");
-    let starting = || {
-        let started = std::fs::metadata(pid_file).and_then(|file| file.modified());
-        started.is_ok_and(|started| started + STARTING > asked)
-    };
+    let starting = || chrome_note(folder).is_some_and(|(started, _)| started + STARTING > asked);
     // With `--json` the CLI reports errors in its output.
     if !output.status.success()
         && (dropped(&output.stderr) || dropped(&output.stdout))

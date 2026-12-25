@@ -752,6 +752,23 @@ mod tests {
         output.trim().to_owned()
     }
 
+    /// The address of a server with one small page.
+    fn small_site() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let site = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let _ = stream.read(&mut [0; 4096]);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n1",
+                    );
+                });
+            }
+        });
+        site
+    }
+
     /// What Chrome says of all its tabs.
     fn chrome_tabs(browser: &Browser) -> String {
         let host = chrome_address(&browser.launcher.folder.0).unwrap();
@@ -1330,18 +1347,7 @@ mod tests {
         one.show(claude("one"));
         two.show(claude("two"));
         // Only a page of a server shows that the first one is not dropped.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let site = format!("http://{}/", listener.local_addr().unwrap());
-        std::thread::spawn(move || {
-            for mut stream in listener.incoming().flatten() {
-                std::thread::spawn(move || {
-                    let _ = stream.read(&mut [0; 4096]);
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n1",
-                    );
-                });
-            }
-        });
+        let site = small_site();
         for (id, page) in [("one", site.as_str()), ("two", "data:text/html,2")] {
             let (code, text) = ask(Some(id), &["open", page]);
             assert_eq!(code, Some(0), "{text}");
@@ -1487,6 +1493,23 @@ mod tests {
         until("the agent's page", || {
             (pane.page().url == "data:text/html,1").then_some(())
         });
+        // Or the user opens a page after repairing it another way. Then another
+        // answer or version does not touch that page either.
+        browser.launcher.run(&["close"]).unwrap();
+        until("no browser", || (!pane.page().running).then_some(()));
+        std::fs::write(home.join("notes/choice"), "download").unwrap();
+        browser.launcher.run(&["open", "about:blank"]).unwrap_err();
+        until("the reason once more", || pane.page().repair);
+        std::fs::write(home.join("notes/choice"), "installed").unwrap();
+        let site = small_site();
+        assert!(pane.open(&site));
+        until("the user's page", || {
+            let page = pane.page();
+            (page.running && !page.busy && page.url == site).then_some(())
+        });
+        std::fs::write(home.join("notes/choice"), "download").unwrap();
+        let url = browser.launcher.run(&["get", "url"]);
+        assert_eq!(url.as_deref().map(str::trim), Ok(site.as_str()));
         // Or the user takes the offer.
         browser.launcher.run(&["close"]).unwrap();
         until("no browser", || (!pane.page().running).then_some(()));

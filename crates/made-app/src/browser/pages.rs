@@ -208,19 +208,10 @@ pub(super) fn tab_title(title: &str, url: &str) -> String {
     address.trim_end_matches('/').to_owned()
 }
 
-/// Where the Chrome with its profile in `folder` listens, as it notes there
-/// itself. Asking the CLI could start a browser that has just ended.
+/// Where the Chrome of the browser in `folder` listens, as it noted itself.
+/// Asking the CLI could start a browser that has just ended.
 pub(super) fn chrome_address(folder: &Path) -> Option<SocketAddr> {
-    let notes = std::fs::read_dir(folder)
-        .ok()?
-        .flatten()
-        .filter_map(|entry| {
-            let note = entry.path().join("DevToolsActivePort");
-            let written = std::fs::metadata(&note).and_then(|note| note.modified());
-            Some((written.ok()?, note))
-        });
-    // One that crashed may have left its profile.
-    let (_, note) = notes.max()?;
+    let (_, note) = made_platform::browser_helper::chrome_note(folder)?;
     let text = std::fs::read_to_string(note).ok()?;
     let port = text.lines().next()?.trim().parse().ok()?;
     Some((Ipv4Addr::LOCALHOST, port).into())
