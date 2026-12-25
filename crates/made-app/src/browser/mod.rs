@@ -732,9 +732,9 @@ mod tests {
     }
 
     fn command(browser: &Browser, args: &[&str]) -> String {
-        let output = browser.launcher.command(args).output().unwrap();
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        let output = browser.launcher.run(args);
+        let output = output.unwrap_or_else(|error| panic!("{args:?}: {error}"));
+        output.trim().to_owned()
     }
 
     /// What Chrome says of all its tabs.
@@ -1313,11 +1313,24 @@ mod tests {
         };
         one.show(claude("one"));
         two.show(claude("two"));
-        for (id, page) in [("one", "data:text/html,1"), ("two", "data:text/html,2")] {
+        // Only a page of a server shows that the first one is not dropped.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let site = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let _ = stream.read(&mut [0; 4096]);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n1",
+                    );
+                });
+            }
+        });
+        for (id, page) in [("one", site.as_str()), ("two", "data:text/html,2")] {
             let (code, text) = ask(Some(id), &["open", page]);
             assert_eq!(code, Some(0), "{text}");
         }
-        assert_eq!(ask(Some("one"), &["get", "url"]).1, "data:text/html,1");
+        assert_eq!(ask(Some("one"), &["get", "url"]).1, site);
         assert_eq!(ask(Some("two"), &["get", "url"]).1, "data:text/html,2");
         until("both in their panels", || {
             (one.page().running && two.page().running).then_some(())

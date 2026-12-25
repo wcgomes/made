@@ -20,10 +20,10 @@ use std::{
     ffi::{OsStr, OsString},
     io::{self, Write},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Output},
     sync::mpsc,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 /// Beside the helper: which agent it belongs to.
@@ -35,6 +35,8 @@ pub const EXIT_REFUSED: i32 = 77;
 /// How long a Made has to answer with its claim.
 pub const CLAIM_LIMIT: Duration = Duration::from_secs(5);
 
+/// How long after its start a browser can still drop a page.
+const STARTING: Duration = Duration::from_secs(10);
 const MAX_ANCESTORS: usize = 32;
 const MAX_CONVERSATION_BYTES: usize = 512;
 /// Most of a reason from Made that is shown, in characters.
@@ -321,8 +323,63 @@ fn become_cli(launch: &Launch, arguments: &[OsString]) -> io::Result<i32> {
 #[cfg(windows)]
 fn become_cli(launch: &Launch, arguments: &[OsString]) -> io::Result<i32> {
     keep_own_streams();
-    let status = command(launch, arguments).status()?;
+    let mut command = command(launch, arguments);
+    let opens = |argument: &OsString| ["open", "goto", "navigate"].iter().any(|it| argument == it);
+    if arguments.iter().any(opens) {
+        let output = output_of(
+            command.stdin(std::process::Stdio::inherit()),
+            &pid_file(launch),
+        )?;
+        let _ = io::stdout().write_all(&output.stdout);
+        let _ = io::stderr().write_all(&output.stderr);
+        return Ok(output.status.code().unwrap_or(EXIT_TRY_AGAIN));
+    }
+    let status = command.status()?;
     Ok(status.code().unwrap_or(EXIT_TRY_AGAIN))
+}
+
+/// The file that the browser of `launch` makes when it starts.
+#[cfg(windows)]
+fn pid_file(launch: &Launch) -> PathBuf {
+    let value = |wanted: &str| {
+        let mut pairs = launch.env.iter();
+        let found = pairs.find(|(name, _)| name == wanted);
+        found
+            .map(|(_, value)| value.as_os_str())
+            .unwrap_or_default()
+    };
+    let mut name = value("AGENT_BROWSER_SESSION").to_owned();
+    name.push(".pid");
+    Path::new(value("AGENT_BROWSER_SOCKET_DIR")).join(name)
+}
+
+/// Run a command of the CLI and take its output.
+///
+/// Chrome on Windows, with its sandbox, often drops the first page it is asked
+/// for while it still starts (`ERR_ABORTED`), before anything is sent. Such a
+/// command runs once more. `pid_file` is as old as the browser: later the same
+/// error means something else, such as a download, which must not run twice.
+///
+/// # Errors
+///
+/// Fails when the CLI cannot be run.
+pub fn output_of(command: &mut Command, pid_file: &Path) -> io::Result<Output> {
+    let asked = SystemTime::now();
+    let output = command.output()?;
+    let dropped =
+        |text: &[u8]| String::from_utf8_lossy(text).contains("Navigation failed: net::ERR_ABORTED");
+    let starting = || {
+        let started = std::fs::metadata(pid_file).and_then(|file| file.modified());
+        started.is_ok_and(|started| started + STARTING > asked)
+    };
+    // With `--json` the CLI reports errors in its output.
+    if !output.status.success()
+        && (dropped(&output.stderr) || dropped(&output.stdout))
+        && starting()
+    {
+        return command.output();
+    }
+    Ok(output)
 }
 
 /// The CLI gets copies of this process's streams. The originals must not reach

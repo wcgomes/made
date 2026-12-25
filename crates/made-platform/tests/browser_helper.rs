@@ -15,7 +15,7 @@ use std::{
 };
 
 use made_platform::browser_endpoint::{Answer, Claim, Endpoint, Incoming, Request};
-use made_platform::browser_helper::{AGENT_FILE, EXIT_REFUSED, EXIT_TRY_AGAIN};
+use made_platform::browser_helper::{output_of, AGENT_FILE, EXIT_REFUSED, EXIT_TRY_AGAIN};
 use made_platform::{
     os_str_to_bytes, read_private_metadata, write_private_metadata_atomic, AppPaths, PathsInputs,
     PlatformFamily,
@@ -24,6 +24,10 @@ use made_platform::{
 /// Makes this program the CLI, and names the file for its report.
 const REPORT: &str = "MADE_TEST_CLI_REPORT";
 const EXIT: &str = "MADE_TEST_CLI_EXIT";
+/// Names a file; the CLI drops pages, says so in it, and stops when it has as
+/// many lines as [`DROPS`] says.
+const DROPPED: &str = "MADE_TEST_CLI_DROPPED";
+const DROPS: &str = "MADE_TEST_CLI_DROPS";
 /// Makes the CLI leave a process behind, and this program be that process.
 const LEAVES: &str = "MADE_TEST_CLI_LEAVES";
 const LEFT: &str = "MADE_TEST_CLI_LEFT";
@@ -46,6 +50,7 @@ fn main() {
         ("a_file_of_an_ended_made", a_file_of_an_ended_made),
         ("a_held_command_lets_others_pass", a_held_command),
         ("a_process_left_behind", a_process_left_behind),
+        ("a_page_dropped_at_the_start", a_page_dropped_at_the_start),
         #[cfg(target_os = "macos")]
         ("a_real_sandbox", a_real_sandbox),
     ];
@@ -77,6 +82,15 @@ fn main() {
 
 /// Writes what it was given, passes its input on, and exits as told.
 fn cli(report: &Path) -> ! {
+    if let Some(dropped) = std::env::var_os(DROPPED) {
+        let before = fs::read_to_string(&dropped).unwrap_or_default();
+        let drops: usize = std::env::var(DROPS).unwrap().parse().unwrap();
+        fs::write(&dropped, format!("{before}run\n")).unwrap();
+        if before.lines().count() < drops {
+            eprintln!("✗ Navigation failed: net::ERR_ABORTED");
+            std::process::exit(1);
+        }
+    }
     let mut lines = vec![format!("pid {}", std::process::id())];
     for argument in std::env::args_os().skip(1) {
         lines.push(format!("arg {}", escaped(&argument)));
@@ -456,6 +470,55 @@ fn a_process_left_behind() {
     let answered = Instant::now();
     assert!(child.wait_with_output().unwrap().status.success());
     assert!(answered.elapsed() < STAYS / 2, "{:?}", answered.elapsed());
+}
+
+fn a_page_dropped_at_the_start() {
+    let home = Home::new();
+    let (pid_file, dropped) = (home.folder.path().join("own.pid"), home.report());
+    let dropped = dropped.with_file_name("dropped");
+    // How long ago the browser started, how many pages it drops, and then how
+    // often the command runs and whether it succeeds.
+    for (ago, drops, runs, passes) in [
+        (Some(0), 0, 1, true),
+        (Some(0), 1, 2, true),
+        (Some(0), 2, 2, false),
+        (Some(60), 1, 1, false),
+        (None, 1, 1, false),
+    ] {
+        let _ = fs::remove_file(&dropped);
+        let _ = fs::remove_file(&pid_file);
+        if let Some(ago) = ago {
+            let file = fs::File::create(&pid_file).unwrap();
+            let started = std::time::SystemTime::now() - Duration::from_secs(ago);
+            file.set_modified(started).unwrap();
+        }
+        let mut command = home.command(&std::env::current_exe().unwrap());
+        command.arg("open").env(DROPPED, &dropped);
+        let output = output_of(command.env(DROPS, drops.to_string()), &pid_file).unwrap();
+        let case = format!("{ago:?} {drops}: {output:?}");
+        assert_eq!(output.status.success(), passes, "{case}");
+        let ran = fs::read_to_string(&dropped).unwrap().lines().count();
+        assert_eq!(ran, runs, "{case}");
+    }
+
+    // An agent's command. Only Chrome on Windows drops pages.
+    fs::write(&pid_file, "1").unwrap();
+    fs::remove_file(&dropped).unwrap();
+    let endpoint = home.publish();
+    let mut command = home.helper();
+    command.args(["open", "x"]).env(DROPPED, &dropped);
+    let child = command.env(DROPS, "1").spawn().unwrap();
+    let Answer::Run { cli, mut env } = browser("own") else {
+        unreachable!();
+    };
+    let folder = home.folder.path().into();
+    env.push(("AGENT_BROWSER_SOCKET_DIR".into(), folder));
+    serve(&endpoint, Answer::Run { cli, env });
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.success(), cfg!(windows), "{output:?}");
+    if cfg!(windows) {
+        assert_eq!(output.stderr, b"from the CLI");
+    }
 }
 
 /// As agents sandbox their commands: reading is allowed, connecting is not.

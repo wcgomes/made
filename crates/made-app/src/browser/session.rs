@@ -111,8 +111,8 @@ impl Launcher {
     /// replace every variable of the CLI that the caller inherited.
     pub(super) fn env(&self) -> Vec<(OsString, OsString)> {
         let dir = self.folder.0.as_os_str();
-        // Without a page to start with, Chrome loads Google's new tab page. The
-        // CLI may take that tab while it loads, and then the first page fails.
+        // Without a page to start with, Chrome loads Google's new tab page,
+        // which nobody asked for.
         let args = format!("--force-device-scale-factor={}\nabout:blank", self.density);
         let config = self.folder.config();
         let mut pairs: Vec<(&str, &OsStr)> = vec![
@@ -165,9 +165,8 @@ impl Launcher {
     }
 
     pub(super) fn run(&self, args: &[&str]) -> Result<String, String> {
-        let output = self
-            .command(args)
-            .output()
+        let pid_file = self.folder.pid_file();
+        let output = made_platform::browser_helper::output_of(&mut self.command(args), &pid_file)
             .map_err(|error| format!("The browser could not be started: {error}"))?;
         if output.status.success() {
             return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
