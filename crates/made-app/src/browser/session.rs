@@ -161,11 +161,21 @@ impl Launcher {
             command.env(chrome::home_variable(), self.chrome.home());
         }
         #[cfg(test)]
-        if let Ok(idle) = std::fs::read_to_string(self.chrome.home().join("idle")) {
-            command.env("AGENT_BROWSER_IDLE_TIMEOUT_MS", idle);
+        if let Some(idle) = self.test_idle() {
+            command.env(
+                "AGENT_BROWSER_IDLE_TIMEOUT_MS",
+                idle.as_millis().to_string(),
+            );
         }
         made_platform::hide_console_window(&mut command);
         command
+    }
+
+    /// The short time limit of a test, from its own home folder.
+    #[cfg(test)]
+    pub(super) fn test_idle(&self) -> Option<Duration> {
+        let idle = std::fs::read_to_string(self.chrome.home().join("idle")).ok()?;
+        idle.parse().ok().map(Duration::from_millis)
     }
 
     pub(super) fn run(&self, args: &[&str]) -> Result<String, String> {

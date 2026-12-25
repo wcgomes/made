@@ -836,14 +836,13 @@ mod tests {
             let page = pane.page();
             (page.running && !page.busy).then_some(())
         });
+        // As in every frame.
+        pane.set_watching(true);
         let folder = pane.browser().unwrap().launcher.folder.clone();
         let pid = || std::fs::read_to_string(folder.pid_file()).ok();
         let first = pid();
-        // What Made asks now and then while the page is on screen.
-        for _ in 0..10 {
-            std::thread::sleep(Duration::from_secs(1));
-            pane.task(Task::CheckDialog);
-        }
+        // Nobody does anything: Made asks something now and then.
+        std::thread::sleep(Duration::from_secs(10));
         assert!(pane.page().running && folder.is_alive());
         assert_eq!(pid(), first, "the same browser");
         pane.set_watching(false);

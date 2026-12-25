@@ -112,6 +112,8 @@ impl TaskRunner {
                 } else {
                     KEEP_OPEN_EVERY
                 };
+                #[cfg(test)]
+                let wait = self.launcher.test_idle().map_or(wait, |idle| idle / 4);
                 match tasks.recv_timeout(wait) {
                     Err(RecvTimeoutError::Timeout) => Task::CheckDialog,
                     Err(RecvTimeoutError::Disconnected) => break,
