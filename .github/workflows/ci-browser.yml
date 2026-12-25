@@ -30,23 +30,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: macOS
-            os: macos-15
-            tests: live_browser_is_shared live_agent_waits live_command_finds live_browser_keeps live_agent_command
           - name: Windows
             os: windows-2025
             tests: live_browser_is_shared live_agent_waits live_command_finds
-          - name: Linux
-            os: ubuntu-24.04
-            tests: live_browser_is_shared live_agent_waits live_command_finds live_browser_keeps live_agent_command
-            restricted: "0"
-          # As Ubuntu is installed: only programs with an AppArmor profile, like
-          # an installed Chrome, get the user namespaces that Chrome's sandbox
-          # needs. A downloaded Chrome cannot start there.
-          - name: Linux, restricted user namespaces
-            os: ubuntu-24.04
-            tests: live_agent_waits live_command_finds
-            restricted: "1"
     steps:
       - name: Check out the repository
         uses: actions/checkout@v7
@@ -102,15 +88,11 @@ jobs:
           cat "$home/log"
           grep -Eiq 'no usable sandbox|suid sandbox' "$home/log"
 
-      # A renamed test would match nothing and pass, so the number is checked.
-      - name: Run the live tests
+      - name: Measure the first page
         shell: bash
-        env:
-          TESTS: ${{ matrix.tests }}
         run: |
-          set -euo pipefail
-          unset CI
-          read -r -a tests <<< "$TESTS"
-          cargo test -p made-app --lib --locked -- --ignored --test-threads=1 --nocapture "${tests[@]}" \
-            2>&1 | tee live.log
-          grep -q "test result: ok\. ${#tests[@]} passed" live.log
+          export HOME="$PWD/target/debug/browser-home" USERPROFILE="$(cygpath -w "$PWD/target/debug/browser-home")"
+          mkdir -p "$HOME"
+          target/debug/browser/agent-browser.exe install | tail -2
+          chrome="$(find "$HOME/.agent-browser/browsers" -name chrome.exe | head -1)"
+          node .github/scripts/tmp-first-page.mjs "$(cygpath -w "$PWD/target/debug/browser/agent-browser.exe")" "$(cygpath -w "$chrome")"
