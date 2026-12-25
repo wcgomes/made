@@ -1321,6 +1321,27 @@ mod tests {
         // One that runs stays when a command fails.
         runner.run_task(&Task::SelectTab("t9".into())).unwrap_err();
         assert!(runner.launcher.folder.is_alive());
+        // An agent may close it and open it again while Made asks.
+        let asking = AtomicBool::new(true);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while asking.load(Ordering::Acquire) {
+                    if runner.launcher.folder.is_alive() {
+                        let _ = runner.run_task(&Task::CheckDialog);
+                    }
+                }
+            });
+            let rounds: Vec<_> = (0..4)
+                .map(|_| {
+                    runner.launcher.run(&["close"])?;
+                    runner.launcher.run(&["open", "about:blank"])
+                })
+                .collect();
+            asking.store(false, Ordering::Release);
+            for round in rounds {
+                round.unwrap();
+            }
+        });
 
         // Also when it ends while it is starting.
         second.show(talk("four"));

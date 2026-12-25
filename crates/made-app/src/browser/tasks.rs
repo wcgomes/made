@@ -173,7 +173,10 @@ impl TaskRunner {
         // When a browser ends during a question, the CLI starts another one to
         // ask it again. Nobody wants that one. One that an agent's command
         // started stays; a command that came just after this one fails.
-        if pid() != before && started_browser(&output) {
+        // Without a pid none came back: an agent's command closed the browser,
+        // and the next one may be starting another.
+        let now = pid();
+        if now.is_some() && now != before && started_browser(&output) {
             folder.end_processes(&self.launcher.tools.cli);
             return Err("The browser was closed.".to_owned());
         }
@@ -321,10 +324,18 @@ impl TaskRunner {
 
 /// Whether a command that a new process of the CLI answered started the
 /// browser. One that fails does not tell: a tab or a dialog it names is not
-/// there, because the browser is new.
+/// there, because the browser is new. But one that the process before it had
+/// taken is not asked again, and starts none.
 pub(super) fn started_browser(output: &Output) -> bool {
-    !output.status.success()
-        || String::from_utf8_lossy(&output.stderr).contains("launched browser")
+    let says = |text: &str| {
+        [&output.stdout, &output.stderr]
+            .iter()
+            .any(|printed| String::from_utf8_lossy(printed).contains(text))
+    };
+    if !output.status.success() {
+        return !says("it was not retried");
+    }
+    String::from_utf8_lossy(&output.stderr).contains("launched browser")
         || serde_json::from_slice::<Value>(&output.stdout)
             .is_ok_and(|reply| reply["data"]["lifecycle"]["launched"] == true)
 }
