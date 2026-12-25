@@ -34,6 +34,7 @@ mod feedback_view;
 mod pages;
 mod pool;
 mod session;
+mod size_view;
 mod stream;
 mod tasks;
 mod view;
@@ -54,6 +55,8 @@ pub(crate) use pool::{end_all, Conversation, Pool};
 use session::*;
 use stream::*;
 use tasks::*;
+#[cfg(test)]
+pub(crate) use viewport::VIEWPORT_SETTLE;
 use viewport::*;
 
 /// Folder of the browsers' files, and of the CLI in a development build.
@@ -228,6 +231,8 @@ struct Shared {
     elements: Mutex<Option<Answer>>,
     /// How many tabs have it on screen.
     watching: AtomicUsize,
+    /// Which size the page has.
+    sizing: Mutex<Sizing>,
     /// When the agent's last command came.
     used: Mutex<Option<Instant>>,
     /// An agent's command waits until the browser may start.
@@ -326,6 +331,7 @@ pub(crate) struct Pretend {
     pub(crate) image: Option<Arc<egui::ColorImage>>,
     pub(crate) elements: Option<Elements>,
     pub(crate) in_use: bool,
+    pub(crate) sizing: Mutex<Sizing>,
     /// What the page was sent.
     pub(crate) input: Mutex<Vec<Value>>,
 }
@@ -679,6 +685,17 @@ impl PaneBrowser {
         }
     }
 
+    /// What decides the size of the page, while there is a browser.
+    pub(crate) fn sizing<T>(&self, use_it: impl FnOnce(&mut Sizing) -> T) -> Option<T> {
+        #[cfg(test)]
+        if let Some(pretend) = &self.pretend {
+            return Some(use_it(&mut lock(&pretend.sizing)));
+        }
+        let browser = self.browser()?;
+        let mut sizing = lock(&browser.shared.sizing);
+        Some(use_it(&mut sizing))
+    }
+
     pub(crate) fn set_viewport(&self, width: u32, height: u32) {
         self.task(Task::Viewport(width, height));
     }
@@ -723,7 +740,6 @@ impl Drop for PaneBrowser {
 
 #[cfg(test)]
 mod tests {
-    use super::viewport::VIEWPORT_SETTLE;
     use super::*;
 
     #[test]
@@ -820,23 +836,139 @@ mod tests {
     }
 
     #[test]
-    fn the_page_follows_a_settled_panel_and_keeps_a_size_the_agent_set() {
+    fn the_page_follows_a_settled_panel() {
         let start = Instant::now();
-        let mut fit = ViewportFit::default();
+        let mut sizing = Sizing::default();
         let panel = egui::vec2(800.0, 600.0);
-        assert_eq!(fit.update(panel, false, start), Ok(None));
-        assert_eq!(fit.update(panel, true, start), Ok(Some((800, 600))));
-        // Nothing more while the panel stays, whatever the page's size is.
-        assert_eq!(fit.update(panel, true, start), Ok(None));
+        // Nothing is asked before the page's own size is known.
+        assert_eq!(sizing.update(panel, start), Ok(None));
+        assert!(sizing.tell((1280, 720)) && !sizing.is_agents());
+        assert_eq!(sizing.update(panel, start), Ok(Some((800, 600))));
+        assert_eq!(sizing.update(panel, start), Ok(None));
+        assert!(!sizing.tell((1280, 720)), "told twice");
+        assert!(sizing.tell((800, 600)) && sizing.follows_panel());
         let wider = egui::vec2(900.0, 600.0);
-        assert_eq!(fit.update(wider, true, start), Err(VIEWPORT_SETTLE));
-        assert_eq!(
-            fit.update(wider, true, start + VIEWPORT_SETTLE),
-            Ok(Some((900, 600)))
-        );
-        // A new browser gets the size again.
-        assert_eq!(fit.update(wider, false, start), Ok(None));
-        assert_eq!(fit.update(wider, true, start), Ok(Some((900, 600))));
+        assert_eq!(sizing.update(wider, start), Err(VIEWPORT_SETTLE));
+        let settled = start + VIEWPORT_SETTLE;
+        assert_eq!(sizing.update(wider, settled), Ok(Some((900, 600))));
+        // Again after the panel was hidden, with nothing changed.
+        sizing.tell((900, 600));
+        sizing.disconnect();
+        assert_eq!(sizing.update(panel, settled), Ok(None));
+        sizing.tell((900, 600));
+        assert_eq!(sizing.update(wider, settled), Ok(None));
+    }
+
+    #[test]
+    fn a_size_of_the_agent_stays_until_someone_chooses() {
+        let now = Instant::now();
+        let panel = egui::vec2(800.0, 600.0);
+        // Set before the panel was ever opened.
+        let mut early = Sizing::default();
+        early.tell((390, 844));
+        assert!(early.is_agents() && !early.follows_panel());
+        assert_eq!(early.update(panel, now), Ok(None));
+        // Taken over by the user, also between two connections.
+        early.disconnect();
+        early.choose(SizeChoice::Fixed((412, 923)));
+        early.tell((390, 844));
+        assert!(!early.is_agents());
+        assert_eq!(early.update(panel, now), Ok(Some((412, 923))));
+        early.tell((412, 923));
+        let wider = egui::vec2(900.0, 600.0);
+        assert_eq!(early.update(wider, now), Ok(None), "it is fixed");
+
+        // Set over that of the panel while it was hidden, then put back.
+        let mut late = Sizing::default();
+        late.tell((1280, 720));
+        late.update(panel, now).unwrap();
+        late.tell((800, 600));
+        late.disconnect();
+        late.tell((1280, 720));
+        assert!(late.is_agents(), "no longer what it started with");
+        assert_eq!(late.update(wider, now), Ok(None));
+        late.tell((800, 600));
+        assert!(late.follows_panel());
+        assert_eq!(late.update(wider, now), Err(VIEWPORT_SETTLE));
+        // What the page of a new browser measures, as an agent reads it.
+        late.tell((390, 844));
+        late.tell((1280, 633));
+        assert!(late.follows_panel());
+        assert_eq!(late.update(panel, now), Ok(Some((800, 600))));
+        late.tell((800, 600));
+        late.tell((390, 844));
+        late.choose(SizeChoice::Panel);
+        assert_eq!(late.update(panel, now), Ok(Some((800, 600))));
+    }
+
+    #[test]
+    fn every_tab_of_the_page_gets_the_size() {
+        let now = Instant::now();
+        let later = now + VIEWPORT_SETTLE;
+        let panel = egui::vec2(800.0, 600.0);
+        let show = |sizing: &mut Sizing, tabs: &[&str], shown: &str| {
+            sizing.show_tab(tabs.iter().map(ToString::to_string).collect(), shown);
+        };
+        let asks = |sizing: &mut Sizing, wanted: PageSize| {
+            assert_eq!(sizing.update(panel, now), Err(VIEWPORT_SETTLE));
+            assert_eq!(sizing.update(panel, later), Ok(Some(wanted)));
+            assert_eq!(sizing.update(panel, later), Ok(None), "once");
+        };
+        let mut sizing = Sizing::default();
+        sizing.tell((1280, 720));
+        assert_eq!(sizing.update(panel, now), Ok(Some((800, 600))));
+        show(&mut sizing, &["a", "old"], "a");
+        sizing.tell((800, 600));
+        assert_eq!(sizing.update(panel, now), Ok(None));
+        show(&mut sizing, &["a", "old"], "old");
+        asks(&mut sizing, (800, 600));
+        show(&mut sizing, &["a", "old", "new"], "new");
+        assert_eq!(sizing.update(panel, now), Ok(None), "it starts with it");
+
+        // The agent's: only a tab that Made gave another size gets it.
+        sizing.tell((390, 844));
+        assert_eq!(sizing.update(panel, now), Ok(None));
+        show(&mut sizing, &["a", "old", "new", "agents"], "agents");
+        assert_eq!(sizing.update(panel, now), Ok(None));
+        show(&mut sizing, &["a", "old", "new", "agents"], "a");
+        asks(&mut sizing, (390, 844));
+        assert!(sizing.is_agents());
+        // Put back there, and then the others follow again.
+        sizing.tell((800, 600));
+        assert_eq!(sizing.update(panel, now), Ok(None));
+        show(&mut sizing, &["a", "old", "new", "agents"], "agents");
+        asks(&mut sizing, (800, 600));
+
+        // Set while nobody watched: which tab has it is not known.
+        sizing.disconnect();
+        sizing.tell((412, 923));
+        for tab in ["a", "agents"] {
+            show(&mut sizing, &["a", "agents"], tab);
+            assert_eq!(sizing.update(panel, later), Ok(None));
+        }
+        // The user's choice is for all.
+        sizing.choose(SizeChoice::Panel);
+        assert_eq!(sizing.update(panel, now), Ok(Some((800, 600))));
+        show(&mut sizing, &["a", "agents"], "a");
+        asks(&mut sizing, (800, 600));
+    }
+
+    #[test]
+    fn a_size_that_no_message_told_is_not_waited_for() {
+        let now = Instant::now();
+        let panel = egui::vec2(800.0, 600.0);
+        let mut sizing = Sizing::default();
+        sizing.tell((1280, 720));
+        sizing.update(panel, now).unwrap();
+        sizing.tell((800, 600));
+        // Given up for the panel's before it was set: only that one ran.
+        sizing.choose(SizeChoice::Fixed((390, 844)));
+        sizing.update(panel, now).unwrap();
+        sizing.choose(SizeChoice::Panel);
+        assert_eq!(sizing.update(panel, now), Ok(Some((800, 600))));
+        sizing.settle((800, 600));
+        sizing.tell((390, 844));
+        assert!(sizing.is_agents());
     }
 
     #[test]
@@ -1126,6 +1258,143 @@ mod tests {
         pane.set_watching(true);
         shows(&mut pane, [255, 0, 0]);
         as_wide(&pane, 390.0);
+        drop(browser);
+        pool.end_all();
+    }
+
+    /// The agent's page size stays when the panel opens and changes, until the
+    /// user chooses another or the agent puts it back.
+    #[test]
+    #[ignore = "needs the staged agent-browser and an installed Chrome"]
+    fn live_page_size() {
+        let temp = short_temp();
+        std::fs::create_dir(temp.path().join("notes")).unwrap();
+        std::fs::write(temp.path().join("notes/choice"), "installed").unwrap();
+        let pool = live_pool(temp.path(), temp.path());
+        let mut pane = pane(&pool);
+        pane.set_density(2.0);
+        pane.show(talk("size"));
+        let (_, tab) = *pane.joined.as_ref().unwrap();
+        let browser = pool.obtain(tab).unwrap();
+        assert!(browser.start().wait_ready(&|| true));
+        command(&browser, &["open", "data:text/html,<p>x"]);
+        until("presence", || pane.page().running.then_some(()));
+        pane.show(talk("size"));
+        // As the panel does in each frame.
+        let settles = |pane: &PaneBrowser, panel: (f32, f32), wanted: PageSize, agents: bool| {
+            let panel = egui::vec2(panel.0, panel.1);
+            let mut since = Instant::now();
+            until("the size", || {
+                let asked = pane.sizing(|sizing| sizing.update(panel, Instant::now()));
+                if let Some(Ok(Some((width, height)))) = asked {
+                    pane.set_viewport(width, height);
+                }
+                let now = pane.sizing(|sizing| (sizing.size(), sizing.is_agents()));
+                if now != Some((Some(wanted), agents)) {
+                    since = Instant::now();
+                }
+                // Nothing changes it any more.
+                (since.elapsed() > Duration::from_millis(800)).then_some(())
+            });
+        };
+        // Each point of the page has the pixels of the screen.
+        let sharp = |pane: &mut PaneBrowser, size: [usize; 2]| {
+            until("a sharp image", || {
+                let frame = pane.take_frame()?;
+                eprintln!("{:?} for {size:?}", frame.size);
+                (frame.size[0].abs_diff(size[0] * 2) < 8).then_some(())
+            });
+        };
+        let phone = || command(&browser, &["eval", "[innerWidth, devicePixelRatio].join()"]);
+        pane.set_watching(true);
+        settles(&pane, (760.0, 560.0), (760, 560), false);
+        sharp(&mut pane, [760, 560]);
+        pane.set_watching(false);
+        command(&browser, &["set", "device", "Pixel 9"]);
+        pane.set_watching(true);
+        settles(&pane, (800.0, 600.0), (412, 923), true);
+        settles(&pane, (700.0, 500.0), (412, 923), true);
+        assert!(phone().contains("2.625"), "still that phone");
+        let choose = |pane: &PaneBrowser, choice| {
+            pane.sizing(|sizing| sizing.choose(choice)).unwrap();
+        };
+        choose(&pane, SizeChoice::Fixed((820, 1180)));
+        settles(&pane, (700.0, 500.0), (820, 1180), false);
+        sharp(&mut pane, [820, 1180]);
+        choose(&pane, SizeChoice::Panel);
+        settles(&pane, (700.0, 500.0), (700, 500), false);
+        // Changed and put back while nobody watches.
+        pane.set_watching(false);
+        command(&browser, &["set", "viewport", "390", "844"]);
+        pane.set_watching(true);
+        settles(&pane, (700.0, 500.0), (390, 844), true);
+        command(&browser, &["set", "viewport", "700", "500"]);
+        settles(&pane, (640.0, 480.0), (640, 480), false);
+
+        // Each tab of the page gets it.
+        choose(&pane, SizeChoice::Fixed((412, 923)));
+        settles(&pane, (640.0, 480.0), (412, 923), false);
+        let inner = || command(&browser, &["eval", "[innerWidth, innerHeight].join()"]);
+        command(&browser, &["tab", "new", "data:text/html,<p>y"]);
+        settles(&pane, (640.0, 480.0), (412, 923), false);
+        assert!(inner().contains("412,923"), "{}", inner());
+        choose(&pane, SizeChoice::Fixed((820, 600)));
+        settles(&pane, (640.0, 480.0), (820, 600), false);
+        command(&browser, &["tab", "t1"]);
+        settles(&pane, (640.0, 480.0), (820, 600), false);
+        assert!(inner().contains("820,600"), "{}", inner());
+
+        // A phone that the agent emulates stays in each of its tabs, also when
+        // it was set unseen, and its next size there wins.
+        let phone = |pane: &PaneBrowser, tab: &str| {
+            command(&browser, &["tab", tab]);
+            settles(pane, (640.0, 480.0), (412, 923), true);
+            let seen = command(
+                &browser,
+                &["eval", "[devicePixelRatio, screen.width].join()"],
+            );
+            assert!(seen.contains("2.625,412"), "{tab}: {seen}");
+        };
+        command(&browser, &["set", "device", "Pixel 9"]);
+        command(&browser, &["tab", "new", "data:text/html,<p>w"]);
+        phone(&pane, "t3");
+        pane.set_watching(false);
+        command(&browser, &["set", "viewport", "700", "500"]);
+        command(&browser, &["set", "device", "Pixel 9"]);
+        command(&browser, &["tab", "new", "data:text/html,<p>v"]);
+        pane.set_watching(true);
+        phone(&pane, "t4");
+        phone(&pane, "t3");
+        for size in [(1000, 768), (900, 700), (1010, 760)] {
+            command(&browser, &["tab", "new", "data:text/html,<p>u"]);
+            command(
+                &browser,
+                &["set", "viewport", &size.0.to_string(), &size.1.to_string()],
+            );
+            settles(&pane, (640.0, 480.0), size, true);
+        }
+
+        // Another browser takes its place at once, and an agent there puts
+        // back what it read before the panel is open.
+        for watched in [true, false] {
+            pane.set_watching(watched);
+            command(&browser, &["close"]);
+            command(&browser, &["open", "data:text/html,<p>z"]);
+            until("another browser", || {
+                let fresh = pane.sizing(|sizing| sizing.wanted() != Some((820, 600)));
+                (pane.page().running && fresh == Some(true)).then_some(())
+            });
+            if !watched {
+                let read = inner();
+                let sides = read.trim().trim_matches('"').split_once(',').unwrap();
+                command(&browser, &["set", "viewport", "390", "844"]);
+                command(&browser, &["set", "viewport", sides.0, sides.1]);
+            }
+            pane.set_watching(true);
+            settles(&pane, (640.0, 480.0), (640, 480), false);
+            choose(&pane, SizeChoice::Fixed((820, 600)));
+            settles(&pane, (640.0, 480.0), (820, 600), false);
+        }
         drop(browser);
         pool.end_all();
     }

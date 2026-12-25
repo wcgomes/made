@@ -12,7 +12,7 @@ use made_platform::PlatformFamily;
 use serde_json::{json, Value};
 
 use super::chrome::{Repair, Setup};
-use super::{BrowserLayout, PageDialog, PageState, PageTab, ViewportFit};
+use super::{BrowserLayout, PageDialog, PageState, PageTab};
 use crate::explorer_view::paint_card_header;
 use crate::sanitize::sanitize_display;
 use crate::theme::{self, Layout};
@@ -38,8 +38,10 @@ const TAB_WIDTH: egui::Rangef = egui::Rangef {
 /// Radius of the dot that says a browser runs.
 const DOT_RADIUS: f32 = 2.5;
 const IN_USE_LABEL: &str = "In use by the agent";
+/// The narrowest toolbar that opens the page in the user's own browser.
+const EXTERNAL_ROOM: f32 = 260.0;
 /// The narrowest toolbar with these words.
-const IN_USE_LABEL_ROOM: f32 = 380.0;
+const IN_USE_LABEL_ROOM: f32 = 410.0;
 const ADDRESS_HEIGHT: f32 = 26.0;
 const ADDRESS_SELECTION: egui::Color32 = egui::Color32::from_rgb(58, 84, 124);
 const TERMS_URL: &str = "https://www.google.com/chrome/terms/";
@@ -63,7 +65,8 @@ pub(crate) struct BrowserView {
     shown_tab: Option<String>,
     /// The sites' icons on the tabs, by address.
     icons: std::collections::HashMap<std::sync::Arc<str>, egui::TextureHandle>,
-    pub(crate) fit: ViewportFit,
+    /// What the user types for the page's own size.
+    pub(super) custom: Option<super::size_view::Custom>,
     /// Share of the area the terminal keeps in the split.
     pub(crate) split: f32,
     /// The last command of an answer that ended.
@@ -88,7 +91,7 @@ impl Default for BrowserView {
             asked: false,
             shown_tab: None,
             icons: std::collections::HashMap::new(),
-            fit: ViewportFit::default(),
+            custom: None,
             split: 0.5,
             answered: None,
             pointer: None,
@@ -459,18 +462,21 @@ impl Workbench {
                 .layout(egui::Layout::right_to_left(Align::Center)),
         );
         let outside = made_platform::open_url::validate_url(&page.url).ok();
-        let external = theme::icon_action_enabled(
-            &mut right,
-            self.browser_id("external"),
-            theme::IconGlyph::OpenExternal,
-            "Open in your browser (the agent has no access there)",
-            false,
-            24.0,
-            theme::BG_HEADER,
-            outside.is_some(),
-        )
-        .activated;
-        right.add_space(4.0);
+        // The narrowest panel has no room for it beside the address.
+        let external = content.width() >= EXTERNAL_ROOM && {
+            let action = theme::icon_action_enabled(
+                &mut right,
+                self.browser_id("external"),
+                theme::IconGlyph::OpenExternal,
+                "Open in your browser (the agent has no access there)",
+                false,
+                24.0,
+                theme::BG_HEADER,
+                outside.is_some(),
+            );
+            right.add_space(4.0);
+            action.activated
+        };
         let commenting = theme::icon_action_enabled(
             &mut right,
             self.browser_id("comment"),
@@ -483,6 +489,7 @@ impl Workbench {
         )
         .activated;
         let in_use = self.browser_in_use();
+        self.page_size_button(&mut right, page, content.width(), in_use);
         let shown = ui
             .ctx()
             .animate_bool_with_time(self.browser_id("in-use"), in_use, 0.2);
@@ -656,11 +663,11 @@ impl Workbench {
         let density = ui.ctx().pixels_per_point();
         // The agent goes on with a page that the user comments on.
         if self.browser().feedback.is_none() {
-            let view = &mut self.browser_mut().view;
-            match view.fit.update(body.size(), page.running, Instant::now()) {
-                Ok(Some((width, height))) => self.browser().set_viewport(width, height),
-                Ok(None) => {}
-                Err(wait) => ui.ctx().request_repaint_after(wait),
+            let browser = self.browser();
+            match browser.sizing(|sizing| sizing.update(body.size(), Instant::now())) {
+                Some(Ok(Some((width, height)))) => browser.set_viewport(width, height),
+                Some(Err(wait)) => ui.ctx().request_repaint_after(wait),
+                Some(Ok(None)) | None => {}
             }
         }
         if let Some(image) = self.browser_mut().take_frame() {

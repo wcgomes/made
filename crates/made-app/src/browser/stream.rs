@@ -62,11 +62,20 @@ impl Watcher {
     pub(super) fn run(&self, signals: &Receiver<Signal>) {
         let mut starting: Option<Instant> = None;
         let mut connections = 0;
+        let mut process = None;
         while !self.shared.stop.load(Ordering::Acquire) {
             if self.shared.wanted.swap(false, Ordering::AcqRel) {
                 prepare_chrome(&self.launcher.chrome, &self.shared, &self.wake);
             }
             let port = self.port();
+            if port.is_some() {
+                // Another browser may have taken the place of the last unseen.
+                let now = std::fs::read_to_string(self.launcher.folder.pid_file()).ok();
+                if now.is_some() && now != process {
+                    self.set_running(false);
+                    process = now;
+                }
+            }
             self.set_running(port.is_some());
             if let Some(port) = port.filter(|_| self.watching()) {
                 let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
@@ -134,6 +143,7 @@ impl Watcher {
                 ..PageState::default()
             };
             lock(&self.shared.frame).1 = None;
+            *lock(&self.shared.sizing) = Sizing::default();
         }
         drop(page);
         self.wake.wake();
@@ -176,6 +186,7 @@ impl Watcher {
             scope.spawn(move || self.follow_titles(&end));
             scope.spawn(move || {
                 self.read_stream(&mut reader);
+                lock(&self.shared.sizing).disconnect();
                 let _ = self.signals.send(Signal::StreamEnded(number));
             });
             while self.watching() {
@@ -198,6 +209,7 @@ impl Watcher {
 
     fn read_stream(&self, socket: &mut WebSocket<Connection>) {
         let mut given = GivenSize::default();
+        lock(&self.shared.sizing).disconnect();
         loop {
             match socket.read() {
                 Ok(Message::Text(message)) => {
@@ -219,6 +231,11 @@ impl Watcher {
 
     /// Apply one stream message, if it is a known one.
     fn receive(&self, message: &Value, given: &mut GivenSize) -> Option<()> {
+        if let Some(size) = told_size(message) {
+            if lock(&self.shared.sizing).tell(size) {
+                self.wake.wake();
+            }
+        }
         if given.note(message) {
             let signals = self.signals.clone();
             std::thread::spawn(move || {
@@ -263,6 +280,10 @@ impl Watcher {
                 let before = id(&lock(&self.shared.page).tabs);
                 let listed: Vec<PageTab> = tabs.iter().filter_map(page_tab).collect();
                 let switched = before.is_some() && before != id(&listed);
+                if let Some(tab) = id(&listed) {
+                    let tabs = listed.iter().map(|tab| tab.id.clone()).collect();
+                    lock(&self.shared.sizing).show_tab(tabs, &tab);
+                }
                 self.set_tabs(listed);
                 let active = tabs.iter().find(|tab| tab["active"] == true)?;
                 self.set_url(active["url"].as_str()?, switched);

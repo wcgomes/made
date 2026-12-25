@@ -1304,6 +1304,8 @@ pub enum IconGlyph {
     SplitTerminal,
     /// One empty pane: the browser over the whole area.
     FullPane,
+    /// A phone and a screen: the size of a page.
+    PageSize,
     /// Simple app-drawn plus: open another workspace.
     Plus,
     /// Outlined panel with a right column: show/hide the explorer.
@@ -2056,6 +2058,18 @@ fn paint_icon_with(
             let panel = egui::Rect::from_center_size(center, egui::vec2(ICON_GLYPH_WIDTH, 11.0));
             painter.rect_stroke(panel, CornerRadius::same(2), stroke, StrokeKind::Middle);
             line(vec![point(-7.0, -2.5), point(7.0, -2.5)]);
+        }
+        IconGlyph::PageSize => {
+            // A phone in front of a screen.
+            line(vec![
+                point(-1.0, 3.5),
+                point(-7.0, 3.5),
+                point(-7.0, -5.5),
+                point(5.5, -5.5),
+                point(5.5, -3.5),
+            ]);
+            let phone = egui::Rect::from_min_max(point(1.5, -1.5), point(7.0, 6.0));
+            painter.rect_stroke(phone, CornerRadius::same(1), stroke, StrokeKind::Middle);
         }
         IconGlyph::Up => {
             line(vec![point(0.0, 5.5), point(0.0, -5.0)]);

@@ -11704,6 +11704,7 @@ mod tests {
             elements: None,
             input: Mutex::default(),
             in_use: false,
+            sizing: Mutex::default(),
         }
     }
 
@@ -11772,6 +11773,22 @@ mod tests {
             let id = self.bench.browser_id(part);
             let at = self.ctx.read_response(id).expect(part).rect.center();
             self.point(at, at);
+        }
+
+        /// The page has this size now, and the panel is drawn with it.
+        fn told(&mut self, size: (u32, u32)) {
+            let browser = self.bench.browser();
+            browser.sizing(|sizing| sizing.tell(size)).unwrap();
+            self.idle();
+        }
+
+        /// The page took the size that it was given last.
+        fn obeyed(&mut self) -> (u32, u32) {
+            self.idle();
+            let browser = self.bench.browser();
+            let size = browser.sizing(|sizing| sizing.obey()).unwrap().unwrap();
+            self.idle();
+            size
         }
 
         fn press_text(&mut self, label: &str) {
@@ -11917,7 +11934,12 @@ mod tests {
             assert_eq!(panel.comments(), ["too low", "empty"]);
 
             // An open comment stays open meanwhile, and nothing resizes the page.
-            let fit = format!("{:?}", panel.bench.browser().view.fit);
+            let sizing = |panel: &Commenting| {
+                let browser = panel.bench.browser();
+                browser.sizing(|sizing| format!("{sizing:?}")).unwrap()
+            };
+            panel.told((1280, 720));
+            let before = sizing(&panel);
             panel.press_mark(1);
             panel.press("terminal");
             panel.press("open");
@@ -11925,7 +11947,7 @@ mod tests {
             panel.idle();
             let feedback = panel.bench.browser().feedback.as_ref().unwrap();
             assert_eq!(feedback.open, Some(1));
-            assert_eq!(format!("{:?}", panel.bench.browser().view.fit), fit);
+            assert_eq!(sizing(&panel), before);
             // The arrows move its cursor, and F6 leaves from there too.
             let field = panel.bench.browser_id("comment-field");
             panel.ctx.memory_mut(|memory| memory.request_focus(field));
@@ -12489,6 +12511,173 @@ mod tests {
     }
 
     #[test]
+    fn the_page_gets_the_size_that_the_user_chooses() {
+        use crate::browser::BrowserLayout;
+        if crate::isolated_home::isolated(
+            "workbench::tests::the_page_gets_the_size_that_the_user_chooses",
+        ) {
+            return;
+        }
+        let mut panel = Commenting::new(BrowserLayout::Full);
+        panel.press_cancel();
+        // Unknown until the page tells it.
+        let size = panel.bench.browser_id("size");
+        assert!(panel.ctx.read_response(size).is_none());
+        panel.told((1280, 720));
+        let auto = panel.obeyed();
+        let shows = |panel: &mut Commenting, text: &str| {
+            // Until the tooltip of what was pressed is gone.
+            panel.frame(vec![egui::Event::PointerGone]);
+            let output = panel.idle();
+            text_rect(&output, text).is_some()
+        };
+        let named = format!("Auto · {}×{}", auto.0, auto.1);
+        assert!(shows(&mut panel, &named));
+
+        panel.press("size");
+        assert!(panel.focused("size-auto"));
+        assert!(shows(&mut panel, "412×923") && shows(&mut panel, "Screens"));
+        panel.press("size-Pixel 9");
+        assert_eq!(panel.obeyed(), (412, 923));
+        assert!(shows(&mut panel, "412×923") && !shows(&mut panel, "Screens"));
+        // It stays when the panel changes, and turns there and back.
+        panel.size.x += 100.0;
+        panel.idle();
+        std::thread::sleep(crate::browser::VIEWPORT_SETTLE);
+        assert_eq!(panel.obeyed(), (412, 923));
+        panel.press("size");
+        assert!(panel.focused("size-Pixel 9"));
+        panel.press("size-rotate");
+        assert!(shows(&mut panel, "923") && panel.obeyed() == (923, 412));
+        panel.press("size-rotate");
+        assert_eq!(panel.obeyed(), (412, 923));
+        // Also before the page took the first one.
+        panel.press("size-rotate");
+        panel.press("size-rotate");
+        assert_eq!(panel.obeyed(), (412, 923));
+
+        // The user's own, by keyboard.
+        let write = |panel: &mut Commenting, part: &str, text: &str| {
+            let id = panel.bench.browser_id(part);
+            panel.ctx.memory_mut(|memory| memory.request_focus(id));
+            panel.idle();
+            for _ in 0..4 {
+                panel.key(egui::Key::End);
+                panel.key(egui::Key::Backspace);
+            }
+            panel.write(text);
+        };
+        write(&mut panel, "size-width", "600");
+        write(&mut panel, "size-height", "100");
+        panel.key(egui::Key::Enter);
+        // The menu stays, with what is allowed.
+        assert!(shows(&mut panel, "Custom, 240 to 3840"));
+        assert_eq!(panel.obeyed(), (412, 923));
+        write(&mut panel, "size-height", "900");
+        panel.key(egui::Key::Enter);
+        assert_eq!(panel.obeyed(), (600, 900));
+        assert!(!shows(&mut panel, "Screens"), "the menu closed");
+        assert!(panel.focused("size"));
+        // A click reaches what is under it, and hiding the panel changes nothing.
+        let pretend = panel.bench.browser_mut().pretend.as_mut().unwrap();
+        pretend.page.size = egui::vec2(600.0, 900.0);
+        pretend.image = Some(Arc::new(egui::ColorImage::filled(
+            [600, 900],
+            egui::Color32::WHITE,
+        )));
+        panel.idle();
+        let page = panel.on_page(0.0, 0.0);
+        let far = panel.on_page(100.0, 100.0);
+        assert!(((far - page).x / (far - page).y - 600.0 / 900.0).abs() < 0.01);
+        panel.click_page(50.0, 50.0);
+        let pretend = panel.bench.browser().pretend.as_ref().unwrap();
+        let input = pretend.input.lock().unwrap().clone();
+        let pressed = input
+            .iter()
+            .find(|event| event["eventType"] == "mousePressed");
+        let at = |side: &str| pressed.expect("no click")[side].as_f64().unwrap();
+        assert!((at("x") - 300.0).abs() < 2.0 && (at("y") - 450.0).abs() < 2.0);
+        panel.press("terminal");
+        panel.press("open");
+        assert_eq!(panel.obeyed(), (600, 900));
+
+        // The agent's stays, and says so, until the user takes over.
+        panel.told((390, 844));
+        assert!(shows(&mut panel, "390×844 · agent"));
+        panel.size.x -= 100.0;
+        panel.idle();
+        panel.press("size");
+        assert!(shows(&mut panel, "Set by the agent."));
+        panel.press("size-auto");
+        assert_eq!(panel.obeyed(), auto);
+        assert!(shows(&mut panel, &named) && !shows(&mut panel, "agent"));
+        // Rotating what follows the panel does nothing.
+        panel.press("size");
+        panel.press("size-rotate");
+        assert_eq!(panel.obeyed(), auto);
+        panel.key(egui::Key::Escape);
+        assert!(!shows(&mut panel, "Screens"));
+    }
+
+    #[test]
+    fn the_size_menu_is_used_by_keyboard_in_a_small_window() {
+        use crate::browser::BrowserLayout;
+        if crate::isolated_home::isolated(
+            "workbench::tests::the_size_menu_is_used_by_keyboard_in_a_small_window",
+        ) {
+            return;
+        }
+        for size in [egui::vec2(1000.0, 600.0), egui::vec2(720.0, 480.0)] {
+            let mut panel = Commenting::new(BrowserLayout::Split);
+            panel.press_cancel();
+            panel.size = size;
+            panel.told((1280, 720));
+            panel.obeyed();
+            let button = panel.bench.browser_id("size");
+            panel.ctx.memory_mut(|memory| memory.request_focus(button));
+            panel.idle();
+            panel.key(egui::Key::Enter);
+            for part in [
+                "size-auto",
+                "size-iPhone 15, 16",
+                "size-iPhone 16 Pro, 17",
+                "size-Pixel 9",
+                "size-Galaxy S25",
+                "size-iPad",
+                "size-iPad Pro",
+                "size-Laptop",
+                "size-Desktop",
+                "size-width",
+                "size-height",
+            ] {
+                assert!(panel.focused(part), "{part}");
+                panel.key(egui::Key::Tab);
+            }
+            panel.key(egui::Key::Escape);
+            assert!(panel.focused("size"));
+            // `Rotate` is there once the size does not follow the panel, and
+            // no part of it is cut off.
+            panel.told((390, 844));
+            panel.key(egui::Key::Enter);
+            for _ in 0..20 {
+                if panel.focused("size-rotate") {
+                    break;
+                }
+                panel.key(egui::Key::Tab);
+            }
+            assert!(panel.focused("size-rotate"));
+            for _ in 0..60 {
+                panel.frame(Vec::new());
+            }
+            let rotate = panel.bench.browser_id("size-rotate");
+            let rotate = panel.ctx.read_response(rotate).unwrap();
+            assert_eq!(rotate.interact_rect, rotate.rect, "{size}");
+            panel.key(egui::Key::Enter);
+            assert_eq!(panel.obeyed(), (844, 390));
+        }
+    }
+
+    #[test]
     fn every_control_of_the_browser_is_reached_by_keyboard_in_a_small_window() {
         use crate::browser::BrowserLayout;
         if crate::isolated_home::isolated(
@@ -12504,8 +12693,13 @@ mod tests {
         let small = egui::vec2(720.0, 480.0);
         let mut left: Vec<&str> = vec![
             "tab-1", "close-1", "tab-2", "close-2", "new-tab", "quit", "terminal", "split", "full",
-            "back", "forward", "reload", "address", "external", "splitter",
+            "back", "forward", "reload", "address", "size", "external", "splitter",
         ];
+        let sizing = |workbench: &Workbench, size| {
+            let browser = workbench.browser();
+            browser.sizing(|sizing| sizing.tell(size)).unwrap();
+        };
+        sizing(&workbench, (1280, 720));
         for _ in 0..3 {
             workbench_frame_sized(&ctx, &mut workbench, small, Vec::new());
         }

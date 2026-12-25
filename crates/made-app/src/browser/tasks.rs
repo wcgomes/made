@@ -158,6 +158,9 @@ impl TaskRunner {
                     return;
                 }
                 let result = self.run_task(&task);
+                if let (Task::Viewport(width, height), Ok(_)) = (&task, &result) {
+                    lock(&self.shared.sizing).settle((*width, *height));
+                }
                 self.finish(&task, result);
             }
         }
