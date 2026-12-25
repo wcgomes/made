@@ -109,6 +109,26 @@ jobs:
           ./target/${{ matrix.target }}/debug/made-app --smoke-test 2>&1 |
             tee logs/macos-smoke.log
 
+      # As in ci-browser.yml, but here, with the same build: macOS machines are
+      # few, and a job that gets none in time is cancelled.
+      - name: Run the live browser tests
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          TESTS: live_browser_is_shared live_agent_waits live_command_finds live_browser_keeps live_agent_command
+        run: |
+          set -euo pipefail
+          # agent-browser turns Chrome's sandbox off when it is set.
+          unset CI
+          mkdir -p logs
+          CARGO_TARGET_DIR="$PWD/target/$TARGET" bash scripts/stage-browser.sh debug
+          read -r -a tests <<< "$TESTS"
+          cargo test -p made-app --lib --locked --target "$TARGET" -- --ignored --test-threads=1 --nocapture "${tests[@]}" \
+            2>&1 | tee logs/live-browser.log
+          # A renamed test would match nothing and pass.
+          grep -q "test result: ok\. ${#tests[@]} passed" logs/live-browser.log
+
       - name: Record native OpenCode TUI validation status
         if: always()
         shell: bash

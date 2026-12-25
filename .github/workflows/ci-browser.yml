@@ -21,7 +21,8 @@ env:
 jobs:
   # The ignored tests that drive the pinned agent-browser with a real Chrome:
   # the one of the runner image, and the Chrome for Testing that one of them
-  # downloads into the build folder.
+  # downloads into the build folder. On macOS, where few machines are free, they
+  # run in the job of ci-macos.yml.
   live:
     name: Live browser tests (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
@@ -30,9 +31,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: macOS
-            os: macos-15
-            tests: live_browser_is_shared live_agent_waits live_command_finds live_browser_keeps live_agent_command
           - name: Windows
             os: windows-2025
             tests: live_browser_is_shared live_agent_waits live_command_finds
