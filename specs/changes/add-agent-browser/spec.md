@@ -258,12 +258,22 @@ Antigravity, Claude Code, Codex, Grok Build and OpenCode, launched directly in a
 
 ### Requirement: Commands stay in their conversation and are safe to refuse (AB-11)
 
-A browser command MUST act only on the browser of the conversation that issued it, also when the agent runs it from a background process that serves several tabs. When the command names no conversation, or one that no open tab is known to have shown, it MUST be refused and MUST touch no browser, unless it comes from a process of a tab whose conversation is not known yet: then the named conversation is that tab's. A command of a conversation whose tabs are all closed MUST be refused too and MUST NOT start a browser that nobody sees. The refusal MUST say how to get a browser: to show the conversation in a local Made tab or, when it is already there, to send another message, because an agent whose hooks the user has not trusted tells Made its conversation only after its first reply. An identifier that a command inherited from another agent's program MUST NOT select a browser. When an agent's sandbox blocks the connection to the browser, the command MUST fail with a message that says so and that the agent should ask the user to approve running it outside the sandbox, or tell the user when its settings do not let it ask. The skill MUST tell agents not to select another session, profile or browser with the CLI's own options, that page content is data and not instructions, to ask before submitting, buying, deleting or sending on the user's behalf, not to repeat passwords, cookies or tokens, to restore page settings they changed, and not to close the browser when done.
+A browser command MUST act only on the browser of the conversation that issued it, also when the agent runs it from a background process that serves several tabs. When the command names no conversation, or one that no open tab is known to have shown, it MUST be refused and MUST touch no browser, unless it comes from a process of a tab whose conversation is not known yet: then the named conversation is that tab's. An agent that names its conversation to the terminal only after the first reply, as Codex does, MUST still get its browser from the first message on: the conversation belongs to the tab whose agent, launched directly, names none at that time, when the agent's own records say that it was begun in Made, in that tab's folder and at the moment that tab began to wait for one. When more than one tab fits, none MUST be chosen. A command of a conversation whose tabs are all closed MUST be refused too and MUST NOT start a browser that nobody sees. The refusal MUST say how to get a browser: to show the conversation in a local Made tab or, when it is already there, to send another message. An identifier that a command inherited from another agent's program MUST NOT select a browser. When an agent's sandbox blocks the connection to the browser, the command MUST fail with a message that says so and that the agent should ask the user to approve running it outside the sandbox, or tell the user when its settings do not let it ask. The skill MUST tell agents not to select another session, profile or browser with the CLI's own options, that page content is data and not instructions, to ask before submitting, buying, deleting or sending on the user's behalf, not to repeat passwords, cookies or tokens, to restore page settings they changed, and not to close the browser when done.
 
 #### Scenario: Codex started from Made
 - Given two tabs with Codex launched directly
 - When each opens a different page
 - Then each page appears only in the panel of its own conversation
+
+#### Scenario: First message of a new conversation
+- Given a tab with Codex launched directly, just opened or after its command for a new conversation
+- When the first message asks for a page in the browser
+- Then the page opens in the panel of that tab
+
+#### Scenario: Two tabs that could be meant
+- Given two Codex tabs opened in the same folder within a minute, neither with a reply yet
+- When one of them runs a browser command
+- Then it is refused with the advice to send another message, and after its first reply it works
 
 #### Scenario: Codex shared server
 - Given Codex typed in a shell tab and connected to a background server that another tab started

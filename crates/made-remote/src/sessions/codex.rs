@@ -1,6 +1,33 @@
 //! Codex: the `threads` table of its state database.
 use super::sqlite::{first_text, listable_directory, read_database, text, valid_id};
-use super::{FoundSession, FoundSessions, ReadContext, SourceFailure};
+use super::{ConversationStart, FoundSession, FoundSessions, ReadContext, SourceFailure};
+use std::time::{Duration, UNIX_EPOCH};
+
+/// Where and when the user began thread `id`, a valid identifier, in a terminal
+/// of Made. Codex names the terminal program as the thread's originator.
+pub(super) fn start_in_made(
+    context: &ReadContext,
+    id: &str,
+) -> Result<Option<ConversationStart>, SourceFailure> {
+    let directory = context.data_directory("CODEX_HOME", ".codex");
+    let query = format!(
+        "SELECT cwd, created_at_ms FROM threads
+         WHERE id = '{id}' AND thread_source = 'user' AND lower(originator) = 'made'
+           AND {listable}",
+        listable = listable_directory("cwd"),
+    );
+    let found = read_database(context, &directory, "state_5.sqlite", &[&query], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    Ok(found
+        .rows
+        .into_iter()
+        .next()
+        .map(|(directory, created)| ConversationStart {
+            directory: directory.into(),
+            created: UNIX_EPOCH + Duration::from_millis(created.unsigned_abs()),
+        }))
+}
 
 pub(super) fn read(context: &ReadContext) -> Result<FoundSessions, SourceFailure> {
     let directory = context.data_directory("CODEX_HOME", ".codex");

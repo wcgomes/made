@@ -323,6 +323,14 @@ impl PaneBrowser {
         }
     }
 
+    /// The program that runs in the tab, started in `folder`, names no
+    /// conversation now. `None` when it does, or when there is none.
+    pub(crate) fn set_nameless(&self, program: Option<(&'static str, &Path)>) {
+        if let Some((pool, tab)) = &self.joined {
+            pool.set_nameless(*tab, program);
+        }
+    }
+
     /// The tab shows `conversation`: its browser takes the panel.
     pub(crate) fn show(&self, conversation: Conversation) {
         if let Some((pool, tab)) = &self.joined {
@@ -603,6 +611,7 @@ impl Drop for PaneBrowser {
 mod tests {
     use super::viewport::VIEWPORT_SETTLE;
     use super::*;
+    use made_remote::sessions::ConversationStart;
 
     #[test]
     fn addresses_are_completed_and_anything_else_is_refused() {
@@ -1416,6 +1425,61 @@ mod tests {
         until("no folder", || (!folder.is_dir()).then_some(()));
         pool.end_all();
         assert!(pool.obtain(two).is_err());
+    }
+
+    #[test]
+    fn a_command_finds_the_tab_whose_program_has_not_named_its_conversation() {
+        let temp = tempfile::tempdir().unwrap();
+        let places = pool::Places {
+            tools: BrowserTools {
+                cli: temp.path().join("agent-browser"),
+            },
+            run: temp.path().join("run"),
+            notes: temp.path().join("notes"),
+            home: temp.path().join("home"),
+        };
+        let pool = Pool::new(places, AppWake::new());
+        let folder = |name: &str| {
+            let folder = temp.path().join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            folder
+        };
+        let (work, other) = (folder("work"), folder("other"));
+        let agent = talk("a").agent;
+        let find = |id: &str, directory: &Path, created: SystemTime| {
+            let directory = directory.to_owned();
+            pool.find_tab_with(&talk(id), |_| {
+                Some(ConversationStart { directory, created })
+            });
+            let now = Instant::now();
+            pool.known(&talk(id), &[], now) != pool::Known::No
+        };
+        let now = SystemTime::now;
+
+        let one = pool.open_tab();
+        assert!(!find("early", &work, now()), "no program runs");
+        pool.set_nameless(one, Some((agent, &work)));
+        assert!(!find("elsewhere", &other, now()));
+        assert!(!find("old", &work, now() - Duration::from_secs(600)));
+        assert!(!find("later", &work, now() + Duration::from_secs(600)));
+        assert!(find("a", &work, now()));
+        // One conversation for each time that the program names none.
+        pool.set_nameless(one, Some((agent, &work)));
+        assert!(!find("b", &work, now()));
+        pool.set_nameless(one, None);
+        pool.show(one, talk("a"));
+        assert!(!find("b", &work, now()));
+        pool.set_nameless(one, Some((agent, &work)));
+        assert!(find("b", &work, now()), "a new one in the same tab");
+
+        // Two that it could be are none.
+        let (two, three) = (pool.open_tab(), pool.open_tab());
+        pool.set_nameless(two, Some((agent, &work)));
+        pool.set_nameless(three, Some((agent, &work)));
+        assert!(!find("c", &work, now()));
+        pool.close_tab(three);
+        assert!(find("c", &work, now()));
+        pool.end_all();
     }
 
     /// From an agent's command to the browser of its conversation, with the

@@ -10,9 +10,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use made_platform::Environment;
 use made_remote::sessions::{
-    self, opencode_root_session, read_sessions, read_sessions_within, DeletionStart,
-    DirectoryState, SessionDeletion, SessionList, SessionProgram, SessionRecord, SourceFailure,
-    MAX_SESSIONS, SOURCE_DEADLINE,
+    self, codex_start_in_made, opencode_root_session, read_sessions, read_sessions_within,
+    DeletionStart, DirectoryState, SessionDeletion, SessionList, SessionProgram, SessionRecord,
+    SourceFailure, MAX_SESSIONS, SOURCE_DEADLINE,
 };
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -731,6 +731,32 @@ fn opencode_reads_the_old_table_only_without_the_new_one() {
     assert_eq!(host.ids(OpenCode), [""; 0]);
     opencode_session(&store, "new", 1, &host.work());
     assert_eq!(host.ids(OpenCode), ["new"]);
+}
+
+#[test]
+fn a_codex_thread_tells_where_it_began_in_made() {
+    let host = Host::new();
+    let start = |id: &str| codex_start_in_made(&host.environment(), id, Duration::from_secs(5));
+    assert_eq!(start("mine"), Ok(None), "no store");
+    let store = host.codex();
+    codex_thread(&store, "mine", 1, &host.work());
+    assert_eq!(start("mine"), Err(SourceFailure::UnrecognizedFormat));
+    store
+        .execute_batch("ALTER TABLE threads ADD COLUMN originator TEXT")
+        .unwrap();
+    assert_eq!(start("mine"), Ok(None), "another terminal");
+    store
+        .execute_batch("UPDATE threads SET originator = 'made'")
+        .unwrap();
+    let found = start("mine").unwrap().unwrap();
+    assert_eq!(found.directory, Path::new(&host.work()));
+    let created = SystemTime::UNIX_EPOCH + Duration::from_millis(ms(0).unsigned_abs());
+    assert_eq!(found.created, created);
+    store
+        .execute_batch("UPDATE threads SET thread_source = 'subagent'")
+        .unwrap();
+    assert_eq!(start("mine"), Ok(None), "not the user's");
+    assert_eq!(start("x' OR '1'='1"), Ok(None));
 }
 
 #[test]

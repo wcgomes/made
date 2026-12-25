@@ -2718,9 +2718,19 @@ impl Workbench {
     pub(crate) fn sync_browser(&mut self) {
         // While the program reveals nothing, the panel keeps the last one.
         let shown = self.displayed_conversations();
-        self.conversations = latest_first(&self.conversations, shown);
-        if let Some(conversation) = self.conversations.first() {
-            self.browser.show(conversation.clone());
+        let running = self.terminal.as_ref().is_some_and(TerminalPane::is_running);
+        let nameless = match self.terminal_target {
+            TerminalTarget::Tui(entry)
+                if running && shown.is_empty() && entry.conversation_start().is_some() =>
+            {
+                Some((entry.descriptor().key, self.terminal_cwd.as_path()))
+            }
+            _ => None,
+        };
+        self.browser.set_nameless(nameless);
+        if !shown.is_empty() {
+            self.conversations = latest_first(&self.conversations, shown);
+            self.browser.show(self.conversations[0].clone());
         }
         self.browser.set_watching(
             self.visible

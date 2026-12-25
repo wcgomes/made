@@ -5,12 +5,18 @@
 //! one. A conversation's browser ends with the last tab that showed it.
 
 use made_platform::browser_endpoint::Endpoint;
+use made_remote::sessions::ConversationStart;
 
 use super::*;
 
 /// When a conversation whose parent was not found is looked up again: a new
 /// one may not be stored yet.
 const LOOK_AGAIN: Duration = Duration::from_secs(2);
+
+/// How long after a program stops naming its conversation, or starts, it makes
+/// the next one. Before that only for the clocks.
+const BEGINS_WITHIN: Duration = Duration::from_secs(60);
+const CLOCKS: Duration = Duration::from_secs(5);
 
 /// A conversation of an agent.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -32,6 +38,16 @@ struct Tab {
     shown: Vec<(Conversation, Instant)>,
     /// What the user opened before any conversation was known.
     early: Option<Arc<Browser>>,
+    nameless: Option<Nameless>,
+}
+
+/// A program that has not named the conversation it shows.
+struct Nameless {
+    agent: &'static str,
+    folder: PathBuf,
+    since: SystemTime,
+    /// Its conversation was found by [`Pool::find_tab`].
+    found: bool,
 }
 
 enum Root {
@@ -218,6 +234,86 @@ impl Pool {
         }
     }
 
+    pub(super) fn set_nameless(&self, tab: TabId, program: Option<(&'static str, &Path)>) {
+        let mut state = lock(&self.state);
+        let Some(tab) = state.tabs.get_mut(&tab) else {
+            return;
+        };
+        match (program, &tab.nameless) {
+            (None, _) => tab.nameless = None,
+            (Some((agent, folder)), Some(now)) if now.agent == agent && now.folder == folder => {}
+            (Some((agent, folder)), _) => {
+                tab.nameless = Some(Nameless {
+                    agent,
+                    folder: folder.to_owned(),
+                    since: SystemTime::now(),
+                    found: false,
+                });
+            }
+        }
+    }
+
+    /// Find the tab of a conversation that its program has not named yet: the
+    /// only one that waits for a name where and when the conversation began.
+    /// With two such tabs none is chosen. Reads files.
+    fn find_tab(&self, conversation: &Conversation) {
+        let Some(lookup) =
+            integration(conversation.agent).and_then(|entry| entry.conversation_start())
+        else {
+            return;
+        };
+        self.find_tab_with(conversation, lookup);
+    }
+
+    pub(super) fn find_tab_with(
+        &self,
+        conversation: &Conversation,
+        lookup: impl FnOnce(&str) -> Option<ConversationStart>,
+    ) {
+        let waiting = |state: &State| -> Vec<(TabId, PathBuf, SystemTime)> {
+            let mut tabs = state.tabs.iter();
+            if tabs.any(|(_, tab)| tab.shown.iter().any(|(shown, _)| shown == conversation)) {
+                return Vec::new();
+            }
+            let nameless = state.tabs.iter().filter_map(|(id, tab)| {
+                let now = tab.nameless.as_ref()?;
+                (now.agent == conversation.agent && !now.found)
+                    .then(|| (*id, now.folder.clone(), now.since))
+            });
+            nameless.collect()
+        };
+        let tabs = waiting(&lock(&self.state));
+        if tabs.is_empty() {
+            return;
+        }
+        let Some(start) = lookup(&conversation.id) else {
+            return;
+        };
+        let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+        let folder = real(&start.directory);
+        let mut fitting = tabs.iter().filter(|(_, tab, since)| {
+            start.created + CLOCKS >= *since
+                && start.created <= *since + BEGINS_WITHIN
+                && real(tab) == folder
+        });
+        let (Some((tab, _, since)), None) = (fitting.next(), fitting.next()) else {
+            return;
+        };
+        let mut state = lock(&self.state);
+        let nameless = state
+            .tabs
+            .get_mut(tab)
+            .and_then(|tab| tab.nameless.as_mut());
+        // It may have named one, or begun another, meanwhile.
+        let Some(nameless) = nameless.filter(|now| now.since == *since && !now.found) else {
+            return;
+        };
+        nameless.found = true;
+        drop(state);
+        self.show_root(*tab, conversation.clone());
+        self.wake.wake();
+    }
+
     /// `tab` shows `conversation` now, or one that belongs to it.
     pub(crate) fn show(self: &Arc<Self>, tab: TabId, conversation: Conversation) {
         let mut state = lock(&self.state);
@@ -364,6 +460,7 @@ impl Pool {
         ancestors: &[u32],
         deadline: Instant,
     ) -> Known {
+        self.find_tab(conversation);
         let mut state = lock(&self.state);
         loop {
             if state.browsers.contains_key(conversation) {

@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use made_bridge::security::Token;
 use made_bridge::server::BridgeHandle;
 use made_platform::AppPaths;
-use made_remote::sessions::SessionProgram;
+use made_remote::sessions::{ConversationStart, SessionProgram};
 use made_terminal::PtyOptions;
 
 use crate::app::WorkspaceId;
@@ -153,6 +153,13 @@ pub trait Integration: Sync + 'static {
     /// have identifiers of their own. `None` from it means that it is not
     /// stored. It reads a file, so not for the UI thread.
     fn root_conversation(&self) -> Option<fn(&str) -> Option<String>> {
+        None
+    }
+
+    /// Where and when a conversation began in a terminal of Made, for programs
+    /// that name it to their terminal only after the first reply. It reads a
+    /// file, so not for the UI thread.
+    fn conversation_start(&self) -> Option<fn(&str) -> Option<ConversationStart>> {
         None
     }
 

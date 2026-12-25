@@ -11,7 +11,9 @@ use made_platform::{
 };
 use made_remote::codex::{install, Spool, Tracker, SPOOL_ENV};
 use made_remote::protocol::{CodexSessionSnapshot, CodexSetup};
-use made_remote::sessions::{read_codex_status, ActiveStatus, SessionProgram};
+use made_remote::sessions::{
+    codex_start_in_made, read_codex_status, ActiveStatus, ConversationStart, SessionProgram,
+};
 use made_terminal::{ResumeToken, RESUME_TOKEN_ENV};
 
 use super::{
@@ -56,6 +58,13 @@ impl Integration for Codex {
 
     fn conversation_variable(&self) -> Option<&'static str> {
         Some("CODEX_SESSION_ID")
+    }
+
+    fn conversation_start(&self) -> Option<fn(&str) -> Option<ConversationStart>> {
+        Some(|id| {
+            const LIMIT: Duration = Duration::from_secs(1);
+            codex_start_in_made(&Environment::current(), id, LIMIT).ok()?
+        })
     }
 
     fn follow(&self) -> FollowKind {

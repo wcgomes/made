@@ -311,6 +311,32 @@ pub fn opencode_root_session(
     opencode::root_of(&context, id)
 }
 
+/// Where and when a conversation began.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationStart {
+    pub directory: PathBuf,
+    pub created: SystemTime,
+}
+
+/// Where and when the user of `environment` began the Codex thread `id` in a
+/// terminal of Made. `None` when the store does not hold such a thread. Blocks
+/// up to `limit`.
+pub fn codex_start_in_made(
+    environment: &Environment,
+    id: &str,
+    limit: Duration,
+) -> Result<Option<ConversationStart>, SourceFailure> {
+    if !valid_session_id(id) {
+        return Ok(None);
+    }
+    let context = ReadContext {
+        environment: environment.clone(),
+        home: home_directory(environment).ok_or(SourceFailure::Unreadable)?,
+        deadline: Instant::now() + limit,
+    };
+    codex::start_in_made(&context, id)
+}
+
 /// What `read` gives for each of `sources`, in their order. Each has a thread
 /// of its own, and one that gives nothing by the deadline has timed out.
 fn on_own_threads<S: Send + 'static, T: Send + 'static>(
