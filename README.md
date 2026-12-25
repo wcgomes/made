@@ -52,6 +52,18 @@ Made keeps the terminal at the center and puts what you need around it: files, g
   </tr>
   <tr>
     <td width="50%" valign="top">
+      <img src=".github/assets/readme/browser-sessions.gif" alt="An agent opens its browser and a green dot appears on the globe; a click shows the page, signed in as Ben, and then beside the terminal. The other tab has its own browser, signed in as Ana">
+      <h3>A browser for each session</h3>
+      Watch it, use it and sign in beside your agent. Every session has its own, isolated from the others.
+    </td>
+    <td width="50%" valign="top">
+      <img src=".github/assets/readme/browser-feedback.gif" alt="Commenting on a button and on an area of a page, then sending both comments with a picture to the agent">
+      <h3>Point at what is wrong</h3>
+      Click an element or drag over an area and comment. Your agent gets the marked picture and your words.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
       <img src=".github/assets/readme/tabs-reorder.gif" alt="Switching between an agent tab and a terminal tab, and dragging the terminal to a new position">
       <h3>Tabs in the order you like</h3>
       Switch with a click and drag to reorder. The explorer switches with the tab.
@@ -109,6 +121,8 @@ To follow them, Made adds a small status plugin to Antigravity, Codex and Grok B
 ### A browser you share with your agent
 
 Every local agent conversation can have its own browser, beside the terminal. The agent opens and tests pages in it, and you see and use the same page. Nothing to configure: it starts when first used, and Made asks before it downloads Chrome for Testing, or uses the Chrome you have.
+
+To show what is wrong, comment on the page: click an element or drag over an area, write what you want, and Made adds one marked image and your comments to the message. You send it.
 
 ### Also nice to have
 
