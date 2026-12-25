@@ -155,6 +155,16 @@ impl Sizing {
         true
     }
 
+    /// Whether this size, decided a moment ago, is still to be asked for: the
+    /// agent may have set another one meanwhile, which stays.
+    pub(super) fn still_wants(&mut self, size: PageSize) -> bool {
+        let wants = !self.by_agent || self.told == Some(size);
+        if !wants {
+            self.asked.retain(|asked| *asked != size);
+        }
+        wants
+    }
+
     /// The page took this size, if it was asked for: earlier ones are over,
     /// also those that no message told.
     pub(super) fn settle(&mut self, size: PageSize) -> bool {

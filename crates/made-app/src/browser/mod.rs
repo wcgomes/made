@@ -878,6 +878,17 @@ mod tests {
         let wider = egui::vec2(900.0, 600.0);
         assert_eq!(early.update(wider, now), Ok(None), "it is fixed");
 
+        // Set between Made's decision and its command.
+        let mut between = Sizing::default();
+        between.tell((1280, 720));
+        assert_eq!(between.update(panel, now), Ok(Some((800, 600))));
+        assert!(between.still_wants((800, 600)));
+        between.tell((390, 844));
+        assert!(!between.still_wants((800, 600)));
+        assert!(between.is_agents());
+        between.tell((800, 600));
+        assert!(between.is_agents(), "Made never asked for it");
+
         // Set over that of the panel while it was hidden, then put back.
         let mut late = Sizing::default();
         late.tell((1280, 720));
@@ -1893,9 +1904,13 @@ mod tests {
                         runner.launcher.run(&["close"])?;
                         runner.launcher.run(&["open", "about:blank"])
                     };
-                    // A command that comes just as another browser ends may
-                    // fail, but not again.
+                    // A command that comes just as Made ends the browser of its
+                    // own question may fail in these ways, but not again.
                     reopen().or_else(|error| {
+                        let ended = ["no response came back", "exited during startup"];
+                        if !ended.iter().any(|ending| error.contains(ending)) {
+                            return Err(error);
+                        }
                         eprintln!("reopened again after: {error}");
                         reopen()
                     })

@@ -157,6 +157,11 @@ impl TaskRunner {
                 if !prepare_chrome(&self.launcher.chrome, &self.shared, &self.wake) {
                     return;
                 }
+                if let Task::Viewport(width, height) = task {
+                    if !lock(&self.shared.sizing).still_wants((width, height)) {
+                        continue;
+                    }
+                }
                 let result = self.run_task(&task);
                 if let (Task::Viewport(width, height), Ok(_)) = (&task, &result) {
                     lock(&self.shared.sizing).settle((*width, *height));
