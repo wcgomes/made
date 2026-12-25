@@ -643,9 +643,24 @@ mod tests {
         ] {
             assert_eq!(tab_title(title, url), shown);
         }
-        let local = cdp_address("ws://127.0.0.1:51222/devtools/browser/x\n").unwrap();
-        assert_eq!(local.port(), 51222);
-        assert_eq!(cdp_address("ws://192.0.2.1:1/devtools"), None);
+    }
+
+    #[test]
+    fn the_newest_profile_tells_where_chrome_listens() {
+        let folder = tempfile::tempdir().unwrap();
+        assert_eq!(chrome_address(&folder.path().join("none")), None);
+        assert_eq!(chrome_address(folder.path()), None);
+        std::fs::write(folder.path().join("b.pid"), "1").unwrap();
+        let now = std::time::SystemTime::now();
+        for (profile, text, ago) in [("b", "51222\n/devtools/browser/x", 0), ("a", "1\n/x", 9)] {
+            let note = folder.path().join(profile).join("DevToolsActivePort");
+            std::fs::create_dir(note.parent().unwrap()).unwrap();
+            std::fs::write(&note, text).unwrap();
+            let file = std::fs::File::options().write(true).open(&note).unwrap();
+            file.set_modified(now - Duration::from_secs(ago)).unwrap();
+        }
+        let found = chrome_address(folder.path());
+        assert_eq!(found, Some("127.0.0.1:51222".parse().unwrap()));
     }
 
     #[test]
@@ -739,13 +754,8 @@ mod tests {
 
     /// What Chrome says of all its tabs.
     fn chrome_tabs(browser: &Browser) -> String {
-        let folder = std::fs::read_dir(&browser.launcher.folder.0).unwrap();
-        let port = folder
-            .flatten()
-            .find_map(|entry| std::fs::read_to_string(entry.path().join("DevToolsActivePort")).ok())
-            .unwrap();
-        let host = format!("127.0.0.1:{}", port.lines().next().unwrap());
-        let mut stream = TcpStream::connect(&host).unwrap();
+        let host = chrome_address(&browser.launcher.folder.0).unwrap();
+        let mut stream = TcpStream::connect(host).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
@@ -1183,9 +1193,15 @@ mod tests {
             .arg(pid.trim())
             .status();
         assert!(killed.unwrap().success());
-        until("the end of a killed one", || {
-            (!second.page().running).then_some(())
-        });
+        let asked = Instant::now();
+        while second.page().running {
+            if asked.elapsed() > Duration::from_secs(15) {
+                let now = std::fs::read_to_string(&pid_file);
+                let gone = made_platform::process_parent(pid.trim().parse().unwrap()).is_none();
+                panic!("runs on: {pid} (gone: {gone}) was killed, {now:?} is noted");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert!(second.open(&site));
         until("a browser again", || {
             let page = second.page();

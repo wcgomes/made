@@ -11,40 +11,13 @@ pub(super) const ICON_PIXELS: u32 = 32;
 pub(super) const MAX_ICONS: usize = 64;
 
 impl Watcher {
-    /// Ask the CLI where Chrome listens. A frozen browser never answers, so the
-    /// question is dropped at `end`; asking must not start one that ended.
-    pub(super) fn chrome_address(&self, end: &Receiver<()>) -> Option<SocketAddr> {
-        if self.shared.stop.load(Ordering::Acquire) || !self.launcher.folder.is_alive() {
-            return None;
-        }
-        let mut asked = self
-            .launcher
-            .command(&["get", "cdp-url"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        while matches!(asked.try_wait(), Ok(None)) {
-            if end.recv_timeout(Duration::from_millis(20)) == Err(RecvTimeoutError::Disconnected) {
-                let _ = asked.kill();
-                break;
-            }
-        }
-        let output = asked.wait_with_output().ok()?;
-        cdp_address(&String::from_utf8_lossy(&output.stdout))
-    }
-
     /// Keep the tabs' titles as the pages set them, until `end` is dropped. The
     /// stream's list has them only as they were when a command ended.
     pub(super) fn follow_titles(&self, end: &Receiver<()>) {
-        let mut address = None;
         let mut wait = Duration::ZERO;
         while matches!(end.recv_timeout(wait), Err(RecvTimeoutError::Timeout)) {
             wait = TITLE_POLL;
-            if address.is_none() {
-                address = self.chrome_address(end);
-            }
-            let Some(from) = address else {
+            let Some(from) = chrome_address(&self.launcher.folder.0) else {
                 continue;
             };
             let Ok(pages) = listed_pages(from) else {
@@ -235,11 +208,22 @@ pub(super) fn tab_title(title: &str, url: &str) -> String {
     address.trim_end_matches('/').to_owned()
 }
 
-/// The address in Chrome's `ws://127.0.0.1:1234/devtools/…`, if it is local.
-pub(super) fn cdp_address(url: &str) -> Option<SocketAddr> {
-    let address = url.trim().strip_prefix("ws://")?.split('/').next()?;
-    let address: SocketAddr = address.parse().ok()?;
-    address.ip().is_loopback().then_some(address)
+/// Where the Chrome with its profile in `folder` listens, as it notes there
+/// itself. Asking the CLI could start a browser that has just ended.
+pub(super) fn chrome_address(folder: &Path) -> Option<SocketAddr> {
+    let notes = std::fs::read_dir(folder)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let note = entry.path().join("DevToolsActivePort");
+            let written = std::fs::metadata(&note).and_then(|note| note.modified());
+            Some((written.ok()?, note))
+        });
+    // One that crashed may have left its profile.
+    let (_, note) = notes.max()?;
+    let text = std::fs::read_to_string(note).ok()?;
+    let port = text.lines().next()?.trim().parse().ok()?;
+    Some((Ipv4Addr::LOCALHOST, port).into())
 }
 
 /// Ask Chrome for its pages.

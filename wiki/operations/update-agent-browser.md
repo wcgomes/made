@@ -43,7 +43,7 @@ A release can break these without a changelog entry. The code is in [`browser/`]
 | A background process whose Chrome did not start stays, with its files | "Opening…" for ever: Made asks `get url` once after each start |
 | Errors `driver_failed_to_start:` with `Chrome stderr`, and `engine_not_installed:` | A raw error instead of the reason and "Download browser" |
 
-Tab titles and icons do not come from the CLI, whose `tabs` message carries stale titles, but from Chrome's own `/json/list` at the address of `get cdp-url`.
+Tab titles and icons do not come from the CLI, whose `tabs` message carries stale titles, but from Chrome's own `/json/list`, at the port that Chrome notes in `DevToolsActivePort` of its profile, a folder that the CLI makes in `TMPDIR` (`TMP` on Windows).
 
 ## Related
 
