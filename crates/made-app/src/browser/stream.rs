@@ -72,7 +72,7 @@ impl Watcher {
                 // Another browser may have taken the place of the last unseen.
                 let now = std::fs::read_to_string(self.launcher.folder.pid_file()).ok();
                 if now.is_some() && now != process {
-                    self.set_running(false);
+                    *lock(&self.shared.sizing) = Sizing::default();
                     process = now;
                 }
             }
