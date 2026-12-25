@@ -34,4 +34,4 @@ Readiness: `analyze` must pass before implementation; review runs `verify` again
 
 - [x] 3.1 In driven tabs, without sending: typed text, then the feedback made in the panel, in each of the five agents. (executor: main)
 - [x] 3.2 `PRIVACY.md`, `README.md` where it describes the browser, `wiki/architecture.md`, `wiki/security.md` (page text in a message), and in `wiki/integration/adding-an-integration.md` that an agent must attach a pasted image path. (executor: main)
-- [ ] 3.3 Full suite, clippy, formatting; independent review with the lenses security, verification and experience; CI on the three systems. State what was seen only in CI. (executor: main)
+- [x] 3.3 Full suite, clippy, formatting; independent review with the lenses security, verification and experience; CI on the three systems. State what was seen only in CI. (executor: main)
