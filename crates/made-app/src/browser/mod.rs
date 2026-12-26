@@ -809,6 +809,40 @@ impl Drop for PaneBrowser {
 mod tests {
     use super::*;
 
+    /// Chrome 160 and later send the brightness and the two colors of an image
+    /// one after the other. Reading only the first left the page green.
+    #[test]
+    fn a_page_image_of_chrome_160_keeps_its_colors() {
+        // 520×96, as Chrome 160.0.8195 sent it: a white, a red and a blue band.
+        let image = stream::decode_frame(concat!(
+            "/9j/4AAQSkZJRgABAgAAAQABAAD/wAARCABgAggDACIAAREBAhEB/9sAQwAFAwQEBAMFBAQEBQUF",
+            "BgcMCAcHBwcPCwsJDBEPEhIRDxERExYcFxMUGhURERghGBodHR8fHxMXIiQiHiQcHh8e/9sAQwEF",
+            "BQUHBgcOCAgOHhQRFB4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4e",
+            "Hh4eHh4e/8QAFwABAAMAAAAAAAAAAAAAAAAAAAUICf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAW",
+            "AQEBAQAAAAAAAAAAAAAAAAAACAb/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oACAEAAAA/ALlgAAAA",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "AAAAADO8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "AAAAAAAAAAAAAAAAAARIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA//2gAIAQERAD8AAAAAAAAAAAAAAAAAAAAAAAx4AAAAAAAA",
+            "AAAAAAAAAAAAAKrAAAAAAAAAAAAAAAAAAAAAB//aAAgBAhEAPwAAAAAAAAAAAAAAAAAAAAAACjQA",
+            "AAAAAAAAAAAAAAAAAAAASKAAAAAAAAAAAAAAAAAAAAAD/9k=",
+        ))
+        .expect("the image is decoded");
+        assert_eq!(image.size, [520, 96]);
+        for (row, expected) in [
+            (16, [255, 255, 255]),
+            (48, [208, 32, 32]),
+            (80, [32, 64, 208]),
+        ] {
+            let [r, g, b, _] = image[(260, row)].to_array();
+            let off = [r, g, b]
+                .into_iter()
+                .zip(expected)
+                .map(|(is, to): (u8, u8)| is.abs_diff(to));
+            assert!(off.max() <= Some(4), "row {row}: {:?}", [r, g, b]);
+        }
+    }
+
     #[test]
     fn addresses_are_completed_and_anything_else_is_refused() {
         for (typed, opened) in [
