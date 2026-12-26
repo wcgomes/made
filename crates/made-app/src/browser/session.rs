@@ -259,7 +259,7 @@ pub(super) fn start_error(text: &str, computer: &str) -> Option<String> {
     if let Some((_, missing)) = said.split_once("error while loading shared libraries: ") {
         let library = missing.split(':').next().unwrap_or(missing);
         return Some(format!(
-            "{NOT_STARTED}: this {computer} lacks the library {library}"
+            "{NOT_STARTED}: this {computer} {LACKS_LIBRARY} {library}"
         ));
     }
     Some(format!("{NOT_STARTED}: {said}"))
@@ -344,9 +344,8 @@ impl Browser {
         })
     }
 
-    /// Take over what the server says of it. `chrome` tells whether one is
-    /// installed there.
-    pub(super) fn follow(&self, info: &BrowserInfo, chrome: bool) {
+    /// Take over what the server says of it.
+    pub(super) fn follow(&self, info: &BrowserInfo) {
         self.told.store(true, Ordering::Release);
         if self.commands.swap(info.commands, Ordering::AcqRel) < info.commands {
             *lock(&self.shared.used) = Some(Instant::now());
@@ -355,10 +354,6 @@ impl Browser {
         // It is connected again.
         page.error
             .take_if(|error| error == super::server::NOT_CONNECTED);
-        if !chrome {
-            // An agent asked for it: only its command hears why.
-            page.error.get_or_insert_with(|| NO_CHROME.to_owned());
-        }
         drop(page);
         let _ = self.signals.send(Signal::Look);
     }
@@ -497,7 +492,7 @@ pub(super) fn prepare(launcher: &Launcher, shared: &Shared, wake: &AppWake) -> b
         !shared.stop.load(Ordering::Acquire)
     };
     let result = match &launcher.place {
-        Place::Local(local) => local.chrome.prepare(&mut waiting),
+        Place::Local(local) => local.chrome.prepare(&mut |step| waiting(step.into())),
         Place::Server(browser) => browser.prepare(&mut waiting).then_some(Ok(())),
     };
     show(None);

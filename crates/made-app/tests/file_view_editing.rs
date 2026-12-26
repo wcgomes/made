@@ -1646,12 +1646,15 @@ fn a_save_cannot_reach_outside_the_root_through_an_escaping_symlink() {
     harness.type_text("typed");
     harness.settle();
 
-    // The file is swapped for a symlink out of the root after it was opened.
-    fs::remove_file(&doc).unwrap();
-    std::os::unix::fs::symlink(&outside, &doc).unwrap();
+    // The file is swapped for a symlink out of the root after it was opened,
+    // in one step: a moment without the file would be told as its deletion.
+    let link = temp.path().join("link");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    fs::rename(&link, &doc).unwrap();
     harness.save_shortcut();
     harness.wait_saved();
     harness.settle();
+    let notice = harness.pane.notice().cloned();
 
     assert_eq!(
         fs::read(&outside).unwrap(),
@@ -1661,10 +1664,9 @@ fn a_save_cannot_reach_outside_the_root_through_an_escaping_symlink() {
     assert!(fs::symlink_metadata(&doc).unwrap().file_type().is_symlink());
     assert!(harness.pane.has_unsaved_edits(), "the edits are kept");
     assert!(
-        matches!(harness.pane.notice(), Some(made_app::unsaved::Notice::SaveFailed(reason))
+        matches!(&notice, Some(made_app::unsaved::Notice::SaveFailed(reason))
             if reason.contains("outside the workspace root")),
-        "{:?}",
-        harness.pane.notice()
+        "{notice:?}"
     );
 }
 

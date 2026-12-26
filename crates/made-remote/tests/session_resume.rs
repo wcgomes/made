@@ -206,11 +206,12 @@ fn each_program_resumes_its_session_directly_in_its_folder() {
             output.windows(7).any(|window| window == b"STARTED")
         });
         let expected = format!("{}|{arguments} {SESSION}", host.work.display());
-        // OpenCode's version is asked before it is offered.
+        // OpenCode's version is asked before it is offered, and Codex's
+        // plugins are looked at in the background.
         let starts: Vec<_> = host
             .starts()
             .into_iter()
-            .filter(|line| !line.ends_with("--version"))
+            .filter(|line| !line.ends_with("--version") && !line.contains("|plugin "))
             .collect();
         assert_eq!(starts, [expected], "{program}");
         tab.close(&identity);

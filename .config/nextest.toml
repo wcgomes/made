@@ -34,3 +34,10 @@ test-group = 'one-at-a-time'
 platform = 'cfg(windows)'
 filter = 'package(made-app) & binary(hung_children)'
 threads-required = 'num-test-threads'
+
+# These time a wake in milliseconds, and a shared runner can stall for longer
+# than any limit that still tells a wake from a timer (1.1 s seen on macOS). A
+# stall passes; a result that waits for a timer is late in every attempt.
+[[profile.ci.overrides]]
+filter = 'package(made-app) & binary(idle_wake)'
+retries = 2

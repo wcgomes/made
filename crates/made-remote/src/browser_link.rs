@@ -103,6 +103,8 @@ pub enum ToHost {
     },
     /// Raw bytes of it.
     StorePart,
+    /// The user agreed: download a Chrome, once the browser command is stored.
+    Download,
     /// Say again what there is: something outside this tab may have changed it.
     Look,
 }
@@ -145,11 +147,34 @@ pub enum ToPanel {
 pub struct HostState {
     /// The SHA-256 of the browser commands that the server has.
     pub stored: Vec<String>,
-    /// There is a Chrome or Chromium.
-    pub chrome: bool,
+    pub chrome: ServerChrome,
+    /// The command by which the user installs the system libraries that Chrome
+    /// needs, where there is one.
+    pub libraries: Option<String>,
     pub browsers: Vec<BrowserInfo>,
     /// Conversations of subagents, each with the one it belongs to.
     pub roots: Vec<(Key, Key)>,
+}
+
+/// The Chrome of a server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServerChrome {
+    Found,
+    /// There is none, and why the last download failed.
+    Missing {
+        failure: Option<String>,
+    },
+    /// Megabytes so far and in all; zeros before the first is known.
+    Downloading {
+        done: u64,
+        total: u64,
+    },
+}
+
+impl Default for ServerChrome {
+    fn default() -> Self {
+        Self::Missing { failure: None }
+    }
 }
 
 /// One browser of the tab.
@@ -163,7 +188,7 @@ pub struct BrowserInfo {
     pub streams: bool,
     /// How many commands agents gave so far.
     pub commands: u64,
-    /// An agent's command waits until the browser command is stored.
+    /// An agent's command waits until the browser can start.
     pub waits: bool,
 }
 

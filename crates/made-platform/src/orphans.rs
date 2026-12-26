@@ -17,10 +17,21 @@ pub fn collect_orphans() {
 
 /// Collect every dead child now. Only for a process that is about to end and
 /// waits for no child any more. Does nothing in one that takes no orphans.
+///
+/// A dead one can be collected only when its last thread has ended, which takes
+/// a large program a moment, and only then its own dead children come here.
 pub fn collect_dead_children() {
     #[cfg(target_os = "linux")]
     if linux::ADOPTS.load(std::sync::atomic::Ordering::Relaxed) {
-        linux::collect(&linux::dead_children());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let dead = linux::dead_children();
+            linux::collect(&dead);
+            if dead.is_empty() || std::time::Instant::now() > deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 }
 
