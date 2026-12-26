@@ -1435,9 +1435,6 @@ fn root_gone_and_back_between_two_looks(shell_error: bool) {
         .workspace_mut(id)
         .unwrap()
         .set_shell_root_revalidation_interval(Duration::from_secs(2));
-    let config = credentials(model.workbench().unwrap());
-    let mut bridge = connect(&config);
-    state_with_view(&mut bridge, 1, None);
     if shell_error {
         // The sleep keeps back the prompt, which reports the right folder.
         type_command(
@@ -1447,11 +1444,13 @@ fn root_gone_and_back_between_two_looks(shell_error: bool) {
         pump_until(&mut model, &ctx, |model| {
             model.workbench().unwrap().shell_cwd_error().is_some()
         });
-        // The report takes back the mark that the error itself made.
         assert!(unavailable(&model));
-        state_with_view(&mut bridge, 2, None);
-        pump_until(&mut model, &ctx, |model| !unavailable(model));
     }
+    // The first report takes back the mark that the error itself made.
+    let config = credentials(model.workbench().unwrap());
+    let mut bridge = connect(&config);
+    state_with_view(&mut bridge, 1, None);
+    pump_until(&mut model, &ctx, |model| !unavailable(model));
     // The worker's first look finds the root.
     let looked = Instant::now() + Duration::from_millis(500);
     pump_until(&mut model, &ctx, |_| Instant::now() >= looked);
@@ -1461,7 +1460,7 @@ fn root_gone_and_back_between_two_looks(shell_error: bool) {
     );
 
     std::fs::remove_dir_all(&workspace).unwrap();
-    state_with_view(&mut bridge, 3, None);
+    state_with_view(&mut bridge, 2, None);
     pump_until(&mut model, &ctx, unavailable);
     std::fs::create_dir(&workspace).unwrap();
     let back = Instant::now();
