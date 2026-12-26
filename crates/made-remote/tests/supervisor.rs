@@ -2245,7 +2245,7 @@ mod editing {
             }
         };
         let answer = String::from_utf8_lossy(answer.as_bytes()).into_owned();
-        assert!(answer.contains("\"chrome\":false"), "{answer}");
+        assert!(answer.contains("\"chrome\":{\"Missing"), "{answer}");
         assert!(
             before < 2 * 1024 * 1024,
             "{before} bytes of output came first"

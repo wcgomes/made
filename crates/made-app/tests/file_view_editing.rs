@@ -1653,8 +1653,8 @@ fn a_save_cannot_reach_outside_the_root_through_an_escaping_symlink() {
     fs::rename(&link, &doc).unwrap();
     harness.save_shortcut();
     harness.wait_saved();
-    let notice = harness.pane.notice().cloned();
     harness.settle();
+    let notice = harness.pane.notice().cloned();
 
     assert_eq!(
         fs::read(&outside).unwrap(),

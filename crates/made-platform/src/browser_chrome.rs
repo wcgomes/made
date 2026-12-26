@@ -331,16 +331,18 @@ impl Chrome {
             if stopped() {
                 return Err(STOPPED.to_owned());
             }
+            self.note_progress(attempt);
             std::thread::sleep(POLL);
         }
         if let Some(pid) = self.installer() {
             // Of a Made that quit. One that stands still is not waited for.
             let _ = self.follow(attempt, &mut || Ok(!is_running(pid)));
         }
-        self.settle_install();
         if stopped() {
+            // That installer may still be writing: the next one settles it.
             return Err(STOPPED.to_owned());
         }
+        self.settle_install();
         // A failure counts too: once a week is enough.
         self.write_note("checked", "")?;
         // A file, not a pipe: the installer finishes also when Made exits.
@@ -395,11 +397,7 @@ impl Chrome {
             if written != size {
                 size = written;
                 moved = Instant::now();
-                if let Some(now) = last_progress(&std::fs::read_to_string(&log).unwrap_or_default())
-                {
-                    *lock(&attempt.progress) = now;
-                    notify_change();
-                }
+                self.note_progress(attempt);
             } else if moved.elapsed() > STALLED {
                 return Ok(false);
             }
@@ -409,6 +407,16 @@ impl Chrome {
             std::thread::sleep(POLL);
         }
         Ok(true)
+    }
+
+    /// Take the progress from what the running installer wrote.
+    fn note_progress(&self, attempt: &Attempt) {
+        let Some(now) = last_progress(&self.note("install.log")) else {
+            return;
+        };
+        if std::mem::replace(&mut *lock(&attempt.progress), now) != now {
+            notify_change();
+        }
     }
 
     /// The installer that runs, or did when its Made ended.
@@ -875,6 +883,68 @@ mod tests {
         assert!(!is_running(pid));
         assert!(folders_in(&chrome.home).is_empty() && chrome.installer().is_none());
         assert_eq!(waiting.join().unwrap(), Some(Err(STOPPED.to_owned())));
+    }
+
+    #[test]
+    fn a_tab_that_waits_for_another_shows_its_progress_and_uses_what_it_got() {
+        let _turn = lock(&TURN);
+        let Some(fixture) = Fixture::new("echo again > \"$HOME.ran\"") else {
+            return;
+        };
+        let chrome = fixture.chrome();
+        chrome.choose(true).unwrap();
+        // As another process that downloads.
+        let other = std::fs::File::create(chrome.notes.join("lock")).unwrap();
+        other.lock().unwrap();
+        let log = "  Downloading Chrome 2 for this\n\r  10/192 MB (5%)";
+        chrome.write_note("install.log", log).unwrap();
+        let mut other = Some(other);
+        let done = chrome.prepare(&mut |step| {
+            if step == Step::Download(10, 192) && other.is_some() {
+                fixture.add("chrome-2");
+                other = None;
+            }
+            true
+        });
+        assert_eq!((done, other.is_none()), (Some(Ok(())), true));
+        assert_eq!(chrome.versions(), ["chrome-2"]);
+    }
+
+    #[test]
+    fn stopping_leaves_an_installer_of_another_process_alone() {
+        let _turn = lock(&TURN);
+        let Some(fixture) = Fixture::new(WORKS) else {
+            return;
+        };
+        fixture.add("chrome-3");
+        let chrome = fixture.chrome();
+        chrome.choose(true).unwrap();
+        let log = "  Downloading Chrome 3 for this computer\n";
+        chrome.write_note("install.log", log).unwrap();
+        let own = std::process::id().to_string();
+        chrome.write_note(INSTALLING, &own).unwrap();
+        let waiting = chrome.clone();
+        let waiting = std::thread::spawn(move || waiting.prepare(&mut |_| true));
+        while waited_for(&chrome.home).is_none() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(POLL * 2);
+        chrome.stop();
+        assert_eq!(waiting.join().unwrap(), Some(Err(STOPPED.to_owned())));
+        assert!(chrome.installer().is_some() && chrome.versions().is_empty());
+        assert_eq!(folders_in(&chrome.home), ["chrome-3"]);
+    }
+
+    #[test]
+    fn the_command_for_the_libraries_can_be_pasted_into_a_shell() {
+        if PlatformFamily::current() != PlatformFamily::Linux {
+            return;
+        }
+        let command = |cli: &str| libraries_command(Path::new(cli)).unwrap();
+        let plain = "/home/me/.local/agent-browser";
+        assert_eq!(command(plain), format!("{plain} install --with-deps"));
+        let quoted = r"'/home/my '\''s; x/agent-browser' install --with-deps";
+        assert_eq!(command("/home/my 's; x/agent-browser"), quoted);
     }
 
     #[test]

@@ -506,7 +506,10 @@ impl Inner {
         };
         state.agreed = false;
         if state.closed || state.downloading.is_some() || self.places.chrome().is_some() {
-            return;
+            // The panel takes it for running until it hears otherwise.
+            state.told = state.told.take().map(|_| HostState::default());
+            drop(state);
+            return self.tell();
         }
         state.downloading = Some((0, 0));
         state.failure = None;
@@ -1588,6 +1591,29 @@ echo "$@ with $AGENT_BROWSER_EXECUTABLE_PATH"
             .find(|(name, _)| name == "AGENT_BROWSER_EXECUTABLE_PATH");
         let chrome = PathBuf::from(&chrome.unwrap().1);
         assert!(chrome.starts_with(tab.places.home.join(".agent-browser/browsers/chrome-2")));
+    }
+
+    #[test]
+    fn who_agrees_after_another_tab_downloaded_hears_of_it() {
+        let _turn = lock(&TURN);
+        let Some(mut tab) = bare("echo ran > \"$HOME.ran\"") else {
+            return;
+        };
+        assert_eq!(tab.send(), None);
+        let version = tab.places.home.join(".agent-browser/browsers/chrome-2");
+        let app = version.join("Google Chrome for Testing.app/Contents/MacOS");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(app.join("Google Chrome for Testing"), "").unwrap();
+        fs::write(version.join("chrome"), "").unwrap();
+        tab.panel.send(&ToHost::Download);
+        tab.settle(|state| state.chrome == ServerChrome::Found);
+        assert!(!tab.places.home.with_extension("ran").exists());
+
+        // An installed one wins from the next browser on.
+        let mut places = tab.places.clone();
+        assert!(places.chrome().unwrap().starts_with(&version));
+        places.chrome = chrome;
+        assert_eq!(places.chrome(), chrome());
     }
 
     #[test]

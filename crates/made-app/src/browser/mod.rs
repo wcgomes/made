@@ -2737,6 +2737,11 @@ echo '✓ Chrome 2 installed successfully'
         let error = until("the command's own error", || tab.pane.page().error);
         assert_eq!(error, "net::ERR_FAILED");
         assert!(!tab.pane.asks());
+        let told = tab
+            .pane
+            .libraries_command("this server lacks the library libnss3.so");
+        assert_eq!(told.is_some(), cfg!(target_os = "linux"));
+        assert_eq!(tab.pane.libraries_command("net::ERR_FAILED"), None);
     }
 
     /// Every browser takes threads here, so a server cannot have any number.

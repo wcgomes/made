@@ -417,6 +417,7 @@ impl Host {
     /// The user agreed to bring what is missing to the server.
     pub(super) fn agree(self: &Arc<Self>) {
         let mut state = lock(&self.state);
+        state.failure = None;
         if matches!(state.told.chrome, ServerChrome::Missing { .. }) {
             if let Some(link) = &state.link {
                 // It waits there for the browser command.

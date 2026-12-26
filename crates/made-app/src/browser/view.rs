@@ -886,7 +886,8 @@ impl Workbench {
                 .color(theme::TEXT_PRIMARY),
         );
         let copies = question.send.map(|megabytes| {
-            format!("Made copies agent-browser ({megabytes} MB) to your data folder there.")
+            format!("Made copies agent-browser ({megabytes} MB) to your data folder there and keeps it for \
+                     later.")
         });
         let downloads = question.download.then(|| {
             "The server downloads Chrome for Testing from Google to your home folder there (about \
@@ -909,7 +910,7 @@ impl Workbench {
             self.terms_link(ui);
         }
         if let Some(failure) = &question.failure {
-            let text = format!("{}.", failure.trim_end_matches('.'));
+            let text = format!("{}.", sanitize_display(failure, 300).trim_end_matches('.'));
             ui.label(RichText::new(text).size(12.5).color(theme::ERROR));
         }
         let label = if question.download {
