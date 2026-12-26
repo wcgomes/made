@@ -50,16 +50,16 @@ const VISIBLE_PUMP_BUDGET: std::time::Duration = std::time::Duration::from_milli
 /// What the coalesced drain of a terminal nobody sees may take: it is not
 /// painted, and it runs once per [`crate::wake::HIDDEN_COALESCE`], so it takes
 /// more than a frame's share. A time budget keeps that frame short for the
-/// tab that is shown. Other frames drain a hidden terminal at the visible
-/// caps.
-///
-/// Between those drains it takes next to nothing, so that several busy tabs do
-/// not lengthen every frame of the one that is shown.
-const HIDDEN_FRAME_BYTES: usize = 32 * 1024;
-const HIDDEN_FRAME_BUDGET: std::time::Duration = std::time::Duration::from_millis(1);
+/// tab that is shown.
 const MAX_HIDDEN_PTY_EVENTS_PER_DRAIN: usize = 8192;
 const MAX_HIDDEN_PTY_BYTES_PER_DRAIN: usize = 4 * 1024 * 1024;
 const HIDDEN_PUMP_BUDGET: std::time::Duration = std::time::Duration::from_millis(12);
+
+/// What a hidden terminal takes in the frames between those drains: next to
+/// nothing, so that several busy tabs do not lengthen every frame of the one
+/// that is shown.
+const HIDDEN_FRAME_BYTES: usize = 32 * 1024;
+const HIDDEN_FRAME_BUDGET: std::time::Duration = std::time::Duration::from_millis(1);
 
 /// A coalesced drain counts as due this much before its window ends, so the
 /// frame asked for at the window's end (or a wake that was coalesced with it

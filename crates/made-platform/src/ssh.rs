@@ -17,6 +17,9 @@ use std::{
 
 pub const SSH_CHUNK_BYTES: usize = 64 * 1024;
 pub const SSH_QUEUE_CHUNKS: usize = 256;
+/// Most reads of its output that wait: what comes after a Ctrl-C waits behind
+/// them.
+const SSH_OUTPUT_CHUNKS: usize = 32;
 
 #[derive(Clone)]
 pub struct SshDestination {
@@ -1128,7 +1131,7 @@ impl SshProcess {
         let mut stdout = child.stdout.take().ok_or_else(SshFailure::io)?;
         let stderr = child.stderr.take().ok_or_else(SshFailure::io)?;
         let (input, rx) = mpsc::sync_channel::<Vec<u8>>(SSH_QUEUE_CHUNKS);
-        let (tx, output) = mpsc::sync_channel(SSH_QUEUE_CHUNKS);
+        let (tx, output) = mpsc::sync_channel(SSH_OUTPUT_CHUNKS);
         let stopped = Arc::new(AtomicBool::new(false));
         let stop = stopped.clone();
         let errors = tx.clone();

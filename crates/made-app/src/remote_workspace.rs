@@ -2729,7 +2729,14 @@ impl RemoteWorkspace {
                     // is already covered by it.
                     let covered =
                         |requested: Option<&Instant>| requested.is_some_and(|at| *at > started);
-                    if !covered(self.read_requested.get(path)) {
+                    // The server begins to watch on another thread, though: a
+                    // read answered before this may have come first too.
+                    let answered = self
+                        .projection
+                        .directories
+                        .get(path)
+                        .is_some_and(|listing| listing.freshness == Freshness::Current);
+                    if answered || !covered(self.read_requested.get(path)) {
                         self.stale_directory(path);
                     }
                     if *path == self.root && !covered(self.git_started.as_ref()) {

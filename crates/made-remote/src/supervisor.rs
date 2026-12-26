@@ -906,7 +906,7 @@ struct Attachment {
 
 /// Most bytes of terminal output in the data lane at once. On a slow connection
 /// everything behind them waits, also what follows a Ctrl-C.
-const MAX_QUEUED_OUTPUT: usize = 256 * 1024;
+pub const MAX_QUEUED_OUTPUT: usize = 128 * 1024;
 
 /// Most chunks of output that wait between the PTY and that lane.
 const PTY_QUEUE_CHUNKS: usize = MAX_QUEUED_OUTPUT / made_terminal::pty::READ_CHUNK_MAX;
@@ -1695,7 +1695,7 @@ impl Supervisor {
         let mut reader = stream.try_clone().map_err(io_error)?;
         let writer = stream.try_clone().map_err(io_error)?;
         reader.set_read_timeout(None).map_err(io_error)?;
-        made_platform::send_buffer::limit_send_buffer(&writer, MAX_QUEUED_OUTPUT);
+        made_platform::tcp_buffers::limit_tcp_buffers(&writer, MAX_QUEUED_OUTPUT);
         // Attached is queued and the new streams exist. Only then replace the
         // previous frontend and confirm the epoch.
         self.detach_frontend();

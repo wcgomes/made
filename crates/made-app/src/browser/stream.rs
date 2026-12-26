@@ -75,6 +75,7 @@ impl Watcher {
                 if now.is_some() && now != process {
                     *lock(&self.shared.sizing) = Sizing::default();
                     process = now;
+                    imageless = 0;
                 }
             }
             self.set_running(running);
@@ -84,7 +85,8 @@ impl Watcher {
                     connections += 1;
                     let before = lock(&self.shared.frame).0;
                     if imageless < MAX_IMAGELESS {
-                        self.expect_image(before);
+                        // Longer each time: it may only be slow to arrive.
+                        self.expect_image(before, FIRST_IMAGE_LATE * 2_u32.pow(imageless));
                     }
                     let ended = self.stream(line, connections, signals);
                     imageless = if lock(&self.shared.frame).0 == before {
@@ -116,10 +118,10 @@ impl Watcher {
 
     /// Connect again when no image comes: Chrome may leave out the first one of
     /// a page that stands still, and the panel would stay empty.
-    fn expect_image(&self, before: u64) {
+    fn expect_image(&self, before: u64, late: Duration) {
         let (shared, signals) = (Arc::clone(&self.shared), self.signals.clone());
         std::thread::spawn(move || {
-            std::thread::sleep(FIRST_IMAGE_LATE);
+            std::thread::sleep(late);
             if lock(&shared.frame).0 == before {
                 let _ = signals.send(Signal::Restart);
             }

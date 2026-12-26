@@ -282,6 +282,7 @@ fn frontend() -> io::Result<()> {
     )?;
     let mut stream = connection.into_stream();
     stream.set_read_timeout(None)?;
+    made_platform::tcp_buffers::limit_tcp_buffers(&stream, supervisor::MAX_QUEUED_OUTPUT);
     write_envelope(&mut stream, &first)?;
     // Each direction runs on its own thread and the first to end decides: a
     // blocked stdin read must not keep this process alive once the supervisor

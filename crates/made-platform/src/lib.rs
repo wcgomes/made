@@ -3277,11 +3277,11 @@ mod os_bytes;
 mod private_input;
 mod private_socket;
 mod process;
-pub mod send_buffer;
 pub mod shell_integration;
 mod spawn_gate;
 pub mod ssh;
 pub mod ssh_askpass;
+pub mod tcp_buffers;
 mod windows_names;
 pub use detach::{
     create_private_directory_new, create_private_file_new, ensure_private_directory,

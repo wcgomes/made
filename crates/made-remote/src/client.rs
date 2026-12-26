@@ -65,6 +65,9 @@ impl ClientStream for SshProcess {
 /// How many cancelled or expired request ids are remembered. A peer answers
 /// late within moments, so only the most recent ones matter.
 const MAX_ABANDONED_IDS: usize = 256;
+/// Terminal output that waits for the UI, in bytes: the rest waits on the
+/// server, so that what follows a Ctrl-C shows soon.
+const MAX_WAITING_OUTPUT: usize = 2 * 1024 * 1024;
 
 /// The reply to a request nobody on the UI thread waits for, see
 /// [`RemoteClient::request_background`].
@@ -132,6 +135,14 @@ pub struct TerminalFrame {
 enum QueuedTerminal {
     Output(TerminalFrame),
     Other(PtyEvent),
+}
+impl QueuedTerminal {
+    fn size(&self) -> usize {
+        match self {
+            Self::Output(frame) => frame.bytes.len(),
+            Self::Other(_) => 0,
+        }
+    }
 }
 struct State {
     identity: Identity,
@@ -508,7 +519,8 @@ impl State {
                         return Ok(());
                     }
                 }
-                if self.terminal.len() >= MAX_QUEUED_CHUNKS {
+                let waiting: usize = self.terminal.iter().map(QueuedTerminal::size).sum();
+                if self.terminal.len() >= MAX_QUEUED_CHUNKS || waiting >= MAX_WAITING_OUTPUT {
                     return Err(ProtocolError::Limit);
                 }
                 if *done {
@@ -1240,7 +1252,9 @@ fn run(mut stream: impl ClientStream, weak: Weak<Mutex<State>>, heartbeat_interv
         // The stream ended in this pass: what it delivered before the end is
         // decoded first, and nothing is read after it.
         let mut ended = false;
-        if held.is_none() && state.connected {
+        // Only once what was read before is decoded: while the UI takes less
+        // than arrives, the rest waits on the server and not in memory here.
+        if held.is_none() && state.connected && inbound.is_empty() {
             for _ in 0..16 {
                 match stream.poll() {
                     None => break,
@@ -1273,6 +1287,7 @@ fn run(mut stream: impl ClientStream, weak: Weak<Mutex<State>>, heartbeat_interv
                     }
                 }
             }
+            busy |= offset > 0;
             inbound.drain(..offset);
         }
         // A `Closed` reply already ended the session and kept its reply.
@@ -1698,6 +1713,51 @@ mod tests {
         let before = woke();
         client.disconnect();
         until("a disconnect did not wake the UI", || woke() > before);
+    }
+
+    /// A UI that takes output slowly holds the stream back: what it did not
+    /// take is not gathered in memory.
+    #[test]
+    fn output_the_ui_does_not_take_is_not_read_from_the_stream() {
+        const FRAMES: usize = 400;
+        let stream = Counting::default();
+        let root = RemotePath::new(b"/project".to_vec()).unwrap();
+        let client =
+            RemoteClient::new(CountingStream(stream.clone(), 0), identity(), root).unwrap();
+        let frame = WireEnvelope::new(
+            client.identity(),
+            1u64 << 63,
+            Operation::TerminalOutput {
+                data: Chunk::new(vec![b'x'; MAX_CHUNK_BYTES]).unwrap(),
+                done: false,
+            },
+        );
+        for _ in 0..FRAMES {
+            stream.feed(&frame);
+        }
+        let left = || stream.inbound.lock().unwrap().len();
+        let settled = || {
+            let mut before = usize::MAX;
+            until("the client went on reading", || {
+                std::mem::replace(&mut before, left()) == left()
+            });
+            left()
+        };
+        // The queue, and at most two reads of 16 pieces.
+        let queue = MAX_WAITING_OUTPUT / MAX_CHUNK_BYTES;
+        assert!(FRAMES - settled() <= queue + 32, "{} left", left());
+        let mut transport = client.terminal_transport();
+        for _ in 0..40 {
+            assert!(transport.poll().is_some());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(FRAMES - settled() <= 40 + queue + 32, "{} left", left());
+        // Everything arrives.
+        let mut taken = 40;
+        until("output was lost", || {
+            taken += usize::from(transport.poll().is_some());
+            taken == FRAMES
+        });
     }
 
     /// A wake says whether it announces terminal output alone, so the UI can
