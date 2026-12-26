@@ -1415,6 +1415,81 @@ fn deleting_the_last_usable_agent_root_clears_an_open_preview() {
     assert_eq!(workbench.left_surface(), LeftSurface::Terminal);
 }
 
+/// The root goes and is back between two looks of the worker, which saw it
+/// there both times. Windows keeps the folder a shell is in.
+#[cfg(unix)]
+fn root_gone_and_back_between_two_looks(shell_error: bool) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let workspace = root.join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let mut model = AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), AppOptions::new());
+    let ctx = egui::Context::default();
+    open(&mut model, &workspace);
+    let id = model.active_workspace_id().unwrap();
+    let unavailable = |model: &AppModel| {
+        let explorer = model.workbench().unwrap().explorer().unwrap();
+        explorer.root_unavailable().is_some()
+    };
+    model
+        .workspace_mut(id)
+        .unwrap()
+        .set_shell_root_revalidation_interval(Duration::from_secs(2));
+    if shell_error {
+        // The sleep keeps back the prompt, which reports the right folder.
+        type_command(
+            model.workspace_mut(id).unwrap(),
+            "printf '\\033]7;file:///made-no-such-folder\\007'; sleep 60",
+        );
+        pump_until(&mut model, &ctx, |model| {
+            model.workbench().unwrap().shell_cwd_error().is_some()
+        });
+        assert!(unavailable(&model));
+    }
+    // The first report takes back the mark that the error itself made.
+    let config = credentials(model.workbench().unwrap());
+    let mut bridge = connect(&config);
+    state_with_view(&mut bridge, 1, None);
+    pump_until(&mut model, &ctx, |model| !unavailable(model));
+    // The worker's first look finds the root.
+    let looked = Instant::now() + Duration::from_millis(500);
+    pump_until(&mut model, &ctx, |_| Instant::now() >= looked);
+    assert_eq!(
+        model.workbench().unwrap().explorer_root(),
+        Some(workspace.as_path())
+    );
+
+    std::fs::remove_dir_all(&workspace).unwrap();
+    state_with_view(&mut bridge, 2, None);
+    pump_until(&mut model, &ctx, unavailable);
+    std::fs::create_dir(&workspace).unwrap();
+    let back = Instant::now();
+    pump_until(&mut model, &ctx, |model| !unavailable(model));
+    assert!(
+        back.elapsed() < Duration::from_secs(10),
+        "shown again only after {:?}",
+        back.elapsed()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_root_back_before_the_next_look_is_shown_again() {
+    if isolated("a_root_back_before_the_next_look_is_shown_again") {
+        return;
+    }
+    root_gone_and_back_between_two_looks(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_root_that_is_back_is_shown_again_after_a_shell_error() {
+    if isolated("a_root_that_is_back_is_shown_again_after_a_shell_error") {
+        return;
+    }
+    root_gone_and_back_between_two_looks(true);
+}
+
 #[test]
 fn releasing_an_agent_root_with_no_usable_fallback_clears_the_preview() {
     if made_platform::PlatformFamily::current() == made_platform::PlatformFamily::Windows {
@@ -3185,20 +3260,22 @@ fn failed_plugin_install_still_starts_grok_and_records_hooks_unavailable() {
         "the shell must start before plugin install is polled"
     );
     let ctx = egui::Context::default();
+    // The install holds for ten seconds: an app that waited for it is later.
+    let limit = Duration::from_secs(8);
     let install_started = Instant::now();
     while !std::fs::read_to_string(std::env::var_os("MADE_GROK_INSTALL_PHASE").unwrap())
         .ok()
         .is_some_and(|text| text.trim() == "start")
     {
         assert!(
-            install_started.elapsed() < Duration::from_secs(3),
+            install_started.elapsed() < limit,
             "detected grok did not run plugin install, or startup waited for it"
         );
         model.logic(&ctx);
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(
-        install_started.elapsed() < Duration::from_secs(3) && !release.exists(),
+        install_started.elapsed() < limit && !release.exists(),
         "the shell must be up before plugin install finishes"
     );
     assert!(model

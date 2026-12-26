@@ -1259,6 +1259,9 @@ pub struct Workbench {
     /// What the worker watches: the shell-owned root, its generation and the
     /// check interval; `None` while an agent owns the root.
     shell_root_watch: Option<(PathBuf, RootGeneration, Duration)>,
+    /// The root was marked unavailable without the worker: it looks again and
+    /// reports what it finds, also when that is what it last reported.
+    shell_root_recheck: bool,
     shell_root_check_interval: Duration,
     /// The integrations this tab was built with, in catalog order.
     integrations: IntegrationList,
@@ -1749,6 +1752,7 @@ impl Workbench {
             shell_root_worker: ShellRootWorker::start(wake.clone()),
             shell_root_unavailable: None,
             shell_root_watch: None,
+            shell_root_recheck: false,
             integrations,
             tab_states,
             shell_root_check_interval: SHELL_ROOT_REVALIDATION_INTERVAL,
@@ -8715,6 +8719,10 @@ impl Workbench {
         while let Some(result) = self.shell_root_worker.try_recv() {
             latest = Some(result);
         }
+        // What was found before the root was marked says nothing about it now.
+        if self.shell_root_recheck {
+            return;
+        }
         let Some(result) = latest else {
             return;
         };
@@ -8733,14 +8741,7 @@ impl Workbench {
         ) {
             ShellRootTransition::Unchanged => {}
             ShellRootTransition::BecameUnavailable(detail) => {
-                self.diag.log_mut().record(
-                    LogLevel::Warn,
-                    format!(
-                        "shell directory unavailable at {}: {}; keeping the last usable tree",
-                        result.path.display(),
-                        detail
-                    ),
-                );
+                self.log_shell_root_unavailable(&result.path, &detail);
                 self.invalidate_preview_for_unavailable_root(detail);
                 self.last_activity = now;
             }
@@ -8771,6 +8772,16 @@ impl Workbench {
         }
     }
 
+    fn log_shell_root_unavailable(&mut self, root: &Path, detail: &str) {
+        self.diag.log_mut().record(
+            LogLevel::Warn,
+            format!(
+                "shell directory unavailable at {}: {detail}; keeping the last usable tree",
+                root.display()
+            ),
+        );
+    }
+
     /// Tell the worker which root to watch: the shell-owned one, at the
     /// configured interval, and nothing while an agent owns the root. The
     /// worker reports the state it finds and then every change, so this runs
@@ -8791,8 +8802,11 @@ impl Workbench {
                     )
                 })
         };
-        if wanted != self.shell_root_watch && self.shell_root_worker.watch(wanted.clone()) {
+        if (wanted != self.shell_root_watch || self.shell_root_recheck)
+            && self.shell_root_worker.watch(wanted.clone())
+        {
             self.shell_root_watch = wanted;
+            self.shell_root_recheck = false;
         }
     }
 
@@ -9122,7 +9136,12 @@ impl Workbench {
 
     /// No active session released the agent root. If the resulting fallback is
     /// itself gone, do not leave the previous preview/tree presented as usable:
-    /// clear the preview and return to the explicit unavailable state.
+    /// clear the preview and return to the explicit unavailable state. The
+    /// worker did not see it go, so it is told to look again: otherwise a root
+    /// that is back before its next look would stay marked.
+    ///
+    /// The one look here on the frame path only words the mark: the root is
+    /// already known to be unusable.
     fn settle_no_active_root(&mut self, root: &Path) {
         if usable_directory(root) {
             self.shell_root_unavailable = None;
@@ -9130,10 +9149,18 @@ impl Workbench {
                 explorer.clear_root_unavailable();
             }
         } else {
-            self.invalidate_preview_for_unavailable_root(format!(
-                "the effective root {} is unavailable",
-                root.display()
-            ));
+            let detail = probe_directory(root)
+                .err()
+                .unwrap_or_else(|| format!("the effective root {} is unavailable", root.display()));
+            if let ShellRootTransition::BecameUnavailable(detail) = apply_shell_root_availability(
+                &mut self.shell_root_unavailable,
+                root,
+                &Err(detail.clone()),
+            ) {
+                self.log_shell_root_unavailable(root, &detail);
+            }
+            self.shell_root_recheck = true;
+            self.invalidate_preview_for_unavailable_root(detail);
         }
     }
 
@@ -10803,7 +10830,7 @@ fn usable_directory(path: &Path) -> bool {
 }
 
 /// Validate that a path is still a readable, local directory without changing
-/// the caller's UI. Used only by the background revalidator.
+/// the caller's UI.
 fn probe_directory(path: &Path) -> Result<(), String> {
     if path.as_os_str().is_empty() || !path.is_absolute() {
         return Err("directory path is empty or not absolute".to_owned());
@@ -13345,6 +13372,7 @@ mod tests {
             shell_root_worker: ShellRootWorker::start(AppWake::new()),
             shell_root_unavailable: None,
             shell_root_watch: None,
+            shell_root_recheck: false,
             shell_root_check_interval: SHELL_ROOT_REVALIDATION_INTERVAL,
             integrations: PRODUCT,
             tab_states: Slots::from_list(PRODUCT, |entry| {
