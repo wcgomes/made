@@ -12308,7 +12308,7 @@ mod tests {
             // It ends where it began, within one step.
             let output = (0..90).map(|_| panel.idle()).last().unwrap();
             let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
-            assert_eq!(delay.is_zero(), in_use);
+            assert_eq!(delay <= crate::metrics::BUSY_REPAINT_INTERVAL, in_use);
         }
         // Who sees the page is told in words.
         let mut panel = Commenting::new(BrowserLayout::Split);
@@ -12318,7 +12318,7 @@ mod tests {
             let output = (0..90).map(|_| panel.idle()).last().unwrap();
             assert_eq!(text_rect(&output, "In use by the agent").is_some(), in_use);
             let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
-            assert_eq!(delay.is_zero(), in_use);
+            assert_eq!(delay <= crate::metrics::BUSY_REPAINT_INTERVAL, in_use);
         }
 
         // Before the first mark the button says why it waits, and F6 leaves it.
