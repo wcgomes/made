@@ -200,11 +200,14 @@ enum ShellRootTransition {
 
 /// Apply an availability observation, deduplicating repeated failures at the
 /// same path. This is the state machine behind "mark once and recover once";
-/// callers log only the two transition variants.
+/// callers log only the two transition variants. `marked` tells that the tree
+/// is shown as unavailable, also when no observation said so: an agent can
+/// leave a root that is gone and back before the first one.
 fn apply_shell_root_availability(
     state: &mut Option<ShellRootUnavailable>,
     path: &Path,
     result: &Result<(), String>,
+    marked: bool,
 ) -> ShellRootTransition {
     match result {
         Err(detail) => {
@@ -222,7 +225,7 @@ fn apply_shell_root_availability(
             }
         }
         Ok(()) => {
-            if state.take().is_some() {
+            if state.take().is_some() || marked {
                 ShellRootTransition::Recovered
             } else {
                 ShellRootTransition::Unchanged
@@ -8726,10 +8729,18 @@ impl Workbench {
             return;
         }
 
+        // A mark for a folder the shell moved to and cannot use is not about
+        // this root.
+        let marked = self.shell_cwd_error.is_none()
+            && self
+                .explorer
+                .as_ref()
+                .is_some_and(|explorer| explorer.root_unavailable().is_some());
         match apply_shell_root_availability(
             &mut self.shell_root_unavailable,
             &result.path,
             &result.result,
+            marked,
         ) {
             ShellRootTransition::Unchanged => {}
             ShellRootTransition::BecameUnavailable(detail) => {
@@ -11074,17 +11085,22 @@ mod tests {
         let mut state = None;
         let path = Path::new("/tmp/made-gone");
         assert_eq!(
-            apply_shell_root_availability(&mut state, path, &Ok(())),
+            apply_shell_root_availability(&mut state, path, &Ok(()), false),
             ShellRootTransition::Unchanged
         );
         assert!(state.is_none());
 
         assert_eq!(
-            apply_shell_root_availability(&mut state, path, &Err("removed".to_owned())),
+            apply_shell_root_availability(&mut state, path, &Err("removed".to_owned()), false),
             ShellRootTransition::BecameUnavailable("removed".to_owned())
         );
         assert_eq!(
-            apply_shell_root_availability(&mut state, path, &Err("removed again".to_owned())),
+            apply_shell_root_availability(
+                &mut state,
+                path,
+                &Err("removed again".to_owned()),
+                false
+            ),
             ShellRootTransition::Unchanged,
             "repeated failures at the same path must not log again"
         );
@@ -11094,13 +11110,18 @@ mod tests {
         );
 
         assert_eq!(
-            apply_shell_root_availability(&mut state, path, &Ok(())),
+            apply_shell_root_availability(&mut state, path, &Ok(()), false),
             ShellRootTransition::Recovered
         );
         assert!(state.is_none());
         assert_eq!(
-            apply_shell_root_availability(&mut state, path, &Ok(())),
+            apply_shell_root_availability(&mut state, path, &Ok(()), false),
             ShellRootTransition::Unchanged
+        );
+        // Marked by an agent that left, and back before the first observation.
+        assert_eq!(
+            apply_shell_root_availability(&mut state, path, &Ok(()), true),
+            ShellRootTransition::Recovered
         );
     }
 
