@@ -2928,15 +2928,16 @@ struct PortablePtySession {
     job_cleaned: AtomicBool,
 }
 
-/// Process groups belonging to `session_id`, discovered from `/proc`.
+/// Process groups belonging to `session_id`, discovered from `/proc`, or
+/// `None` when they cannot be listed.
 ///
 /// `/proc/<pid>/stat` stores `pgrp` and `session` after the parenthesized
 /// command name. Splitting at the last `)` keeps command names that contain
 /// spaces or parentheses from shifting the numeric fields.
 #[cfg(target_os = "linux")]
-fn process_groups_in_session(session_id: libc::pid_t) -> Vec<libc::pid_t> {
+fn process_groups_in_session(session_id: libc::pid_t) -> Option<Vec<libc::pid_t>> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
-        return Vec::new();
+        return None;
     };
     let mut groups = Vec::new();
     for entry in entries.flatten() {
@@ -2975,22 +2976,22 @@ fn process_groups_in_session(session_id: libc::pid_t) -> Vec<libc::pid_t> {
             groups.push(process_group);
         }
     }
-    groups
+    Some(groups)
 }
 
 /// Process groups belonging to `session_id`, discovered with `ps` and
-/// `getsid(2)` on macOS.
+/// `getsid(2)` on macOS, or `None` when they cannot be listed.
 #[cfg(target_os = "macos")]
-fn process_groups_in_session(session_id: libc::pid_t) -> Vec<libc::pid_t> {
+fn process_groups_in_session(session_id: libc::pid_t) -> Option<Vec<libc::pid_t>> {
     let Ok(output) = std::process::Command::new("/bin/ps")
         .args(["-axo", "pid=,pgid="])
         .stdin(std::process::Stdio::null())
         .output()
     else {
-        return Vec::new();
+        return None;
     };
     if !output.status.success() {
-        return Vec::new();
+        return None;
     }
     let mut groups = Vec::new();
     for line in String::from_utf8_lossy(&output.stdout).lines() {
@@ -3013,14 +3014,14 @@ fn process_groups_in_session(session_id: libc::pid_t) -> Vec<libc::pid_t> {
             groups.push(process_group);
         }
     }
-    groups
+    Some(groups)
 }
 
 /// Other Unix targets have no session scanner; keep the stored-group and
 /// foreground-group cleanup behavior.
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-fn process_groups_in_session(_session_id: libc::pid_t) -> Vec<libc::pid_t> {
-    Vec::new()
+fn process_groups_in_session(_session_id: libc::pid_t) -> Option<Vec<libc::pid_t>> {
+    None
 }
 
 impl PortablePtySession {
@@ -3047,6 +3048,13 @@ impl PortablePtySession {
         (session > 1 && session != own_session).then_some(session)
     }
 
+    fn has_exited(&self) -> bool {
+        self.exited
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .is_some()
+    }
+
     /// Whether the number of the exited child names another program by now.
     ///
     /// The system gives a number out again only when no process, group or
@@ -3054,18 +3062,12 @@ impl PortablePtySession {
     /// therefore not the child's, and nothing of the child is left.
     #[cfg(unix)]
     fn child_number_is_reused(&self) -> bool {
-        let exited = self
-            .exited
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .is_some();
-        exited
-            && self.session_id.is_some_and(|pid| {
-                // SAFETY: signal 0 only asks whether the process exists. EPERM
-                // means that it does, as another user's.
-                let asked = unsafe { libc::kill(pid, 0) };
-                asked == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-            })
+        self.session_id.is_some_and(|pid| {
+            // SAFETY: signal 0 only asks whether the process exists. EPERM
+            // means that it does, as another user's.
+            let asked = unsafe { libc::kill(pid, 0) };
+            asked == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        })
     }
 
     /// Process groups to clean up, captured at kill time.
@@ -3079,20 +3081,22 @@ impl PortablePtySession {
     /// child that is gone.
     #[cfg(unix)]
     fn process_groups_for_cleanup(&self) -> Vec<libc::pid_t> {
-        if self.child_number_is_reused() {
+        let exited = self.has_exited();
+        if exited && self.child_number_is_reused() {
             return Vec::new();
         }
+        let in_session = self
+            .session_for_cleanup()
+            .and_then(process_groups_in_session);
         let own_group = unsafe { libc::getpgrp() };
         let mut groups = Vec::new();
-        if let Some(process_group) = self.process_group {
-            groups.push(process_group);
+        // The number of a group whose child was reaped may be another
+        // program's group by now. What is left of the child is in its session.
+        if !exited || in_session.is_none() {
+            groups.extend(self.process_group);
+            groups.extend(self.foreground_process_group());
         }
-        if let Some(foreground) = self.foreground_process_group() {
-            groups.push(foreground);
-        }
-        if let Some(session) = self.session_for_cleanup() {
-            groups.extend(process_groups_in_session(session));
-        }
+        groups.extend(in_session.unwrap_or_default());
         groups.retain(|process_group| *process_group > 1 && *process_group != own_group);
         groups.sort_unstable();
         groups.dedup();
@@ -3181,17 +3185,24 @@ impl PtySession for PortablePtySession {
             .map_err(|err| PlatformError::io("wait for PTY child", err))?;
         let status = status.map(map_exit_status);
         if let Some(status) = &status {
+            // With nothing left in its session there is nothing to clean up
+            // later, when its number may be another program's.
+            #[cfg(unix)]
+            if !self.groups_cleaned.load(Ordering::SeqCst)
+                && self
+                    .session_for_cleanup()
+                    .and_then(process_groups_in_session)
+                    .is_some_and(|groups| groups.is_empty())
+            {
+                self.groups_cleaned.store(true, Ordering::SeqCst);
+            }
             *self.exited.lock().unwrap_or_else(|err| err.into_inner()) = Some(status.clone());
         }
         Ok(status)
     }
 
     fn kill(&self) -> Result<(), PlatformError> {
-        let exited = self
-            .exited
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .is_some();
+        let exited = self.has_exited();
 
         #[cfg(unix)]
         let mut cleanup_groups = (!self.groups_cleaned.swap(true, Ordering::SeqCst))
@@ -3395,19 +3406,43 @@ mod diagnostics_log_tests {
             assert!(Instant::now() < deadline, "the shell did not exit");
             thread::sleep(Duration::from_millis(5));
         }
-        let mut other = std::process::Command::new("/bin/sleep")
-            .arg("60")
-            .process_group(0)
-            .spawn()
-            .unwrap();
-        let number = libc::pid_t::try_from(other.id()).unwrap();
-        pty.process_group = Some(number);
-        pty.session_id = Some(number);
-        pty.terminate().unwrap();
-        thread::sleep(Duration::from_millis(100));
-        let left = other.try_wait().unwrap();
-        other.kill().unwrap();
-        other.wait().unwrap();
-        assert_eq!(left, None);
+        assert!(
+            pty.groups_cleaned.load(Ordering::SeqCst),
+            "nothing of the shell is left to end"
+        );
+
+        // As if something had been left then, and ended later: the number is
+        // a program's, or that of a group whose first program ended.
+        for script in ["exec sleep 60", "sleep 60 & echo $!"] {
+            let mut leader = std::process::Command::new("/bin/sh")
+                .args(["-c", script])
+                .process_group(0)
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let number = libc::pid_t::try_from(leader.id()).unwrap();
+            let mut other = number;
+            if script.ends_with("$!") {
+                let mut line = String::new();
+                io::BufRead::read_line(
+                    &mut io::BufReader::new(leader.stdout.take().unwrap()),
+                    &mut line,
+                )
+                .unwrap();
+                other = line.trim().parse().unwrap();
+                leader.wait().unwrap();
+            }
+            pty.process_group = Some(number);
+            pty.session_id = Some(number);
+            pty.groups_cleaned.store(false, Ordering::SeqCst);
+            pty.terminate().unwrap();
+            thread::sleep(Duration::from_millis(100));
+            let _ = leader.try_wait();
+            // SAFETY: signal 0 only asks, and the other ends what was started.
+            let left = unsafe { libc::kill(other, 0) } == 0;
+            unsafe { libc::kill(other, libc::SIGKILL) };
+            let _ = leader.wait();
+            assert!(left, "{script}");
+        }
     }
 }
