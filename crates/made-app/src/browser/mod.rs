@@ -1983,15 +1983,20 @@ mod tests {
                         runner.launcher.run(&["open", "about:blank"])
                     };
                     // A command that comes just as Made ends the browser of its
-                    // own question may fail in these ways, but not again.
-                    reopen().or_else(|error| {
-                        let ended = ["no response came back", "exited during startup"];
-                        if !ended.iter().any(|ending| error.contains(ending)) {
-                            return Err(error);
+                    // own question may fail in these ways. Made asks without a
+                    // pause here, so this can happen a few times in a row.
+                    let ended = ["no response came back", "exited during startup"];
+                    let mut result = reopen();
+                    for _ in 0..4 {
+                        match &result {
+                            Err(error) if ended.iter().any(|ending| error.contains(ending)) => {
+                                eprintln!("reopened again after: {error}");
+                                result = reopen();
+                            }
+                            _ => break,
                         }
-                        eprintln!("reopened again after: {error}");
-                        reopen()
-                    })
+                    }
+                    result
                 })
                 .collect();
             asking.store(false, Ordering::Release);

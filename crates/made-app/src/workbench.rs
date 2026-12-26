@@ -16267,6 +16267,12 @@ mod tests {
                 b"\x1b]7501;state=working:app=claude-code\x07",
             );
             assert!(bench.workbench.claude_tab().unwrap().present());
+            // Output that came with the loss, which no tab has read yet.
+            bench
+                .workbench
+                .terminal_mut()
+                .unwrap()
+                .feed_remote_output(b"\x1b]7501;state=blocked:app=claude-code\x07");
             bench
                 .workbench
                 .remote

@@ -721,10 +721,11 @@ impl TerminalPane {
         events
     }
 
-    /// Drop buffered OSC 7501 events so a reset tab integration (for example
-    /// after a remote transport disconnect) never replays pre-loss status.
-    /// Keeps `protocol_seq` monotonic so surviving cursors stay ahead.
+    /// Drop the status events received so far, taken from the core or not, so
+    /// a reset tab integration (for example after a remote transport
+    /// disconnect) never replays pre-loss status. Keeps `protocol_seq` monotonic so surviving cursors stay ahead.
     pub fn clear_protocol_log(&mut self) {
+        self.core.take_protocol_events();
         self.protocol_log.clear();
     }
 

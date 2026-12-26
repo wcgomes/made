@@ -596,7 +596,14 @@ fn a_change_between_the_request_and_the_start_of_the_watch_is_told() {
     let mut service = Filesystem::new(&root, 1).unwrap();
     assert_eq!(service.watch_dir(&a, 81).unwrap(), WatchOutcome::Pending);
     fs::write(tree.root.join("a/between"), "x").unwrap();
-    let told = quiet_results(&mut service);
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let mut told = Vec::new();
+    while told.is_empty() {
+        told = service.poll_watch_results();
+        assert!(Instant::now() < deadline, "registration never completed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    told.extend(quiet_results(&mut service));
     let changed = (81, Operation::Changed { path: a });
     assert_eq!(told, [changed.clone(), changed]);
 }
