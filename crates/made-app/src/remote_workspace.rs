@@ -869,6 +869,9 @@ pub struct RemoteWorkspace {
     git_timed: bool,
     /// Git refreshes that were answered.
     git_reads: u64,
+    /// When each folder's listing was last requested, so a subscription
+    /// acknowledged after a read that began later need not reload it.
+    read_requested: HashMap<RemotePath, Instant>,
     preview_requested: Option<Instant>,
     /// Consecutive Git refreshes the safety net started that Git refused, and
     /// when it last started one: the safety net backs off from a repository
@@ -1113,6 +1116,7 @@ impl RemoteWorkspace {
             git_last: None,
             git_timed: false,
             git_reads: 0,
+            read_requested: HashMap::new(),
             preview_requested: None,
             git_failures: 0,
             git_net_at: None,
@@ -2719,15 +2723,15 @@ impl RemoteWorkspace {
                         .insert(reply.request_id, Stream::Dir(path.clone()));
                     self.dir_watches
                         .insert(path.clone(), WatchState::Active(reply.request_id));
-                    // What was read before may have changed since: read it
-                    // again once. That goes for every listing asked for until
-                    // now, because the server begins to watch on another
-                    // thread and may have read the folder before.
-                    self.stale_directory(path);
-                    // The rest only when it was asked for before the
-                    // subscription, which goes first.
+                    // What was read before the subscription was requested may
+                    // have changed since: read it again once. A read that
+                    // began after the request (the subscription goes first)
+                    // is already covered by it.
                     let covered =
                         |requested: Option<&Instant>| requested.is_some_and(|at| *at > started);
+                    if !covered(self.read_requested.get(path)) {
+                        self.stale_directory(path);
+                    }
                     if *path == self.root && !covered(self.git_started.as_ref()) {
                         self.stale_git();
                     }
@@ -3567,6 +3571,7 @@ impl RemoteWorkspace {
         let id = self.enqueue(Operation::List { path: path.clone() }, None, Purpose::User)?;
         // This read starts after every change seen so far.
         self.dir_dirty.remove(&path);
+        self.read_requested.insert(path.clone(), Instant::now());
         let projection = self
             .projection
             .directories
@@ -3581,7 +3586,8 @@ impl RemoteWorkspace {
         Ok(id)
     }
     pub fn expand(&mut self, path: RemotePath) -> Result<u64, ProtocolError> {
-        // The subscription goes ahead of the listing.
+        // The subscription goes ahead of the listing, so the listing is read
+        // with the watch already requested and needs no second read.
         self.watch_now(&path);
         let id = self.load_directory(path.clone())?;
         self.expand_counter += 1;
@@ -4248,6 +4254,7 @@ impl RemoteWorkspace {
         self.streams.clear();
         self.dir_watches.clear();
         self.unwatch_queue.clear();
+        self.read_requested.clear();
         self.git_failures = 0;
         self.git_net_at = None;
         self.dir_dirty.clear();

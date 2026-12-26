@@ -45,6 +45,8 @@ struct DirWatch {
     /// The request a pending registration is answered under, then the id
     /// pushes ride.
     request: u64,
+    /// When the directory had last changed as it was asked for.
+    modified: Option<std::time::SystemTime>,
     /// The platform watch is established. Until then the subscription only
     /// holds its place in the table.
     live: bool,
@@ -854,7 +856,8 @@ impl Filesystem {
             .guard
             .resolve_existing(native(path)?)
             .map_err(|_| ErrorCode::Unauthorized)?;
-        if !std::fs::metadata(&canonical).is_ok_and(|metadata| metadata.is_dir()) {
+        let metadata = std::fs::metadata(&canonical).map_err(|_| ErrorCode::Unavailable)?;
+        if !metadata.is_dir() {
             return Err(ErrorCode::Unavailable);
         }
         let root = RootGeneration::new(self.generation);
@@ -883,6 +886,7 @@ impl Filesystem {
             requested: path.clone(),
             canonical,
             request,
+            modified: metadata.modified().ok(),
             live: false,
             dead: false,
             rearming: false,
@@ -921,6 +925,18 @@ impl Filesystem {
                                     path: dir.requested.clone(),
                                 },
                             ));
+                            // The client may have read it since the request:
+                            // what changed before the watch began is told too.
+                            let modified = std::fs::metadata(&dir.canonical)
+                                .and_then(|metadata| metadata.modified());
+                            if modified.ok() != dir.modified {
+                                out.push((
+                                    request,
+                                    Operation::Changed {
+                                        path: dir.requested.clone(),
+                                    },
+                                ));
+                            }
                             if dir.canonical == self.guard.root() {
                                 watches.watch_git(self.guard.root(), request);
                             }

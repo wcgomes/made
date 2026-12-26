@@ -586,6 +586,21 @@ fn a_released_and_requested_again_directory_waits_for_its_own_registration() {
     assert_eq!(results.len(), 1);
 }
 
+/// The client reads a folder as soon as it asked to watch it, and the watch
+/// begins a moment later: a change in between is told after the answer.
+#[test]
+fn a_change_between_the_request_and_the_start_of_the_watch_is_told() {
+    let tree = tree();
+    let root = canonical(&tree.root);
+    let a = canonical(&tree.root.join("a"));
+    let mut service = Filesystem::new(&root, 1).unwrap();
+    assert_eq!(service.watch_dir(&a, 81).unwrap(), WatchOutcome::Pending);
+    fs::write(tree.root.join("a/between"), "x").unwrap();
+    let told = quiet_results(&mut service);
+    let changed = (81, Operation::Changed { path: a });
+    assert_eq!(told, [changed.clone(), changed]);
+}
+
 fn quiet_results(service: &mut Filesystem) -> Vec<(u64, Operation)> {
     let until = Instant::now() + Duration::from_secs(1);
     let mut out = Vec::new();
