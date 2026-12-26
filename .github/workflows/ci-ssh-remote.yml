@@ -276,6 +276,7 @@ jobs:
             plugins/claude-code-made/bin/made-claude-status \
             plugins/antigravity-made/bin/made-antigravity-status \
             plugins/codex-made/plugins/made-codex/bin/made-codex-status
+          find plugins -name made-browser -type f -exec chmod 755 {} +
           test -x made-remote
           test -x plugins/grok-made/hooks/bin/made-grok-status
           test -x plugins/claude-code-made/bin/made-claude-status
@@ -369,10 +370,13 @@ jobs:
               'plugins/codex-made/plugins/made-codex/hooks/hooks.json',
               'plugins/codex-made/plugins/made-codex/bin/made-codex-status',
           ]
-          assert [item['name'] for item in manifest['files'][-4:]] == codex_artifacts, manifest
-          codex_hook = manifest['files'][-1]
+          assert [item['name'] for item in manifest['files'][-19:-15]] == codex_artifacts, manifest
+          codex_hook = manifest['files'][-16]
           assert codex_hook['size'] == pathlib.Path(codex_hook['name']).stat().st_size, codex_hook
-          assert len(manifest['files']) == 22, manifest['files']
+          assert len(manifest['files']) == 37, manifest['files']
+          helpers = [item['name'] for item in manifest['files'][-15:]
+                     if item['name'].endswith('/skills/made-browser/bin/made-browser')]
+          assert len(helpers) == 5, helpers
           PY
 
       - name: Harness contract tests

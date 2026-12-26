@@ -536,7 +536,7 @@ fn staging_fixed_script_checks_hashes_and_only_writes_owned_private_files() {
     std::fs::write(&grok_config, b"existing = true\n").unwrap();
     let hash = "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881";
     let mut input = staging_header(true, "1.0", target).unwrap();
-    for _ in 0..22 {
+    for _ in 0..37 {
         input.extend_from_slice(format!("1\n{hash}\nx").as_bytes());
     }
     let mut child = Command::new("/bin/sh")
@@ -669,7 +669,7 @@ mod fixed_staging {
         process::{Child, Command, Output, Stdio},
     };
 
-    pub const ARTIFACTS: [&str; 22] = [
+    pub const ARTIFACTS: [&str; 37] = [
         "made-remote",
         "plugins/opencode-made/package.json",
         "plugins/opencode-made/tui.ts",
@@ -692,6 +692,21 @@ mod fixed_staging {
         "plugins/codex-made/plugins/made-codex/plugin.json",
         "plugins/codex-made/plugins/made-codex/hooks/hooks.json",
         "plugins/codex-made/plugins/made-codex/bin/made-codex-status",
+        "plugins/opencode-made/skills/made-browser/SKILL.md",
+        "plugins/opencode-made/skills/made-browser/bin/agent",
+        "plugins/opencode-made/skills/made-browser/bin/made-browser",
+        "plugins/grok-made/skills/made-browser/SKILL.md",
+        "plugins/grok-made/skills/made-browser/bin/agent",
+        "plugins/grok-made/skills/made-browser/bin/made-browser",
+        "plugins/claude-code-made/skills/made-browser/SKILL.md",
+        "plugins/claude-code-made/skills/made-browser/bin/agent",
+        "plugins/claude-code-made/skills/made-browser/bin/made-browser",
+        "plugins/antigravity-made/skills/made-browser/SKILL.md",
+        "plugins/antigravity-made/skills/made-browser/bin/agent",
+        "plugins/antigravity-made/skills/made-browser/bin/made-browser",
+        "plugins/codex-made/plugins/made-codex/skills/made-browser/SKILL.md",
+        "plugins/codex-made/plugins/made-codex/skills/made-browser/bin/agent",
+        "plugins/codex-made/plugins/made-codex/skills/made-browser/bin/made-browser",
     ];
     pub const UPDATE_REQUIRED: &str = "MADE-STAGE-UPDATE-REQUIRED";
     pub const RECOVERY_REQUIRED: &str = "MADE-STAGE-RECOVERY-REQUIRED";

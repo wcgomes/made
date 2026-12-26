@@ -28,7 +28,7 @@ const MARKETPLACE_FILE: &str = ".agents/plugins/marketplace.json";
 const PLUGIN_MANIFEST: &str = "plugins/made-codex/plugin.json";
 const HOOKS_FILE: &str = "plugins/made-codex/hooks/hooks.json";
 const HOOK_BINARY: &str = "plugins/made-codex/bin/made-codex-status";
-/// The browser skill, below a plugin's folder. Only a desktop package has it.
+/// The browser skill, below a plugin's folder. A package from before it has none.
 const SKILL: &str = "skills/made-browser/SKILL.md";
 const SKILL_AGENT: &str = "skills/made-browser/bin/agent";
 const SKILL_BINARY: &str = "skills/made-browser/bin/made-browser";

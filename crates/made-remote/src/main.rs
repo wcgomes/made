@@ -1358,6 +1358,25 @@ const CLAUDE_ARTIFACTS: &[&str] = &[
     "plugins/claude-code-made/hooks/hooks.json",
     "plugins/claude-code-made/bin/made-claude-status",
 ];
+/// The browser skill of every plugin package, with its helper built for this
+/// target.
+const BROWSER_ARTIFACTS: &[&str] = &[
+    "plugins/opencode-made/skills/made-browser/SKILL.md",
+    "plugins/opencode-made/skills/made-browser/bin/agent",
+    "plugins/opencode-made/skills/made-browser/bin/made-browser",
+    "plugins/grok-made/skills/made-browser/SKILL.md",
+    "plugins/grok-made/skills/made-browser/bin/agent",
+    "plugins/grok-made/skills/made-browser/bin/made-browser",
+    "plugins/claude-code-made/skills/made-browser/SKILL.md",
+    "plugins/claude-code-made/skills/made-browser/bin/agent",
+    "plugins/claude-code-made/skills/made-browser/bin/made-browser",
+    "plugins/antigravity-made/skills/made-browser/SKILL.md",
+    "plugins/antigravity-made/skills/made-browser/bin/agent",
+    "plugins/antigravity-made/skills/made-browser/bin/made-browser",
+    "plugins/codex-made/plugins/made-codex/skills/made-browser/SKILL.md",
+    "plugins/codex-made/plugins/made-codex/skills/made-browser/bin/agent",
+    "plugins/codex-made/plugins/made-codex/skills/made-browser/bin/made-browser",
+];
 /// Every staged artifact: the fixed list above plus the complete shipped
 /// grok-made and claude-code-made packages, coordinated with the fixed
 /// platform staging list.
@@ -1369,6 +1388,7 @@ fn all_artifacts() -> Vec<&'static str> {
         .chain(CLAUDE_ARTIFACTS.iter().copied())
         .chain(antigravity::ANTIGRAVITY_ARTIFACTS.iter().copied())
         .chain(codex::ARTIFACTS.iter().copied())
+        .chain(BROWSER_ARTIFACTS.iter().copied())
         .collect()
 }
 /// Fixed marker shared with the platform stage script and its classifier.
@@ -1398,7 +1418,7 @@ fn executable_artifact(name: &str) -> bool {
             | "plugins/claude-code-made/bin/made-claude-status"
             | "plugins/antigravity-made/bin/made-antigravity-status"
             | "plugins/codex-made/plugins/made-codex/bin/made-codex-status"
-    )
+    ) || name.ends_with("/skills/made-browser/bin/made-browser")
 }
 
 /// One already-written staging artifact must match size, hash and mode.
@@ -2045,6 +2065,21 @@ mod tests {
                 "plugins/codex-made/plugins/made-codex/plugin.json",
                 "plugins/codex-made/plugins/made-codex/hooks/hooks.json",
                 "plugins/codex-made/plugins/made-codex/bin/made-codex-status",
+                "plugins/opencode-made/skills/made-browser/SKILL.md",
+                "plugins/opencode-made/skills/made-browser/bin/agent",
+                "plugins/opencode-made/skills/made-browser/bin/made-browser",
+                "plugins/grok-made/skills/made-browser/SKILL.md",
+                "plugins/grok-made/skills/made-browser/bin/agent",
+                "plugins/grok-made/skills/made-browser/bin/made-browser",
+                "plugins/claude-code-made/skills/made-browser/SKILL.md",
+                "plugins/claude-code-made/skills/made-browser/bin/agent",
+                "plugins/claude-code-made/skills/made-browser/bin/made-browser",
+                "plugins/antigravity-made/skills/made-browser/SKILL.md",
+                "plugins/antigravity-made/skills/made-browser/bin/agent",
+                "plugins/antigravity-made/skills/made-browser/bin/made-browser",
+                "plugins/codex-made/plugins/made-codex/skills/made-browser/SKILL.md",
+                "plugins/codex-made/plugins/made-codex/skills/made-browser/bin/agent",
+                "plugins/codex-made/plugins/made-codex/skills/made-browser/bin/made-browser",
             ],
             "the legacy --stage manifest must accept exactly the fixed \
              platform/app staging list"

@@ -91,6 +91,7 @@ def compose(stage: Path, bundle: Path, version: str, icon: Path) -> None:
         (resources / "remote").rglob("made-antigravity-status")
     ) + list((resources / "plugins").rglob("made-antigravity-status")) + list(
         (resources / "remote").rglob("made-codex-status")
+    ) + list((resources / "remote").rglob("made-browser")) + list((resources / "remote").rglob("agent-browser")
     ) + list((resources / "plugins").rglob("made-codex-status")):
         path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     for required in ("plugins/opencode-made/package.json", "plugins/grok-made/plugin.json", "plugins/antigravity-made/plugin.json", "plugins/codex-made/.agents/plugins/marketplace.json", "LICENSE", "THIRD-PARTY-NOTICES-browser.txt"):

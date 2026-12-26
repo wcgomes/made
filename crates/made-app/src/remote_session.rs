@@ -282,6 +282,21 @@ pub const STAGE_FILES: &[&str] = &[
     "plugins/codex-made/plugins/made-codex/plugin.json",
     "plugins/codex-made/plugins/made-codex/hooks/hooks.json",
     "plugins/codex-made/plugins/made-codex/bin/made-codex-status",
+    "plugins/opencode-made/skills/made-browser/SKILL.md",
+    "plugins/opencode-made/skills/made-browser/bin/agent",
+    "plugins/opencode-made/skills/made-browser/bin/made-browser",
+    "plugins/grok-made/skills/made-browser/SKILL.md",
+    "plugins/grok-made/skills/made-browser/bin/agent",
+    "plugins/grok-made/skills/made-browser/bin/made-browser",
+    "plugins/claude-code-made/skills/made-browser/SKILL.md",
+    "plugins/claude-code-made/skills/made-browser/bin/agent",
+    "plugins/claude-code-made/skills/made-browser/bin/made-browser",
+    "plugins/antigravity-made/skills/made-browser/SKILL.md",
+    "plugins/antigravity-made/skills/made-browser/bin/agent",
+    "plugins/antigravity-made/skills/made-browser/bin/made-browser",
+    "plugins/codex-made/plugins/made-codex/skills/made-browser/SKILL.md",
+    "plugins/codex-made/plugins/made-codex/skills/made-browser/bin/agent",
+    "plugins/codex-made/plugins/made-codex/skills/made-browser/bin/made-browser",
 ];
 
 /// Build the Stage stdin body. Consent false is a hard refusal from the
@@ -453,13 +468,13 @@ mod tests {
     #[test]
     fn stage_body_requires_consent_and_embeds_hashes() {
         // One entry per STAGE_FILES element: the fixed staging header, the
-        // companion binary, and the four complete plugin packages.
+        // companion binary, and the five complete plugin packages.
         let files: Vec<Vec<u8>> = STAGE_FILES
             .iter()
             .enumerate()
-            .map(|(index, _)| vec![b'a' + index as u8])
+            .map(|(index, _)| vec![b'0' + index as u8])
             .collect();
-        assert_eq!(files.len(), 22);
+        assert_eq!(files.len(), 37);
         for name in [
             "plugins/claude-code-made/.claude-plugin/plugin.json",
             "plugins/claude-code-made/README.md",
@@ -473,6 +488,21 @@ mod tests {
             "plugins/codex-made/plugins/made-codex/plugin.json",
             "plugins/codex-made/plugins/made-codex/hooks/hooks.json",
             "plugins/codex-made/plugins/made-codex/bin/made-codex-status",
+            "plugins/opencode-made/skills/made-browser/SKILL.md",
+            "plugins/opencode-made/skills/made-browser/bin/agent",
+            "plugins/opencode-made/skills/made-browser/bin/made-browser",
+            "plugins/grok-made/skills/made-browser/SKILL.md",
+            "plugins/grok-made/skills/made-browser/bin/agent",
+            "plugins/grok-made/skills/made-browser/bin/made-browser",
+            "plugins/claude-code-made/skills/made-browser/SKILL.md",
+            "plugins/claude-code-made/skills/made-browser/bin/agent",
+            "plugins/claude-code-made/skills/made-browser/bin/made-browser",
+            "plugins/antigravity-made/skills/made-browser/SKILL.md",
+            "plugins/antigravity-made/skills/made-browser/bin/agent",
+            "plugins/antigravity-made/skills/made-browser/bin/made-browser",
+            "plugins/codex-made/plugins/made-codex/skills/made-browser/SKILL.md",
+            "plugins/codex-made/plugins/made-codex/skills/made-browser/bin/agent",
+            "plugins/codex-made/plugins/made-codex/skills/made-browser/bin/made-browser",
         ] {
             assert!(STAGE_FILES.contains(&name), "{name} is staged");
         }
@@ -485,7 +515,7 @@ mod tests {
         let text = String::from_utf8_lossy(&body);
         assert!(text.starts_with("consent-v1\n0.1.0\nx86_64-unknown-linux-gnu\n"));
         for (index, bytes) in files.iter().enumerate() {
-            let letter = (b'a' + index as u8) as char;
+            let letter = (b'0' + index as u8) as char;
             let hash = sha256_hex(bytes);
             assert!(
                 text.contains(&format!("{size}\n{hash}\n", size = bytes.len())),

@@ -969,26 +969,33 @@ fn manifest_version(path: &Path) -> Option<Vec<u64>> {
     parse_dotted_version(&json_string(&text, "version")?)
 }
 
-/// The best (highest) installed grok-made version under `installed-plugins`.
+/// Whether the copy of a plugin package at `package` has the browser skill.
+pub(crate) fn has_browser_skill(package: &Path) -> bool {
+    package.join("skills/made-browser/SKILL.md").is_file()
+}
+
+/// Every installed grok-made copy under `installed-plugins`, with its version.
+fn installed_copies(home: &Path) -> impl Iterator<Item = (PathBuf, Vec<u64>)> {
+    fs::read_dir(home.join("installed-plugins"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .take(INSTALLED_MAX_ENTRIES)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| {
+            let version = manifest_version(&entry.path().join("plugin.json"))?;
+            Some((entry.path(), version))
+        })
+}
+
+/// The best (highest) installed grok-made version.
 fn installed_grok_made_version(home: &Path) -> Option<Vec<u64>> {
-    let entries = fs::read_dir(home.join("installed-plugins")).ok()?;
-    let mut best: Option<Vec<u64>> = None;
-    for (index, entry) in entries.flatten().enumerate() {
-        if index >= INSTALLED_MAX_ENTRIES {
-            break;
-        }
-        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            continue;
-        }
-        let Some(version) = manifest_version(&entry.path().join("plugin.json")) else {
-            continue;
-        };
-        best = Some(match best {
-            Some(current) if cmp_dotted(&current, &version) != Ordering::Less => current,
-            _ => version,
-        });
-    }
-    best
+    installed_copies(home)
+        .map(|(_, version)| version)
+        .reduce(|best, version| match cmp_dotted(&best, &version) {
+            Ordering::Less => version,
+            _ => best,
+        })
 }
 
 fn parse_dotted_version(text: &str) -> Option<Vec<u64>> {
@@ -1102,8 +1109,18 @@ pub fn install_grok_plugin(inputs: InstallInputs) -> InstallReport {
     };
     // Idempotent per server and version, re-checked under the lock: equal or
     // newer installed copies skip, missing or older installs run exactly once.
+    // An equal copy without the browser skill of the shipped one is older.
     if let Some(installed) = installed_grok_made_version(&files.home) {
-        if cmp_dotted(&installed, &shipped) != Ordering::Less {
+        let current = match cmp_dotted(&installed, &shipped) {
+            Ordering::Less => false,
+            Ordering::Equal => {
+                !has_browser_skill(&staged)
+                    || installed_copies(&files.home)
+                        .any(|(copy, version)| version == installed && has_browser_skill(&copy))
+            }
+            Ordering::Greater => true,
+        };
+        if current {
             return InstallReport {
                 outcome: InstallOutcome::Skipped,
                 reason: None,

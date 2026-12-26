@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Stage one companion and the allowlisted plugin files the Stage stream sends.
 # Usage: stage-companion.sh <target> <companion-binary> <hook-binary>
-# <claude-hook-binary> <antigravity-hook-binary> <codex-hook-binary> <out>.
-# Names match made_app::remote_session::STAGE_FILES (22 artifacts). The
+# <claude-hook-binary> <antigravity-hook-binary> <codex-hook-binary>
+# <browser-helper-binary> <out>.
+# Names match made_app::remote_session::STAGE_FILES (37 artifacts). The
 # grok-made package, including the native session-status hook built for the
 # same target, comes from stage-grok-plugin.sh; the claude-code-made package,
 # including the native session-event hook built for the same target, comes
@@ -20,7 +21,8 @@ hook="${3:?hook binary required}"
 claude_hook="${4:?claude hook binary required}"
 antigravity_hook="${5:?antigravity hook binary required}"
 codex_hook="${6:?codex hook binary required}"
-out="${7:?output directory required}"
+browser_helper="${7:?browser helper binary required}"
+out="${8:?output directory required}"
 
 case "$target" in
   x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|aarch64-apple-darwin) ;;
@@ -53,6 +55,21 @@ files=(
   plugins/codex-made/plugins/made-codex/plugin.json
   plugins/codex-made/plugins/made-codex/hooks/hooks.json
   plugins/codex-made/plugins/made-codex/bin/made-codex-status
+  plugins/opencode-made/skills/made-browser/SKILL.md
+  plugins/opencode-made/skills/made-browser/bin/agent
+  plugins/opencode-made/skills/made-browser/bin/made-browser
+  plugins/grok-made/skills/made-browser/SKILL.md
+  plugins/grok-made/skills/made-browser/bin/agent
+  plugins/grok-made/skills/made-browser/bin/made-browser
+  plugins/claude-code-made/skills/made-browser/SKILL.md
+  plugins/claude-code-made/skills/made-browser/bin/agent
+  plugins/claude-code-made/skills/made-browser/bin/made-browser
+  plugins/antigravity-made/skills/made-browser/SKILL.md
+  plugins/antigravity-made/skills/made-browser/bin/agent
+  plugins/antigravity-made/skills/made-browser/bin/made-browser
+  plugins/codex-made/plugins/made-codex/skills/made-browser/SKILL.md
+  plugins/codex-made/plugins/made-codex/skills/made-browser/bin/agent
+  plugins/codex-made/plugins/made-codex/skills/made-browser/bin/made-browser
 )
 
 max_bytes=$((128 * 1024 * 1024))
@@ -73,6 +90,7 @@ bash "$root/.github/scripts/stage-grok-plugin.sh" "$target" "$hook" "$out/plugin
 bash "$root/.github/scripts/stage-claude-plugin.sh" "$target" "$claude_hook" "$out/plugins/claude-code-made"
 bash "$root/.github/scripts/stage-antigravity-plugin.sh" "$target" "$antigravity_hook" "$out/plugins/antigravity-made"
 bash "$root/.github/scripts/stage-codex-plugin.sh" "$target" "$codex_hook" "$out/plugins/codex-made"
+python3 "$root/.github/scripts/stage-browser-skill.py" --helper "$browser_helper" --plugins "$out/plugins"
 
 linkage_kind="${LINKAGE_KIND:?LINKAGE_KIND required}"
 case "$linkage_kind" in

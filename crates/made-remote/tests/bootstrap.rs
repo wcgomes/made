@@ -46,7 +46,7 @@ mod legacy_stage {
         process::{Command, Output, Stdio},
     };
 
-    pub const ARTIFACTS: [&str; 22] = [
+    pub const ARTIFACTS: [&str; 37] = [
         "made-remote",
         "plugins/opencode-made/package.json",
         "plugins/opencode-made/tui.ts",
@@ -69,6 +69,21 @@ mod legacy_stage {
         "plugins/codex-made/plugins/made-codex/plugin.json",
         "plugins/codex-made/plugins/made-codex/hooks/hooks.json",
         "plugins/codex-made/plugins/made-codex/bin/made-codex-status",
+        "plugins/opencode-made/skills/made-browser/SKILL.md",
+        "plugins/opencode-made/skills/made-browser/bin/agent",
+        "plugins/opencode-made/skills/made-browser/bin/made-browser",
+        "plugins/grok-made/skills/made-browser/SKILL.md",
+        "plugins/grok-made/skills/made-browser/bin/agent",
+        "plugins/grok-made/skills/made-browser/bin/made-browser",
+        "plugins/claude-code-made/skills/made-browser/SKILL.md",
+        "plugins/claude-code-made/skills/made-browser/bin/agent",
+        "plugins/claude-code-made/skills/made-browser/bin/made-browser",
+        "plugins/antigravity-made/skills/made-browser/SKILL.md",
+        "plugins/antigravity-made/skills/made-browser/bin/agent",
+        "plugins/antigravity-made/skills/made-browser/bin/made-browser",
+        "plugins/codex-made/plugins/made-codex/skills/made-browser/SKILL.md",
+        "plugins/codex-made/plugins/made-codex/skills/made-browser/bin/agent",
+        "plugins/codex-made/plugins/made-codex/skills/made-browser/bin/made-browser",
     ];
     /// The staged Claude Code session-event hook.
     pub const CLAUDE_HOOK: &str = "plugins/claude-code-made/bin/made-claude-status";

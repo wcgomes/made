@@ -23,6 +23,7 @@ RESOURCES = [
     "plugins/grok-made/plugin.json", "plugins/antigravity-made/plugin.json",
     "plugins/codex-made/.agents/plugins/marketplace.json", "remote/aarch64-apple-darwin/made-remote",
 ]
+REMOTE = ["remote/aarch64-apple-darwin/agent-browser", *(f"remote/aarch64-apple-darwin/{helper}" for helper in HELPERS)]
 
 
 @unittest.skipIf(os.name == "nt", "a macOS bundle needs symbolic links and executable bits")
@@ -32,7 +33,7 @@ class ComposeMacosBundleTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.tmp = Path(directory.name)
         self.stage = self.tmp / "stage"
-        for name in [*compose.EXECUTABLES, *RESOURCES, *HELPERS]:
+        for name in [*compose.EXECUTABLES, *RESOURCES, *HELPERS, *REMOTE]:
             path = self.stage / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(name)
@@ -49,7 +50,7 @@ class ComposeMacosBundleTest(unittest.TestCase):
         contents = self.composed()
         self.assertFalse((contents / "Resources/agent-browser").exists())
         self.assertEqual(len(HELPERS), 5)
-        for path in [contents / "MacOS/agent-browser", *(contents / "Resources" / helper for helper in HELPERS)]:
+        for path in [contents / "MacOS/agent-browser", *(contents / "Resources" / helper for helper in HELPERS + REMOTE)]:
             self.assertTrue(path.is_file(), path)
             self.assertTrue(path.stat().st_mode & stat.S_IXUSR, path)
         self.assertTrue((contents / "Resources/THIRD-PARTY-NOTICES-browser.txt").is_file())

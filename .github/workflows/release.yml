@@ -210,9 +210,11 @@ jobs:
           set -euo pipefail
           for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin; do
             mv "companion-artifacts/ssh-companion-$target" "companion-artifacts/$target"
+            "$PY" .github/scripts/fetch-agent-browser.py --target "$target" --out "dist/agent-browsers/$target/agent-browser"
           done
           "$PY" .github/scripts/assemble-desktop-package.py --stage dist/stage \
             --companions companion-artifacts \
+            --agent-browsers dist/agent-browsers \
             --askpass "dist/ssh-askpass-$TARGET/made-askpass$EXE" \
             --askpass-manifest "dist/ssh-askpass-$TARGET/manifest.json" \
             --desktop-target "$TARGET"

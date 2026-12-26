@@ -14,7 +14,7 @@ use made_explorer::Wake;
 use made_platform::Environment;
 use serde::Deserialize;
 
-use crate::grok::{self, InstallOutcome, InstallReport};
+use crate::grok::{self, has_browser_skill, InstallOutcome, InstallReport};
 use crate::protocol::{
     AntigravityActivity, AntigravitySessionInfo, AntigravitySessionSnapshot, Operation, RemotePath,
 };
@@ -152,8 +152,15 @@ pub fn install_antigravity_plugin(inputs: InstallInputs) -> InstallReport {
             Err(_) => return failed("lock-timeout"),
         }
     }
-    if let Some(installed) = manifest_version(&installed_plugin_dir(&home).join("plugin.json")) {
-        if cmp_dotted(&installed, &shipped_version) != Ordering::Less {
+    let copy = installed_plugin_dir(&home);
+    if let Some(installed) = manifest_version(&copy.join("plugin.json")) {
+        // An equal copy without the browser skill of the shipped one is older.
+        let current = match cmp_dotted(&installed, &shipped_version) {
+            Ordering::Less => false,
+            Ordering::Equal => !has_browser_skill(&staged) || has_browser_skill(&copy),
+            Ordering::Greater => true,
+        };
+        if current {
             return InstallReport {
                 outcome: InstallOutcome::Skipped,
                 reason: None,
@@ -496,6 +503,54 @@ mod tests {
         assert_eq!(manifest_version(&path), Some(vec![0, 4, 10]));
         assert_eq!(cmp_dotted(&[0, 4, 10], &[0, 5, 0]), Ordering::Less);
         assert_eq!(cmp_dotted(&[0, 5, 0], &[0, 5, 0]), Ordering::Equal);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_of_the_same_version_without_the_browser_skill_is_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (home, staged) = (dir.path().join("home"), dir.path().join("staged"));
+        let installed = installed_plugin_dir(&home);
+        let skill = "skills/made-browser";
+        for package in [&staged, &installed] {
+            fs::create_dir_all(package).unwrap();
+            fs::write(
+                package.join("plugin.json"),
+                r#"{"name":"antigravity-made","version":"1.0.0"}"#,
+            )
+            .unwrap();
+        }
+        fs::create_dir_all(staged.join(skill)).unwrap();
+        fs::write(staged.join(skill).join("SKILL.md"), "skill").unwrap();
+        let agy = dir.path().join("agy");
+        fs::write(
+            &agy,
+            format!("#!/bin/sh\ncp -R \"$3/.\" '{}/'\n", installed.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&agy, fs::Permissions::from_mode(0o755)).unwrap();
+        let install = || {
+            install_antigravity_plugin(InstallInputs {
+                agy: Some(agy.clone()),
+                home: Some(home.clone()),
+                staged: Some(staged.clone()),
+                data_dir: Some(dir.path().join("data")),
+                budget: INSTALL_BUDGET,
+            })
+        };
+        // The script just written can be held by a child of another test.
+        let mut report = install();
+        for _ in 0..50 {
+            if report.outcome != InstallOutcome::Failed {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+            report = install();
+        }
+        assert_eq!(report.outcome, InstallOutcome::Installed);
+        assert!(has_browser_skill(&installed));
+        assert_eq!(install().outcome, InstallOutcome::Skipped);
     }
 
     #[test]

@@ -9,6 +9,10 @@
       "name": "agent-browser-linux-x64",
       "sha256": "02a8212b11c45807eea77cee4dd3cd394f5b7574106d3b7f9d289fc23b934603"
     },
+    "aarch64-unknown-linux-gnu": {
+      "name": "agent-browser-linux-arm64",
+      "sha256": "dfb777dc8730ed24ddbb9f832265307d3027c302660a04bd6c83f60fc7dc78c3"
+    },
     "x86_64-pc-windows-msvc": {
       "name": "agent-browser-win32-x64.exe",
       "sha256": "a90d64f8b010b0fcba570b4835ccbf8e5b6ca3b0ac9bc325ecb03fa96b19fa29"

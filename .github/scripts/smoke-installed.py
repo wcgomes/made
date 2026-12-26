@@ -12,7 +12,7 @@ AppImage marked executable), then fails on any miss:
   a present `made-grok-status`, all three companions, askpass, updates disabled,
   `update_repo=wcgomes/made` and no test-only update seam;
 - the three `remote/<target>` trees match `remote/manifest.json` hashes, each
-  with the 22-artifact companion set and executable staged native hooks;
+  with the 37-artifact companion set and executable staged native hooks;
 - `plugins/grok-made` holds an executable `made-grok-status` and no Python file;
 - `plugins/claude-code-made` resolves from the install root with its manifest,
   hooks.json, README and an executable `made-claude-status`;
@@ -200,8 +200,9 @@ def check_layout(exe_dir: Path, install_root: Path) -> None:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         for target in TARGETS:
             records = manifest["targets"][target]["files"]
-            check(len(records) == 22, f"{target} lists the 22-artifact companion set")
-            for record in records:
+            check(len(records) == 37, f"{target} lists the 37-artifact companion set")
+            browser = manifest["targets"][target]["agent_browser"]
+            for record in [*records, browser]:
                 path = exe_dir / "remote" / target / record["name"]
                 check(path.is_file() and sha256(path) == record["sha256"], f"{target}/{record['name']} matches the manifest")
     if os.name != "nt":
@@ -211,6 +212,8 @@ def check_layout(exe_dir: Path, install_root: Path) -> None:
         executables += [exe_dir / "remote" / t / "plugins/claude-code-made/bin/made-claude-status" for t in TARGETS]
         executables += [exe_dir / "remote" / t / "plugins/antigravity-made/bin/made-antigravity-status" for t in TARGETS]
         executables += [exe_dir / "remote" / t / "plugins/codex-made/plugins/made-codex/bin/made-codex-status" for t in TARGETS]
+        executables += [path for t in TARGETS for path in (exe_dir / "remote" / t).glob("plugins/**/made-browser") if path.is_file()]
+        executables += [exe_dir / "remote" / t / "agent-browser" for t in TARGETS]
         for path in executables:
             check(path.is_file() and bool(path.stat().st_mode & stat.S_IXUSR), f"{path.name} in {path.parent.name} is executable")
 

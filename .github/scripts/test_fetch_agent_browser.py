@@ -61,11 +61,16 @@ class FetchAgentBrowserTest(unittest.TestCase):
 
 
 class PinsTest(unittest.TestCase):
-    def test_every_desktop_target_has_a_pin(self) -> None:
+    def test_every_desktop_and_server_target_has_a_pin(self) -> None:
         pins = json.loads((HERE / "agent-browser.json").read_text(encoding="utf-8"))
         self.assertEqual(
             sorted(pins["assets"]),
-            ["aarch64-apple-darwin", "x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"],
+            [
+                "aarch64-apple-darwin",
+                "aarch64-unknown-linux-gnu",
+                "x86_64-pc-windows-msvc",
+                "x86_64-unknown-linux-gnu",
+            ],
         )
 
 
