@@ -886,6 +886,8 @@ struct Attachment {
     /// Those of images, sent only when no other reply is held back. They are of
     /// one read of each kind at a time.
     pending_images: std::collections::VecDeque<WireEnvelope>,
+    /// A piece of the browsers' channel that the data lane had no room for.
+    pending_browser: Option<WireEnvelope>,
 }
 
 /// Most frames of multi-frame replies in the data lane at once. Terminal output
@@ -1744,6 +1746,7 @@ impl Supervisor {
             pending_control: Vec::new(),
             pending_stream: std::collections::VecDeque::new(),
             pending_images: std::collections::VecDeque::new(),
+            pending_browser: None,
         });
         Ok(())
     }
@@ -3130,7 +3133,7 @@ impl Supervisor {
         let Some(link) = self.browser.as_ref().and_then(BrowserHost::link) else {
             return;
         };
-        while let Some(attachment) = &self.attachment {
+        while let Some(attachment) = &mut self.attachment {
             let held = &attachment.pending_stream;
             if !held.is_empty()
                 || !attachment.snapshot_closed
@@ -3138,14 +3141,30 @@ impl Supervisor {
             {
                 return;
             }
-            let Some((credit, data)) = link.next_piece() else {
+            let frame = attachment.pending_browser.take().or_else(|| {
+                let (credit, data) = link.next_piece()?;
+                let piece = Operation::BrowserLink { credit, data };
+                Some(WireEnvelope::new(
+                    attachment.identity.clone(),
+                    attachment.request,
+                    piece,
+                ))
+            });
+            let Some(frame) = frame else {
                 return;
             };
-            let piece = Operation::BrowserLink { credit, data };
-            let frame = WireEnvelope::new(attachment.identity.clone(), attachment.request, piece);
-            // A piece that is lost would break the channel.
-            if attachment.output.try_send(frame).is_err() {
-                self.detach_frontend();
+            match attachment.output.try_send(frame) {
+                Ok(()) => {}
+                // Terminal output fills the lane. A piece that is lost would
+                // break the channel.
+                Err(TrySendError::Full(frame)) => {
+                    attachment.pending_browser = Some(frame);
+                    return;
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    self.detach_frontend();
+                    return;
+                }
             }
         }
     }

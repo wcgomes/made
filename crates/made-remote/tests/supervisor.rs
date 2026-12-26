@@ -2164,6 +2164,64 @@ mod editing {
         session.close(stream);
     }
 
+    /// Terminal output fills the queue of a client that reads slowly. What the
+    /// browsers have to say waits then, and the connection stays.
+    #[test]
+    fn a_browser_message_waits_behind_a_flood_of_output() {
+        if crate::isolated_home::isolated(
+            "editing::a_browser_message_waits_behind_a_flood_of_output",
+        ) {
+            return;
+        }
+        let folder = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+        let places = made_remote::browser_host::Places {
+            data: folder.path().join("data"),
+            run: folder.path().join("run"),
+            chrome: || None,
+        };
+        let host = made_remote::browser_host::BrowserHost::start(places, None).unwrap();
+        let (session, mut stream) = live::Session::start_tuned(
+            &["--noprofile", "--norc"],
+            false,
+            |_| {},
+            &[],
+            |_| {},
+            |supervisor| supervisor.with_browser(Some(host)),
+        );
+        session.type_text(&mut stream, 2, "yes 'a line of a flood of output'\n");
+        thread::sleep(Duration::from_secs(3));
+        let hello = made_remote::browser_link::ToHost::Hello {
+            density: 1.0,
+            offered: String::new(),
+            shown: Vec::new(),
+            nameless: None,
+        };
+        let mut message = serde_json::to_vec(&hello).unwrap();
+        message.push(0);
+        let mut data = u32::try_from(message.len()).unwrap().to_be_bytes().to_vec();
+        data.extend(message);
+        let data = Chunk::new(data).unwrap();
+        session.request(&mut stream, 3, Operation::BrowserLink { credit: 0, data });
+        thread::sleep(Duration::from_secs(1));
+
+        let limit = Instant::now() + Duration::from_secs(30);
+        let answer = loop {
+            assert!(Instant::now() < limit, "the browsers said nothing");
+            match made_remote::supervisor::read_envelope(&mut stream) {
+                Ok(frame) => {
+                    if let Operation::BrowserLink { data, .. } = frame.operation {
+                        break data;
+                    }
+                }
+                Err(error) => panic!("the connection ended: {error:?}"),
+            }
+        };
+        let answer = String::from_utf8_lossy(answer.as_bytes()).into_owned();
+        assert!(answer.contains("\"chrome\":false"), "{answer}");
+        session.type_text(&mut stream, 4, "\x03");
+        session.close(stream);
+    }
+
     #[test]
     fn diff_branch_and_recoverability_run_hardened_on_the_server_and_no_hook_marker_is_written() {
         if crate::isolated_home::isolated("editing::diff_branch_and_recoverability_run_hardened_on_the_server_and_no_hook_marker_is_written") {

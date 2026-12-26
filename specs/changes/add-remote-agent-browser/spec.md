@@ -197,7 +197,7 @@ Remote OpenCode workspace-tab presentation and diagnostics MUST match the local 
 
 - Given an approved update, a companion and terminal still running from the old artifacts, and the fixed Grok-install path
 - When one update succeeds, another fails before its swap, and a later attempt reuses the result
-- Then all 14 artifacts are written to a private temporary sibling and verified for size, hash and permissions, the existing target is replaced atomically or rollback-safely, temporary and replaced app-owned directories are removed without per-build accumulation, the pre-swap failure leaves the original untouched with its actionable phase preserved, the running process keeps its OS lifecycle, later companion, Grok-install and Claude Code launches resolve the same updated version/target path, and the next attempt verifies and reuses the exact updated set
+- Then all 37 artifacts are written to a private temporary sibling and verified for size, hash and permissions, the existing target is replaced atomically or rollback-safely, temporary and replaced app-owned directories are removed without per-build accumulation, the pre-swap failure leaves the original untouched with its actionable phase preserved, the running process keeps its OS lifecycle, later companion, Grok-install and Claude Code launches resolve the same updated version/target path, and the next attempt verifies and reuses the exact updated set
 
 #### Scenario: Pre-attach provisioning failure bounds the Explorer
 

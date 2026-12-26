@@ -17,4 +17,4 @@ Readiness: `analyze` must pass before implementation; review runs `verify` again
 
 ## Checkpoint
 - [x] `Closing tabs`, `Browsing folders`, `Quitting`: counted over real SSH in a container with `sleep` as process 1, before and after
-- [ ] `Orphan of a program in the tab`, `Results are not lost`: tests of 2.1 on Linux and the same container
+- [x] `Orphan of a program in the tab`, `Results are not lost`: tests of 2.1 on Linux and the same container

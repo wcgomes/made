@@ -214,6 +214,8 @@ impl Pool {
         };
         let mut guard = lock(&self.state);
         let state = &mut *guard;
+        // Here only the server tells them.
+        state.roots.clear();
         for (key, root) in &told.roots {
             if let Some(key) = own(key) {
                 state.roots.insert(key, Root::Found(root.id.clone()));

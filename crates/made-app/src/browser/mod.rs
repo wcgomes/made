@@ -2647,6 +2647,37 @@ mod tests {
         assert!(!bare.pane.asks());
     }
 
+    /// Every browser takes threads here, so a server cannot have any number.
+    #[test]
+    fn a_server_cannot_name_more_browsers_than_a_tab_may_have() {
+        let mut pane = PaneBrowser::default();
+        let panel = PanelLink::new(|| {});
+        let server = made_remote::browser_link::HostLink::new(|| {});
+        made_remote::browser_link::carry(panel.clone(), server.clone());
+        pane.join_server("devbox", "agent-browser".into(), panel, &AppWake::new());
+        assert!(server.receive().is_some());
+        let browsers = (1..=5000).map(|number| BrowserInfo {
+            browser: number * 2,
+            key: Some(made_remote::browser_link::Key {
+                agent: "claude-code".to_owned(),
+                id: number.to_string(),
+            }),
+            ..BrowserInfo::default()
+        });
+        let state = made_remote::browser_link::HostState {
+            browsers: browsers.collect(),
+            ..Default::default()
+        };
+        server.send(&made_remote::browser_link::ToPanel::State(state));
+        let (pool, _) = pane.joined.as_ref().unwrap();
+        until("the server's word", || {
+            pool.server()?.is_connected().then_some(())
+        });
+        let told = pool.server().unwrap().told();
+        assert_eq!(told.browsers.len(), made_remote::browser_host::MAX_BROWSERS);
+        server.close();
+    }
+
     #[test]
     #[ignore = "needs scripts/stage-browser.sh and an installed Chrome"]
     fn a_page_of_a_server_is_shown_clicked_and_kept_over_a_lost_connection() {

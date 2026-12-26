@@ -103,6 +103,8 @@ pub enum ToHost {
     },
     /// Raw bytes of it.
     StorePart,
+    /// Say again what there is: something outside this tab may have changed it.
+    Look,
 }
 
 /// What the server tells the panel.

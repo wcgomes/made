@@ -116,7 +116,7 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-          TESTS: live_browser_is_shared live_agent_waits live_command_finds live_unused_browser live_browser_keeps live_agent_command live_page_names live_page_size live_narrow_page
+          TESTS: live_browser_is_shared live_agent_waits live_command_finds live_unused_browser live_browser_keeps live_agent_command live_page_names live_page_size live_narrow_page a_page_of_a_server
         run: |
           set -euo pipefail
           # agent-browser turns Chrome's sandbox off when it is set.

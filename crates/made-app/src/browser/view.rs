@@ -899,7 +899,7 @@ impl Workbench {
             let text = format!("It could not be sent: {failure}.");
             ui.label(RichText::new(text).size(12.5).color(theme::ERROR));
         }
-        if button(ui, "Send to the server").clicked() {
+        if button(ui, "Send to server").clicked() {
             self.browser_mut().choose_chrome(true);
         }
     }

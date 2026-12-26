@@ -2,6 +2,7 @@
 //! ([`made_remote::browser_host`]), as the panel reaches them: through a
 //! channel inside the tab's connection, which can drop and come back.
 
+use made_remote::browser_host::{MAX_BROWSERS, MAX_ROOTS};
 use made_remote::browser_link::{BrowserInfo, Door, HostState, Key, PanelLink, ToHost, ToPanel};
 use sha2::{Digest as _, Sha256};
 
@@ -12,6 +13,11 @@ use super::*;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Received bytes that nobody read, after which a connection is given up.
 const MAX_UNREAD: usize = 32 * 1024 * 1024;
+
+/// How long the server may take to say what it has.
+const LOOK_WAIT: Duration = Duration::from_secs(3);
+/// How often to see whether another tab sent the browser command.
+const STORED_POLL: Duration = Duration::from_secs(2);
 
 pub(super) const NOT_CONNECTED: &str = "Made is not connected to the server.";
 pub(super) const NO_CHROME: &str = "This server has no Chrome or Chromium: install one there.";
@@ -35,6 +41,8 @@ struct State {
     sending: Sending,
     /// Why the last sending failed.
     failure: Option<String>,
+    /// How many times it was sent.
+    attempts: u64,
     /// The last number given to a browser: odd, unlike the server's own.
     browser: u64,
     /// The last number given to a command or connection.
@@ -48,6 +56,14 @@ struct State {
     density: f32,
     /// Browsers that the user closed, until the server no longer has them.
     ended: Vec<u64>,
+    /// How many times the server said what it has.
+    answers: u64,
+}
+
+impl State {
+    fn is_sending(&self, attempt: u64) -> bool {
+        matches!(self.sending, Sending::Yes(_)) && self.attempts == attempt
+    }
 }
 
 /// The browsers of one SSH tab on its server.
@@ -58,6 +74,8 @@ pub(crate) struct Host {
     cli: PathBuf,
     size: u64,
     hash: Mutex<Option<String>>,
+    /// Held while the browser command is sent.
+    sends: Mutex<()>,
     state: Mutex<State>,
     changed: Condvar,
     wake: AppWake,
@@ -71,6 +89,7 @@ impl Host {
             cli,
             size,
             hash: Mutex::default(),
+            sends: Mutex::default(),
             state: Mutex::new(State {
                 link: None,
                 told: HostState::default(),
@@ -78,6 +97,7 @@ impl Host {
                 connections: 0,
                 sending: Sending::No,
                 failure: None,
+                attempts: 0,
                 browser: 1,
                 number: 0,
                 calls: HashMap::new(),
@@ -86,6 +106,7 @@ impl Host {
                 nameless: None,
                 density: 1.0,
                 ended: Vec::new(),
+                answers: 0,
             }),
             changed: Condvar::new(),
             wake,
@@ -138,7 +159,11 @@ impl Host {
     fn receive(&self, message: ToPanel, data: Vec<u8>, told: &dyn Fn()) {
         let mut state = lock(&self.state);
         match message {
-            ToPanel::State(now) => {
+            ToPanel::State(mut now) => {
+                // Each one takes threads here, whatever the server says.
+                now.browsers.truncate(MAX_BROWSERS);
+                now.roots.truncate(MAX_ROOTS);
+                state.answers += 1;
                 let numbers = now.browsers.iter().map(|it| it.browser);
                 // Another Made may have given numbers before this one.
                 let last = numbers.filter(|number| number % 2 == 1).max();
@@ -316,6 +341,19 @@ impl Host {
 
     // The browser command.
 
+    /// Have the server say again what it has, and wait for that a moment.
+    fn look(&self) {
+        let state = lock(&self.state);
+        let Some(link) = state.link.clone().filter(|_| state.heard) else {
+            return;
+        };
+        let before = state.answers;
+        link.send(&ToHost::Look);
+        drop(self.changed.wait_timeout_while(state, LOOK_WAIT, |state| {
+            state.link.is_some() && state.answers == before
+        }));
+    }
+
     /// What a browser waits for, if it does.
     pub(super) fn setup(&self) -> Option<Setup> {
         const MEGABYTE: u64 = 1024 * 1024;
@@ -356,14 +394,19 @@ impl Host {
         }
         state.sending = Sending::Yes(0);
         state.failure = None;
+        state.attempts += 1;
+        let attempt = state.attempts;
         drop(state);
         self.changed.notify_all();
         let host = Arc::clone(self);
         let _ = std::thread::Builder::new()
             .name("made-browser-send".to_owned())
             .spawn(move || {
-                if let Err(error) = host.send_file(&link) {
+                if let Err(error) = host.send_file(&link, attempt) {
                     let mut state = lock(&host.state);
+                    if !state.is_sending(attempt) {
+                        return;
+                    }
                     state.sending = Sending::No;
                     state.failure = Some(error.to_string());
                     drop(state);
@@ -373,8 +416,10 @@ impl Host {
             });
     }
 
-    fn send_file(&self, link: &PanelLink) -> std::io::Result<()> {
+    fn send_file(&self, link: &PanelLink, attempt: u64) -> std::io::Result<()> {
         const STEP: u64 = 1024 * 1024;
+        // The parts of one that failed must not get between those of the next.
+        let _alone = lock(&self.sends);
         let sha256 = self.hash()?;
         let mut file = std::fs::File::open(&self.cli)?;
         link.send(&ToHost::Store {
@@ -385,8 +430,10 @@ impl Host {
         let mut sent = 0;
         loop {
             let read = file.read(&mut part)?;
-            // Closed: the end of the connection tells the rest.
-            if read == 0 || !link.send_data(&ToHost::StorePart, &[&part[..read]]) {
+            // Closed: the end of the connection tells the rest. The server may
+            // also have refused it already.
+            let goes_on = lock(&self.state).is_sending(attempt);
+            if read == 0 || !goes_on || !link.send_data(&ToHost::StorePart, &[&part[..read]]) {
                 return Ok(());
             }
             let before = sent;
@@ -448,8 +495,18 @@ impl ServerBrowser {
     /// receives what for, and returns whether to keep waiting, which this
     /// returns too.
     pub(super) fn prepare(&self, waiting: &mut dyn FnMut(Setup) -> bool) -> bool {
+        // The user may have installed a Chrome since.
+        if !self.host.told().chrome {
+            self.host.look();
+        }
         // Otherwise the command itself says why it does not run.
+        let mut looked = Instant::now();
         while let Some(step) = self.host.setup() {
+            // Another tab may have sent it.
+            if matches!(step, Setup::Send) && looked.elapsed() > STORED_POLL {
+                self.host.look();
+                looked = Instant::now();
+            }
             if !waiting(step) {
                 return false;
             }

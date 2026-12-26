@@ -46,11 +46,13 @@ const PRESENCE_POLL: Duration = Duration::from_secs(1);
 /// How long a browser that was asked for may take to appear.
 const STARTING: Duration = Duration::from_secs(120);
 /// Most browsers of one tab, and commands and connections at once.
-const MAX_BROWSERS: usize = 64;
+pub const MAX_BROWSERS: usize = 64;
 const MAX_CALLS: usize = 64;
 /// Most subagents that Made is told of.
-const MAX_ROOTS: usize = 256;
+pub const MAX_ROOTS: usize = 256;
 const MAX_CONNECTIONS: usize = 64;
+/// How long the end of the tab waits for browsers that were quit before it.
+const END_WAIT: Duration = Duration::from_secs(5);
 /// A stored browser command that no tab used for this long can go.
 const UNUSED: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const MAX_CLI_BYTES: u64 = 256 * 1024 * 1024;
@@ -106,6 +108,30 @@ impl Places {
     /// may run must not be opened for writing: macOS ends it then.
     fn used(&self, hash: &str) -> PathBuf {
         self.store().join(hash).join("used")
+    }
+
+    /// Note that the browser command is in use, at most once a day.
+    fn keep(&self, hash: &str) {
+        const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+        if age(&self.used(hash)).is_none_or(|age| age > DAY) {
+            let _ = fs::write(self.used(hash), "1");
+        }
+    }
+}
+
+/// How long ago `path` was written.
+fn age(path: &std::path::Path) -> Option<Duration> {
+    fs::metadata(path).ok()?.modified().ok()?.elapsed().ok()
+}
+
+/// Remove what a sending left that its tab did not live to end.
+fn discard_parts(store: &std::path::Path) {
+    const HOUR: Duration = Duration::from_secs(60 * 60);
+    for entry in fs::read_dir(store).into_iter().flatten().flatten() {
+        let part = entry.file_name().to_string_lossy().starts_with("part-");
+        if part && age(&entry.path()).is_some_and(|age| age > HOUR) {
+            let _ = fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -175,6 +201,8 @@ struct State {
     told: Option<HostState>,
     connections: HashMap<u64, Arc<TcpStream>>,
     calls: usize,
+    /// Browsers that are ending.
+    ending: usize,
 }
 
 struct Inner {
@@ -228,8 +256,10 @@ impl BrowserHost {
             environment: Environment::current(),
         });
         let (run, left) = (inner.places.run.clone(), cli);
+        let store = inner.places.store();
         spawn("made-browser-cleanup", move || {
             Folder::discard_left(&run, &left);
+            discard_parts(&store);
         });
         let watched = Arc::clone(&inner);
         spawn("made-browser-presence", move || watched.watch());
@@ -305,6 +335,12 @@ impl BrowserHost {
                 scope.spawn(|| browser.folder.discard(&browser.cli));
             }
         });
+        let ending = lock(&self.inner.state);
+        drop(
+            self.inner
+                .changed
+                .wait_timeout_while(ending, END_WAIT, |state| state.ending > 0),
+        );
         for browser in browsers {
             // Its empty file kept late commands from starting it again. They
             // find no endpoint now.
@@ -350,7 +386,10 @@ impl State {
             Some(offered) => stored.into_iter().find(|hash| hash == offered),
             None => stored.into_iter().next(),
         };
-        hash.map(|hash| places.cli(&hash))
+        hash.map(|hash| {
+            places.keep(&hash);
+            places.cli(&hash)
+        })
     }
 }
 
@@ -450,7 +489,7 @@ impl Inner {
     /// An agent may name a new conversation to its terminal only after the
     /// first reply. Its turn began right after an Enter in the tab where the
     /// user sent the message.
-    fn find_by_turn(&self, key: &Key) {
+    fn find_by_turn(self: &Arc<Self>, key: &Key) {
         let state = lock(&self.state);
         let waits = state.nameless.as_ref() == Some(&key.agent)
             && !state.enters.is_empty()
@@ -478,7 +517,7 @@ impl Inner {
         }
     }
 
-    fn show(&self, key: &Key) {
+    fn show(self: &Arc<Self>, key: &Key) {
         let ended = lock(&self.state).show(key);
         if let Some(ended) = ended {
             self.discard(ended);
@@ -492,7 +531,7 @@ impl Inner {
         request.ancestors.iter().position(|pid| *pid == own)
     }
 
-    fn claim(&self, request: &Request) -> Claim {
+    fn claim(self: &Arc<Self>, request: &Request) -> Claim {
         let key = self.key(request);
         self.find_by_turn(&key);
         let deadline = Instant::now() + CLAIM_WAIT;
@@ -523,7 +562,7 @@ impl Inner {
 
     // Commands of agents.
 
-    fn answer(&self, request: &Request, reply: Reply<Answer>) {
+    fn answer(self: &Arc<Self>, request: &Request, reply: Reply<Answer>) {
         let key = self.key(request);
         let mut state = lock(&self.state);
         if !state.shown.iter().any(|(shown, _)| *shown == key) {
@@ -636,13 +675,22 @@ impl Inner {
         Ok(())
     }
 
-    fn discard(&self, browser: Browser) {
-        // Its end takes a moment, and nobody waits for it.
+    fn discard(self: &Arc<Self>, browser: Browser) {
+        // Its end takes a moment, for which only the end of the tab waits.
         let folder = browser.folder.clone();
+        lock(&self.state).ending += 1;
+        let host = Arc::clone(self);
+        let done = move || {
+            lock(&host.state).ending -= 1;
+            host.changed.notify_all();
+        };
+        let ended = done.clone();
         if !spawn("made-browser-close", move || {
             browser.folder.discard(&browser.cli);
+            ended();
         }) {
             let _ = fs::remove_dir_all(folder.0);
+            done();
         }
     }
 
@@ -768,6 +816,14 @@ impl Inner {
                             None
                         }
                     };
+                }
+                ToHost::Look => {
+                    // Whoever asks waits for an answer.
+                    lock(&self.state).told = Some(HostState {
+                        stored: vec![String::new()],
+                        ..HostState::default()
+                    });
+                    self.tell();
                 }
                 ToHost::StorePart => {
                     let Some(mut current) = store.take() else {
@@ -979,8 +1035,7 @@ impl Store {
         let _ = fs::write(places.used(&hash), "1");
         // Another computer of the user may have another version of Made.
         for old in places.stored().into_iter().filter(|old| *old != hash) {
-            let used = fs::metadata(places.used(&old)).and_then(|file| file.modified());
-            if used.is_ok_and(|used| used.elapsed().is_ok_and(|ago| ago > UNUSED)) {
+            if age(&places.used(&old)).is_some_and(|age| age > UNUSED) {
                 let _ = fs::remove_dir_all(places.store().join(old));
             }
         }
@@ -1153,6 +1208,8 @@ echo "$@ with $AGENT_BROWSER_EXECUTABLE_PATH"
         }
     }
 
+    /// Whether its dead process is collected depends on who runs the tests:
+    /// `tests/browser_orphans.rs` sees to that.
     fn gone(folder: &Folder, process: u32) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while folder.is_alive()
@@ -1345,6 +1402,54 @@ echo "$@ with $AGENT_BROWSER_EXECUTABLE_PATH"
         assert!(!tab.state.chrome);
         let answer = tab.host.inner.prepare(&key("a"), &|| true);
         assert_eq!(answer, Err(Answer::Refused(NO_CHROME.to_owned())));
+    }
+
+    #[test]
+    fn a_look_finds_what_was_installed_or_stored_from_elsewhere() {
+        static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if made_platform::PlatformFamily::current() == made_platform::PlatformFamily::Windows {
+            return;
+        }
+        let mut tab = Tab::new(|temp| Places {
+            chrome: || {
+                INSTALLED
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .then(|| "/chrome".into())
+            },
+            ..places(temp)
+        });
+        assert!(!tab.state.chrome && tab.state.stored.is_empty());
+        INSTALLED.store(true, std::sync::atomic::Ordering::Relaxed);
+        // As another tab stores it.
+        let hash = hash_of(STAND_IN.as_bytes());
+        let mut store = Store::begin(&tab.places, STAND_IN.len() as u64, &hash).unwrap();
+        assert_eq!(store.add(STAND_IN.as_bytes()), Ok(true));
+        store.finish(&tab.places).unwrap();
+        tab.panel.send(&ToHost::Look);
+        tab.settle(|state| state.chrome && state.stored == [hash.clone()]);
+        // Also when nothing changed, for whoever waits for the answer.
+        tab.panel.send(&ToHost::Look);
+        tab.until(|message, _| matches!(message, ToPanel::State(_)));
+    }
+
+    #[test]
+    fn the_end_of_the_tab_waits_for_a_browser_quit_just_before() {
+        if made_platform::PlatformFamily::current() == made_platform::PlatformFamily::Windows {
+            return;
+        }
+        let mut tab = Tab::new(places).stored();
+        tab.panel.send(&ToHost::Create {
+            browser: 1,
+            key: None,
+        });
+        tab.settle(|state| state.browsers.len() == 1);
+        tab.run(1, &["open", "1"]).unwrap();
+        let folder = tab.folder(1);
+        assert!(folder.is_alive());
+        tab.panel.send(&ToHost::End { browser: 1 });
+        tab.settle(|state| state.browsers.is_empty());
+        tab.host.end();
+        assert!(!folder.is_alive() && !folder.0.is_dir());
     }
 
     #[test]
