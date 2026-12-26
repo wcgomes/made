@@ -2808,6 +2808,10 @@ fn shell_compatible_cwd(path: &Path) -> PathBuf {
 pub(crate) fn spawn_portable_pty(
     request: &PtyRequest,
 ) -> Result<Box<dyn PtySession>, PlatformError> {
+    Ok(Box::new(start_portable_pty(request)?))
+}
+
+fn start_portable_pty(request: &PtyRequest) -> Result<PortablePtySession, PlatformError> {
     use portable_pty::PtySize as PortablePtySize;
 
     if request.program.is_empty() {
@@ -2880,7 +2884,7 @@ pub(crate) fn spawn_portable_pty(
         .filter(|pid| *pid > 1);
     #[cfg(windows)]
     let process_job = pid.and_then(crate::windows::ProcessJob::assign);
-    Ok(Box::new(PortablePtySession {
+    Ok(PortablePtySession {
         master: Mutex::new(pair.master),
         child: Mutex::new(child),
         reader_taken: AtomicBool::new(false),
@@ -2897,7 +2901,7 @@ pub(crate) fn spawn_portable_pty(
         process_job,
         #[cfg(windows)]
         job_cleaned: AtomicBool::new(false),
-    }))
+    })
 }
 
 struct PortablePtySession {
@@ -3043,6 +3047,27 @@ impl PortablePtySession {
         (session > 1 && session != own_session).then_some(session)
     }
 
+    /// Whether the number of the exited child names another program by now.
+    ///
+    /// The system gives a number out again only when no process, group or
+    /// session has it. A process that has it after the child was reaped is
+    /// therefore not the child's, and nothing of the child is left.
+    #[cfg(unix)]
+    fn child_number_is_reused(&self) -> bool {
+        let exited = self
+            .exited
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .is_some();
+        exited
+            && self.session_id.is_some_and(|pid| {
+                // SAFETY: signal 0 only asks whether the process exists. EPERM
+                // means that it does, as another user's.
+                let asked = unsafe { libc::kill(pid, 0) };
+                asked == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+            })
+    }
+
     /// Process groups to clean up, captured at kill time.
     ///
     /// The stored group catches descendants in the shell's own group even
@@ -3050,9 +3075,13 @@ impl PortablePtySession {
     /// shell's current foreground job-control group. Scanning the PTY child's
     /// session catches additional job-control groups, including HUP-ignoring
     /// background jobs under default interactive job control. Never include
-    /// PID 1 or Made's own process group.
+    /// PID 1, Made's own process group or a program that got the number of a
+    /// child that is gone.
     #[cfg(unix)]
     fn process_groups_for_cleanup(&self) -> Vec<libc::pid_t> {
+        if self.child_number_is_reused() {
+            return Vec::new();
+        }
         let own_group = unsafe { libc::getpgrp() };
         let mut groups = Vec::new();
         if let Some(process_group) = self.process_group {
@@ -3345,5 +3374,40 @@ mod diagnostics_log_tests {
         assert_eq!(std::fs::read(&log).expect("read after"), before);
         assert!(!previous_private_log_path(&log).exists());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_got_the_number_of_an_exited_shell_is_left_alone() {
+        use std::os::unix::process::CommandExt;
+
+        let mut pty = start_portable_pty(&PtyRequest {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "exit 0".into()],
+            cwd: std::env::temp_dir(),
+            env: Vec::new(),
+            env_remove: Vec::new(),
+            size: PtySize { rows: 24, cols: 80 },
+        })
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while pty.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "the shell did not exit");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let mut other = std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let number = libc::pid_t::try_from(other.id()).unwrap();
+        pty.process_group = Some(number);
+        pty.session_id = Some(number);
+        pty.terminate().unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let left = other.try_wait().unwrap();
+        other.kill().unwrap();
+        other.wait().unwrap();
+        assert_eq!(left, None);
     }
 }
