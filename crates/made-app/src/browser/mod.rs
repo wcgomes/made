@@ -2695,7 +2695,10 @@ mod tests {
         tab.host.detach();
         std::thread::sleep(Duration::from_millis(300));
         assert!(tab.pane.page().running);
+        tab.pane.reload();
+        until("why it did not reload", || tab.pane.page().error);
         tab.connect(cli);
+        until("no error", || tab.pane.page().error.is_none().then_some(()));
         until("the same browser", || {
             let browser = tab.pane.browser()?;
             (browser.launcher.process() == process).then_some(())

@@ -22,6 +22,7 @@ use std::{
     io::{self, Read, Write},
     net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream},
     path::PathBuf,
+    process::Stdio,
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     thread,
     time::{Duration, Instant, SystemTime},
@@ -585,8 +586,20 @@ impl Inner {
                 browser.waiting -= 1;
             }
         }
+        let folder = state.browser(id).map(|browser| browser.folder.clone());
         drop(state);
         self.tell();
+        if let (Ok(Answer::Run { cli, env }), Some(folder)) = (&result, folder) {
+            // The command runs below the agent, which can be a service apart
+            // from this tab. What it starts there loses its parent, and this
+            // process could not collect it when it ends.
+            if !folder.is_alive() {
+                let _ = Folder::command(cli, env.clone(), &["stream", "status"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
         result
     }
 
@@ -993,10 +1006,12 @@ mod tests {
     const STAND_IN: &str = r#"#!/bin/sh
 dir="$AGENT_BROWSER_SOCKET_DIR"
 case "$1" in
-  open)
-    sh -c 'sleep 600; :' "$dir/profile" >/dev/null 2>&1 &
-    echo $! > "$dir/b.pid"
-    echo "$2" > "$dir/b.stream" ;;
+  open|stream)
+    if ! [ -f "$dir/b.pid" ]; then
+      sh -c 'sleep 600; :' "$dir/profile" >/dev/null 2>&1 &
+      echo $! > "$dir/b.pid"
+    fi
+    [ "$1" = stream ] || echo "$2" > "$dir/b.stream" ;;
   close) kill "$(cat "$dir/b.pid")" ;;
   fail) echo "no such command" >&2; exit 3 ;;
 esac
@@ -1215,6 +1230,8 @@ echo "$@ with $AGENT_BROWSER_EXECUTABLE_PATH"
         let Ok(Answer::Run { cli, env }) = inner.prepare(&key("a"), &|| true) else {
             panic!("refused");
         };
+        // It runs before the agent's command, which would start it elsewhere.
+        assert!(tab.folder(2).is_alive());
         assert!(Folder::command(&cli, env, &["open", "1"])
             .status()
             .unwrap()

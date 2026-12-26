@@ -351,11 +351,15 @@ impl Browser {
         if self.commands.swap(info.commands, Ordering::AcqRel) < info.commands {
             *lock(&self.shared.used) = Some(Instant::now());
         }
+        let mut page = lock(&self.shared.page);
+        // It is connected again.
+        page.error
+            .take_if(|error| error == super::server::NOT_CONNECTED);
         if !chrome {
             // An agent asked for it: only its command hears why.
-            let mut page = lock(&self.shared.page);
             page.error.get_or_insert_with(|| NO_CHROME.to_owned());
         }
+        drop(page);
         let _ = self.signals.send(Signal::Look);
     }
 

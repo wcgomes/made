@@ -13,7 +13,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Received bytes that nobody read, after which a connection is given up.
 const MAX_UNREAD: usize = 32 * 1024 * 1024;
 
-const NOT_CONNECTED: &str = "Made is not connected to the server.";
+pub(super) const NOT_CONNECTED: &str = "Made is not connected to the server.";
 pub(super) const NO_CHROME: &str = "This server has no Chrome or Chromium: install one there.";
 
 /// The browser command to send to the server.
