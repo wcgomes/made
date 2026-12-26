@@ -809,6 +809,8 @@ impl Inner {
                 }
                 ToHost::Close { connection } => self.disconnect(connection),
                 ToHost::Store { size, sha256 } => {
+                    // One that stopped half-way has the same file.
+                    drop(store.take());
                     store = match Store::begin(&self.places, size, &sha256) {
                         Ok(store) => Some(store),
                         Err(error) => {

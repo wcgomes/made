@@ -8583,7 +8583,7 @@ impl Workbench {
             false
         };
         if fs_activity {
-            self.note_git_fs_activity(now);
+            self.note_git_fs_activity(now, false);
         }
         if self.left_surface != LeftSurface::Preview
             && self
@@ -9338,8 +9338,11 @@ impl Workbench {
             .is_some_and(|metadata| metadata.is_known() && metadata.is_worktree)
     }
 
-    fn note_git_fs_activity(&mut self, now: Instant) {
+    /// Files or the repository changed; `asked` when the user did it here and
+    /// waits to see it.
+    fn note_git_fs_activity(&mut self, now: Instant, asked: bool) {
         if self.is_git_repo() {
+            self.git_status.asked |= asked;
             self.git_status.dirty_at = Some(now);
             self.git_status.consecutive_failures = 0;
         }
@@ -9383,6 +9386,7 @@ impl Workbench {
         self.git_status.loading = true;
         self.git_status.attempted = true;
         self.git_status.request_started_at = Some(Instant::now());
+        self.git_status.asked = false;
         self.pending_git_status.offer(GitStatusJob {
             root,
             toplevel,
@@ -9599,7 +9603,7 @@ impl Workbench {
                 let generation = self.worktree.generation;
                 self.request_worktree(root, generation);
             }
-            self.note_git_fs_activity(now);
+            self.note_git_fs_activity(now, true);
             active = true;
         }
         self.branch_writing = writing;
@@ -9708,7 +9712,7 @@ impl Workbench {
                     self.branch_ops.request_list(gate, root);
                 }
             }
-            self.note_git_fs_activity(now);
+            self.note_git_fs_activity(now, true);
         }
         coordinator.tick();
         if let Some(due) = coordinator.next_deadline() {
@@ -9904,7 +9908,7 @@ impl Workbench {
             // What was written is read again: the rows, the head and the
             // counts may all be different now.
             self.discard_step = None;
-            self.note_git_fs_activity(now);
+            self.note_git_fs_activity(now, true);
             active = true;
         }
         active
@@ -10401,6 +10405,8 @@ struct GitStatusRuntime {
     request_started_at: Option<Instant>,
     /// How long the last read took.
     took: Duration,
+    /// The change to read next was made by the user in this tab.
+    asked: bool,
     ready_started_at: Option<Instant>,
     consecutive_failures: u8,
     submodules: std::collections::BTreeSet<PathBuf>,
@@ -10419,6 +10425,7 @@ impl Default for GitStatusRuntime {
             dirty_at: None,
             request_started_at: None,
             took: Duration::ZERO,
+            asked: false,
             ready_started_at: None,
             consecutive_failures: 0,
             submodules: std::collections::BTreeSet::new(),
@@ -10429,7 +10436,11 @@ impl Default for GitStatusRuntime {
 impl GitStatusRuntime {
     /// When a change seen at `dirty_at` is read.
     fn due(&self, dirty_at: Instant) -> Instant {
-        let gap = (self.took * GIT_STATUS_GAP).min(GIT_STATUS_GAP_MAX);
+        let gap = if self.asked {
+            Duration::ZERO
+        } else {
+            (self.took * GIT_STATUS_GAP).min(GIT_STATUS_GAP_MAX)
+        };
         let next = self.request_started_at.map(|started| started + gap);
         (dirty_at + GIT_STATUS_DEBOUNCE).max(next.unwrap_or(dirty_at))
     }
@@ -29774,6 +29785,10 @@ mod tests {
             assert_eq!(status.due(now), now + Duration::from_secs(4));
             status.took = Duration::from_secs(30);
             assert_eq!(status.due(now), now + GIT_STATUS_GAP_MAX);
+            // What the user did here is not held back.
+            status.asked = true;
+            assert_eq!(status.due(now), now + GIT_STATUS_DEBOUNCE);
+            status.asked = false;
             // Long after the last read a change waits for nothing.
             let later = now + Duration::from_secs(60);
             assert_eq!(status.due(later), later + GIT_STATUS_DEBOUNCE);

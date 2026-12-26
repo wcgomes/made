@@ -62,6 +62,7 @@ impl Watcher {
     pub(super) fn run(&self, signals: &Receiver<Signal>) {
         let mut starting: Option<Instant> = None;
         let mut connections = 0;
+        let mut imageless = 0;
         let mut process = None;
         while !self.shared.stop.load(Ordering::Acquire) {
             if self.shared.wanted.swap(false, Ordering::AcqRel) {
@@ -81,7 +82,17 @@ impl Watcher {
                 if let Ok(line) = self.launcher.connect(Door::Stream) {
                     // An error means the browser went away: look for it again.
                     connections += 1;
-                    if self.stream(line, connections, signals) == Ok(true) {
+                    let before = lock(&self.shared.frame).0;
+                    if imageless < MAX_IMAGELESS {
+                        self.expect_image(before);
+                    }
+                    let ended = self.stream(line, connections, signals);
+                    imageless = if lock(&self.shared.frame).0 == before {
+                        imageless + 1
+                    } else {
+                        0
+                    };
+                    if ended == Ok(true) {
                         // What the user did meanwhile waits for the next one.
                         continue;
                     }
@@ -101,6 +112,18 @@ impl Watcher {
                 Err(RecvTimeoutError::Disconnected) => return,
             }
         }
+    }
+
+    /// Connect again when no image comes: Chrome may leave out the first one of
+    /// a page that stands still, and the panel would stay empty.
+    fn expect_image(&self, before: u64) {
+        let (shared, signals) = (Arc::clone(&self.shared), self.signals.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(FIRST_IMAGE_LATE);
+            if lock(&shared.frame).0 == before {
+                let _ = signals.send(Signal::Restart);
+            }
+        });
     }
 
     fn watching(&self) -> bool {

@@ -16,18 +16,29 @@ pub fn collect_orphans() {
 }
 
 /// Collect every dead child now. Only for a process that is about to end and
-/// waits for no child any more.
+/// waits for no child any more. Does nothing in one that takes no orphans.
 pub fn collect_dead_children() {
     #[cfg(target_os = "linux")]
-    linux::collect(&linux::dead_children());
+    if linux::ADOPTS.load(std::sync::atomic::Ordering::Relaxed) {
+        linux::collect(&linux::dead_children());
+    }
 }
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::{collections::HashSet, io, thread, time::Duration};
+    use std::{
+        collections::HashSet,
+        io,
+        sync::atomic::{AtomicBool, Ordering},
+        thread,
+        time::Duration,
+    };
 
     /// How long a dead child may wait for the code that started it.
     const GRACE: Duration = Duration::from_secs(5);
+
+    /// This process is the parent of orphans.
+    pub(super) static ADOPTS: AtomicBool = AtomicBool::new(false);
 
     /// A process and when it started: its number can be used again.
     pub(super) type Child = (i32, u64);
@@ -36,6 +47,7 @@ mod linux {
         // SAFETY: the call takes plain numbers and changes only this process.
         let adopted = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0 };
         if adopted {
+            ADOPTS.store(true, Ordering::Relaxed);
             let _ = thread::Builder::new()
                 .name("made-orphans".to_owned())
                 .spawn(|| loop {

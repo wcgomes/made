@@ -3277,6 +3277,7 @@ mod os_bytes;
 mod private_input;
 mod private_socket;
 mod process;
+pub mod send_buffer;
 pub mod shell_integration;
 mod spawn_gate;
 pub mod ssh;

@@ -52,6 +52,11 @@ const VISIBLE_PUMP_BUDGET: std::time::Duration = std::time::Duration::from_milli
 /// more than a frame's share. A time budget keeps that frame short for the
 /// tab that is shown. Other frames drain a hidden terminal at the visible
 /// caps.
+///
+/// Between those drains it takes next to nothing, so that several busy tabs do
+/// not lengthen every frame of the one that is shown.
+const HIDDEN_FRAME_BYTES: usize = 32 * 1024;
+const HIDDEN_FRAME_BUDGET: std::time::Duration = std::time::Duration::from_millis(1);
 const MAX_HIDDEN_PTY_EVENTS_PER_DRAIN: usize = 8192;
 const MAX_HIDDEN_PTY_BYTES_PER_DRAIN: usize = 4 * 1024 * 1024;
 const HIDDEN_PUMP_BUDGET: std::time::Duration = std::time::Duration::from_millis(12);
@@ -934,6 +939,12 @@ impl TerminalPane {
                 MAX_HIDDEN_PTY_EVENTS_PER_DRAIN,
                 MAX_HIDDEN_PTY_BYTES_PER_DRAIN,
                 HIDDEN_PUMP_BUDGET,
+            )
+        } else if self.hidden {
+            (
+                MAX_PTY_EVENTS_PER_FRAME,
+                HIDDEN_FRAME_BYTES,
+                HIDDEN_FRAME_BUDGET,
             )
         } else {
             (
@@ -3380,7 +3391,7 @@ mod tests {
             "the next coalesced drain waits for the window: due in {due_in:?} after a {drained_for:?} drain"
         );
         // Within the window the queue fills again; a frame for another
-        // reason drains at most the visible byte cap (plus the chunk that
+        // reason drains at most the small byte cap (plus the chunk that
         // crossed it). Half the rest of the window keeps that frame in it.
         std::thread::sleep(due_in / 2);
         let before = pane.output_bytes();
@@ -3388,7 +3399,7 @@ mod tests {
         let drained = usize::try_from(pane.output_bytes() - before).unwrap();
         assert!(
             // The reader's chunks are at most 16 KiB.
-            drained <= MAX_PTY_BYTES_PER_FRAME + 16 * 1024,
+            drained <= HIDDEN_FRAME_BYTES + 16 * 1024,
             "a frame within the window drained {drained} bytes"
         );
         assert!(pane.has_backlog(), "the flood is left for the next drain");

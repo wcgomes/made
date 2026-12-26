@@ -763,6 +763,8 @@ struct OutputQueue {
     data: SyncSender<WireEnvelope>,
     /// Streamed frames that are queued or being written.
     streamed: Arc<AtomicUsize>,
+    /// Bytes of terminal output that are queued or being written.
+    terminal: Arc<AtomicUsize>,
     /// The writer's bell, rung for every queued frame.
     queued: Arc<Bell>,
     /// Shared by every clone, after the senders: the last clone dropped tells
@@ -780,6 +782,18 @@ impl OutputQueue {
             let sent = self.data.try_send(frame);
             if sent.is_err() {
                 self.streamed.fetch_sub(1, Ordering::Relaxed);
+            }
+            sent
+        } else if let Operation::TerminalOutput { data, .. } = &frame.operation {
+            let size = data.as_bytes().len();
+            let queued = self.terminal.fetch_add(size, Ordering::Relaxed);
+            let sent = if queued > 0 && queued + size > MAX_QUEUED_OUTPUT {
+                Err(TrySendError::Full(frame))
+            } else {
+                self.data.try_send(frame)
+            };
+            if sent.is_err() {
+                self.terminal.fetch_sub(size, Ordering::Relaxed);
             }
             sent
         } else if is_data(&frame.operation) {
@@ -889,6 +903,13 @@ struct Attachment {
     /// A piece of the browsers' channel that the data lane had no room for.
     pending_browser: Option<WireEnvelope>,
 }
+
+/// Most bytes of terminal output in the data lane at once. On a slow connection
+/// everything behind them waits, also what follows a Ctrl-C.
+const MAX_QUEUED_OUTPUT: usize = 256 * 1024;
+
+/// Most chunks of output that wait between the PTY and that lane.
+const PTY_QUEUE_CHUNKS: usize = MAX_QUEUED_OUTPUT / made_terminal::pty::READ_CHUNK_MAX;
 
 /// Most frames of multi-frame replies in the data lane at once. Terminal output
 /// and every other reply wait behind these only, however large the rest is.
@@ -1368,7 +1389,8 @@ impl Supervisor {
             .with_size(PtySize {
                 rows: *rows,
                 cols: *cols,
-            });
+            })
+            .with_channel_capacity(PTY_QUEUE_CHUNKS);
         let bell = Arc::new(Bell::default());
         let mut session = NativeSession::spawn(&made_platform::host_platform(), options)?;
         session.vt.core.set_resume_token(resume_token);
@@ -1656,6 +1678,7 @@ impl Supervisor {
             control: control_tx,
             data: data_tx,
             streamed: Arc::default(),
+            terminal: Arc::default(),
             queued: Arc::clone(&queued),
             _closed: Arc::new(RingOnDrop(Arc::clone(&queued))),
         };
@@ -1672,6 +1695,7 @@ impl Supervisor {
         let mut reader = stream.try_clone().map_err(io_error)?;
         let writer = stream.try_clone().map_err(io_error)?;
         reader.set_read_timeout(None).map_err(io_error)?;
+        made_platform::send_buffer::limit_send_buffer(&writer, MAX_QUEUED_OUTPUT);
         // Attached is queued and the new streams exist. Only then replace the
         // previous frontend and confirm the epoch.
         self.detach_frontend();
@@ -1718,7 +1742,10 @@ impl Supervisor {
             drained: Some(self.bell.waker()),
             passes: self.counters.as_ref().map(|(_, writer)| Arc::clone(writer)),
         };
-        thread::spawn(move || writer_loop(writer, control_rx, data_rx, &streamed, &signals));
+        let terminal = Arc::clone(&output.terminal);
+        thread::spawn(move || {
+            writer_loop(writer, control_rx, data_rx, &streamed, &terminal, &signals);
+        });
         // A TUI cannot be assumed to repaint from a text snapshot. A shell
         // prompt is left alone unless something full-screen runs inside it.
         self.redraw =
@@ -2719,7 +2746,8 @@ impl Supervisor {
             .with_size(PtySize {
                 rows: self.pty_size.0,
                 cols: self.pty_size.1,
-            });
+            })
+            .with_channel_capacity(PTY_QUEUE_CHUNKS);
         let pieces = self
             .session
             .restart(&made_platform::host_platform(), options)?;
@@ -3112,7 +3140,9 @@ impl Supervisor {
         let settling =
             (self.attachment.is_some() && !self.exit_reported && self.session.has_ended())
                 .then(|| now + EXIT_SETTLE_POLL);
-        let draining = (self.closed && self.write_running()).then(|| now + DRAIN_POLL);
+        // Also when the write ended since the loop looked: nothing rings then,
+        // and the next pass ends the supervisor.
+        let draining = self.closed.then(|| now + DRAIN_POLL);
         [
             self.lease.deadline(),
             self.redraw.as_ref().map(|nudge| nudge.due),
@@ -3238,6 +3268,7 @@ impl Supervisor {
     /// with more possibly queued.
     fn observe_pty(&mut self) -> bool {
         const MAX_PTY_EVENTS_PER_TICK: usize = 256;
+        const MAX_PTY_BYTES_PER_TICK: usize = 256 * 1024;
         let snapshot_pending = self
             .attachment
             .as_ref()
@@ -3249,7 +3280,12 @@ impl Supervisor {
         // behind the shell's startup output and command output. Drain the
         // reader queue in one pass; the bounded output queue is the
         // backpressure point.
+        let mut taken = 0;
         for _ in 0..MAX_PTY_EVENTS_PER_TICK {
+            // Requests are answered between two passes.
+            if taken >= MAX_PTY_BYTES_PER_TICK {
+                break;
+            }
             if let Some(bytes) = self
                 .attachment
                 .as_mut()
@@ -3283,6 +3319,7 @@ impl Supervisor {
                         };
                         bytes.extend(more);
                     }
+                    taken += bytes.len();
                     self.session.observe(&bytes);
                     if self.attachment.is_some() && !self.relay_terminal(bytes.clone()) {
                         if let Some(attachment) = self.attachment.as_mut() {
@@ -3355,6 +3392,7 @@ pub fn writer_loop(
     control_rx: Receiver<WireEnvelope>,
     data_rx: Receiver<WireEnvelope>,
     streamed: &AtomicUsize,
+    terminal: &AtomicUsize,
     signals: &WriterSignals,
 ) {
     loop {
@@ -3381,6 +3419,10 @@ pub fn writer_loop(
         let bytes = encode(&frame);
         // Written or dropped, it no longer holds a place of the streamed ones.
         let streams = is_streamed(&frame.operation);
+        let output = match &frame.operation {
+            Operation::TerminalOutput { data, .. } => data.as_bytes().len(),
+            _ => 0,
+        };
         if let Ok(bytes) = bytes {
             if write_bytes_retry(&mut writer, &bytes).is_err() {
                 break;
@@ -3389,6 +3431,7 @@ pub fn writer_loop(
         if streams {
             streamed.fetch_sub(1, Ordering::Relaxed);
         }
+        terminal.fetch_sub(output, Ordering::Relaxed);
     }
 }
 
@@ -3534,6 +3577,7 @@ mod tests {
             control,
             data,
             streamed: Arc::default(),
+            terminal: Arc::default(),
             queued: Arc::clone(&queued),
             _closed: Arc::new(RingOnDrop(queued)),
         };
