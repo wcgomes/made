@@ -4643,7 +4643,8 @@ mod tab_presentation_characterization {
             let mut after = output_lines(&self.render());
             let mut same = 0;
             let deadline = Instant::now() + Duration::from_secs(10);
-            while after.len() <= before.len() || same < 5 {
+            // The tab's close button, one line, comes before it.
+            while after.len() <= before.len() + 1 || same < 5 {
                 assert!(
                     Instant::now() < deadline,
                     "tooltip did not settle within 10s"
