@@ -5,6 +5,10 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use made_platform::Environment;
+
+use crate::grok::GrokFiles;
+
 /// Subagents can start others.
 const MAX_DEPTH: usize = 8;
 /// A summary has a few hundred bytes.
@@ -13,8 +17,10 @@ const LIMIT: Duration = Duration::from_secs(1);
 
 /// The conversation that session `id` belongs to: itself, unless it is a
 /// subagent's. `None` when Grok has not stored it.
-pub(super) fn root_session(id: &str) -> Option<String> {
-    let sessions = super::plugin::grok_home_dir()?.join("sessions");
+pub fn root_session(environment: &Environment, id: &str) -> Option<String> {
+    let sessions = GrokFiles::from_environment(environment)?
+        .home
+        .join("sessions");
     root_in(&sessions, id, Instant::now() + LIMIT)
 }
 

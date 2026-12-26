@@ -890,6 +890,7 @@ fn grok_capabilities_are_backward_safe_and_session_snapshot_is_not_overloaded() 
         python3: false,
         watch_dirs: false,
         start_shell: false,
+        browser: false,
         ..caps
     })
     .unwrap();
@@ -3723,6 +3724,7 @@ mod rendered_documents {
             python3: false,
             watch_dirs: false,
             start_shell: false,
+            browser: false,
             editing: false,
             media: false,
             file_ops: false,

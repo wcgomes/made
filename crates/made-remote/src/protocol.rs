@@ -420,6 +420,10 @@ pub struct Capabilities {
     /// can be opened.
     #[serde(default)]
     pub start_shell: bool,
+    /// The supervisor has browsers and decodes `BrowserLink`. Additive within
+    /// major 1, like the others: a client sends none without it.
+    #[serde(default)]
+    pub browser: bool,
     /// The fetch, fast-forward-only pull, push and publish of the git sync
     /// strip (`SyncStart`, `SyncStatus`). Additive within major 1: a
     /// companion that predates them omits the field, which reads as false; the
@@ -448,6 +452,7 @@ impl Capabilities {
             python3: false,
             watch_dirs: false,
             start_shell: false,
+            browser: false,
             editing: false,
             media: false,
             file_ops: false,
@@ -1184,6 +1189,13 @@ pub enum Operation {
     /// Reply to `StartShell`: the directory the new shell starts in.
     ShellStarted {
         path: RemotePath,
+    },
+    /// A piece of the browser's channel (`crate::browser_link`), in either
+    /// direction: how many bytes the sender took, and the next ones. No reply.
+    /// The client begins; the server's pieces ride the attach id.
+    BrowserLink {
+        credit: u32,
+        data: Chunk,
     },
     UploadBegin {
         upload_id: u64,
@@ -2042,6 +2054,7 @@ impl WireEnvelope {
             | TerminalInput { .. }
             | TerminalResize { .. }
             | StartShell { .. }
+            | BrowserLink { .. }
             | UploadBegin { .. }
             | UploadChunk { .. }
             | UploadCommit { .. }

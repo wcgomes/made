@@ -80,12 +80,12 @@ fn try_again(message: &str) -> Stop {
 }
 
 const NO_MADE: &str = "This session has no browser: it needs a running Made that shows this \
-    conversation in a local tab.";
+    conversation in a tab.";
 const UNKNOWN: &str = "This session has no browser because no open Made tab is known to show its \
-    conversation: ask the user to show it in a local Made tab or, if it is already there, to send \
+    conversation: ask the user to show it in a Made tab or, if it is already there, to send \
     another message, then run the command again.";
 const UNNAMED: &str = "This session has no browser because the agent does not say which \
-    conversation the command belongs to: ask the user to start the agent in a local Made tab.";
+    conversation the command belongs to: ask the user to start the agent in a Made tab.";
 const SANDBOX: &str = "The sandbox blocked the connection to this session's browser: ask the \
     user to approve running this command outside the sandbox or, if your settings do not let you \
     ask, to allow it in the agent's permission settings for this folder.";
@@ -96,6 +96,9 @@ const INCOMPLETE: &str = "The made-browser skill is incomplete: ask the user to 
 const NO_CLI: &str = "Made's browser command could not be started: ask the user to restart Made.";
 const NOT_READY: &str = "The browser is not ready because Made waits for the user's answer in \
     the browser panel or still downloads the browser: tell the user, then run this command again.";
+const NOT_SENT: &str =
+    "The browser is not on this server yet: run a command that uses it, such as \
+    `open about:blank`, so that Made asks the user for it, then run this command again.";
 const NO_ANSWER: &str = "Made did not answer: run this command again, and tell the user if it \
     keeps failing.";
 
@@ -191,15 +194,24 @@ fn needs_no_browser(arguments: &[OsString]) -> bool {
 
 /// The CLI of any running Made, for a command that needs no browser.
 fn any_cli(data_dir: &Path, timeout: Duration) -> Result<Launch, Stop> {
-    instances(data_dir)
-        .map_err(|error| unreadable(&error))?
+    let mut mades = instances(data_dir).map_err(|error| unreadable(&error))?;
+    mades.retain(|made| !made.has_ended(timeout));
+    let running = !mades.is_empty();
+    mades
         .into_iter()
-        .find(|made| made.cli.is_file() && !made.has_ended(timeout))
+        .find(|made| made.cli.is_file())
         .map(|made| Launch {
             cli: made.cli,
             env: Vec::new(),
         })
-        .ok_or_else(|| refused(NO_MADE))
+        // Only the Made of an SSH tab may lack it.
+        .ok_or_else(|| {
+            if running {
+                try_again(NOT_SENT)
+            } else {
+                refused(NO_MADE)
+            }
+        })
 }
 
 fn unreadable(error: &io::Error) -> Stop {

@@ -159,14 +159,7 @@ impl Endpoint {
         let mut nonce = [0u8; 8];
         getrandom::fill(&mut nonce).map_err(|_| io::Error::other("no system randomness"))?;
         let name = format!("{}-{:016x}", std::process::id(), u64::from_be_bytes(nonce));
-        let instance = Instance {
-            process: std::process::id(),
-            cli: cli.to_path_buf(),
-            address: socket.path().to_path_buf(),
-        };
-        let content = instance.encode().ok_or(io::ErrorKind::InvalidInput)?;
-        crate::write_private_metadata_atomic(&folder, &name, &content, MAX_INSTANCE_BYTES)
-            .map_err(io_error)?;
+        write_instance(&folder.join(&name), cli, socket.path())?;
         Ok(Self {
             instance: folder.join(name),
             socket: Mutex::new(Some(socket)),
@@ -174,6 +167,19 @@ impl Endpoint {
             queue,
             closed: AtomicBool::new(false),
         })
+    }
+
+    /// The browser CLI is `cli` from now on.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file cannot be written, which leaves the old one.
+    pub fn set_cli(&self, cli: &Path) -> io::Result<()> {
+        // The lock keeps a file that `close` removed from coming back.
+        match lock(&self.socket).as_ref() {
+            Some(socket) => write_instance(&self.instance, cli, socket.path()),
+            None => Ok(()),
+        }
     }
 
     /// Wait for the next question. `None` once the endpoint is closed.
@@ -198,8 +204,9 @@ impl Endpoint {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
+        let mut socket = lock(&self.socket);
         let _ = std::fs::remove_file(&self.instance);
-        drop(lock(&self.socket).take());
+        drop(socket.take());
         let _ = self.queue.send(None);
     }
 }
@@ -208,6 +215,20 @@ impl Drop for Endpoint {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+fn write_instance(file: &Path, cli: &Path, address: &Path) -> io::Result<()> {
+    let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
+    let instance = Instance {
+        process: std::process::id(),
+        cli: cli.to_path_buf(),
+        address: address.to_path_buf(),
+    };
+    let content = instance.encode().ok_or_else(invalid)?;
+    let (folder, name) = file.parent().zip(file.file_name()).ok_or_else(invalid)?;
+    let name = name.to_str().ok_or_else(invalid)?;
+    crate::write_private_metadata_atomic(folder, name, &content, MAX_INSTANCE_BYTES)
+        .map_err(io_error)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

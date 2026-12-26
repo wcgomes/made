@@ -1,5 +1,6 @@
 //! Bounded asynchronous client. A transport break invalidates queues, not the
 //! remote session. Reconnection always constructs a fresh client/epoch.
+use crate::browser_link::PanelLink;
 use crate::protocol::*;
 use made_platform::ssh::{SshEvent, SshProcess, SshSignal};
 use made_platform::ssh_askpass::{PromptAnswer, PromptRequest};
@@ -182,6 +183,8 @@ struct State {
     background: HashMap<u64, Arc<Slot>>,
     /// How many times a root change discarded the pending work.
     resets: u64,
+    /// The browser's channel, once the tab asked for it.
+    browser: Option<PanelLink>,
 }
 /// Fire what [`State::kick`] or [`State::drained`] returned, outside the lock.
 fn fire(signal: Option<SshSignal>) {
@@ -227,7 +230,20 @@ impl State {
             slot.put(BackgroundAnswer::Lost);
         }
     }
+    /// The next piece of the browser's channel, behind everything else.
+    fn next_browser_piece(&mut self) -> Option<WireEnvelope> {
+        let (credit, data) = self.browser.as_ref()?.next_piece()?;
+        let id = self.internal_id().ok()?;
+        let piece = Operation::BrowserLink { credit, data };
+        Some(WireEnvelope::new(self.identity.clone(), id, piece))
+    }
+    fn close_browser(&mut self) {
+        if let Some(browser) = self.browser.take() {
+            browser.close();
+        }
+    }
     fn disconnect(&mut self) {
+        self.close_browser();
         self.lose_background();
         self.note_wake(Delivery::Other);
         self.connected = false;
@@ -508,6 +524,13 @@ impl State {
                     .push_back(QueuedTerminal::Other(PtyEvent::Exited(status)));
                 return Ok(());
             }
+            Operation::BrowserLink { credit, data } => {
+                if let Some(browser) = &self.browser {
+                    // Nonsense in it ends the channel, not the tab.
+                    let _ = browser.accept(*credit, data.as_bytes());
+                }
+                return Ok(());
+            }
             _ => {}
         }
         // A reset or accepted root transition deliberately abandons old-root
@@ -672,6 +695,7 @@ impl State {
             }
         }
         if closed {
+            self.close_browser();
             self.lose_background();
             self.note_wake(Delivery::Other);
             self.connected = false;
@@ -827,6 +851,7 @@ impl RemoteClient {
             drain_wanted: false,
             background: HashMap::new(),
             resets: 0,
+            browser: None,
         }));
         let weak = Arc::downgrade(&state);
         std::thread::spawn(move || run(stream, weak, heartbeat));
@@ -993,6 +1018,20 @@ impl RemoteClient {
         });
         fire(kick);
     }
+    /// A new channel to the browsers of this tab, in place of an earlier one.
+    /// It is closed when the connection ends. Only for a server that announced
+    /// `Capabilities::browser`.
+    pub fn browser_link(&self) -> Option<PanelLink> {
+        let mut state = self.state.lock().ok()?;
+        if !state.connected {
+            return None;
+        }
+        state.close_browser();
+        let signal = state.signal.clone();
+        let link = PanelLink::new(move || fire(signal.clone()));
+        state.browser = Some(link.clone());
+        Some(link)
+    }
     pub fn is_connected(&self) -> bool {
         self.state.lock().is_ok_and(|s| s.connected)
     }
@@ -1109,6 +1148,7 @@ fn run(mut stream: impl ClientStream, weak: Weak<Mutex<State>>, heartbeat_interv
             busy = true;
             state.cancel(id);
             if stop {
+                state.close_browser();
                 state.lose_background();
                 state.connected = false;
                 state.status = TransportStatus::Disconnected;
@@ -1155,7 +1195,9 @@ fn run(mut stream: impl ClientStream, weak: Weak<Mutex<State>>, heartbeat_interv
         // Finish the current frame before priority changes; never interleave
         // frame bytes or terminal chunks midway through an escape sequence.
         if sending.is_none() {
-            if let Some(frame) = state.control.pop_front().or_else(|| state.data.pop_front()) {
+            let frame = state.control.pop_front();
+            let frame = frame.or_else(|| state.data.pop_front());
+            if let Some(frame) = frame.or_else(|| state.next_browser_piece()) {
                 match encode(&frame) {
                     Ok(bytes) => sending = Some((bytes, 0)),
                     Err(_) => state.disconnect(),

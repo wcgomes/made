@@ -21,6 +21,7 @@
 //!   platform registers it (task 3.1). No `cfg(target_os)` is added here.
 use crate::{
     antigravity::AntigravityTracker,
+    browser_host::BrowserHost,
     claude::{self, ClaudeSpool, ClaudeTracker, ListingWorker},
     clipboard::Uploads,
     codex,
@@ -861,6 +862,7 @@ fn is_data(operation: &Operation) -> bool {
             | Operation::ClaudeSnapshot { .. }
             | Operation::ClaudeEvent { .. }
             | Operation::ClaudeListing { .. }
+            | Operation::BrowserLink { .. }
     )
 }
 
@@ -906,6 +908,7 @@ fn is_streamed(operation: &Operation) -> bool {
             | Operation::DiffResult { .. }
             | Operation::BranchListResult { .. }
             | Operation::HistoryResult { .. }
+            | Operation::BrowserLink { .. }
     )
 }
 
@@ -996,6 +999,7 @@ pub fn generation_exempt(operation: &Operation) -> bool {
             | Operation::TerminalInput { .. }
             | Operation::TerminalResize { .. }
             | Operation::StartShell { .. }
+            | Operation::BrowserLink { .. }
             | Operation::SessionState
             | Operation::Focus { .. }
             | Operation::GrokState
@@ -1067,6 +1071,8 @@ pub struct Supervisor {
     codex_state_pending: Option<WireEnvelope>,
     codex_subscribed: bool,
     codex_sent_revision: u64,
+    /// The tab's browsers. Absent when they could not be offered.
+    browser: Option<BrowserHost>,
     lease: Lease,
     attachment: Option<Attachment>,
     attached_once: bool,
@@ -1495,6 +1501,7 @@ impl Supervisor {
             codex_state_pending: None,
             codex_subscribed: false,
             codex_sent_revision: 0,
+            browser: None,
             lease: Lease::new(Instant::now()),
             attachment: None,
             attached_once: false,
@@ -1750,10 +1757,18 @@ impl Supervisor {
         // subscribes again after its resnapshot.
         self.filesystem.cancel_watch();
         self.git_reads.current.set(None);
+        if let Some(browser) = &self.browser {
+            browser.detach();
+        }
         if let Some(attachment) = self.attachment.take() {
             let _ = attachment.stream.shutdown(Shutdown::Both);
             drop(attachment);
         }
+    }
+
+    pub fn with_browser(mut self, browser: Option<BrowserHost>) -> Self {
+        self.browser = browser;
+        self
     }
 
     pub fn run(mut self) -> Result<(), ErrorCode> {
@@ -1841,6 +1856,8 @@ impl Supervisor {
                     if close {
                         thread::sleep(Duration::from_millis(20));
                         self.detach_frontend();
+                        // Not with a write that goes on after the close.
+                        drop(self.browser.take());
                         if !self.write_running() {
                             break Ok(());
                         }
@@ -1855,6 +1872,8 @@ impl Supervisor {
         };
         self.detach_frontend();
         self.stop_work();
+        // Ended before the terminal's program, whose commands it answers.
+        drop(self.browser.take());
         let _ = self.session.terminate();
         self.await_work();
         if let Some(integration) = &self.integration {
@@ -2053,6 +2072,7 @@ impl Supervisor {
                     grok: self.grok_detected,
                     codex: true,
                     start_shell: true,
+                    browser: self.browser.is_some(),
                     watch_dirs: true,
                     editing: true,
                     media: true,
@@ -2361,6 +2381,11 @@ impl Supervisor {
             }
             TerminalInput { data } => {
                 self.session.write(data.as_bytes())?;
+                if let Some(browser) = &self.browser {
+                    if data.as_bytes().contains(&b'\r') {
+                        browser.note_enter();
+                    }
+                }
                 Ack
             }
             TerminalResize { rows, cols } => {
@@ -2369,6 +2394,20 @@ impl Supervisor {
                 self.pty_size = (*rows, *cols);
                 self.redraw = None;
                 Ack
+            }
+            BrowserLink { credit, data } => {
+                let Some(browser) = &self.browser else {
+                    return Ok(Vec::new());
+                };
+                let link = browser.link().unwrap_or_else(|| {
+                    let bell = Arc::clone(&self.bell);
+                    let link = crate::browser_link::HostLink::new(move || bell.ring());
+                    browser.attach(link.clone());
+                    link
+                });
+                // Nonsense in it ends the channel, not the tab.
+                let _ = link.accept(*credit, data.as_bytes());
+                return Ok(Vec::new());
             }
             StartShell {
                 directory,
@@ -2692,6 +2731,9 @@ impl Supervisor {
         self.shell_plan = Some(plan);
         self.exit_reported = false;
         self.shell_target = true;
+        if let Some(browser) = &self.browser {
+            browser.forget_program();
+        }
         self.shell_cwd = Some(path.clone());
         self.redraw = None;
         // Output and state of the exited child belong to it alone.
@@ -3074,8 +3116,34 @@ impl Supervisor {
         .min()
     }
 
+    /// Pass on what the browsers have for Made, behind every other reply.
+    fn flush_browser(&mut self) {
+        let Some(link) = self.browser.as_ref().and_then(BrowserHost::link) else {
+            return;
+        };
+        while let Some(attachment) = &self.attachment {
+            let held = &attachment.pending_stream;
+            if !held.is_empty()
+                || !attachment.snapshot_closed
+                || attachment.output.streamed.load(Ordering::Relaxed) >= MAX_STREAMED
+            {
+                return;
+            }
+            let Some((credit, data)) = link.next_piece() else {
+                return;
+            };
+            let piece = Operation::BrowserLink { credit, data };
+            let frame = WireEnvelope::new(attachment.identity.clone(), attachment.request, piece);
+            // A piece that is lost would break the channel.
+            if attachment.output.try_send(frame).is_err() {
+                self.detach_frontend();
+            }
+        }
+    }
+
     fn flush_attachment(&mut self) {
         self.flush_stream();
+        self.flush_browser();
         let Some(attachment) = self.attachment.as_mut() else {
             return;
         };

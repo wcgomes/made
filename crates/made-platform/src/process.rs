@@ -298,7 +298,7 @@ fn started(process: &std::os::windows::io::OwnedHandle) -> Option<u64> {
 
 /// Whether `pid` has not ended. One that only waits to be reaped has.
 #[cfg(target_os = "linux")]
-fn is_running(pid: u32) -> bool {
+pub(crate) fn is_running(pid: u32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat"))
         .ok()
         .and_then(|stat| Some(stat[stat.rfind(')')? + 1..].trim_start().to_owned()))
@@ -307,12 +307,12 @@ fn is_running(pid: u32) -> bool {
 
 /// Whether `pid` has not ended. One that only waits to be reaped has.
 #[cfg(target_os = "macos")]
-fn is_running(pid: u32) -> bool {
+pub(crate) fn is_running(pid: u32) -> bool {
     executable(pid).is_some()
 }
 
 #[cfg(windows)]
-fn is_running(pid: u32) -> bool {
+pub(crate) fn is_running(pid: u32) -> bool {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
     use windows_sys::Win32::System::Threading::{WaitForSingleObject, PROCESS_SYNCHRONIZE};

@@ -3262,6 +3262,7 @@ pub fn in_memory_clipboard() -> InMemoryClipboard {
     InMemoryClipboard::new()
 }
 pub mod browser_endpoint;
+pub mod browser_folder;
 pub mod browser_helper;
 mod detach;
 mod entry_state;

@@ -4,7 +4,9 @@
 use made_bridge::{config, config_guard::ConfigSnapshot, remote_rpc::RpcConnection};
 use made_platform::{Environment, PathsInputs, Platform, PlatformFamily, PtyRequest};
 use made_remote::{
-    antigravity, claude, codex,
+    antigravity,
+    browser_host::{self, BrowserHost},
+    claude, codex,
     filesystem::{native, remote, Filesystem},
     git::GitRunner,
     git_branch::WriteControl,
@@ -132,6 +134,7 @@ fn capabilities() -> io::Result<Capabilities> {
         codex: true,
         watch_dirs: true,
         start_shell: true,
+        browser: true,
         editing: true,
         media: true,
         file_ops: true,
@@ -1231,12 +1234,24 @@ fn daemon() -> io::Result<()> {
             .ok()
         }) as supervisor::IntegrationStart
     });
-    supervisor = supervisor.with_follow_up_shell(FollowUpShell {
-        program: shell_program,
-        args: shell_args,
-        env: composed.follow_up,
-        integration,
-    });
+    // Nothing of the tab depends on it: without it there is no browser.
+    let direct = match target {
+        LaunchTarget::Shell => None,
+        LaunchTarget::OpenCode => Some("opencode"),
+        LaunchTarget::Grok => Some("grok"),
+        LaunchTarget::Claude => Some("claude-code"),
+        LaunchTarget::Antigravity => Some("antigravity"),
+        LaunchTarget::Codex => Some("codex"),
+    };
+    let browser = BrowserHost::start(browser_host::Places::new(&paths), direct).ok();
+    supervisor = supervisor
+        .with_browser(browser)
+        .with_follow_up_shell(FollowUpShell {
+            program: shell_program,
+            args: shell_args,
+            env: composed.follow_up,
+            integration,
+        });
     convert(supervisor.run())
 }
 fn child(state: &Path) -> io::Result<()> {
