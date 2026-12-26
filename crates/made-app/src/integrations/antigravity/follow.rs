@@ -245,20 +245,11 @@ impl AntigravityTab {
                 self.protocol_title = None;
             }
             ProtocolEvent::Clear { .. } => {}
-        }
-    }
-
-    pub(crate) fn apply_terminal_reports(
-        &mut self,
-        events: impl IntoIterator<Item = ProtocolEvent>,
-        prompt_reported: bool,
-    ) {
-        for event in events {
-            self.note_protocol(event);
-        }
-        if prompt_reported {
-            self.protocol = None;
-            self.protocol_title = None;
+            // Drawn after the program exits: it ends the status before it.
+            ProtocolEvent::Prompt => {
+                self.protocol = None;
+                self.protocol_title = None;
+            }
         }
     }
 

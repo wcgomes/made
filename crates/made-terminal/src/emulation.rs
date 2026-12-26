@@ -338,7 +338,8 @@ pub enum ProtocolApp {
     Antigravity,
 }
 
-/// Event produced by a Program Status Protocol (OSC 7501) sequence.
+/// Event produced by a Program Status Protocol (OSC 7501) sequence, or by the
+/// shell prompt that ends what they told, in the order they came.
 ///
 /// `msg` and `kind` are never retained. `title` is decoded only for
 /// [`ProtocolApp::Antigravity`], sanitized, and bounded to 120 Unicode scalar
@@ -356,6 +357,8 @@ pub enum ProtocolEvent {
     /// A session-level `state=clear`; `app` is `None` when the emission carried
     /// no `app` field (bare clear).
     Clear { app: Option<ProtocolApp> },
+    /// The shell reported its folder (OSC 7), as it does at its prompt.
+    Prompt,
 }
 
 /// What [`TerminalCore::update_snapshot`] does with one viewport row.
@@ -1439,6 +1442,7 @@ impl OscScanner {
             if let Some(path) = parse_osc7(&self.buffer) {
                 self.cwd = Some(path);
                 self.moving = None;
+                self.events.push(ProtocolEvent::Prompt);
             } else if let Some(uri) = self.buffer.strip_prefix(b"7;+") {
                 if let Some(path) = std::str::from_utf8(uri).ok().and_then(parse_file_uri) {
                     self.moving = Some(path);

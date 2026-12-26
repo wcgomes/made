@@ -1132,6 +1132,7 @@ impl ClaudeTab {
                 app: None | Some(ProtocolApp::ClaudeCode),
             } => self.protocol = None,
             ProtocolEvent::Clear { .. } => {}
+            ProtocolEvent::Prompt => self.note_shell_prompt(),
         }
     }
 
@@ -1139,23 +1140,6 @@ impl ClaudeTab {
     /// Claude Code is no longer running through the status protocol alone.
     pub fn note_shell_prompt(&mut self) {
         self.protocol = None;
-    }
-
-    /// Apply one frame's terminal reports: the protocol events first, then the
-    /// shell-prompt report. The prompt is drawn after Claude Code exits, so
-    /// when both arrive in one frame it is the later fact; applying it first
-    /// would let a status emitted before the exit outlive it.
-    pub fn apply_terminal_reports(
-        &mut self,
-        events: impl IntoIterator<Item = ProtocolEvent>,
-        prompt_reported: bool,
-    ) {
-        for event in events {
-            self.note_protocol(event);
-        }
-        if prompt_reported {
-            self.note_shell_prompt();
-        }
     }
 
     /// Whether Claude Code is present in this tab.

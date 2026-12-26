@@ -693,12 +693,6 @@ impl TerminalPane {
         self.input_submitted_at
     }
 
-    /// Whether an OSC 7 report arrived since the caller's `seen` count.
-    pub fn cwd_report_since(&self, seen: &mut u64) -> bool {
-        let count = self.core.cwd_report_count();
-        std::mem::replace(seen, count) != count
-    }
-
     /// Take the Program Status Protocol events received since the last call.
     pub fn take_protocol_events(&mut self) -> Vec<made_terminal::ProtocolEvent> {
         self.core.take_protocol_events()
@@ -3379,7 +3373,7 @@ mod tests {
             Duration::ZERO,
             "first drain is due"
         );
-        let drain_began = Instant::now();
+        let mut drain_began = Instant::now();
         assert!(pane.pump(&mut log));
         // The window runs from the start of the drain, and draining a flood
         // can itself take a good part of it on a loaded runner.
@@ -3392,11 +3386,21 @@ mod tests {
         );
         // Within the window the queue fills again; a frame for another
         // reason drains at most the small byte cap (plus the chunk that
-        // crossed it). Half the rest of the window keeps that frame in it.
-        std::thread::sleep(due_in / 2);
-        let before = pane.output_bytes();
-        let _ = pane.pump(&mut log);
-        let drained = usize::try_from(pane.output_bytes() - before).unwrap();
+        // crossed it). Half the rest of the window keeps that frame in it,
+        // unless a busy machine sleeps past its end: then the frame took the
+        // next coalesced drain, and its window is used instead.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let drained = loop {
+            std::thread::sleep(pane.hidden_drain_due_in() / 2);
+            let (before, window) = (pane.output_bytes(), pane.last_hidden_drain);
+            let began = Instant::now();
+            let _ = pane.pump(&mut log);
+            if pane.last_hidden_drain == window {
+                break usize::try_from(pane.output_bytes() - before).unwrap();
+            }
+            drain_began = began;
+            assert!(Instant::now() < deadline, "no frame fell within a window");
+        };
         assert!(
             // The reader's chunks are at most 16 KiB.
             drained <= HIDDEN_FRAME_BYTES + 16 * 1024,

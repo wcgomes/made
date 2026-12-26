@@ -701,6 +701,23 @@ mod protocol {
         assert_eq!(find(&out, PROBE_REPLY), Some(0));
         assert_eq!(core.snapshot().text(), "");
     }
+
+    #[test]
+    fn a_prompt_and_a_status_in_one_read_keep_their_order() {
+        let prompt = "\x1b]7;file:///tmp\x07";
+        let working = "\x1b]7501;state=working:app=claude-code\x07";
+        let mut core = terminal(4, 40);
+        core.feed(format!("{prompt}$ claude\r\n{working}").as_bytes());
+        assert_eq!(
+            core.take_protocol_events(),
+            vec![ProtocolEvent::Prompt, status(ProtocolState::Working)]
+        );
+        core.feed(format!("{working}{prompt}").as_bytes());
+        assert_eq!(
+            core.take_protocol_events(),
+            vec![status(ProtocolState::Working), ProtocolEvent::Prompt]
+        );
+    }
 }
 
 mod protocol_rate_limit {
