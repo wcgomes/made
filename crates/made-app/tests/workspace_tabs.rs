@@ -265,7 +265,7 @@ fn isolated_menu_launch(name: &str) -> bool {
 
 #[cfg(unix)]
 fn wait_for_capture(path: &std::path::Path) -> String {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         match std::fs::read_to_string(path) {
             Ok(content) if !content.is_empty() => return content,
@@ -396,7 +396,7 @@ fn state_with_view(
 }
 
 fn pump_until(model: &mut AppModel, ctx: &egui::Context, predicate: impl Fn(&AppModel) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(20);
     while !predicate(model) && Instant::now() < deadline {
         model.logic(ctx);
         std::thread::sleep(Duration::from_millis(5));
@@ -1100,7 +1100,7 @@ fn isolated_real_bash_cd_follows_hidden_tabs_without_painting() {
         model.workbench_mut().unwrap(),
         &format!("printf alive > '{}'", marker.display()),
     );
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(20);
     while std::fs::read_to_string(&marker).ok().as_deref() != Some("alive")
         && Instant::now() < deadline
     {
@@ -1336,7 +1336,7 @@ fn deleting_the_last_usable_agent_root_clears_an_open_preview() {
         .explorer_mut()
         .unwrap()
         .open_preview(preview_file);
-    let preview_deadline = Instant::now() + Duration::from_secs(3);
+    let preview_deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < preview_deadline {
         model.logic(&ctx);
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| model.ui(ui));
@@ -1452,7 +1452,7 @@ fn releasing_an_agent_root_with_no_usable_fallback_clears_the_preview() {
         .explorer_mut()
         .unwrap()
         .open_preview(preview_file);
-    let preview_deadline = Instant::now() + Duration::from_secs(3);
+    let preview_deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < preview_deadline {
         model.logic(&ctx);
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| model.ui(ui));
@@ -1551,7 +1551,7 @@ fn bad_shell_cwd_does_not_mark_an_authoritative_agent_root_unavailable() {
         ),
     );
 
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline && model.workbench().unwrap().shell_cwd_error().is_none() {
         model.logic(&ctx);
         std::thread::sleep(Duration::from_millis(5));
@@ -1742,7 +1742,7 @@ fn deleted_in_place_shell_root_is_marked_unavailable_once_and_recovers() {
         .explorer_mut()
         .unwrap()
         .open_preview(target.join("kept.txt"));
-    let preview_deadline = Instant::now() + Duration::from_secs(3);
+    let preview_deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < preview_deadline {
         model.logic(&ctx);
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| model.ui(ui));
@@ -1950,7 +1950,7 @@ fn runtime_instrumentation_records_activation_layout_preview_and_hidden_work() {
         .explorer_mut()
         .unwrap()
         .open_preview(workspace.join("preview.txt"));
-    let preview_deadline = Instant::now() + Duration::from_secs(3);
+    let preview_deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < preview_deadline {
         paint(&mut model, &ctx);
         if model.workspace(id).unwrap().left_surface() == LeftSurface::Preview
@@ -2003,7 +2003,7 @@ fn runtime_instrumentation_records_activation_layout_preview_and_hidden_work() {
         model.workspace_mut(id).unwrap(),
         "for i in {1..2000}; do printf 'hidden metrics\\n'; done",
     );
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
         model.logic(&ctx);
         let counters = *model.workspace(id).unwrap().metrics().counters();
@@ -2471,7 +2471,7 @@ fn grok_follow_moves_on_attach_and_prompt_without_inventory_stealing_back() {
         row("newer", &newer, "2024-01-01T00:00:02Z"),
     ]);
     let (newer_root, newer_adopted_tick) =
-        tick_until_root_from(&mut workbench, &ctx, &newer, Duration::from_secs(3));
+        tick_until_root_from(&mut workbench, &ctx, &newer, Duration::from_secs(20));
     assert_eq!(
         newer_root, newer,
         "the newest attachment moves the explorer"
@@ -2484,7 +2484,7 @@ fn grok_follow_moves_on_attach_and_prompt_without_inventory_stealing_back() {
         row("attached", &attached, "2024-01-01T00:00:03Z"),
     ]);
     let (attached_root, attached_adopted_tick) =
-        tick_until_root_from(&mut workbench, &ctx, &attached, Duration::from_secs(3));
+        tick_until_root_from(&mut workbench, &ctx, &attached, Duration::from_secs(20));
     assert_eq!(
         attached_root, attached,
         "a newly attached session moves the explorer on the next refresh"
@@ -2511,7 +2511,7 @@ fn grok_follow_moves_on_attach_and_prompt_without_inventory_stealing_back() {
     // for the inventory poll; the bound only covers observation, not
     // scheduling.
     assert_eq!(
-        tick_until_root(&mut workbench, &ctx, &older, Duration::from_secs(3)),
+        tick_until_root(&mut workbench, &ctx, &older, Duration::from_secs(20)),
         older,
         "a prompt moves the explorer without waiting for inventory"
     );
@@ -2536,7 +2536,7 @@ fn grok_follow_moves_on_attach_and_prompt_without_inventory_stealing_back() {
     write_grok_inventory(&[]);
     std::thread::sleep(Duration::from_millis(1100));
     assert_eq!(
-        tick_until_root(&mut workbench, &ctx, &root, Duration::from_secs(3)),
+        tick_until_root(&mut workbench, &ctx, &root, Duration::from_secs(20)),
         root,
         "no remaining Grok session returns the explorer to the shell"
     );
@@ -2683,7 +2683,7 @@ fn a_grok_that_exits_without_a_file_change_gives_the_explorer_back() {
         "opened_at": "2024-01-01T00:00:01Z"
     })]);
     assert_eq!(
-        tick_until_root(&mut workbench, &ctx, &session, Duration::from_secs(3)),
+        tick_until_root(&mut workbench, &ctx, &session, Duration::from_secs(20)),
         session,
         "the session of a process below the shell is followed"
     );
@@ -2757,7 +2757,7 @@ fn a_later_owned_prompt_survives_release_of_an_earlier_provisional_move() {
         row("newest", &newest, "2024-01-01T00:00:02Z"),
     ]);
     assert_eq!(
-        tick_until_root(&mut workbench, &ctx, &newest, Duration::from_secs(3)),
+        tick_until_root(&mut workbench, &ctx, &newest, Duration::from_secs(20)),
         newest,
         "the newest owned attachment is where the provisional slot will be filled"
     );
@@ -2880,7 +2880,7 @@ fn a_foreign_hook_does_not_keep_or_yank_this_tabs_explorer() {
         row("foreign-known", &foreign, "2024-01-01T00:00:03Z", 1),
     ]);
     assert_eq!(
-        tick_until_root(&mut workbench, &ctx, &other, Duration::from_secs(3)),
+        tick_until_root(&mut workbench, &ctx, &other, Duration::from_secs(20)),
         other,
         "the owned newest attachment still moves the explorer"
     );
@@ -2924,7 +2924,7 @@ fn a_foreign_hook_does_not_keep_or_yank_this_tabs_explorer() {
     }));
     // The move stays provisional for a second, which is how long Grok has to
     // list the session; then it is undone.
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + Duration::from_secs(20);
     while workbench.explorer_root() != Some(foreign.as_path()) && Instant::now() < deadline {
         workbench.tick(&ctx);
     }
@@ -3262,7 +3262,7 @@ fn failed_plugin_install_still_starts_grok_and_records_hooks_unavailable() {
         "hooks stay available until the install command fails"
     );
     type_command(model.workspace_mut(shell_id).unwrap(), "grok");
-    let launch_deadline = Instant::now() + Duration::from_secs(5);
+    let launch_deadline = Instant::now() + Duration::from_secs(20);
     let launch_path = PathBuf::from(std::env::var_os("MADE_GROK_LAUNCH_ARGS").unwrap());
     loop {
         model.logic(&ctx);

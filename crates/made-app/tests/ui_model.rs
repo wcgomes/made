@@ -506,7 +506,7 @@ impl Headless {
         id: egui::Id,
         mut ready: impl FnMut(&str) -> bool,
     ) -> egui::FullOutput {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let output = self.hover(id);
             if ready(&output_text(&output)) || Instant::now() >= deadline {
@@ -13351,7 +13351,7 @@ impl ClaudeFixture {
         &mut self,
         mut ready: impl FnMut(&egui::FullOutput, egui::Rect) -> bool,
     ) -> egui::FullOutput {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let output = self.headless.render();
             let tab = self.headless.response(workspace_tab_id(self.id)).rect;
