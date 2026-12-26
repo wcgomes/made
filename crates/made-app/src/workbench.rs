@@ -369,6 +369,17 @@ struct PendingUpload {
     begin_acked: bool,
     inflight_chunk: Option<u64>,
     commit_id: Option<u64>,
+    /// Who waits for its path: the comments on a page. Else it is a paste.
+    answer: Option<ImageAnswer>,
+}
+
+/// Hears where the image of the user's comments was saved.
+type ImageAnswer = std::sync::mpsc::Sender<Result<PathBuf, String>>;
+
+/// The image of the user's comments, for the server, while it is drawn.
+pub(crate) struct CommentImage {
+    pub(crate) drawn: std::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
+    pub(crate) answer: ImageAnswer,
 }
 
 struct RemoteTab {
@@ -477,6 +488,7 @@ struct RemoteTab {
     attached_once: bool,
     holding_input: bool,
     remote_target: Option<String>,
+    comment_image: Option<CommentImage>,
     upload: Option<PendingUpload>,
     next_upload: u64,
     /// Where the clean exit of this tab's TUI stands on the way to the remote
@@ -831,6 +843,7 @@ impl RemoteTab {
             attached_once: false,
             holding_input: false,
             remote_target: None,
+            comment_image: None,
             upload: None,
             next_upload: 1,
             shell_start: ShellStart::Idle,
@@ -1576,6 +1589,7 @@ impl Workbench {
             attached_once: false,
             holding_input: false,
             remote_target: None,
+            comment_image: None,
             upload: None,
             next_upload: 1,
             shell_start: ShellStart::Idle,
@@ -2089,7 +2103,7 @@ impl Workbench {
         };
         let mut contributions = Vec::new();
         let mut configured = false;
-        // Remote tabs have no browser.
+        // An SSH tab joins the browsers of its server once it is connected.
         if !target.is_remote() {
             self.browser.join(self.paths.as_ref(), &self.wake);
             if let Some(reason) = self.browser.take_failure() {
@@ -2693,14 +2707,18 @@ impl Workbench {
     /// The conversations that the tab's programs show, as far as they reveal
     /// them. A shell can have run several.
     pub(crate) fn displayed_conversations(&self) -> Vec<crate::browser::Conversation> {
-        if self.remote.is_some() {
-            return Vec::new();
-        }
         crate::integrations::rank_order(self.integrations)
             .into_iter()
             .filter_map(|index| {
                 let entry = self.integrations[index];
-                let id = if entry.follow() == FollowKind::SessionChannel {
+                let reported_by_server = self.remote.is_some()
+                    && matches!(
+                        entry.session_program(),
+                        Some(SessionProgram::Grok | SessionProgram::OpenCode)
+                    );
+                let id = if reported_by_server {
+                    self.reported_session(entry.session_program()?)?
+                } else if entry.follow() == FollowKind::SessionChannel {
                     self.active_session()?.session_id.clone()
                 } else {
                     self.tab_states.get(index)?.displayed_conversation()?
@@ -2730,10 +2748,12 @@ impl Workbench {
     pub(crate) fn sync_browser(&mut self) {
         // While the program reveals nothing, the panel keeps the last one.
         let shown = self.displayed_conversations();
-        let opened_for = match self.terminal_target {
-            TerminalTarget::Tui(entry) => Some(entry.descriptor().key),
-            _ => None,
-        };
+        let agent = self.terminal_target.agent();
+        let opened_for = agent.and_then(|agent| {
+            let mut all = self.integrations.iter();
+            let entry = all.find(|entry| entry.session_program() == Some(agent))?;
+            Some(entry.descriptor().key)
+        });
         let nameless = opened_for.filter(|agent| shown.iter().all(|shown| shown.agent != *agent));
         let enter = self
             .terminal
@@ -6836,6 +6856,14 @@ impl Workbench {
                                         | TerminalTarget::RemoteAntigravity { .. }
                                         | TerminalTarget::RemoteCodex { .. }
                                 );
+                            let cli = remote.remote_target.as_deref();
+                            let cli = cli.and_then(crate::ssh_servers::browser_artifact);
+                            if let Some(cli) = cli.filter(|_| capabilities.browser) {
+                                let name = &remote.snapshot.server().metadata().display_name;
+                                if let Some(link) = client.browser_link() {
+                                    self.browser.join_server(name, cli, link, &self.wake);
+                                }
+                            }
                             arm_claude_state(remote, &client, &capabilities.helper_version);
                             remote.codex_supported = Some(capabilities.codex);
                             remote.codex_state_request = capabilities
@@ -7400,15 +7428,7 @@ impl Workbench {
             terminal.clear_protocol_log();
         }
         self.teardown_tab_states();
-        let uploading = self
-            .remote
-            .as_ref()
-            .is_some_and(|remote| remote.upload.is_some());
-        if uploading {
-            if let Some(terminal) = self.terminal.as_mut() {
-                terminal.fail_remote_image_paste();
-            }
-        }
+        self.fail_remote_upload();
         if let Some(remote) = self.remote.as_mut() {
             remote.workspace.disconnect();
             remote.companion_provisioned = false;
@@ -7469,28 +7489,37 @@ impl Workbench {
                     None
                 }
                 Operation::UploadResult { path, .. } => {
-                    let pasted = path.to_utf8().ok().map(str::to_owned);
-                    remote.upload = None;
-                    Some(pasted)
+                    let saved = path.to_utf8().ok().map(str::to_owned);
+                    match (saved, upload.answer.take()) {
+                        (Some(path), Some(answer)) => {
+                            remote.upload = None;
+                            let _ = answer.send(Ok(PathBuf::from(path)));
+                            self.wake.wake();
+                            return;
+                        }
+                        (Some(path), None) => {
+                            remote.upload = None;
+                            Some(Some(path))
+                        }
+                        (None, answer) => {
+                            upload.answer = answer;
+                            Some(None)
+                        }
+                    }
                 }
-                Operation::Error { .. } => {
-                    remote.upload = None;
-                    Some(None)
-                }
+                Operation::Error { .. } => Some(None),
                 _ => None,
             }
         };
         let Some(pasted) = outcome else {
             return;
         };
-        let Some(terminal) = self.terminal.as_mut() else {
+        let Some(path) = pasted else {
+            self.fail_remote_upload();
             return;
         };
-        match pasted {
-            Some(path) => {
-                let _ = terminal.finish_remote_image_paste(&path, self.diag.log_mut());
-            }
-            None => terminal.fail_remote_image_paste(),
+        if let Some(terminal) = self.terminal.as_mut() {
+            let _ = terminal.finish_remote_image_paste(&path, self.diag.log_mut());
         }
     }
 
@@ -8208,7 +8237,75 @@ impl Workbench {
         }
     }
 
+    /// Save the image of the user's comments on the server.
+    pub(crate) fn upload_comment_image(&mut self, image: CommentImage) {
+        if let Some(remote) = self.remote.as_mut() {
+            remote.comment_image = Some(image);
+        }
+    }
+
+    /// Start to send that image once it is drawn. Without a connection the
+    /// comments hear that at once.
+    fn pump_comment_image(&mut self) {
+        let Some(remote) = self.remote.as_mut() else {
+            return;
+        };
+        let Some(image) = &remote.comment_image else {
+            return;
+        };
+        let connected = remote.attach_request.is_none() && remote.client.is_some();
+        if connected && remote.upload.is_some() {
+            return;
+        }
+        let drawn = match image.drawn.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(_) => Err("drawing it stopped".to_owned()),
+            Ok(_) if !connected => Err("Made is not connected to the server".to_owned()),
+            Ok(drawn) => drawn,
+        };
+        let Some(CommentImage { answer, .. }) = remote.comment_image.take() else {
+            return;
+        };
+        match drawn {
+            Ok(bytes) => {
+                let upload_id = remote.next_upload;
+                remote.next_upload = remote.next_upload.saturating_add(1);
+                remote.upload = Some(PendingUpload {
+                    upload_id,
+                    bytes,
+                    offset: 0,
+                    begin_id: None,
+                    begin_acked: false,
+                    inflight_chunk: None,
+                    commit_id: None,
+                    answer: Some(answer),
+                });
+            }
+            Err(error) => {
+                let _ = answer.send(Err(error));
+                self.wake.wake();
+            }
+        }
+    }
+
+    /// End the upload in progress, if any, and tell who waits for it.
+    fn fail_remote_upload(&mut self) {
+        let Some(remote) = self.remote.as_mut() else {
+            return;
+        };
+        let Some(upload) = remote.upload.take() else {
+            return;
+        };
+        if let Some(answer) = upload.answer {
+            let _ = answer.send(Err("the server did not take it".to_owned()));
+            self.wake.wake();
+        } else if let Some(terminal) = self.terminal.as_mut() {
+            terminal.fail_remote_image_paste();
+        }
+    }
+
     fn pump_remote_upload(&mut self) {
+        self.pump_comment_image();
         let pending = self
             .terminal
             .as_mut()
@@ -8235,6 +8332,7 @@ impl Workbench {
                     begin_acked: false,
                     inflight_chunk: None,
                     commit_id: None,
+                    answer: None,
                 });
             }
         }
@@ -8259,7 +8357,6 @@ impl Workbench {
                 ) {
                     Ok(id) => upload.begin_id = Some(id),
                     Err(_) => {
-                        remote.upload = None;
                         failed = true;
                     }
                 }
@@ -8290,12 +8387,10 @@ impl Workbench {
                                 }
                             }
                             Err(_) => {
-                                remote.upload = None;
                                 failed = true;
                             }
                         },
                         Err(_) => {
-                            remote.upload = None;
                             failed = true;
                         }
                     }
@@ -8311,7 +8406,6 @@ impl Workbench {
                             }
                         }
                         Err(_) => {
-                            remote.upload = None;
                             failed = true;
                         }
                     }
@@ -8319,13 +8413,7 @@ impl Workbench {
             }
         }
         if failed {
-            self.fail_remote_paste();
-        }
-    }
-
-    fn fail_remote_paste(&mut self) {
-        if let Some(terminal) = self.terminal.as_mut() {
-            terminal.fail_remote_image_paste();
+            self.fail_remote_upload();
         }
     }
 
@@ -17408,6 +17496,7 @@ mod tests {
                         background: vec![made_remote::protocol::ClaudeBackgroundEntry {
                             name: "Spec task".to_owned(),
                             cwd: remote_path("/bg-spec"),
+                            session_id: String::new(),
                         }],
                     },
                 },
@@ -17508,6 +17597,7 @@ mod tests {
                         background: vec![made_remote::protocol::ClaudeBackgroundEntry {
                             name: "Spec task".to_owned(),
                             cwd: remote_path("/bg-spec"),
+                            session_id: String::new(),
                         }],
                     },
                 },
@@ -24315,6 +24405,7 @@ mod tests {
                         begin_acked: false,
                         inflight_chunk: None,
                         commit_id: None,
+                        answer: None,
                     });
                     if route == "client" {
                         lose(&mut bench);

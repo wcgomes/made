@@ -1468,6 +1468,7 @@ impl Supervisor {
                 CodexSetup::Unknown
             },
             session: None,
+            session_id: None,
         };
         let writes = WriteGate::default();
         Ok(Self {
@@ -3027,11 +3028,19 @@ impl Supervisor {
                 working: session.working,
             })
         });
-        if setup != self.codex_snapshot.setup || session != self.codex_snapshot.session {
+        let session_id = self.codex.as_ref().and_then(|tracker| {
+            let id = tracker.displayed_session_id()?;
+            Some(id.to_owned())
+        });
+        if setup != self.codex_snapshot.setup
+            || session != self.codex_snapshot.session
+            || session_id != self.codex_snapshot.session_id
+        {
             self.codex_snapshot = CodexSessionSnapshot {
                 revision: self.codex_snapshot.revision.saturating_add(1),
                 setup,
                 session,
+                session_id,
             };
         }
         let Some(attachment) = self

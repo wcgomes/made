@@ -13,7 +13,7 @@ use std::{
 
 /// A browser nobody uses closes itself, also when Made did not exit cleanly.
 /// Commands and input are use.
-const IDLE_TIMEOUT_MS: &str = "600000";
+pub const IDLE_TIMEOUT_MS: &str = "600000";
 /// macOS limits a socket path to 104 bytes, Linux to 108.
 const MAX_SOCKET_PATH: usize = 100;
 /// The CLI's name of the browser. Each one has a folder of its own, so that a

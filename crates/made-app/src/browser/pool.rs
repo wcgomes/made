@@ -5,6 +5,7 @@
 //! one. A conversation's browser ends with the last tab that showed it.
 
 use made_platform::browser_endpoint::Endpoint;
+use made_remote::browser_link::{Key, PanelLink};
 
 use super::*;
 
@@ -122,6 +123,13 @@ pub(crate) enum Known {
     No,
 }
 
+/// Where the browsers of a pool run.
+enum Site {
+    Here(Places),
+    /// On the server of an SSH tab, which has a pool of its own.
+    Server(Arc<Host>),
+}
+
 /// Where browsers keep their files and what they run.
 #[derive(Debug, Clone)]
 pub(crate) struct Places {
@@ -133,7 +141,7 @@ pub(crate) struct Places {
 }
 
 pub(crate) struct Pool {
-    places: Places,
+    site: Site,
     wake: AppWake,
     state: Mutex<State>,
     changed: Condvar,
@@ -144,23 +152,138 @@ pub(crate) struct Pool {
 }
 
 impl Pool {
-    pub(crate) fn new(places: Places, wake: AppWake) -> Arc<Self> {
-        let pool = Arc::new(Self {
-            places,
+    fn at(site: Site, wake: AppWake) -> Arc<Self> {
+        Arc::new(Self {
+            site,
             wake,
             state: Mutex::default(),
             changed: Condvar::new(),
             density: AtomicU32::new(1.0_f32.to_bits()),
             endpoint: Mutex::default(),
-        });
-        let places = pool.places.clone();
+        })
+    }
+
+    pub(crate) fn new(places: Places, wake: AppWake) -> Arc<Self> {
+        let pool = Self::at(Site::Here(places.clone()), wake);
         let _ = std::thread::Builder::new()
             .name("made-browser-cleanup".to_owned())
             .spawn(move || {
-                discard_left(&places);
+                Folder::discard_left(&places.run, &places.tools.cli);
                 places.chrome().remove_old();
             });
         pool
+    }
+
+    /// The pool of an SSH tab: its browsers run on the server that the user
+    /// calls `name`. `cli` is the browser command for that server.
+    pub(super) fn of_server(name: String, cli: PathBuf, wake: &AppWake) -> Arc<Self> {
+        let host = Arc::new(Host::new(name, cli, wake.clone()));
+        Self::at(Site::Server(host), wake.clone())
+    }
+
+    pub(super) fn server(&self) -> Option<&Arc<Host>> {
+        match &self.site {
+            Site::Here(_) => None,
+            Site::Server(host) => Some(host),
+        }
+    }
+
+    /// The tab is connected to its server, and `link` leads to its browsers.
+    pub(super) fn connect(self: &Arc<Self>, link: PanelLink) {
+        if let Some(host) = self.server() {
+            let pool = Arc::downgrade(self);
+            host.connect(link, move || {
+                if let Some(pool) = pool.upgrade() {
+                    pool.follow_server();
+                }
+            });
+        }
+    }
+
+    /// Have the browsers that the server has.
+    pub(super) fn follow_server(&self) {
+        let Some(host) = self.server() else {
+            return;
+        };
+        let told = host.told();
+        let own = |key: &Key| {
+            Some(Conversation {
+                agent: integration(&key.agent)?.descriptor().key,
+                id: key.id.clone(),
+            })
+        };
+        let mut guard = lock(&self.state);
+        let state = &mut *guard;
+        for (key, root) in &told.roots {
+            if let Some(key) = own(key) {
+                state.roots.insert(key, Root::Found(root.id.clone()));
+            }
+        }
+        // The only one of this pool.
+        let Some(tab) = state.tabs.values_mut().next() else {
+            return;
+        };
+        let mut before: Vec<(Option<Conversation>, Arc<Browser>)> = state
+            .browsers
+            .drain()
+            .map(|(key, browser)| (Some(key), browser))
+            .collect();
+        before.extend(tab.early.take().map(|browser| (None, browser)));
+        for info in &told.browsers {
+            let id = |browser: &Browser| match &browser.launcher.place {
+                Place::Server(browser) => Some(browser.id),
+                Place::Local(_) => None,
+            };
+            let known = before
+                .iter()
+                .position(|(_, browser)| id(browser) == Some(info.browser));
+            let browser = if let Some(index) = known {
+                before.swap_remove(index).1
+            } else {
+                let place = Place::Server(host.browser(info.browser));
+                match Browser::new(place, self.density(), &self.wake) {
+                    Ok(browser) => Arc::new(browser),
+                    Err(_) => continue,
+                }
+            };
+            browser.follow(info, told.chrome);
+            match info.key.as_ref().map(own) {
+                Some(Some(key)) => {
+                    if tab.shown.is_empty() {
+                        // An agent used it before it named its conversation.
+                        tab.shown.push((key.clone(), Instant::now()));
+                    }
+                    state.browsers.insert(key, browser);
+                }
+                Some(None) => {}
+                None => tab.early = Some(browser),
+            }
+        }
+        // Those the server does not know yet stay, unless it had another one
+        // for the same conversation. The others ended there.
+        for (key, browser) in before {
+            let expected = match &browser.launcher.place {
+                Place::Server(browser) => browser.is_expected(),
+                Place::Local(_) => false,
+            };
+            if browser.told.load(Ordering::Acquire) || !expected {
+                continue;
+            }
+            match key {
+                Some(key) => {
+                    state.browsers.entry(key).or_insert(browser);
+                }
+                None => {
+                    tab.early.get_or_insert(browser);
+                }
+            }
+        }
+        drop(guard);
+        self.changed.notify_all();
+    }
+
+    fn density(&self) -> f32 {
+        f32::from_bits(self.density.load(Ordering::Relaxed))
     }
 
     /// The pool of this process, made for its first tab. `Err` tells why there
@@ -193,7 +316,10 @@ impl Pool {
     }
 
     pub(super) fn cli(&self) -> &Path {
-        &self.places.tools.cli
+        match &self.site {
+            Site::Here(places) => &places.tools.cli,
+            Site::Server(host) => host.cli(),
+        }
     }
 
     /// The conversation that `conversation` belongs to. May read a file.
@@ -238,6 +364,11 @@ impl Pool {
     /// `tab` was opened for the agent `nameless`, which names no conversation
     /// now, and the user last sent it a line at `enter`.
     pub(super) fn note(&self, tab: TabId, nameless: Option<&'static str>, enter: Option<Instant>) {
+        if let Some(host) = self.server() {
+            // It sees the Enters itself.
+            host.set_nameless(nameless);
+            return;
+        }
         let mut state = lock(&self.state);
         let Some(entry) = state.tabs.get_mut(&tab) else {
             return;
@@ -311,8 +442,12 @@ impl Pool {
             Some(Root::Looking) => return,
             Some(Root::Found(_)) => false,
             Some(Root::Missing(at)) => at.elapsed() >= LOOK_AGAIN,
-            None => integration(conversation.agent)
-                .is_some_and(|entry| entry.root_conversation().is_some()),
+            // A server looks in its own files and tells what it found.
+            None => {
+                self.server().is_none()
+                    && integration(conversation.agent)
+                        .is_some_and(|entry| entry.root_conversation().is_some())
+            }
         };
         if look {
             state.roots.insert(conversation.clone(), Root::Looking);
@@ -355,8 +490,12 @@ impl Pool {
                 replaced = Some(early);
             }
         }
+        let shown = tab.shown.last().map(|(shown, _)| shown.clone());
         drop(state);
         drop(replaced);
+        if let (Some(host), Some(shown)) = (self.server(), shown) {
+            host.show(&shown);
+        }
         self.changed.notify_all();
     }
 
@@ -386,6 +525,7 @@ impl Pool {
             .filter_map(|(conversation, _)| state.browsers.get(conversation))
             .chain(tab.early.as_ref())
             .find_map(|browser| lock(&browser.shared.page).setup)
+            .or_else(|| self.server()?.wanted())
     }
 
     /// The browser of what `tab` shows, made if there is none.
@@ -402,13 +542,13 @@ impl Pool {
                 if let Some(browser) = browsers.get(conversation) {
                     return Ok(Arc::clone(browser));
                 }
-                let browser = self.new_browser()?;
+                let browser = self.new_browser(Some(conversation))?;
                 browsers.insert(conversation.clone(), Arc::clone(&browser));
                 Ok(browser)
             }
             None => {
                 if tab.early.is_none() {
-                    tab.early = Some(self.new_browser()?);
+                    tab.early = Some(self.new_browser(None)?);
                 }
                 tab.early
                     .clone()
@@ -418,20 +558,36 @@ impl Pool {
     }
 
     pub(super) fn choose_chrome(&self, download: bool) -> Result<(), String> {
-        self.places.chrome().choose(download)
+        match &self.site {
+            Site::Here(places) => places.chrome().choose(download),
+            Site::Server(host) => {
+                host.send_cli();
+                Ok(())
+            }
+        }
     }
 
-    fn new_browser(&self) -> Result<Arc<Browser>, String> {
-        let places = &self.places;
-        let dir = places.run.join(folder_name());
-        let density = f32::from_bits(self.density.load(Ordering::Relaxed));
-        let chrome = places.chrome();
-        Browser::new(places.tools.clone(), dir, chrome, density, &self.wake).map(Arc::new)
+    fn new_browser(&self, conversation: Option<&Conversation>) -> Result<Arc<Browser>, String> {
+        let density = self.density();
+        match &self.site {
+            Site::Here(places) => {
+                let (tools, chrome) = (places.tools.clone(), places.chrome());
+                Browser::local(tools, &places.run, chrome, density, &self.wake)
+            }
+            Site::Server(host) => {
+                let place = Place::Server(host.create(conversation)?);
+                Browser::new(place, density, &self.wake)
+            }
+        }
+        .map(Arc::new)
     }
 
     pub(super) fn set_density(&self, density: f32) {
         let density = density.clamp(0.5, 4.0);
         self.density.store(density.to_bits(), Ordering::Relaxed);
+        if let Some(host) = self.server() {
+            host.set_density(density);
+        }
     }
 
     /// End the browser of what `tab` shows. The next use starts a new one.
@@ -519,7 +675,7 @@ impl Pool {
         if let Some(browser) = state.browsers.get(conversation) {
             return Some(Ok(browser.start()));
         }
-        let made = self.new_browser().map(|browser| {
+        let made = self.new_browser(Some(conversation)).map(|browser| {
             let start = browser.start();
             state.browsers.insert(conversation.clone(), browser);
             start
@@ -559,39 +715,5 @@ pub(crate) fn end_all() {
 impl Places {
     pub(super) fn chrome(&self) -> Chrome {
         Chrome::new(&self.tools.cli, &self.home, &self.notes, &self.run)
-    }
-}
-
-/// Unique among running Mades, which `discard_left` tells from it, and short,
-/// because it is part of a socket path.
-fn folder_name() -> String {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |time| time.subsec_nanos());
-    format!(
-        "{:x}-{:x}-{:x}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed),
-        nanos & 0xf_ffff
-    )
-}
-
-/// End the browsers of a Made that was killed, and remove what they left.
-fn discard_left(places: &Places) {
-    for entry in std::fs::read_dir(&places.run)
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
-        let name = entry.file_name();
-        let owner = name
-            .to_str()
-            .and_then(|name| name.split_once('-'))
-            .and_then(|(owner, _)| u32::from_str_radix(owner, 16).ok());
-        if owner.is_some_and(|owner| made_platform::process_parent(owner).is_none()) {
-            Folder(entry.path()).discard(&places.tools.cli);
-            let _ = std::fs::remove_file(entry.path());
-        }
     }
 }

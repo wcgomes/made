@@ -101,11 +101,10 @@ impl Places {
         self.store().join(hash).join(CLI)
     }
 
-    /// Note that the browser command is in use.
-    fn touch(&self, hash: &str) {
-        if let Ok(file) = fs::File::options().append(true).open(self.cli(hash)) {
-            let _ = file.set_modified(SystemTime::now());
-        }
+    /// Its time tells when the browser command was last in use. A program that
+    /// may run must not be opened for writing: macOS ends it then.
+    fn used(&self, hash: &str) -> PathBuf {
+        self.store().join(hash).join("used")
     }
 }
 
@@ -671,8 +670,8 @@ impl Inner {
                     shown,
                     nameless,
                 } => {
-                    if is_hash(&offered) {
-                        self.places.touch(&offered);
+                    if is_hash(&offered) && self.places.cli(&offered).is_file() {
+                        let _ = fs::write(self.places.used(&offered), "1");
                     }
                     let mut state = lock(&self.state);
                     state.density = density.clamp(0.5, 4.0);
@@ -779,8 +778,10 @@ impl Inner {
         }
         // Nonsense in the channel ends it too.
         let mut state = lock(&self.state);
-        for (_, tcp) in state.connections.drain() {
-            let _ = tcp.shutdown(Shutdown::Both);
+        if state.link.as_ref().is_some_and(|now| now.is(link)) {
+            for (_, tcp) in state.connections.drain() {
+                let _ = tcp.shutdown(Shutdown::Both);
+            }
         }
     }
 
@@ -962,9 +963,10 @@ impl Store {
         let folder = places.store().join(&hash);
         made_platform::ensure_app_directory(&folder).map_err(|error| error.to_string())?;
         fs::rename(&self.partial, folder.join(CLI)).map_err(text)?;
+        let _ = fs::write(places.used(&hash), "1");
         // Another computer of the user may have another version of Made.
         for old in places.stored().into_iter().filter(|old| *old != hash) {
-            let used = fs::metadata(places.cli(&old)).and_then(|file| file.modified());
+            let used = fs::metadata(places.used(&old)).and_then(|file| file.modified());
             if used.is_ok_and(|used| used.elapsed().is_ok_and(|ago| ago > UNUSED)) {
                 let _ = fs::remove_dir_all(places.store().join(old));
             }
@@ -1004,7 +1006,6 @@ echo "$@ with $AGENT_BROWSER_EXECUTABLE_PATH"
     struct Tab {
         host: BrowserHost,
         panel: PanelLink,
-        carry: Arc<Mutex<Option<HostLink>>>,
         state: HostState,
         _temp: tempfile::TempDir,
         places: Places,
@@ -1040,11 +1041,9 @@ echo "$@ with $AGENT_BROWSER_EXECUTABLE_PATH"
             let temp = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
             let places = places(&temp);
             let host = BrowserHost::start(places.clone(), None).unwrap();
-            let carry = Arc::new(Mutex::new(None));
             let mut tab = Self {
                 host,
                 panel: Link::new(|| {}),
-                carry,
                 state: HostState::default(),
                 _temp: temp,
                 places,
@@ -1058,20 +1057,7 @@ echo "$@ with $AGENT_BROWSER_EXECUTABLE_PATH"
             let panel = PanelLink::new(|| {});
             let link = HostLink::new(|| {});
             self.host.attach(link.clone());
-            *lock(&self.carry) = Some(link.clone());
-            let there = panel.clone();
-            thread::spawn(move || {
-                while !link.is_closed() && !there.is_closed() {
-                    while let Some((credit, data)) = there.next_piece() {
-                        let _ = link.accept(credit, data.as_bytes());
-                    }
-                    while let Some((credit, data)) = link.next_piece() {
-                        let _ = there.accept(credit, data.as_bytes());
-                    }
-                    thread::sleep(Duration::from_millis(1));
-                }
-                there.close();
-            });
+            crate::browser_link::carry(panel.clone(), link);
             panel.send(&ToHost::Hello {
                 density: 2.0,
                 offered: hash_of(STAND_IN.as_bytes()),
@@ -1279,6 +1265,20 @@ echo "$@ with $AGENT_BROWSER_EXECUTABLE_PATH"
         let mut tab = tab.stored();
         assert!(agent.join().unwrap());
         tab.settle(|state| state.stored.len() == 1 && !state.browsers[0].waits);
+
+        // One of another computer goes only when nobody used it for long.
+        let other = |digit: &str, used: Duration| {
+            let hash = digit.repeat(64);
+            fs::create_dir_all(tab.places.store().join(&hash)).unwrap();
+            fs::write(tab.places.cli(&hash), "x").unwrap();
+            let file = fs::File::create(tab.places.used(&hash)).unwrap();
+            file.set_modified(SystemTime::now() - used).unwrap();
+        };
+        other("a", UNUSED * 2);
+        other("b", UNUSED / 2);
+        let mut tab = tab.stored();
+        tab.settle(|state| state.stored.len() == 2);
+        assert!(!tab.state.stored.contains(&"a".repeat(64)));
 
         let mut away = Tab::new(places);
         away.connect(&[key("b")]);

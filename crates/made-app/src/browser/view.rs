@@ -463,7 +463,8 @@ impl Workbench {
         );
         let outside = made_platform::open_url::validate_url(&page.url).ok();
         // The narrowest panel has no room for it beside the address.
-        let external = content.width() >= EXTERNAL_ROOM && {
+        // Nor would `localhost` be the same computer there for an SSH tab.
+        let external = content.width() >= EXTERNAL_ROOM && !self.terminal_target().is_remote() && {
             let action = theme::icon_action_enabled(
                 &mut right,
                 self.browser_id("external"),
@@ -714,7 +715,7 @@ impl Workbench {
         if page.dialog.is_none() {
             self.browser_mut().view.answer = None;
         }
-        if page.setup == Some(Setup::Ask) {
+        if matches!(page.setup, Some(Setup::Ask | Setup::Send)) {
             self.browser_question(ui, page_area);
             return;
         }
@@ -722,7 +723,7 @@ impl Workbench {
         let texture = texture.map(|texture| (texture.id(), texture.size()));
         let Some((texture, pixels)) = texture.filter(|_| page.size.x >= 1.0) else {
             let message = match page.setup {
-                Some(Setup::Download(done, total)) => {
+                Some(setup @ (Setup::Download(done, total) | Setup::Sending(done, total))) => {
                     let bar = Rect::from_center_size(
                         page_area.center() + egui::vec2(0.0, 20.0),
                         egui::vec2(220.0_f32.min(page_area.width() * 0.8), 4.0),
@@ -736,7 +737,11 @@ impl Workbench {
                     ui.painter().rect_filled(bar, radius, theme::BG_SELECTED);
                     ui.painter().rect_filled(filled, radius, theme::ACCENT);
                     if done < total {
-                        format!("Downloading the browser: {done} of {total} MB")
+                        let doing = match setup {
+                            Setup::Sending(..) => "Sending the browser to the server",
+                            _ => "Downloading the browser",
+                        };
+                        format!("{doing}: {done} of {total} MB")
                     } else {
                         "Preparing the browser…".to_owned()
                     }
@@ -819,6 +824,10 @@ impl Workbench {
 
     fn browser_question_text(&mut self, ui: &mut Ui) {
         ui.spacing_mut().item_spacing.y = 10.0;
+        if let Some((server, megabytes, failure)) = self.browser().server_question() {
+            self.server_question_text(ui, &server, megabytes, failure.as_deref());
+            return;
+        }
         ui.label(
             RichText::new("Download a browser for Made?")
                 .size(15.0)
@@ -858,6 +867,40 @@ impl Workbench {
         }
         if let Some(download) = answer {
             self.browser_mut().choose_chrome(download);
+        }
+    }
+
+    /// Ask once per server before the browser command is sent there.
+    fn server_question_text(
+        &mut self,
+        ui: &mut Ui,
+        server: &str,
+        megabytes: u64,
+        failure: Option<&str>,
+    ) {
+        ui.label(
+            RichText::new(format!("Use the browser on {server}?"))
+                .size(15.0)
+                .color(theme::TEXT_PRIMARY),
+        );
+        let sends = format!(
+            "Pages open on the server, in the Chrome or Chromium installed there, so that \
+             localhost is the server's. For that Made copies agent-browser ({megabytes} MB) to \
+             your data folder on the server once per version."
+        );
+        for text in [
+            sends.as_str(),
+            "Open only sites you trust in it. In some containers, and as root, Chrome runs \
+             without its sandbox.",
+        ] {
+            ui.label(RichText::new(text).size(12.5).color(theme::TEXT_SECONDARY));
+        }
+        if let Some(failure) = failure {
+            let text = format!("It could not be sent: {failure}.");
+            ui.label(RichText::new(text).size(12.5).color(theme::ERROR));
+        }
+        if button(ui, "Send to the server").clicked() {
+            self.browser_mut().choose_chrome(true);
         }
     }
 

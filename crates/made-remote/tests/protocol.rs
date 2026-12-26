@@ -1111,6 +1111,7 @@ fn claude_listing_results_relay_only_pid_cwd_and_background_name_cwd() {
         background: vec![ClaudeBackgroundEntry {
             name: "Spec task".to_owned(),
             cwd: path("/work/spec"),
+            session_id: String::new(),
         }],
     };
     let encoded = serde_json::to_value(&listing).unwrap();
@@ -1193,6 +1194,7 @@ fn claude_frames_are_bounded_and_oversized_ones_are_rejected() {
     let entry = |name: &str| ClaudeBackgroundEntry {
         name: name.to_owned(),
         cwd: path("/work"),
+        session_id: String::new(),
     };
     listing(vec![entry("a"); MAX_CLAUDE_BACKGROUND])
         .validate()
@@ -4758,6 +4760,7 @@ fn codex_state_is_additive_and_rejects_unsanitized_session_metadata() {
             title: Some("Session title".into()),
             working: true,
         }),
+        session_id: Some("thread-1".into()),
     };
     let reply = response(
         &asked,

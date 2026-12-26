@@ -1288,6 +1288,7 @@ impl ClaudeTracker {
                     Some(ClaudeBackgroundEntry {
                         name: entry.name.clone(),
                         cwd: remote_dir(&entry.cwd)?,
+                        session_id: entry.session_id.clone(),
                     })
                 })
                 .take(MAX_CLAUDE_BACKGROUND)
@@ -1366,6 +1367,8 @@ struct PublishedEntry {
     cwd: String,
     background: bool,
     name: String,
+    #[serde(default)]
+    session_id: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1475,9 +1478,7 @@ impl ListingWorker {
                     cwd: entry.cwd,
                     background: entry.background,
                     name: entry.name,
-                    // A server's tabs have no browser, so its shared listing
-                    // leaves the identifiers out.
-                    session_id: String::new(),
+                    session_id: entry.session_id,
                 })
                 .collect(),
         })
@@ -1677,6 +1678,7 @@ impl WorkerShared {
                     cwd: entry.cwd,
                     background: entry.background,
                     name: entry.name,
+                    session_id: entry.session_id,
                 })
                 .collect(),
         };

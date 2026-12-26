@@ -1145,9 +1145,19 @@ fn packaged_askpass() -> Option<std::path::PathBuf> {
 /// that Unix name and the remote bootstrap executes it. Askpass stays
 /// platform-specific; this binary does not.
 pub fn companion_artifact(target: &str) -> Option<std::path::PathBuf> {
+    remote_artifact(target, "made-remote")
+}
+
+/// The packaged browser command for a server of `target`, under its Unix name
+/// too.
+pub fn browser_artifact(target: &str) -> Option<std::path::PathBuf> {
+    remote_artifact(target, "agent-browser")
+}
+
+fn remote_artifact(target: &str, name: &str) -> Option<std::path::PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
-    let path = dir.join("remote").join(target).join("made-remote");
+    let path = dir.join("remote").join(target).join(name);
     path.is_file().then_some(path)
 }
 

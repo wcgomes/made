@@ -337,6 +337,12 @@ impl<In: DeserializeOwned, Out: Serialize> Link<In, Out> {
 }
 
 impl<In, Out> Link<In, Out> {
+    /// Whether `other` is this same end.
+    #[must_use]
+    pub fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// End the channel on this side: nothing more is sent or received.
     pub fn close(&self) {
         let mut state = self
@@ -422,6 +428,25 @@ impl<In, Out> Link<In, Out> {
         state.partial.drain(..start);
         Ok(())
     }
+}
+
+/// Carry the pieces between two ends in this process until one closes. For
+/// tests, in place of a connection.
+#[doc(hidden)]
+pub fn carry(panel: PanelLink, host: HostLink) {
+    std::thread::spawn(move || {
+        while !panel.is_closed() && !host.is_closed() {
+            while let Some((credit, data)) = panel.next_piece() {
+                let _ = host.accept(credit, data.as_bytes());
+            }
+            while let Some((credit, data)) = host.next_piece() {
+                let _ = panel.accept(credit, data.as_bytes());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panel.close();
+        host.close();
+    });
 }
 
 #[cfg(test)]

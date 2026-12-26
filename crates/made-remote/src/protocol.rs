@@ -587,11 +587,14 @@ pub struct CodexSessionSnapshot {
     pub revision: u64,
     pub setup: CodexSetup,
     pub session: Option<CodexSessionInfo>,
+    /// Which conversation the terminal shows, for the browser panel.
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 impl CodexSessionSnapshot {
     fn validate(&self) -> Result<(), ProtocolError> {
-        if self.revision == 0 {
+        if self.revision == 0 || self.session_id.as_ref().is_some_and(|id| id.len() > 128) {
             return Err(ProtocolError::Malformed);
         }
         if let Some(session) = &self.session {
@@ -731,6 +734,9 @@ impl ClaudeSessionSnapshot {
 pub struct ClaudeBackgroundEntry {
     pub name: String,
     pub cwd: RemotePath,
+    /// Which conversation it is, for the browser panel.
+    #[serde(default)]
+    pub session_id: String,
 }
 
 /// The agent-view part of one fresh `claude agents --json` listing. The

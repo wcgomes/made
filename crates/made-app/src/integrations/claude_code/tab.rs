@@ -160,7 +160,7 @@ impl ClaudeTabState {
                         cwd: entry.cwd.to_utf8().ok()?.to_owned(),
                         background: true,
                         name: entry.name.clone(),
-                        session_id: String::new(),
+                        session_id: entry.session_id.clone(),
                     })
                 })
                 .collect();

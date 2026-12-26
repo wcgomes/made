@@ -32,6 +32,10 @@ pub(crate) enum Setup {
     Ask,
     /// Megabytes so far and in all; zeros before the first is known.
     Download(u64, u64),
+    /// The user's leave to send the browser command to the tab's server.
+    Send,
+    /// Megabytes of it so far and in all.
+    Sending(u64, u64),
 }
 
 /// What may help when Chrome does not start.

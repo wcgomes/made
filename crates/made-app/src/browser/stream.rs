@@ -23,20 +23,20 @@ pub(super) enum Signal {
 /// goes out whole.
 #[derive(Clone)]
 struct Connection {
-    tcp: Arc<TcpStream>,
+    line: Line,
     writing: Arc<Mutex<()>>,
 }
 
 impl std::io::Read for Connection {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        (&*self.tcp).read(buffer)
+        self.line.read(buffer)
     }
 }
 
 impl std::io::Write for Connection {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         let _whole = lock(&self.writing);
-        (&*self.tcp).write_all(bytes)?;
+        self.line.write_all(bytes)?;
         Ok(bytes.len())
     }
 
@@ -65,31 +65,31 @@ impl Watcher {
         let mut process = None;
         while !self.shared.stop.load(Ordering::Acquire) {
             if self.shared.wanted.swap(false, Ordering::AcqRel) {
-                prepare_chrome(&self.launcher.chrome, &self.shared, &self.wake);
+                prepare(&self.launcher, &self.shared, &self.wake);
             }
-            let port = self.port();
-            if port.is_some() {
+            let running = self.launcher.streams();
+            if running {
                 // Another browser may have taken the place of the last unseen.
-                let now = std::fs::read_to_string(self.launcher.folder.pid_file()).ok();
+                let now = self.launcher.process();
                 if now.is_some() && now != process {
                     *lock(&self.shared.sizing) = Sizing::default();
                     process = now;
                 }
             }
-            self.set_running(port.is_some());
-            if let Some(port) = port.filter(|_| self.watching()) {
-                let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-                if let Ok(tcp) = TcpStream::connect_timeout(&address, Duration::from_secs(1)) {
+            self.set_running(running);
+            if running && self.watching() {
+                if let Ok(line) = self.launcher.connect(Door::Stream) {
                     // An error means the browser went away: look for it again.
                     connections += 1;
-                    if self.stream(port, tcp, connections, signals) == Ok(true) {
+                    if self.stream(line, connections, signals) == Ok(true) {
                         // What the user did meanwhile waits for the next one.
                         continue;
                     }
                 }
             }
             // Only a signal can start a browser that is not there.
-            let poll = port.is_some() || starting.is_some_and(|since| since.elapsed() < STARTING);
+            let poll = self.launcher.needs_polling()
+                && (running || starting.is_some_and(|since| since.elapsed() < STARTING));
             let signal = if poll {
                 signals.recv_timeout(PRESENCE_POLL)
             } else {
@@ -101,18 +101,6 @@ impl Watcher {
                 Err(RecvTimeoutError::Disconnected) => return,
             }
         }
-    }
-
-    /// The stream's port, while the browser runs.
-    fn port(&self) -> Option<u16> {
-        let text = std::fs::read_to_string(self.launcher.folder.port_file()).ok()?;
-        let port = text.trim().parse().ok()?;
-        if self.launcher.folder.is_alive() {
-            return Some(port);
-        }
-        // It crashed: its Chrome must not stay, nor stand in the next one's way.
-        self.launcher.folder.end_processes(&self.launcher.tools.cli);
-        None
     }
 
     fn watching(&self) -> bool {
@@ -149,34 +137,34 @@ impl Watcher {
         self.wake.wake();
         if running {
             let _ = self.tasks.send(Task::CheckStart);
-            self.launcher.chrome.update_if_due();
+            if let Some(local) = self.launcher.local() {
+                local.chrome.update_if_due();
+            }
         }
     }
 
     /// Show the page until nobody watches it any more or the browser ends.
     /// Returns whether to connect again at once.
-    fn stream(
-        &self,
-        port: u16,
-        tcp: TcpStream,
-        number: u64,
-        signals: &Receiver<Signal>,
-    ) -> Result<bool, String> {
+    fn stream(&self, line: Line, number: u64, signals: &Receiver<Signal>) -> Result<bool, String> {
+        // More only delays the images on the way to another computer.
+        let rate = match self.launcher.place {
+            Place::Local(_) => 60,
+            Place::Server(_) => 30,
+        };
         let text = |error: &dyn std::fmt::Display| error.to_string();
-        tcp.set_nodelay(true).map_err(|error| text(&error))?;
-        tcp.set_read_timeout(Some(Duration::from_secs(2)))
+        line.set_read_timeout(Some(Duration::from_secs(2)))
             .map_err(|error| text(&error))?;
         let connection = Connection {
-            tcp: Arc::new(tcp),
+            line,
             writing: Arc::default(),
         };
         let (mut reader, _) = tungstenite::client(
-            format!("ws://127.0.0.1:{port}/?pacing=ack&maxFps=60"),
+            format!("ws://127.0.0.1/?pacing=ack&maxFps={rate}"),
             connection.clone(),
         )
         .map_err(|error| text(&error))?;
         connection
-            .tcp
+            .line
             .set_read_timeout(None)
             .map_err(|error| text(&error))?;
         let mut writer = WebSocket::from_raw_socket(connection.clone(), Role::Client, None);
@@ -202,7 +190,7 @@ impl Watcher {
                 }
             }
             drop(ended);
-            let _ = connection.tcp.shutdown(Shutdown::Both);
+            connection.line.shutdown();
         });
         Ok(again)
     }
