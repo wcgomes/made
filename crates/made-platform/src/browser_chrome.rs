@@ -5,17 +5,20 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use made_platform::PlatformFamily;
+use crate::PlatformFamily;
 
 /// How often a downloaded Chrome is updated: it never updates itself.
 const UPDATE_EVERY: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// A download that stands still this long is given up.
 const STALLED: Duration = Duration::from_secs(120);
 const POLL: Duration = Duration::from_millis(100);
+const STOPPED: &str = "the download stopped";
+/// How long the end of an installer may take.
+const STOP_WAIT: Duration = Duration::from_secs(5);
 /// The answer of a user who wants to be asked again, also when a Chrome that
 /// another program downloaded is there.
 const ASK: &str = "ask";
@@ -27,20 +30,16 @@ const REMOVED: &str = "made-removed-";
 
 /// What a tab without a Chrome waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Setup {
+pub enum Step {
     /// The user's answer: download one, or use the installed one.
     Ask,
     /// Megabytes so far and in all; zeros before the first is known.
     Download(u64, u64),
-    /// The user's leave to send the browser command to the tab's server.
-    Send,
-    /// Megabytes of it so far and in all.
-    Sending(u64, u64),
 }
 
 /// What may help when Chrome does not start.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Repair {
+pub struct Repair {
     pub download: bool,
     /// Use the Chrome installed on this computer.
     pub installed: bool,
@@ -53,6 +52,8 @@ struct Attempt {
     update: bool,
     progress: Mutex<(u64, u64)>,
     result: Mutex<Option<Result<(), String>>>,
+    /// Nobody wants it any more.
+    stop: AtomicBool,
 }
 
 static CURRENT: Mutex<Option<Arc<Attempt>>> = Mutex::new(None);
@@ -68,20 +69,20 @@ static CHANGES: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
 static WITHDRAWN: AtomicU64 = AtomicU64::new(1);
 
 /// The variable by which the CLI finds the user's home folder.
-pub(super) fn home_variable() -> &'static str {
+pub fn home_variable() -> &'static str {
     match PlatformFamily::current() {
         PlatformFamily::Windows => "USERPROFILE",
         PlatformFamily::MacOs | PlatformFamily::Linux => "HOME",
     }
 }
 
-pub(super) fn notify_change() {
+pub fn notify_change() {
     *lock(&CHANGES.0) += 1;
     CHANGES.1.notify_all();
 }
 
 /// Wait for a change, or a second: another Made may have changed the files.
-pub(super) fn wait_change() {
+pub fn wait_change() {
     let seen = lock(&CHANGES.0);
     let before = *seen;
     let _ = CHANGES
@@ -91,7 +92,7 @@ pub(super) fn wait_change() {
 
 /// The Chrome of one browser.
 #[derive(Debug, Clone)]
-pub(crate) struct Chrome {
+pub struct Chrome {
     cli: PathBuf,
     /// The user's home folder, where the CLI keeps what it downloads.
     home: PathBuf,
@@ -105,7 +106,7 @@ pub(crate) struct Chrome {
 
 impl Chrome {
     /// `run` is the folder of the browsers' own folders.
-    pub(crate) fn new(cli: &Path, home: &Path, notes: &Path, run: &Path) -> Self {
+    pub fn new(cli: &Path, home: &Path, notes: &Path, run: &Path) -> Self {
         Self {
             cli: cli.to_path_buf(),
             home: home.to_path_buf(),
@@ -115,23 +116,23 @@ impl Chrome {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn home(&self) -> &Path {
+    #[must_use]
+    pub fn home(&self) -> &Path {
         &self.home
     }
 
     /// The Chrome to run, named because the CLI would take version 9 for newer
     /// than 10. Without one the CLI looks for an installed Chrome by itself.
-    pub(super) fn executable(&self) -> Option<PathBuf> {
+    pub fn executable(&self) -> Option<PathBuf> {
         if self.note("choice") == "installed" {
-            return made_platform::installed_chrome();
+            return crate::installed_chrome();
         }
         let version = self.versions().into_iter().next()?;
         program_in(&self.browsers().join(version))
     }
 
-    #[cfg(test)]
-    pub(super) fn is_installed(&self) -> bool {
+    #[must_use]
+    pub fn is_installed(&self) -> bool {
         is_installed_chosen(&self.notes)
     }
 
@@ -148,7 +149,7 @@ impl Chrome {
     }
 
     fn write_note(&self, name: &str, text: &str) -> Result<(), String> {
-        made_platform::ensure_app_directory(&self.notes).map_err(|error| error.to_string())?;
+        crate::ensure_app_directory(&self.notes).map_err(|error| error.to_string())?;
         std::fs::write(self.notes.join(name), text).map_err(|error| error.to_string())
     }
 
@@ -158,7 +159,7 @@ impl Chrome {
     }
 
     /// Record the user's answer, for every tab and later runs.
-    pub(crate) fn choose(&self, download: bool) -> Result<(), String> {
+    pub fn choose(&self, download: bool) -> Result<(), String> {
         let saved = self.write_note("choice", if download { "download" } else { "installed" });
         notify_change();
         saved
@@ -180,7 +181,7 @@ impl Chrome {
     }
 
     /// Whether the browser may start without waiting for anything.
-    pub(super) fn is_ready(&self) -> bool {
+    pub fn is_ready(&self) -> bool {
         self.ready.load(Ordering::Acquire) == WITHDRAWN.load(Ordering::Acquire) || self.is_settled()
     }
 
@@ -188,10 +189,7 @@ impl Chrome {
     /// returns whether to keep waiting. An error is why a download failed, in
     /// which case this tab stays with the installed Chrome; `None` means that
     /// nobody waits any more.
-    pub(crate) fn prepare(
-        &self,
-        waiting: &mut dyn FnMut(Setup) -> bool,
-    ) -> Option<Result<(), String>> {
+    pub fn prepare(&self, waiting: &mut dyn FnMut(Step) -> bool) -> Option<Result<(), String>> {
         let mut attempt: Option<Arc<Attempt>> = None;
         while self.ready.load(Ordering::Acquire) != WITHDRAWN.load(Ordering::Acquire) {
             attempt = attempt.or_else(|| waited_for(&self.home));
@@ -201,7 +199,7 @@ impl Chrome {
                     return Some(result);
                 }
                 let (done, total) = *lock(&attempt.progress);
-                Setup::Download(done, total)
+                Step::Download(done, total)
             } else if self.is_settled() {
                 self.set_ready();
                 break;
@@ -209,7 +207,7 @@ impl Chrome {
                 attempt = Some(self.install(false));
                 continue;
             } else {
-                Setup::Ask
+                Step::Ask
             };
             if !waiting(step) {
                 return None;
@@ -234,17 +232,17 @@ impl Chrome {
     }
 
     /// What may help when the Chrome in use does not start.
-    pub(super) fn repair(&self) -> Repair {
+    pub fn repair(&self) -> Repair {
         Repair {
             // Another program's download is not Made's to replace.
             download: !self.runs_downloaded() || self.runs_own(),
-            installed: self.runs_downloaded() && made_platform::installed_chrome().is_some(),
+            installed: self.runs_downloaded() && crate::installed_chrome().is_some(),
         }
     }
 
     /// Download a Chrome in place of the one that does not start. `own` is
     /// this browser's process file.
-    pub(crate) fn reinstall(&self, own: &Path) -> Result<(), String> {
+    pub fn reinstall(&self, own: &Path) -> Result<(), String> {
         let broken = self.runs_own().then(|| self.versions().swap_remove(0));
         if broken.is_some() && self.is_in_use(Some(own)) {
             return Err("Close the other browsers before downloading again.".to_owned());
@@ -263,7 +261,7 @@ impl Chrome {
 
     /// Look for a newer version now and then, while a browser is in use. The
     /// next browser that starts runs it.
-    pub(crate) fn update_if_due(&self) {
+    pub fn update_if_due(&self) {
         let checked = std::fs::metadata(self.notes.join("checked"))
             .and_then(|file| file.modified())
             .ok()
@@ -289,13 +287,14 @@ impl Chrome {
             update,
             progress: Mutex::new((0, 0)),
             result: Mutex::new(None),
+            stop: AtomicBool::new(false),
         });
         *current = Some(Arc::clone(&attempt));
         let (chrome, worker) = (self.clone(), Arc::clone(&attempt));
         let spawned = std::thread::Builder::new()
             .name("made-browser-install".to_owned())
             .spawn(move || {
-                let result = chrome.run_installer(&worker.progress);
+                let result = chrome.run_installer(&worker);
                 *lock(&worker.result) = Some(result);
                 notify_change();
             });
@@ -305,15 +304,43 @@ impl Chrome {
         attempt
     }
 
-    fn run_installer(&self, progress: &Mutex<(u64, u64)>) -> Result<(), String> {
+    /// End the download that this process runs, and wait until nothing of it
+    /// is left. Tabs that wait for it hear that it stopped.
+    pub fn stop(&self) {
+        let current = lock(&CURRENT).clone();
+        let Some(attempt) = current.filter(|attempt| attempt.home == self.home) else {
+            return;
+        };
+        attempt.stop.store(true, Ordering::Release);
+        let deadline = Instant::now() + STOP_WAIT;
+        while lock(&attempt.result).is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn run_installer(&self, attempt: &Attempt) -> Result<(), String> {
         let text = |error: std::io::Error| error.to_string();
-        made_platform::ensure_app_directory(&self.notes).map_err(|error| error.to_string())?;
-        let _alone = self.alone().map_err(text)?;
+        crate::ensure_app_directory(&self.notes).map_err(|error| error.to_string())?;
+        let stopped = || attempt.stop.load(Ordering::Acquire);
+        let lock = std::fs::File::create(self.notes.join("lock")).map_err(text)?;
+        // Another tab or Made may be downloading.
+        while let Err(error) = lock.try_lock() {
+            if let std::fs::TryLockError::Error(error) = error {
+                return Err(error.to_string());
+            }
+            if stopped() {
+                return Err(STOPPED.to_owned());
+            }
+            std::thread::sleep(POLL);
+        }
         if let Some(pid) = self.installer() {
             // Of a Made that quit. One that stands still is not waited for.
-            let _ = self.follow(progress, &mut || Ok(!is_running(pid)));
+            let _ = self.follow(attempt, &mut || Ok(!is_running(pid)));
         }
         self.settle_install();
+        if stopped() {
+            return Err(STOPPED.to_owned());
+        }
         // A failure counts too: once a week is enough.
         self.write_note("checked", "")?;
         // A file, not a pipe: the installer finishes also when Made exits.
@@ -326,11 +353,11 @@ impl Chrome {
             .stdin(Stdio::null())
             .stdout(output.try_clone().map_err(text)?)
             .stderr(output);
-        made_platform::hide_console_window(&mut command);
+        crate::hide_console_window(&mut command);
         let mut child = command.spawn().map_err(text)?;
         self.write_note(INSTALLING, &child.id().to_string())?;
         let mut status = None;
-        let finished = self.follow(progress, &mut || {
+        let finished = self.follow(attempt, &mut || {
             status = child.try_wait()?;
             Ok(status.is_some())
         });
@@ -340,7 +367,7 @@ impl Chrome {
         }
         self.settle_install();
         if !finished.map_err(text)? {
-            return Err("the download stopped".to_owned());
+            return Err(STOPPED.to_owned());
         }
         if status.is_some_and(|status| status.success()) {
             return Ok(());
@@ -354,10 +381,10 @@ impl Chrome {
     }
 
     /// Report the installer's progress until it ended. Returns whether it did:
-    /// one that stands still is given up.
+    /// one that stands still, or that nobody wants, is given up.
     fn follow(
         &self,
-        progress: &Mutex<(u64, u64)>,
+        attempt: &Attempt,
         ended: &mut dyn FnMut() -> std::io::Result<bool>,
     ) -> std::io::Result<bool> {
         let log = self.notes.join("install.log");
@@ -370,10 +397,13 @@ impl Chrome {
                 moved = Instant::now();
                 if let Some(now) = last_progress(&std::fs::read_to_string(&log).unwrap_or_default())
                 {
-                    *lock(progress) = now;
+                    *lock(&attempt.progress) = now;
                     notify_change();
                 }
             } else if moved.elapsed() > STALLED {
+                return Ok(false);
+            }
+            if attempt.stop.load(Ordering::Acquire) {
                 return Ok(false);
             }
             std::thread::sleep(POLL);
@@ -417,7 +447,7 @@ impl Chrome {
 
     /// Finish what an earlier Made left, and remove what Made downloaded before
     /// the version in use.
-    pub(super) fn remove_old(&self) {
+    pub fn remove_old(&self) {
         remove_removed(&self.home);
         if self.downloaded().len() < 2 && self.installer().is_none() {
             return;
@@ -450,6 +480,36 @@ impl Chrome {
     }
 }
 
+/// Whether this system can run `agent-browser` and Google's Chrome. On Linux
+/// both need the GNU C library, which Alpine, for one, does not have.
+#[must_use]
+pub fn can_run() -> bool {
+    if PlatformFamily::current() != PlatformFamily::Linux {
+        return true;
+    }
+    let loader = if cfg!(target_arch = "aarch64") {
+        "/lib/ld-linux-aarch64.so.1"
+    } else {
+        "/lib64/ld-linux-x86-64.so.2"
+    };
+    Path::new(loader).exists()
+}
+
+/// The command by which the user installs the libraries that Chrome needs,
+/// where `cli` knows how to. It asks for administrator rights itself.
+#[must_use]
+pub fn libraries_command(cli: &Path) -> Option<String> {
+    let cli = cli.to_str()?;
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"/._-".contains(&byte);
+    let cli = if cli.bytes().all(plain) {
+        cli.to_owned()
+    } else {
+        format!("'{}'", cli.replace('\'', r"'\''"))
+    };
+    (PlatformFamily::current() == PlatformFamily::Linux)
+        .then(|| format!("{cli} install --with-deps"))
+}
+
 /// Whether a browser other than `own` runs, of Made or of another program.
 fn in_use(home: &Path, run: &Path, own: Option<&Path>) -> bool {
     let files = |folder: &Path| std::fs::read_dir(folder).into_iter().flatten().flatten();
@@ -464,7 +524,7 @@ fn in_use(home: &Path, run: &Path, own: Option<&Path>) -> bool {
                 && std::fs::read_to_string(&path)
                     .ok()
                     .and_then(|pid| pid.trim().parse().ok())
-                    .is_some_and(|pid| made_platform::process_parent(pid).is_some())
+                    .is_some_and(|pid| crate::process_parent(pid).is_some())
         })
 }
 
@@ -491,7 +551,7 @@ fn browsers_in(home: &Path) -> PathBuf {
 }
 
 fn is_running(pid: u32) -> bool {
-    made_platform::process_parent(pid).is_some()
+    crate::process_parent(pid).is_some()
 }
 
 /// The version that an installer downloads now, from its own words. One that
@@ -562,25 +622,25 @@ fn own_versions(home: &Path, notes: &Path) -> Vec<String> {
 }
 
 /// Whether there is a Chrome that Made downloaded, to remove.
-pub(crate) fn is_downloaded(home: &Path, notes: &Path) -> bool {
+pub fn is_downloaded(home: &Path, notes: &Path) -> bool {
     !own_versions(home, notes).is_empty()
 }
 
 /// Whether the user chose the installed Chrome over a download.
-pub(crate) fn is_installed_chosen(notes: &Path) -> bool {
+pub fn is_installed_chosen(notes: &Path) -> bool {
     std::fs::read_to_string(notes.join("choice")).is_ok_and(|choice| choice == "installed")
 }
 
 /// Forget the user's answer: the next use asks again. `run` is the folder
 /// of the browsers' own folders.
-pub(crate) fn ask_again(home: &Path, notes: &Path, run: &Path) -> Result<(), String> {
+pub fn ask_again(home: &Path, notes: &Path, run: &Path) -> Result<(), String> {
     withdraw(home, notes, run).map(drop)
 }
 
 /// As [`ask_again`]. No Made changes the versions while the result lives.
 fn withdraw(home: &Path, notes: &Path, run: &Path) -> Result<std::fs::File, String> {
     let saving = |error: &dyn std::fmt::Display| format!("The answer could not be saved: {error}");
-    made_platform::ensure_app_directory(notes).map_err(|error| saving(&error))?;
+    crate::ensure_app_directory(notes).map_err(|error| saving(&error))?;
     let alone = std::fs::File::create(notes.join("lock")).map_err(|error| saving(&error))?;
     let orphan = std::fs::read_to_string(notes.join(INSTALLING))
         .ok()
@@ -601,7 +661,7 @@ fn withdraw(home: &Path, notes: &Path, run: &Path) -> Result<std::fs::File, Stri
 
 /// Remove every Chrome that Made downloaded, and ask again on the next use.
 /// The files, hundreds of megabytes, go in the background.
-pub(crate) fn uninstall(home: &Path, notes: &Path, run: &Path) -> Result<(), String> {
+pub fn uninstall(home: &Path, notes: &Path, run: &Path) -> Result<(), String> {
     let _alone = withdraw(home, notes, run)?;
     let browsers = browsers_in(home);
     for version in own_versions(home, notes) {
@@ -632,7 +692,7 @@ fn remove_removed(home: &Path) {
 }
 
 /// The Chrome that the next browser runs, for About.
-pub(crate) fn describe(home: &Path, notes: &Path) -> String {
+pub fn describe(home: &Path, notes: &Path) -> String {
     let choice = std::fs::read_to_string(notes.join("choice")).unwrap_or_default();
     let versions = versions_in(home, notes);
     let version = versions
@@ -667,7 +727,7 @@ mod tests {
             let temp = tempfile::tempdir_in("/tmp").unwrap();
             let cli = temp.path().join("agent-browser");
             let mut file = std::fs::File::create(&cli).unwrap();
-            made_platform::set_private_executable(&file).unwrap();
+            crate::set_private_executable(&file).unwrap();
             write!(
                 file,
                 "#!/bin/sh\n[ \"$1\" = install ] || exit 9\nB=\"$HOME/.agent-browser/browsers\"\n{installer}\n"
@@ -717,7 +777,7 @@ mod tests {
         let chrome = fixture.chrome();
         let mut asked = 0;
         let left = chrome.prepare(&mut |step| {
-            assert_eq!(step, Setup::Ask);
+            assert_eq!(step, Step::Ask);
             asked += 1;
             asked < 3
         });
@@ -733,7 +793,7 @@ mod tests {
             true
         });
         assert_eq!(done, Some(Ok(())));
-        assert!(steps.contains(&Setup::Download(10, 192)), "{steps:?}");
+        assert!(steps.contains(&Step::Download(10, 192)), "{steps:?}");
         assert_eq!(chrome.versions(), ["chrome-2"]);
         assert_eq!(shown(), "Chrome for Testing 2");
         // The next browser waits for nothing.
@@ -766,7 +826,7 @@ mod tests {
             step = Some(now);
             false
         });
-        assert_eq!((left, step), (None, Some(Setup::Ask)));
+        assert_eq!((left, step), (None, Some(Step::Ask)));
     }
 
     #[test]
@@ -791,7 +851,7 @@ mod tests {
             step = Some(now);
             false
         });
-        assert_eq!((left, step), (None, Some(Setup::Ask)));
+        assert_eq!((left, step), (None, Some(Step::Ask)));
     }
 
     #[test]
@@ -805,6 +865,31 @@ mod tests {
         let result = chrome.prepare(&mut |_| true);
         assert_eq!(result, Some(Err("no network".to_owned())));
         assert_eq!(chrome.prepare(&mut |_| panic!("waits")), Some(Ok(())));
+    }
+
+    #[test]
+    fn a_stopped_download_leaves_nothing_behind() {
+        let _turn = lock(&TURN);
+        let slow = format!("mkdir -p \"$B/chrome-2\"; echo '  Downloading Chrome 2 for this'\necho $$ > \"$HOME/pid\"; exec sleep 60\n{WORKS}");
+        let Some(fixture) = Fixture::new(&slow) else {
+            return;
+        };
+        let chrome = fixture.chrome();
+        std::fs::create_dir(&chrome.home).unwrap();
+        chrome.choose(true).unwrap();
+        let waiting = chrome.clone();
+        let waiting = std::thread::spawn(move || waiting.prepare(&mut |_| true));
+        let pid = loop {
+            let pid = std::fs::read_to_string(chrome.home.join("pid")).unwrap_or_default();
+            if let Ok(pid) = pid.trim().parse() {
+                break pid;
+            }
+            std::thread::sleep(POLL);
+        };
+        chrome.stop();
+        assert!(!is_running(pid));
+        assert!(folders_in(&chrome.home).is_empty() && chrome.installer().is_none());
+        assert_eq!(waiting.join().unwrap(), Some(Err(STOPPED.to_owned())));
     }
 
     #[test]

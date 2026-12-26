@@ -7,10 +7,13 @@
 //! user agrees.
 
 use crate::{
-    browser_link::{BrowserInfo, Door, HostLink, HostState, Key, ToHost, ToPanel, PART},
+    browser_link::{
+        BrowserInfo, Door, HostLink, HostState, Key, ServerChrome, ToHost, ToPanel, PART,
+    },
     grok_subagents, sessions,
 };
 use made_platform::{
+    browser_chrome::{self, Chrome, Step},
     browser_endpoint::{Answer, Claim, Endpoint, Incoming, Reply, Request},
     browser_folder::Folder,
     AppPaths, Environment,
@@ -57,7 +60,8 @@ const END_WAIT: Duration = Duration::from_secs(5);
 const UNUSED: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const MAX_CLI_BYTES: u64 = 256 * 1024 * 1024;
 
-const NO_CHROME: &str = "This server has no Chrome or Chromium: ask the user to install one there.";
+const UNSUPPORTED: &str = "The Linux of this server cannot run the browser: it needs the GNU C \
+    library (glibc). Tell the user.";
 const NOT_CONNECTED: &str = "The browser is not on this server yet and Made is not connected to \
     ask the user: run this command again when they are back.";
 const ENDED: &str = "The user closed this conversation's browser.";
@@ -69,8 +73,12 @@ pub struct Places {
     pub data: PathBuf,
     /// One folder per browser goes here.
     pub run: PathBuf,
-    /// Looks for the Chrome of the server.
+    /// Looks for a Chrome that the user installed.
     pub chrome: fn() -> Option<PathBuf>,
+    /// The user's home folder, where a download goes.
+    pub home: PathBuf,
+    /// Whether a Chrome and the browser command can run here.
+    pub supported: bool,
 }
 
 impl Places {
@@ -79,7 +87,21 @@ impl Places {
             data: paths.data_dir.clone(),
             run: paths.temp_dir.join("browser"),
             chrome: made_platform::installed_chrome,
+            home: std::env::home_dir().unwrap_or_else(|| paths.data_dir.clone()),
+            supported: browser_chrome::can_run(),
         }
+    }
+
+    /// The Chrome that `cli` downloads.
+    fn download(&self, cli: &std::path::Path) -> Chrome {
+        let notes = self.data.join("browser").join("chrome");
+        Chrome::new(cli, &self.home, &notes, &self.run)
+    }
+
+    /// The Chrome for the next browser: an installed one before a downloaded
+    /// one.
+    fn chrome(&self) -> Option<PathBuf> {
+        (self.chrome)().or_else(|| self.download(&PathBuf::new()).executable())
     }
 
     /// One folder per version of the browser command, named by its hash.
@@ -146,16 +168,26 @@ struct Browser {
     folder: Folder,
     /// What it was started with, by which its process is recognized.
     cli: PathBuf,
+    /// The Chrome it was started with: another one would restart it.
+    chrome: Option<PathBuf>,
     process: Option<u32>,
     streams: bool,
     commands: u64,
-    /// Commands of agents that wait until the browser command is stored.
+    /// Commands of agents that wait until the browser can start.
     waiting: usize,
     /// When something last could have started it.
     asked: Instant,
 }
 
 impl Browser {
+    /// The Chrome for its next command.
+    fn chrome(&mut self, places: &Places) -> Option<PathBuf> {
+        if self.chrome.is_none() || !self.folder.is_alive() {
+            self.chrome = places.chrome();
+        }
+        self.chrome.clone()
+    }
+
     /// See whether it runs. Returns whether that changed.
     fn look(&mut self) -> bool {
         let alive = self.folder.is_alive();
@@ -203,6 +235,12 @@ struct State {
     calls: usize,
     /// Browsers that are ending.
     ending: usize,
+    /// The user agreed to a download, which waits for the browser command.
+    agreed: bool,
+    /// Megabytes so far and in all, while a Chrome is downloaded.
+    downloading: Option<(u64, u64)>,
+    /// Why the last download failed.
+    failure: Option<String>,
 }
 
 struct Inner {
@@ -257,9 +295,11 @@ impl BrowserHost {
         });
         let (run, left) = (inner.places.run.clone(), cli);
         let store = inner.places.store();
+        let old = inner.places.download(&left);
         spawn("made-browser-cleanup", move || {
             Folder::discard_left(&run, &left);
             discard_parts(&store);
+            old.remove_old();
         });
         let watched = Arc::clone(&inner);
         spawn("made-browser-presence", move || watched.watch());
@@ -331,6 +371,8 @@ impl BrowserHost {
         drop(state);
         self.inner.changed.notify_all();
         thread::scope(|scope| {
+            // An update runs without anyone who waits for it.
+            scope.spawn(|| self.inner.places.download(&PathBuf::new()).stop());
             for browser in &browsers {
                 scope.spawn(|| browser.folder.discard(&browser.cli));
             }
@@ -406,8 +448,11 @@ impl Inner {
         let mut state = lock(&self.state);
         if let Some(link) = state.link.clone().filter(|_| state.told.is_some()) {
             let now = HostState {
+                chrome: self.chrome(&state),
+                libraries: state
+                    .cli(&self.places)
+                    .and_then(|cli| browser_chrome::libraries_command(&cli)),
                 stored: self.places.stored(),
-                chrome: (self.places.chrome)().is_some(),
                 browsers: state
                     .browsers
                     .iter()
@@ -443,6 +488,71 @@ impl Inner {
         }
         drop(state);
         self.changed.notify_all();
+    }
+
+    fn chrome(&self, state: &State) -> ServerChrome {
+        if !self.places.supported {
+            ServerChrome::Unsupported
+        } else if self.places.chrome().is_some() {
+            ServerChrome::Found
+        } else if let Some((done, total)) = state.downloading {
+            ServerChrome::Downloading { done, total }
+        } else {
+            ServerChrome::Missing {
+                failure: state.failure.clone(),
+            }
+        }
+    }
+
+    /// Download a Chrome if the user agreed and the browser command, which does
+    /// it, is there.
+    fn download(self: &Arc<Self>) {
+        let mut state = lock(&self.state);
+        let Some(cli) = state.cli(&self.places).filter(|_| state.agreed) else {
+            return;
+        };
+        state.agreed = false;
+        if state.closed || state.downloading.is_some() || self.places.chrome().is_some() {
+            return;
+        }
+        state.downloading = Some((0, 0));
+        state.failure = None;
+        // The end of the tab waits for it.
+        state.ending += 1;
+        drop(state);
+        let host = Arc::clone(self);
+        let started = spawn("made-browser-download", move || {
+            let chrome = host.places.download(&cli);
+            let result = chrome.choose(true).and_then(|()| {
+                let mut follow = |step| {
+                    let mut state = lock(&host.state);
+                    if let Step::Download(done, total) = step {
+                        state.downloading = Some((done, total));
+                    }
+                    let goes_on = !state.closed;
+                    drop(state);
+                    host.tell();
+                    goes_on
+                };
+                chrome.prepare(&mut follow).unwrap_or(Ok(()))
+            });
+            if lock(&host.state).closed {
+                chrome.stop();
+            }
+            let mut state = lock(&host.state);
+            state.downloading = None;
+            state.failure = result.err();
+            state.ending -= 1;
+            drop(state);
+            host.tell();
+        });
+        if !started {
+            let mut state = lock(&self.state);
+            state.downloading = None;
+            state.ending -= 1;
+            state.failure = Some("no thread could be started".to_owned());
+        }
+        self.tell();
     }
 
     // Conversations.
@@ -582,20 +692,22 @@ impl Inner {
     /// Wait until the browser of `key` may start.
     fn prepare(&self, key: &Key, asking: &dyn Fn() -> bool) -> Result<Answer, Answer> {
         let refused = |reason: &str| Answer::Refused(reason.to_owned());
-        let chrome = (self.places.chrome)().ok_or_else(|| refused(NO_CHROME));
         let id = self.obtain(key).map_err(Answer::Refused)?;
         self.tell();
-        let chrome = chrome?;
+        if !self.places.supported {
+            return Err(refused(UNSUPPORTED));
+        }
         let mut waits = false;
         let mut state = lock(&self.state);
         let result = loop {
             let cli = state.cli(&self.places);
-            let connected = state.link.is_some();
+            // A download goes on without Made.
+            let connected = state.link.is_some() || state.downloading.is_some();
             let Some(browser) = state.browser(id) else {
                 return Err(refused(ENDED));
             };
             browser.asked = Instant::now();
-            if let Some(cli) = cli {
+            if let Some((cli, chrome)) = cli.zip(browser.chrome(&self.places)) {
                 browser.commands += 1;
                 browser.cli.clone_from(&cli);
                 let folder = browser.folder.clone();
@@ -666,6 +778,7 @@ impl Inner {
             key,
             folder,
             cli: PathBuf::new(),
+            chrome: None,
             process: None,
             streams: false,
             commands: 0,
@@ -705,8 +818,12 @@ impl Inner {
                 active |= browser.process.is_some() || browser.asked.elapsed() < STARTING;
             }
             if changed {
+                let cli = active.then(|| state.cli(&self.places)).flatten();
                 drop(state);
                 self.tell();
+                if let Some(cli) = cli.filter(|_| (self.places.chrome)().is_none()) {
+                    self.places.download(&cli).update_if_due();
+                }
                 state = lock(&self.state);
             }
             state = if active {
@@ -736,6 +853,8 @@ impl Inner {
                     }
                     let mut state = lock(&self.state);
                     state.density = density.clamp(0.5, 4.0);
+                    // What an earlier connection did not send may never come.
+                    state.agreed = false;
                     state.offered = Some(offered);
                     state.nameless = nameless;
                     state.told = Some(HostState {
@@ -819,6 +938,10 @@ impl Inner {
                         }
                     };
                 }
+                ToHost::Download => {
+                    lock(&self.state).agreed = true;
+                    self.download();
+                }
                 ToHost::Look => {
                     // Whoever asks waits for an answer.
                     lock(&self.state).told = Some(HostState {
@@ -840,8 +963,14 @@ impl Inner {
                                 let _ = self.endpoint.set_cli(cli);
                             }
                             let error = stored.err();
-                            link.send(&ToPanel::Stored { error });
+                            if error.is_some() {
+                                lock(&self.state).agreed = false;
+                            }
+                            // Before the panel hears that it is stored, so that
+                            // it does not ask in between.
+                            self.download();
                             self.tell();
+                            link.send(&ToPanel::Stored { error });
                         }
                     }
                 }
@@ -861,11 +990,12 @@ impl Inner {
         let cli = state.cli(&self.places);
         let density = state.density;
         let busy = state.calls >= MAX_CALLS;
-        let command = match (state.browser(id), cli, (self.places.chrome)()) {
+        let browser = state.browser(id);
+        let chrome = browser.map(|browser| browser.chrome(&self.places));
+        let command = match (state.browser(id), cli, chrome.flatten()) {
             _ if busy => Err("The browser has too much to do."),
             (None, ..) => Err("The browser was closed."),
-            (_, _, None) => Err("This server has no Chrome or Chromium"),
-            (_, None, _) => Err("The browser is not on this server yet."),
+            (_, None, _) | (_, _, None) => Err("The browser is not on this server yet."),
             (Some(browser), Some(cli), Some(chrome)) => {
                 browser.asked = Instant::now();
                 browser.cli.clone_from(&cli);
@@ -1081,6 +1211,8 @@ echo "$@ with $AGENT_BROWSER_EXECUTABLE_PATH"
         state: HostState,
         _temp: tempfile::TempDir,
         places: Places,
+        /// The browser command that Made has.
+        offers: String,
     }
 
     fn chrome() -> Option<PathBuf> {
@@ -1092,6 +1224,8 @@ echo "$@ with $AGENT_BROWSER_EXECUTABLE_PATH"
             data: temp.path().join("data"),
             run: temp.path().join("run"),
             chrome,
+            home: temp.path().join("home"),
+            supported: true,
         }
     }
 
@@ -1119,6 +1253,7 @@ echo "$@ with $AGENT_BROWSER_EXECUTABLE_PATH"
                 state: HostState::default(),
                 _temp: temp,
                 places,
+                offers: STAND_IN.to_owned(),
             };
             tab.connect(&[]);
             tab
@@ -1132,7 +1267,7 @@ echo "$@ with $AGENT_BROWSER_EXECUTABLE_PATH"
             crate::browser_link::carry(panel.clone(), link);
             panel.send(&ToHost::Hello {
                 density: 2.0,
-                offered: hash_of(STAND_IN.as_bytes()),
+                offered: hash_of(self.offers.as_bytes()),
                 shown: shown.to_vec(),
                 nameless: None,
             });
@@ -1158,6 +1293,12 @@ echo "$@ with $AGENT_BROWSER_EXECUTABLE_PATH"
             if !wanted(&self.state) {
                 self.until(|message, state| matches!(message, ToPanel::State(_)) && wanted(state));
             }
+        }
+
+        /// Send the browser command that Made has.
+        fn send(&mut self) -> Option<String> {
+            let cli = self.offers.clone();
+            self.store(cli.as_bytes(), hash_of(cli.as_bytes()))
         }
 
         fn store(&mut self, data: &[u8], hash: String) -> Option<String> {
@@ -1329,7 +1470,7 @@ echo "$@ with $AGENT_BROWSER_EXECUTABLE_PATH"
         let inner = Arc::clone(&tab.host.inner);
         let agent = thread::spawn(move || inner.prepare(&key("a"), &|| true).is_ok());
         tab.settle(|state| state.browsers.first().is_some_and(|it| it.waits));
-        assert!(tab.state.stored.is_empty() && tab.state.chrome);
+        assert!(tab.state.stored.is_empty() && tab.state.chrome == ServerChrome::Found);
 
         // One that arrives broken is not kept, and nothing of it is left.
         let broken = tab.store(b"#!/bin/sh", hash_of(STAND_IN.as_bytes()));
@@ -1391,19 +1532,135 @@ echo "$@ with $AGENT_BROWSER_EXECUTABLE_PATH"
         assert!(tab.state.stored.is_empty());
     }
 
-    #[test]
-    fn a_server_without_chrome_says_so_and_asks_for_nothing() {
+    /// A browser command that also downloads, as the real one tells it.
+    fn downloads(how: &str) -> String {
+        let how = format!("if [ \"$1\" = install ]; then\n{how}\nfi\n");
+        STAND_IN.replacen("#!/bin/sh\n", &format!("#!/bin/sh\n{how}"), 1)
+    }
+
+    const WORKS: &str = r#"echo '  Downloading Chrome 2 for this server'
+        printf '\r  10/192 MB (5%%)' >&2; sleep 0.5
+        P="$HOME/.agent-browser/browsers/chrome-2"
+        D="$P/Google Chrome for Testing.app/Contents/MacOS"; mkdir -p "$D"
+        : > "$D/Google Chrome for Testing"; : > "$P/chrome"
+        echo '✓ Chrome 2 installed successfully'; exit 0"#;
+
+    /// The download is one per process: these tests take turns.
+    static TURN: Mutex<()> = Mutex::new(());
+
+    /// A tab of a server without a Chrome, where `how` downloads one.
+    fn bare(how: &str) -> Option<Tab> {
         if made_platform::PlatformFamily::current() == made_platform::PlatformFamily::Windows {
-            return;
+            return None;
         }
         let mut tab = Tab::new(|temp| Places {
             chrome: || None,
             ..places(temp)
         });
+        tab.offers = downloads(how);
         tab.connect(&[key("a")]);
-        assert!(!tab.state.chrome);
+        assert_eq!(tab.state.chrome, ServerChrome::default());
+        Some(tab)
+    }
+
+    fn missing(failure: &str) -> ServerChrome {
+        ServerChrome::Missing {
+            failure: Some(failure.to_owned()),
+        }
+    }
+
+    #[test]
+    fn a_server_without_chrome_downloads_one_after_the_user_agreed() {
+        let _turn = lock(&TURN);
+        let Some(mut tab) = bare(WORKS) else {
+            return;
+        };
+        let inner = Arc::clone(&tab.host.inner);
+        let agent = thread::spawn(move || inner.prepare(&key("a"), &|| true));
+        tab.settle(|state| state.browsers.iter().any(|it| it.waits));
+        assert!(!agent.is_finished() && !tab.places.home.exists());
+
+        // Agreed before the browser command is there: that comes first.
+        tab.panel.send(&ToHost::Download);
+        assert_eq!(tab.send(), None);
+        // The panel would ask again if it heard of the command alone.
+        assert!(matches!(tab.state.chrome, ServerChrome::Downloading { .. }));
+        let progress = ServerChrome::Downloading {
+            done: 10,
+            total: 192,
+        };
+        tab.settle(|state| state.chrome == progress);
+        tab.settle(|state| state.chrome == ServerChrome::Found);
+        let Ok(Answer::Run { env, .. }) = agent.join().unwrap() else {
+            panic!("the command did not get its browser");
+        };
+        let chrome = env
+            .iter()
+            .find(|(name, _)| name == "AGENT_BROWSER_EXECUTABLE_PATH");
+        let chrome = PathBuf::from(&chrome.unwrap().1);
+        assert!(chrome.starts_with(tab.places.home.join(".agent-browser/browsers/chrome-2")));
+    }
+
+    #[test]
+    fn a_failed_download_says_why_and_can_be_tried_again() {
+        let _turn = lock(&TURN);
+        let once = format!(
+            "if mkdir \"$HOME.tried\" 2>/dev/null; then echo '✗ no network' >&2; exit 1; fi\n{WORKS}"
+        );
+        let Some(mut tab) = bare(&once) else {
+            return;
+        };
+        assert_eq!(tab.send(), None);
+        assert!(!tab.places.home.exists(), "nobody agreed");
+        tab.panel.send(&ToHost::Download);
+        tab.settle(|state| state.chrome == missing("no network"));
+        tab.panel.send(&ToHost::Download);
+        tab.settle(|state| state.chrome == ServerChrome::Found);
+    }
+
+    #[test]
+    fn a_download_goes_on_without_made_and_ends_with_the_tab() {
+        let _turn = lock(&TURN);
+        let slow = format!(
+            "mkdir -p \"$HOME/.agent-browser/browsers/chrome-2\"
+            echo $$ > \"$HOME/pid\"; echo '  Downloading Chrome 2 for this server'; exec sleep 60\n{WORKS}"
+        );
+        let Some(mut tab) = bare(&slow) else {
+            return;
+        };
+        assert_eq!(tab.send(), None);
+        tab.panel.send(&ToHost::Download);
+        let note = tab.places.home.join("pid");
+        let pid: u32 = loop {
+            if let Ok(pid) = fs::read_to_string(&note).unwrap_or_default().trim().parse() {
+                break pid;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        tab.host.detach();
+        thread::sleep(Duration::from_millis(300));
+        assert!(made_platform::process_parent(pid).is_some());
+        tab.connect(&[key("a")]);
+        assert!(matches!(tab.state.chrome, ServerChrome::Downloading { .. }));
+        tab.host.end();
+        assert!(made_platform::process_parent(pid).is_none());
+        let browsers = tab.places.home.join(".agent-browser/browsers");
+        assert_eq!(fs::read_dir(browsers).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_server_that_cannot_run_it_says_so_and_asks_for_nothing() {
+        if made_platform::PlatformFamily::current() == made_platform::PlatformFamily::Windows {
+            return;
+        }
+        let mut tab = Tab::new(|temp| Places {
+            supported: false,
+            ..places(temp)
+        });
+        tab.connect(&[key("a")]);
+        assert_eq!(tab.state.chrome, ServerChrome::Unsupported);
         let answer = tab.host.inner.prepare(&key("a"), &|| true);
-        assert_eq!(answer, Err(Answer::Refused(NO_CHROME.to_owned())));
+        assert_eq!(answer, Err(Answer::Refused(UNSUPPORTED.to_owned())));
     }
 
     #[test]
@@ -1420,7 +1677,7 @@ echo "$@ with $AGENT_BROWSER_EXECUTABLE_PATH"
             },
             ..places(temp)
         });
-        assert!(!tab.state.chrome && tab.state.stored.is_empty());
+        assert!(tab.state.chrome != ServerChrome::Found && tab.state.stored.is_empty());
         INSTALLED.store(true, std::sync::atomic::Ordering::Relaxed);
         // As another tab stores it.
         let hash = hash_of(STAND_IN.as_bytes());
@@ -1428,7 +1685,7 @@ echo "$@ with $AGENT_BROWSER_EXECUTABLE_PATH"
         assert_eq!(store.add(STAND_IN.as_bytes()), Ok(true));
         store.finish(&tab.places).unwrap();
         tab.panel.send(&ToHost::Look);
-        tab.settle(|state| state.chrome && state.stored == [hash.clone()]);
+        tab.settle(|state| state.chrome == ServerChrome::Found && state.stored == [hash.clone()]);
         // Also when nothing changed, for whoever waits for the answer.
         tab.panel.send(&ToHost::Look);
         tab.until(|message, _| matches!(message, ToPanel::State(_)));

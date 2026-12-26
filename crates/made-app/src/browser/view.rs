@@ -11,7 +11,7 @@ use eframe::egui::{
 use made_platform::PlatformFamily;
 use serde_json::{json, Value};
 
-use super::chrome::{Repair, Setup};
+use super::{server::ServerQuestion, Repair, Setup};
 use super::{BrowserLayout, PageDialog, PageState, PageTab};
 use crate::explorer_view::paint_card_header;
 use crate::sanitize::sanitize_display;
@@ -739,6 +739,9 @@ impl Workbench {
                     if done < total {
                         let doing = match setup {
                             Setup::Sending(..) => "Sending the browser to the server",
+                            _ if self.browser().server_question().is_some() => {
+                                "Downloading the browser on the server"
+                            }
                             _ => "Downloading the browser",
                         };
                         format!("{doing}: {done} of {total} MB")
@@ -824,8 +827,8 @@ impl Workbench {
 
     fn browser_question_text(&mut self, ui: &mut Ui) {
         ui.spacing_mut().item_spacing.y = 10.0;
-        if let Some((server, megabytes, failure)) = self.browser().server_question() {
-            self.server_question_text(ui, &server, megabytes, failure.as_deref());
+        if let Some(question) = self.browser().server_question() {
+            self.server_question_text(ui, &question);
             return;
         }
         ui.label(
@@ -841,14 +844,7 @@ impl Workbench {
         ] {
             ui.label(RichText::new(text).size(12.5).color(theme::TEXT_SECONDARY));
         }
-        if ui
-            .link(RichText::new("Read Google's terms").size(12.5))
-            .clicked()
-        {
-            if let Ok(url) = made_platform::open_url::validate_url(TERMS_URL) {
-                self.apply_url_effect(crate::url_open::UrlEffect::Open(url));
-            }
-        }
+        self.terms_link(ui);
         let mut answer = None;
         let mut buttons = |ui: &mut Ui| {
             for (label, download) in [
@@ -870,36 +866,58 @@ impl Workbench {
         }
     }
 
-    /// Ask once per server before the browser command is sent there.
-    fn server_question_text(
-        &mut self,
-        ui: &mut Ui,
-        server: &str,
-        megabytes: u64,
-        failure: Option<&str>,
-    ) {
+    fn terms_link(&mut self, ui: &mut Ui) {
+        if ui
+            .link(RichText::new("Read Google's terms").size(12.5))
+            .clicked()
+        {
+            if let Ok(url) = made_platform::open_url::validate_url(TERMS_URL) {
+                self.apply_url_effect(crate::url_open::UrlEffect::Open(url));
+            }
+        }
+    }
+
+    /// Ask once per server before anything is brought there.
+    fn server_question_text(&mut self, ui: &mut Ui, question: &ServerQuestion) {
+        let server = &question.server;
         ui.label(
             RichText::new(format!("Use the browser on {server}?"))
                 .size(15.0)
                 .color(theme::TEXT_PRIMARY),
         );
-        let sends = format!(
-            "Pages open on the server, in the Chrome or Chromium installed there, so that \
-             localhost is the server's. For that Made copies agent-browser ({megabytes} MB) to \
-             your data folder on the server once per version."
-        );
-        for text in [
-            sends.as_str(),
-            "Open only sites you trust in it. In some containers, and as root, Chrome runs \
-             without its sandbox.",
-        ] {
+        let copies = question.send.map(|megabytes| {
+            format!("Made copies agent-browser ({megabytes} MB) to your data folder there.")
+        });
+        let downloads = question.download.then(|| {
+            "The server downloads Chrome for Testing from Google to your home folder there (about \
+             200 MB, 400 MB on disk), apart from any other Chrome, and keeps it up to date. By \
+             downloading it you accept Google's terms."
+                .to_owned()
+        });
+        let brings: Vec<String> = copies.into_iter().chain(downloads).collect();
+        let texts = [
+            "Pages open on the server, so that localhost is the server's.".to_owned(),
+            brings.join(" "),
+            "Open only sites you trust in it. In some containers, and as root, Chrome runs without \
+             its sandbox."
+                .to_owned(),
+        ];
+        for text in texts {
             ui.label(RichText::new(text).size(12.5).color(theme::TEXT_SECONDARY));
         }
-        if let Some(failure) = failure {
-            let text = format!("It could not be sent: {failure}.");
+        if question.download {
+            self.terms_link(ui);
+        }
+        if let Some(failure) = &question.failure {
+            let text = format!("{}.", failure.trim_end_matches('.'));
             ui.label(RichText::new(text).size(12.5).color(theme::ERROR));
         }
-        if button(ui, "Send to server").clicked() {
+        let label = if question.download {
+            "Accept and download"
+        } else {
+            "Send to server"
+        };
+        if button(ui, label).clicked() {
             self.browser_mut().choose_chrome(true);
         }
     }
@@ -1327,11 +1345,18 @@ impl Workbench {
     /// What went wrong, with what may help. Returns where it ends.
     fn error_band(&mut self, ui: &mut Ui, body: Rect, error: &str, repair: Option<Repair>) -> f32 {
         let repair = repair.unwrap_or_default();
-        let actions = usize::from(repair.download) + usize::from(repair.installed);
+        let libraries = self.browser().libraries_command(error);
+        let error = match &libraries {
+            Some(_) => format!("{error}. Run the install command in a shell on the server."),
+            None => error.to_owned(),
+        };
+        let actions = usize::from(repair.download)
+            + usize::from(repair.installed)
+            + usize::from(libraries.is_some());
         let mut dismissed = false;
         let mut download = false;
         let mut installed = false;
-        let bottom = band(ui, body, error, theme::ERROR, actions, |ui, last| {
+        let bottom = band(ui, body, &error, theme::ERROR, actions, |ui, last| {
             if last {
                 dismissed = theme::icon_action(
                     ui,
@@ -1348,6 +1373,11 @@ impl Workbench {
             if repair.installed {
                 let label = "Use my installed Chrome";
                 installed = button(ui, label).clicked();
+            }
+            if let Some(command) = &libraries {
+                if button(ui, "Copy install command").clicked() {
+                    ui.ctx().copy_text(command.clone());
+                }
             }
             if repair.download {
                 let label = "Download browser";

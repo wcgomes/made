@@ -11826,6 +11826,8 @@ mod tests {
             input: Mutex::default(),
             in_use: false,
             sizing: Mutex::default(),
+            question: None,
+            libraries: None,
         }
     }
 
@@ -12373,7 +12375,7 @@ mod tests {
 
     #[test]
     fn a_shell_tab_shows_the_browser_icon_only_while_something_waits_there() {
-        use crate::browser::{chrome::Setup, PageState, Pretend};
+        use crate::browser::{PageState, Pretend, Setup};
         if crate::isolated_home::isolated(
             "workbench::tests::a_shell_tab_shows_the_browser_icon_only_while_something_waits_there",
         ) {
@@ -12929,16 +12931,49 @@ mod tests {
                     "failed download",
                     &[refused, "No Chrome was found", "Download browser"],
                 ),
+                (
+                    "server question",
+                    &[
+                        "Use the browser on devbox?",
+                        "copies agent-browser (24 MB)",
+                        "downloads Chrome for Testing",
+                        "Read Google's terms",
+                        "The browser could not be downloaded: no network.",
+                        "Accept and download",
+                    ],
+                ),
+                (
+                    "server library",
+                    &[
+                        "Run the install command in a shell on the server.",
+                        "Copy install command",
+                    ],
+                ),
             ] {
                 let mut shown = pretend_page();
                 let page = &mut shown.page;
-                let repair = |installed| crate::browser::chrome::Repair {
+                let repair = |installed| made_platform::browser_chrome::Repair {
                     download: true,
                     installed,
                 };
                 page.running = state == "dialog";
                 match state {
-                    "question" => page.setup = Some(crate::browser::chrome::Setup::Ask),
+                    "question" => page.setup = Some(crate::browser::Setup::Ask),
+                    "server question" => {
+                        page.setup = Some(crate::browser::Setup::Send);
+                        shown.question = Some(crate::browser::ServerQuestion {
+                            server: "devbox".to_owned(),
+                            send: Some(24),
+                            download: true,
+                            failure: Some(
+                                "The browser could not be downloaded: no network".to_owned(),
+                            ),
+                        });
+                    }
+                    "server library" => {
+                        page.error = Some(reason.to_owned());
+                        shown.libraries = Some("agent-browser install --with-deps".to_owned());
+                    }
                     "dialog" => {
                         page.dialog = Some(crate::browser::PageDialog {
                             message: "Leave?".to_owned(),

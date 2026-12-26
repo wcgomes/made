@@ -29,7 +29,6 @@ use tungstenite::{Message, WebSocket};
 use crate::wake::AppWake;
 
 mod address;
-pub(crate) mod chrome;
 mod commands;
 mod feedback;
 mod feedback_view;
@@ -44,10 +43,10 @@ mod view;
 mod viewport;
 
 pub use address::normalize_address;
-use chrome::{Chrome, Repair, Setup};
 #[cfg(test)]
 pub(crate) use feedback::tests::two_elements;
 use feedback::{Elements, Feedback};
+use made_platform::browser_chrome::{self as chrome, Chrome, Repair, Step};
 use pages::*;
 #[cfg(test)]
 pub(crate) use pool::Known;
@@ -55,7 +54,8 @@ pub(crate) use pool::Known;
 pub(crate) use pool::Places;
 use pool::TabId;
 pub(crate) use pool::{end_all, Conversation, Pool};
-use server::{Host, Line, ServerBrowser, NO_CHROME};
+pub(crate) use server::ServerQuestion;
+use server::{Host, Line, ServerBrowser, UNSUPPORTED};
 use session::*;
 use stream::*;
 use tasks::*;
@@ -68,6 +68,29 @@ const TOOLS_DIR: &str = "browser";
 /// How the errors begin that downloading a Chrome may solve.
 const NOT_STARTED: &str = "The browser did not start";
 const NOT_FOUND: &str = "No Chrome was found";
+const LACKS_LIBRARY: &str = "lacks the library";
+
+/// What a browser waits for before it can start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Setup {
+    /// The user's answer: download a Chrome, or use the installed one.
+    Ask,
+    /// Megabytes so far and in all; zeros before the first is known.
+    Download(u64, u64),
+    /// The user's leave to bring what is missing to the tab's server.
+    Send,
+    /// Megabytes of the browser command so far and in all.
+    Sending(u64, u64),
+}
+
+impl From<Step> for Setup {
+    fn from(step: Step) -> Self {
+        match step {
+            Step::Ask => Self::Ask,
+            Step::Download(done, total) => Self::Download(done, total),
+        }
+    }
+}
 
 /// The packaged CLI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -338,6 +361,8 @@ pub(crate) struct Pretend {
     pub(crate) sizing: Mutex<Sizing>,
     /// What the page was sent.
     pub(crate) input: Mutex<Vec<Value>>,
+    pub(crate) question: Option<ServerQuestion>,
+    pub(crate) libraries: Option<String>,
 }
 
 impl PaneBrowser {
@@ -369,10 +394,24 @@ impl PaneBrowser {
         }
     }
 
-    /// The server of an SSH tab, the megabytes to send there, and why that
-    /// failed before.
-    pub(crate) fn server_question(&self) -> Option<(String, u64, Option<String>)> {
+    /// What the server of an SSH tab lacks.
+    pub(crate) fn server_question(&self) -> Option<ServerQuestion> {
+        #[cfg(test)]
+        if let Some(question) = self.pretend.as_ref().and_then(|it| it.question.clone()) {
+            return Some(question);
+        }
         Some(self.joined.as_ref()?.0.server()?.question())
+    }
+
+    /// The command that installs what `error` says a server lacks.
+    pub(crate) fn libraries_command(&self, error: &str) -> Option<String> {
+        #[cfg(test)]
+        if let Some(pretend) = &self.pretend {
+            return pretend.libraries.clone();
+        }
+        let missing = error.contains(LACKS_LIBRARY);
+        let host = self.joined.as_ref().filter(|_| missing)?.0.server()?;
+        host.told().libraries
     }
 
     pub(crate) fn join_pool(&mut self, pool: Arc<Pool>) {
@@ -630,7 +669,7 @@ impl PaneBrowser {
     }
 
     /// The answer: download a Chrome, or use the installed one. For an SSH tab:
-    /// send the browser command to its server.
+    /// send the browser to its server and download what is missing there.
     pub(crate) fn choose_chrome(&mut self, download: bool) {
         if let Some((pool, _)) = &self.joined {
             let saved = pool.choose_chrome(download);
@@ -2578,6 +2617,8 @@ mod tests {
                 data: temp.path().join("data"),
                 run: temp.path().join("run"),
                 chrome,
+                home: temp.path().join("home"),
+                supported: true,
             };
             let host = made_remote::browser_host::BrowserHost::start(places, None).unwrap();
             let mut tab = Self {
@@ -2605,8 +2646,12 @@ mod tests {
         fn open(&mut self, address: &str) {
             assert!(self.pane.open(address));
             until("the question", || self.pane.asks().then_some(()));
-            let (server, _, failure) = self.pane.server_question().unwrap();
-            assert_eq!((server.as_str(), failure), ("devbox", None));
+            let question = self.pane.server_question().unwrap();
+            assert_eq!(
+                (question.server.as_str(), question.failure),
+                ("devbox", None)
+            );
+            assert!(question.send.is_some());
             self.pane.choose_chrome(true);
         }
     }
@@ -2620,7 +2665,7 @@ mod tests {
     }
 
     #[test]
-    fn a_server_tab_asks_before_it_sends_and_says_when_there_is_no_chrome() {
+    fn a_server_tab_asks_before_it_sends() {
         if PlatformFamily::current() == PlatformFamily::Windows {
             return;
         }
@@ -2651,12 +2696,48 @@ mod tests {
         assert!(tab.pane.open("localhost:3"));
         until("no question", || tab.pane.page().error);
         assert!(!tab.pane.asks());
+    }
 
-        let mut bare = ServerTab::new(cli, || None);
-        assert!(bare.pane.open("localhost:1"));
-        let error = until("why there is none", || bare.pane.page().error);
-        assert!(error.contains("no Chrome or Chromium"), "{error}");
-        assert!(!bare.pane.asks());
+    #[test]
+    fn a_server_tab_asks_once_for_all_that_its_server_lacks() {
+        if PlatformFamily::current() == PlatformFamily::Windows {
+            return;
+        }
+        let folder = short_temp();
+        let cli = folder.path().join("agent-browser");
+        // The first download fails, and a page never opens.
+        let script = r#"#!/bin/sh
+[ "$1" = install ] || { echo 'net::ERR_FAILED' >&2; exit 1; }
+mkdir "$HOME.tried" 2>/dev/null && { echo '✗ no network' >&2; exit 1; }
+echo '  Downloading Chrome 2 for this server'
+printf '\r  10/192 MB (5%%)' >&2; sleep 1
+P="$HOME/.agent-browser/browsers/chrome-2"
+D="$P/Google Chrome for Testing.app/Contents/MacOS"; mkdir -p "$D"
+: > "$D/Google Chrome for Testing"; : > "$P/chrome"
+echo '✓ Chrome 2 installed successfully'
+"#;
+        std::fs::write(&cli, script).unwrap();
+        let mut tab = ServerTab::new(cli, || None);
+        tab.open("localhost:1");
+        let question = until("the reason", || {
+            let question = tab.pane.server_question()?;
+            question.failure.is_some().then_some(question)
+        });
+        let failure = "The browser could not be downloaded: no network";
+        assert_eq!(question.failure.as_deref(), Some(failure));
+        // The browser command is there by now.
+        assert!(question.download && question.send.is_none());
+        until("the question again", || tab.pane.asks().then_some(()));
+        assert_eq!(tab.pane.page().error, None);
+
+        tab.pane.choose_chrome(true);
+        assert!(!tab.pane.server_question().unwrap().download);
+        until("progress", || {
+            (tab.pane.page().setup == Some(Setup::Download(10, 192))).then_some(())
+        });
+        let error = until("the command's own error", || tab.pane.page().error);
+        assert_eq!(error, "net::ERR_FAILED");
+        assert!(!tab.pane.asks());
     }
 
     /// Every browser takes threads here, so a server cannot have any number.

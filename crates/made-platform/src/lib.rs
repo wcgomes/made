@@ -3304,6 +3304,7 @@ fn map_exit_status(status: portable_pty::ExitStatus) -> ExitStatus {
 pub fn in_memory_clipboard() -> InMemoryClipboard {
     InMemoryClipboard::new()
 }
+pub mod browser_chrome;
 pub mod browser_endpoint;
 pub mod browser_folder;
 pub mod browser_helper;

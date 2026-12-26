@@ -3,10 +3,11 @@
 //! channel inside the tab's connection, which can drop and come back.
 
 use made_remote::browser_host::{MAX_BROWSERS, MAX_ROOTS};
-use made_remote::browser_link::{BrowserInfo, Door, HostState, Key, PanelLink, ToHost, ToPanel};
+use made_remote::browser_link::{
+    BrowserInfo, Door, HostState, Key, PanelLink, ServerChrome, ToHost, ToPanel,
+};
 use sha2::{Digest as _, Sha256};
 
-use super::chrome::Setup;
 use super::*;
 
 /// How long a connection to a browser may take to come about.
@@ -20,7 +21,21 @@ const LOOK_WAIT: Duration = Duration::from_secs(3);
 const STORED_POLL: Duration = Duration::from_secs(2);
 
 pub(super) const NOT_CONNECTED: &str = "Made is not connected to the server.";
-pub(super) const NO_CHROME: &str = "This server has no Chrome or Chromium: install one there.";
+pub(super) const UNSUPPORTED: &str = "The Linux of this server cannot run the browser: it needs \
+    the GNU C library (glibc), which Alpine Linux, for one, does not have.";
+
+/// What the user is asked before anything is brought to a server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ServerQuestion {
+    /// The user's name for it.
+    pub server: String,
+    /// The size of the browser command in megabytes, unless it is there.
+    pub send: Option<u64>,
+    /// A Chrome has to be downloaded there.
+    pub download: bool,
+    /// Why the last try failed.
+    pub failure: Option<String>,
+}
 
 /// The browser command to send to the server.
 enum Sending {
@@ -358,16 +373,25 @@ impl Host {
     pub(super) fn setup(&self) -> Option<Setup> {
         const MEGABYTE: u64 = 1024 * 1024;
         let state = lock(&self.state);
-        let stored = lock(&self.hash)
-            .as_ref()
-            .is_some_and(|hash| state.told.stored.contains(hash));
-        if stored || !state.told.chrome || state.link.is_none() || !state.heard {
+        if state.link.is_none() || !state.heard {
             return None;
         }
-        Some(match state.sending {
-            Sending::No => Setup::Send,
-            Sending::Yes(sent) => Setup::Sending(sent / MEGABYTE, self.size.div_ceil(MEGABYTE)),
-        })
+        match (&state.sending, &state.told.chrome) {
+            (_, ServerChrome::Unsupported) => None,
+            (Sending::Yes(sent), _) => Some(Setup::Sending(
+                sent / MEGABYTE,
+                self.size.div_ceil(MEGABYTE),
+            )),
+            (_, ServerChrome::Downloading { done, total }) => Some(Setup::Download(*done, *total)),
+            (_, ServerChrome::Missing { .. }) => Some(Setup::Send),
+            (_, ServerChrome::Found) => (!self.is_stored(&state)).then_some(Setup::Send),
+        }
+    }
+
+    fn is_stored(&self, state: &State) -> bool {
+        lock(&self.hash)
+            .as_ref()
+            .is_some_and(|hash| state.told.stored.contains(hash))
     }
 
     /// What an agent's command waits for.
@@ -376,15 +400,46 @@ impl Host {
         waits.then(|| self.setup()).flatten()
     }
 
-    /// What the question names: the server, the size in megabytes, and why it
-    /// failed before.
-    pub(super) fn question(&self) -> (String, u64, Option<String>) {
-        let failure = lock(&self.state).failure.clone();
-        (self.name.clone(), self.size.div_ceil(1_000_000), failure)
+    pub(super) fn question(&self) -> ServerQuestion {
+        let state = lock(&self.state);
+        let sending = state.failure.as_ref();
+        let sending = sending.map(|error| format!("It could not be sent: {error}"));
+        let (download, failed) = match &state.told.chrome {
+            ServerChrome::Missing { failure } => (true, failure.as_ref()),
+            _ => (false, None),
+        };
+        let failed = failed.map(|error| format!("The browser could not be downloaded: {error}"));
+        ServerQuestion {
+            server: self.name.clone(),
+            send: (!self.is_stored(&state)).then(|| self.size.div_ceil(1_000_000)),
+            download,
+            failure: sending.or(failed),
+        }
+    }
+
+    /// The user agreed to bring what is missing to the server.
+    pub(super) fn agree(self: &Arc<Self>) {
+        let mut state = lock(&self.state);
+        if matches!(state.told.chrome, ServerChrome::Missing { .. }) {
+            if let Some(link) = &state.link {
+                // It waits there for the browser command.
+                link.send(&ToHost::Download);
+            }
+            if self.is_stored(&state) {
+                // The server says so in a moment.
+                state.told.chrome = ServerChrome::Downloading { done: 0, total: 0 };
+            }
+        }
+        let stored = self.is_stored(&state);
+        drop(state);
+        if !stored {
+            self.send_cli();
+        }
+        self.changed.notify_all();
     }
 
     /// Send the browser command to the server.
-    pub(super) fn send_cli(self: &Arc<Self>) {
+    fn send_cli(self: &Arc<Self>) {
         let mut state = lock(&self.state);
         let Some(link) = state.link.clone() else {
             return;
@@ -496,7 +551,7 @@ impl ServerBrowser {
     /// returns too.
     pub(super) fn prepare(&self, waiting: &mut dyn FnMut(Setup) -> bool) -> bool {
         // The user may have installed a Chrome since.
-        if !self.host.told().chrome {
+        if matches!(self.host.told().chrome, ServerChrome::Missing { .. }) {
             self.host.look();
         }
         // Otherwise the command itself says why it does not run.
@@ -525,8 +580,8 @@ impl ServerBrowser {
         let mut state = lock(&self.host.state);
         let link = state.link.clone().filter(|_| state.heard);
         let link = link.ok_or(NOT_CONNECTED)?;
-        if !state.told.chrome {
-            return Err(NO_CHROME.to_owned());
+        if state.told.chrome == ServerChrome::Unsupported {
+            return Err(UNSUPPORTED.to_owned());
         }
         state.number += 1;
         let call = state.number;

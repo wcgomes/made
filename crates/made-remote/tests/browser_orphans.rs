@@ -42,6 +42,8 @@ fn a_browser_leaves_no_process_behind_dead_or_alive() {
         data: temp.path().join("data"),
         run: temp.path().join("run"),
         chrome: || Some("/chrome".into()),
+        home: temp.path().join("home"),
+        supported: true,
     };
     let host = BrowserHost::start(places, None).unwrap();
     let (panel, link) = (PanelLink::new(|| {}), HostLink::new(|| {}));

@@ -248,7 +248,10 @@ impl Pool {
                     Err(_) => continue,
                 }
             };
-            browser.follow(info, told.chrome);
+            browser.follow(
+                info,
+                told.chrome != made_remote::browser_link::ServerChrome::Unsupported,
+            );
             match info.key.as_ref().map(own) {
                 Some(Some(key)) => {
                     if tab.shown.is_empty() {
@@ -563,7 +566,7 @@ impl Pool {
         match &self.site {
             Site::Here(places) => places.chrome().choose(download),
             Site::Server(host) => {
-                host.send_cli();
+                host.agree();
                 Ok(())
             }
         }
