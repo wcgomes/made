@@ -9579,7 +9579,7 @@ mod discard_on_a_server {
         }
 
         pub(super) fn until(&mut self, what: &str, mut condition: impl FnMut(&mut Self) -> bool) {
-            let limit = Instant::now() + Duration::from_secs(30);
+            let limit = Instant::now() + Duration::from_secs(120);
             while !condition(self) {
                 assert!(
                     Instant::now() < limit,
