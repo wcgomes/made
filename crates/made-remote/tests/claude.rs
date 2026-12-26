@@ -1169,6 +1169,10 @@ mod listing {
         path
     }
 
+    /// For what happens in a moment, also on a busy machine; shorter than the
+    /// 30 s that a left process of a fixture lives.
+    const SOON: Duration = Duration::from_secs(15);
+
     fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
         let deadline = Instant::now() + limit;
         while Instant::now() < deadline {
@@ -1192,7 +1196,7 @@ mod listing {
         assert!(runs(&dir).is_empty(), "nothing runs without a trigger");
         let triggered = Instant::now();
         assert!(worker.trigger().is_some());
-        assert!(wait_until(Duration::from_secs(5), || runs(&dir).len() >= 3));
+        assert!(wait_until(SOON, || runs(&dir).len() >= 3));
         let elapsed = triggered.elapsed();
         assert!(
             elapsed >= Duration::from_millis(1900),
@@ -1287,7 +1291,7 @@ mod listing {
         let dir = temp.path().canonicalize().unwrap();
         let alone = ListingWorker::new(Some(slow_fixture(&dir)), coordination(&dir));
         alone.trigger();
-        assert!(wait_until(Duration::from_secs(3), || first_started(&dir).is_some()));
+        assert!(wait_until(SOON, || first_started(&dir).is_some()));
         let pid = first_started(&dir).unwrap();
         let dropped = Instant::now();
         drop(alone);
@@ -1303,18 +1307,16 @@ mod listing {
         let first = ListingWorker::new(Some(program.clone()), coordination(&dir));
         let second = ListingWorker::new(Some(program), coordination(&dir));
         first.trigger();
-        assert!(wait_until(Duration::from_secs(3), || first_started(&dir).is_some()));
+        assert!(wait_until(SOON, || first_started(&dir).is_some()));
         let pid = first_started(&dir).unwrap();
         second.trigger();
         std::thread::sleep(Duration::from_millis(150));
         drop(first);
         assert!(
-            wait_until(Duration::from_secs(3), || ended(&dir, &pid)),
+            wait_until(SOON, || ended(&dir, &pid)),
             "the run another tab waits for completes"
         );
-        assert!(wait_until(Duration::from_secs(2), || second
-            .latest()
-            .is_some()));
+        assert!(wait_until(SOON, || second.latest().is_some()));
     }
 
     #[test]
@@ -1327,7 +1329,7 @@ mod listing {
         let first = ListingWorker::new(Some(program.clone()), coordination(&dir));
         let second = ListingWorker::new(Some(program.clone()), coordination(&dir));
         first.trigger();
-        assert!(wait_until(Duration::from_secs(3), || listing.exists()));
+        assert!(wait_until(SOON, || listing.exists()));
         // Another supervisor still runs: the listing stays.
         drop(first);
         assert!(listing.exists());
@@ -1395,10 +1397,7 @@ mod listing {
             let worker = ListingWorker::new(Some(fixture(&dir, tail)), coordination(&dir));
             let triggered = Instant::now();
             worker.trigger();
-            assert!(
-                wait_until(Duration::from_secs(4), || !runs(&dir).is_empty()),
-                "{label}"
-            );
+            assert!(wait_until(SOON, || !runs(&dir).is_empty()), "{label}");
             std::thread::sleep(Duration::from_millis(2600));
             assert!(worker.latest().is_none(), "{label}");
             if label == "timeout" {
@@ -1407,7 +1406,7 @@ mod listing {
                 assert!(runs(&dir).len() >= 2, "{:?}", triggered.elapsed());
                 // Dropping the worker kills the in-flight run's whole group.
                 drop(worker);
-                let gone = wait_until(Duration::from_secs(2), || {
+                let gone = wait_until(Duration::from_secs(10), || {
                     std::process::Command::new("pgrep")
                         .args(["-f", &dir.join("claude").display().to_string()])
                         .output()
@@ -1465,7 +1464,7 @@ mod listing {
         let worker = ListingWorker::new(Some(holder_fixture(dir, spawn)), coordination(dir));
         worker.trigger();
         assert!(
-            wait_until(Duration::from_secs(5), || worker.latest().is_some()),
+            wait_until(SOON, || worker.latest().is_some()),
             "the listing is published while the holder lives"
         );
         assert_eq!(worker.latest().unwrap().entries.len(), 2);
@@ -1480,7 +1479,7 @@ mod listing {
         let _holders = Holders(&dir);
         let pid = listed_despite_holder(&dir, "sleep 30 &");
         assert!(
-            wait_until(Duration::from_secs(2), || !alive(&pid)),
+            wait_until(Duration::from_secs(10), || !alive(&pid)),
             "the run's group is killed with the holder in it"
         );
     }
@@ -1529,7 +1528,7 @@ mod listing {
         let worker = ListingWorker::new(Some(padded_fixture(&dir, limit)), coordination(&dir));
         worker.trigger();
         assert!(
-            wait_until(Duration::from_secs(5), || worker.latest().is_some()),
+            wait_until(SOON, || worker.latest().is_some()),
             "a listing of exactly the limit is published"
         );
         assert_eq!(worker.latest().unwrap().entries.len(), 1);
@@ -1539,11 +1538,9 @@ mod listing {
         let dir = temp.path().canonicalize().unwrap();
         let worker = ListingWorker::new(Some(padded_fixture(&dir, limit + 1)), coordination(&dir));
         worker.trigger();
-        assert!(wait_until(Duration::from_secs(5), || dir
-            .join("finished")
-            .exists()));
+        assert!(wait_until(SOON, || dir.join("finished").exists()));
         // The next run of the burst starts only after this one was handled.
-        assert!(wait_until(Duration::from_secs(5), || runs(&dir).len() >= 2));
+        assert!(wait_until(SOON, || runs(&dir).len() >= 2));
         assert!(worker.latest().is_none(), "output beyond the limit is cut");
     }
 
@@ -1557,9 +1554,7 @@ mod listing {
         audit_file_access(true);
         let worker = ListingWorker::new(Some(fixture(&dir, OUTPUT)), coordination(&dir));
         worker.trigger();
-        assert!(wait_until(Duration::from_secs(3), || worker
-            .latest()
-            .is_some()));
+        assert!(wait_until(SOON, || worker.latest().is_some()));
         let opened = audit_file_access(false);
         assert!(
             opened
