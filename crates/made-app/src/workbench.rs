@@ -14789,6 +14789,9 @@ mod tests {
             written: Arc<Mutex<Vec<u8>>>,
             /// Takes nothing for now.
             stalled: Arc<std::sync::atomic::AtomicBool>,
+            /// How often the client asked and there was nothing: what it got
+            /// before that is with the tab.
+            asked_in_vain: Arc<AtomicU64>,
         }
 
         impl made_remote::client::ClientStream for FakeRemoteStream {
@@ -14800,7 +14803,12 @@ mod tests {
                 Ok(())
             }
             fn poll(&mut self) -> Option<SshEvent> {
-                self.events.lock().unwrap().pop_front()
+                let mut events = self.events.lock().unwrap();
+                let event = events.pop_front();
+                if event.is_none() {
+                    self.asked_in_vain.fetch_add(1, Ordering::Release);
+                }
+                event
             }
             fn detach(&mut self) {}
         }
@@ -14843,6 +14851,26 @@ mod tests {
                     request.request_id,
                     operation,
                 ));
+            }
+            /// Give the client time to pass on what it was sent, both ways: at
+            /// least 5 ms, and on a busy machine until it asked twice for more
+            /// in vain. A client that waits for the tab does not ask.
+            fn pass_on(&self) {
+                let asked = || self.stream.asked_in_vain.load(Ordering::Acquire);
+                let before = asked();
+                let deadline = Instant::now() + Duration::from_millis(300);
+                thread::sleep(Duration::from_millis(5));
+                while asked() < before + 2
+                    && Instant::now() < deadline
+                    && self
+                        .workbench
+                        .remote
+                        .as_ref()
+                        .and_then(|remote| remote.client.as_ref())
+                        .is_some_and(|client| client.is_connected())
+                {
+                    thread::sleep(Duration::from_millis(1));
+                }
             }
             fn pump(&mut self) {
                 self.workbench.pump_remote_client();
@@ -14991,6 +15019,7 @@ mod tests {
 
         fn remote_bench_at(root: RemotePath) -> RemoteBench {
             let stream = FakeRemoteStream {
+                asked_in_vain: Arc::default(),
                 events: Arc::new(Mutex::new(VecDeque::new())),
                 written: Arc::new(Mutex::new(Vec::new())),
                 stalled: Arc::default(),
@@ -17153,7 +17182,7 @@ mod tests {
             mut done: impl FnMut(&RemoteBench) -> bool,
         ) -> usize {
             let mut triggers = 0;
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(20);
             loop {
                 bench.pump();
                 bench.workbench.poll_integrations(Instant::now());
@@ -17169,7 +17198,7 @@ mod tests {
                     return triggers;
                 }
                 assert!(Instant::now() < deadline, "the remote tab did not settle");
-                thread::sleep(Duration::from_millis(5));
+                bench.pass_on();
             }
         }
 
@@ -21732,7 +21761,7 @@ mod tests {
                     for frame in bench.take_written() {
                         server.answer(bench, &frame);
                     }
-                    thread::sleep(Duration::from_millis(5));
+                    bench.pass_on();
                 }
             };
             let button = |at: egui::Pos2, pressed: bool| egui::Event::PointerButton {
@@ -22204,7 +22233,7 @@ mod tests {
                 /// Some frames in which nothing is to happen.
                 fn rest(&mut self) {
                     for _ in 0..30 {
-                        thread::sleep(Duration::from_millis(2));
+                        self.bench.pass_on();
                         self.frame(Vec::new());
                     }
                 }
@@ -23099,6 +23128,7 @@ mod tests {
                     ..docs.bench.identity.clone()
                 };
                 docs.bench.stream = FakeRemoteStream {
+                    asked_in_vain: Arc::default(),
                     events: Arc::new(Mutex::new(VecDeque::new())),
                     written: Arc::new(Mutex::new(Vec::new())),
                     stalled: Arc::default(),
@@ -23881,7 +23911,7 @@ mod tests {
                     answer_roots(bench, &frame);
                     written.push(frame);
                 }
-                thread::sleep(Duration::from_millis(5));
+                bench.pass_on();
             }
             written
         }
@@ -24016,6 +24046,7 @@ mod tests {
                 remote.probe = None;
                 let (identity, root) = attempt_identity(remote);
                 let stream = FakeRemoteStream {
+                    asked_in_vain: Arc::default(),
                     events: Arc::new(Mutex::new(VecDeque::new())),
                     written: Arc::new(Mutex::new(Vec::new())),
                     stalled: Arc::default(),
@@ -25253,7 +25284,7 @@ mod tests {
                         }
                         seen.push(frame);
                     }
-                    thread::sleep(Duration::from_millis(5));
+                    bench.pass_on();
                 }
                 seen
             }
@@ -27145,7 +27176,7 @@ mod tests {
                     serve(bench, &frame, helper);
                     sent.push(frame);
                 }
-                thread::sleep(Duration::from_millis(5));
+                bench.pass_on();
             }
             bench.pump();
             sent
