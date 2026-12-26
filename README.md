@@ -122,7 +122,7 @@ To follow them, Made adds a small status plugin to Antigravity, Codex and Grok B
 
 Every agent conversation can have its own browser, beside the terminal. The agent opens and tests pages in it, and you see and use the same page. Nothing to configure: it starts when first used, and Made asks before it downloads Chrome for Testing, or uses the Chrome you have.
 
-In an SSH tab the browser runs on the server, with the Chrome or Chromium installed there, so `localhost` is the server's. No port is opened: the page comes through the same SSH connection.
+In an SSH tab the browser runs on the server, so `localhost` is the server's. It uses the Chrome or Chromium installed there or, if there is none, Made asks before the server downloads Chrome for Testing. No port is opened: the page comes through the same SSH connection.
 
 To show what is wrong, comment on the page: click an element or drag over an area, write what you want, and Made adds one marked image and your comments to the message. You send it.
 
