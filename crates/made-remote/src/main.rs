@@ -1086,6 +1086,7 @@ fn browse_worktree_add(
 }
 
 fn daemon() -> io::Result<()> {
+    made_platform::orphans::collect_orphans();
     let first = read_envelope(&mut io::stdin().lock())?;
     let Operation::Open {
         directory,

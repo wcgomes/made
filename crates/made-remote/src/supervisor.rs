@@ -1861,6 +1861,7 @@ impl Supervisor {
             let _ = integration.verify_config();
         }
         let _ = fs::remove_dir_all(&self.runtime);
+        made_platform::orphans::collect_dead_children();
         ended
     }
 

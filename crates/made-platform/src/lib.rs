@@ -3271,6 +3271,7 @@ mod local_socket;
 pub mod locale;
 mod open_regular;
 pub mod open_url;
+pub mod orphans;
 mod os_bytes;
 mod private_input;
 mod private_socket;
