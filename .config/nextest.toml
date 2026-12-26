@@ -38,6 +38,8 @@ threads-required = 'num-test-threads'
 # These time a wake in milliseconds, and a shared runner can stall for longer
 # than any limit that still tells a wake from a timer (1.1 s seen on macOS). A
 # stall passes; a result that waits for a timer is late in every attempt.
+# `idle_repaint` counts frames once the app was quiet for a second; on a full
+# machine, work from its start can end later than that and run one more.
 [[profile.ci.overrides]]
-filter = 'package(made-app) & binary(idle_wake)'
+filter = 'package(made-app) & (binary(idle_wake) | binary(idle_repaint))'
 retries = 2
