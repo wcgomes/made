@@ -3738,7 +3738,8 @@ fn most_urgent_status(sessions: &[SessionActivity]) -> Option<SessionActivity> {
 
 /// The pulsing color of what is busy now, which keeps the window repainting.
 pub(crate) fn busy_dot_color(ui: &Ui) -> Color32 {
-    ui.request_repaint();
+    ui.ctx()
+        .request_repaint_after(crate::metrics::BUSY_REPAINT_INTERVAL);
     let alpha = workspace_busy_status_alpha(ui.input(|input| input.time));
     fade_color(theme::ACCENT, f32::from(alpha) / 255.0)
 }

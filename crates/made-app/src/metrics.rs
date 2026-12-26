@@ -41,6 +41,10 @@ pub const FRAME_BUDGET: Duration = Duration::from_nanos(16_666_667);
 /// immediately; the PTY pump and input cadence are untouched.
 pub const ACTIVE_REPAINT_INTERVAL: Duration = Duration::from_millis(14);
 
+/// Time between the frames of the slow animations that show an agent at work,
+/// which can go on for hours: a frame draws the whole window.
+pub const BUSY_REPAINT_INTERVAL: Duration = Duration::from_millis(50);
+
 /// Maximum retained frame samples.
 pub const MAX_FRAME_SAMPLES: usize = 240;
 

@@ -1558,7 +1558,8 @@ fn globe_turn(ui: &Ui, id: egui::Id, turning: bool) -> Option<f32> {
         return None;
     }
     ui.data_mut(|data| data.insert_temp(id, (began, ends)));
-    ui.ctx().request_repaint();
+    ui.ctx()
+        .request_repaint_after(crate::metrics::BUSY_REPAINT_INTERVAL);
     Some(((now - began) / STEP_SECONDS).fract() as f32)
 }
 

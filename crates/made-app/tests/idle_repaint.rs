@@ -257,7 +257,7 @@ mod agents {
     }
 
     impl Plugin {
-        fn connect(app: &AppHarness, directory: &Path) -> Self {
+        fn connect(app: &AppHarness, directory: &Path, busy: bool) -> Self {
             let content = app
                 .model
                 .workbench()
@@ -310,7 +310,7 @@ mod agents {
             send(
                 &mut socket,
                 json!({"type":"state", "revision":1, "activeSessionID":"idle-test", "tabsEnabled":true,
-                "sessions":[{"sessionID":"idle-test", "title":"Owned session", "active":true, "busy":false, "attention":false, "unread":false,
+                "sessions":[{"sessionID":"idle-test", "title":"Owned session", "active":true, "busy":busy, "attention":false, "unread":false,
                 "promptPulse":0, "renaming":false, "directory":directory, "subpath":null, "projectID":null}]}),
             );
             socket
@@ -372,12 +372,31 @@ mod agents {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let mut app = tui_tab(OPENCODE, &root);
-        let _plugin = Plugin::connect(&app, &root);
+        let _plugin = Plugin::connect(&app, &root, false);
         pump_for(&mut app, Duration::from_millis(1500));
         let mut app = IdleApp::new(app);
         assert!(app.settle(SETTLE, SETTLE_MAX), "the app never became idle");
         let report = app.run_idle(IDLE);
         assert_eq!(report.frames, 0, "{}", report.summary());
+    }
+
+    /// The pulse of its dot draws the whole window for as long as an agent
+    /// works, which once took the display's full rate.
+    #[test]
+    fn a_busy_session_pulses_at_twenty_frames_a_second() {
+        if isolated_agents("agents::a_busy_session_pulses_at_twenty_frames_a_second") {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let mut app = tui_tab(OPENCODE, &root);
+        let _plugin = Plugin::connect(&app, &root, true);
+        pump_for(&mut app, Duration::from_millis(1500));
+        let mut app = IdleApp::new(app);
+        // Until the work of the start is over.
+        app.run_idle(SETTLE);
+        let report = app.run_idle(Duration::from_secs(3));
+        assert!((15..=70).contains(&report.frames), "{}", report.summary());
     }
 
     #[test]
