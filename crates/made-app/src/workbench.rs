@@ -2711,11 +2711,13 @@ impl Workbench {
             .into_iter()
             .filter_map(|index| {
                 let entry = self.integrations[index];
+                // BEGIN remote-path (AIA-02)
                 let reported_by_server = self.remote.is_some()
                     && matches!(
                         entry.session_program(),
                         Some(SessionProgram::Grok | SessionProgram::OpenCode)
                     );
+                // END remote-path
                 let id = if reported_by_server {
                     self.reported_session(entry.session_program()?)?
                 } else if entry.follow() == FollowKind::SessionChannel {

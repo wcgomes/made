@@ -121,7 +121,7 @@ A terminal launch inherits the shell's `PATH` and does not reproduce a macOS Fin
 
 A local release build has no `remote/` stage, so SSH browsing and launches fail with a missing companion. To test against a real server without building the Linux companion yourself:
 
-- Download the `ssh-companion-<triple>` artifact from a CI run ([`ci-artifacts.yml`](../../.github/workflows/ci-artifacts.yml)) and put its 14 files in `target/release/remote/<triple>/` (the lookup is `remote/<target>/` beside the executable, in [`ssh_servers.rs`](../../crates/made-app/src/ssh_servers.rs)).
+- Download the `ssh-companion-<triple>` artifact from a CI run ([`ci-artifacts.yml`](../../.github/workflows/ci-artifacts.yml)) and put its 37 files, and the server platform's `agent-browser` for the browser, in `target/release/remote/<triple>/` (the lookup is `remote/<target>/` beside the executable, in [`ssh_servers.rs`](../../crates/made-app/src/ssh_servers.rs)).
 - Build the helpers next to `target/release/made-app`: `cargo build --release -p made-platform --bin made-askpass --bin made-open --no-default-features --locked`.
 - The client does not version-check the companion beyond `APP_VERSION`, so an artifact from a different commit of the same version is accepted; use one from the commit under test.
 - Avoid `cargo clean`: it deletes the staged companion and helpers.

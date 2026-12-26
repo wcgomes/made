@@ -261,9 +261,9 @@ mod neutrality {
     const REGION_COUNTS: &[(&str, usize)] = &[
         ("app.rs", 9),
         ("diagnostics.rs", 2),
-        ("tui.rs", 7),
+        ("tui.rs", 8),
         ("ui.rs", 3),
-        ("workbench.rs", 27),
+        ("workbench.rs", 28),
     ];
 
     /// Lines inside remote-path regions per core file (the lines between the
@@ -272,9 +272,9 @@ mod neutrality {
     const EXEMPT_LINE_COUNTS: &[(&str, usize)] = &[
         ("app.rs", 909),
         ("diagnostics.rs", 228),
-        ("tui.rs", 58),
+        ("tui.rs", 63),
         ("ui.rs", 61),
-        ("workbench.rs", 756),
+        ("workbench.rs", 769),
     ];
 
     /// Core-named items that stay outside remote-path regions, in two named

@@ -128,11 +128,13 @@ impl TerminalTarget {
         match self {
             Self::Shell | Self::RemoteShell { .. } => None,
             Self::Tui(tui) => tui.session_program(),
+            // BEGIN remote-path (AIA-02)
             Self::RemoteOpenCode { .. } => Some(SessionProgram::OpenCode),
             Self::RemoteGrok { .. } => Some(SessionProgram::Grok),
             Self::RemoteClaude { .. } => Some(SessionProgram::Claude),
             Self::RemoteAntigravity { .. } => Some(SessionProgram::Antigravity),
             Self::RemoteCodex { .. } => Some(SessionProgram::Codex),
+            // END remote-path
         }
     }
 
