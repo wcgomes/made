@@ -247,6 +247,52 @@ fn a_reattach_keeps_the_resumed_program_and_never_starts_it_again() {
     second.close(&identity);
 }
 
+/// The supervisor that `frontend` started: the child it has.
+fn supervisor_of(frontend: u32) -> Option<u32> {
+    let output = Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid="])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut ids = line.split_whitespace().map(str::parse);
+            Some((ids.next()?.ok()?, ids.next()?.ok()?))
+        })
+        .find_map(|(pid, parent): (u32, u32)| (parent == frontend).then_some(pid))
+}
+
+/// Left behind, it would stay a zombie for as long as a container runs whose
+/// process 1 reaps nothing.
+#[test]
+fn a_closed_session_leaves_no_supervisor_behind_its_frontend() {
+    // The client leaves as soon as it has read `Closed`, or stays.
+    for leaves in [true, false] {
+        let host = Host::new(&["claude"]);
+        let identity = identity();
+        let mut tab = Tab::start(&host, &identity, open(&host, LaunchTarget::Claude));
+        tab.until(|_| !host.starts().is_empty());
+        let supervisor = supervisor_of(tab.child.id()).expect("a supervisor");
+        write_envelope(
+            &mut tab.stdin,
+            &WireEnvelope::new(identity.clone(), 99, Operation::Close),
+        )
+        .unwrap();
+        tab.until(|operation| matches!(operation, Operation::Closed { .. }));
+        let Tab {
+            mut child, stdin, ..
+        } = tab;
+        let kept = (!leaves).then_some(stdin);
+        assert!(child.wait().unwrap().success());
+        drop(kept);
+        let listed = Command::new("ps")
+            .args(["-p", &supervisor.to_string()])
+            .output()
+            .unwrap();
+        assert!(!listed.status.success(), "leaves: {leaves}");
+    }
+}
+
 #[test]
 fn a_resume_without_its_program_fails_at_once_and_starts_nothing() {
     let host = Host::new(&["claude"]);

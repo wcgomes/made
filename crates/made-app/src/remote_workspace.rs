@@ -7215,6 +7215,14 @@ impl<S: made_remote::client::ClientStream> BrowseConnection<S> {
         events
     }
 
+    /// Close the grant and let the connection end by itself: dropped, it would
+    /// be cut before the server's side has ended.
+    pub fn close(&mut self, now: Instant) {
+        self.browse.close();
+        let events = self.pump(now);
+        self.end(events);
+    }
+
     fn end(&mut self, mut events: Vec<BrowseEvent>) -> Vec<BrowseEvent> {
         self.browse.end();
         self.stream.detach();
@@ -7235,6 +7243,7 @@ mod tests {
     struct Scripted {
         events: VecDeque<SshEvent>,
         would_block: usize,
+        detached: bool,
     }
 
     impl made_remote::client::ClientStream for Scripted {
@@ -7248,7 +7257,9 @@ mod tests {
         fn poll(&mut self) -> Option<SshEvent> {
             self.events.pop_front()
         }
-        fn detach(&mut self) {}
+        fn detach(&mut self) {
+            self.detached = true;
+        }
         fn poll_prompt(&mut self) -> Option<PromptRequest> {
             None
         }
@@ -7310,6 +7321,16 @@ mod tests {
         // Paused for a prompt, the open request has no deadline.
         blocked.browse_mut().pause_open_timeout(true);
         assert_eq!(blocked.next_deadline(), None);
+    }
+
+    /// Dropping the connection would cut it, and leave the server's side
+    /// without the parent that reaps it.
+    #[test]
+    fn closing_a_browse_connection_lets_it_go() {
+        let mut connection = BrowseConnection::new(Scripted::default(), browse());
+        connection.close(Instant::now());
+        assert!(connection.stream.detached);
+        assert_eq!(connection.browse.phase(), BrowsePhase::Ended);
     }
 
     #[test]

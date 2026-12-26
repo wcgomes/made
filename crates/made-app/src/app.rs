@@ -3115,6 +3115,9 @@ impl AppModel {
             workbench.abandon_discard_writes();
             workbench.shutdown();
         }
+        if let Some(screen) = &mut self.screen {
+            end_remote(screen);
+        }
         crate::browser::end_all();
         for writes in &mut self.closed_writes {
             writes.abandon_on_quit();
@@ -3124,6 +3127,8 @@ impl AppModel {
             state.shutdown();
         }
         self.await_remote_closes(closed_by);
+        let left = closed_by.saturating_duration_since(Instant::now());
+        made_platform::ssh::end_all(SSH_END_LIMIT.min(left));
         let _ = made_platform::host_platform().cleanup();
     }
 
@@ -3696,6 +3701,11 @@ impl WorktreeCreate {
         self.branch_receiver = None;
     }
 }
+
+/// How long quitting waits for the ssh of what it closed to end by themselves, so
+/// that the server reaps what they ran, within the time of the closes. Only a
+/// stuck connection takes it all.
+const SSH_END_LIMIT: Duration = Duration::from_secs(1);
 
 /// What a refused deletion of a worktree in use says.
 const WORKTREE_IN_USE: &str =
@@ -6938,9 +6948,7 @@ fn end_remote(screen: &mut Screen) {
     if let Some(mut session) = screen.remote.take() {
         match &mut session.link {
             RemoteLink::Browsing(connection) => {
-                connection.browse_mut().close();
-                let _ = connection.pump(Instant::now());
-                connection.browse_mut().end();
+                connection.close(Instant::now());
             }
             RemoteLink::Staging { attempt, .. } => attempt.cancel(),
             _ => {}

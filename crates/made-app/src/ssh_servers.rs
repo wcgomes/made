@@ -1892,7 +1892,7 @@ impl made_remote::client::ClientStream for ObservingStream {
         }
     }
     fn detach(&mut self) {
-        self.inner.cancel();
+        self.inner.detach();
     }
     fn poll_prompt(&mut self) -> Option<made_platform::ssh_askpass::PromptRequest> {
         self.inner.poll_prompt()

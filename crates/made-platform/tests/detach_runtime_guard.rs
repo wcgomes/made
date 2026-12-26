@@ -11,7 +11,7 @@ use std::path::Path;
 use made_platform::spawn_detached_command;
 
 fn spawn(runtime: &Path) -> Result<(), made_platform::PlatformError> {
-    spawn_detached_command(Path::new("/usr/bin/true"), &[], b"", runtime)
+    spawn_detached_command(Path::new("/usr/bin/true"), &[], b"", runtime).map(drop)
 }
 
 #[test]

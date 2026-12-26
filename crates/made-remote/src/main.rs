@@ -203,6 +203,7 @@ fn frontend() -> io::Result<()> {
         &paths.data_dir,
         &first.identity,
     ))?;
+    let mut supervisor = None;
     match &first.operation {
         Operation::Open {
             directory,
@@ -235,12 +236,12 @@ fn frontend() -> io::Result<()> {
             // The open frame is the stdin payload, never argv. The supervisor's
             // cwd is one private directory under this user's data root, shared
             // by every supervisor and never removed.
-            convert(made_platform::spawn_detached_command(
+            supervisor = Some(convert(made_platform::spawn_detached_command(
                 &executable,
                 &[OsString::from("--supervisor")],
                 &encode(&first).map_err(|_| fail())?,
                 &paths.data_dir.join("remote/detach"),
-            ))?;
+            ))?);
         }
         Operation::Attach { .. } => {}
         _ => return Err(fail()),
@@ -302,26 +303,46 @@ fn frontend() -> io::Result<()> {
         // Raw framing is verified at the authenticated supervisor. No retry/replay.
         let _ = ended_tx.send(Ended::Upstream(relay(io::stdin().lock(), &mut upstream)));
     });
+    // A session closed on request ends its supervisor. The one this process
+    // started is its child: it is reaped here, because process 1 of a container
+    // may never do it.
+    let reap = |closed: bool| {
+        if let Some(supervisor) = supervisor.as_ref().filter(|_| closed) {
+            supervisor.wait(SUPERVISOR_END_LIMIT);
+        }
+    };
     match ended.recv() {
         Ok(Ended::Upstream(result)) => {
             let _ = stream.shutdown(std::net::Shutdown::Both);
             let _ = reader.join();
+            // The client leaves as soon as it has read `Closed`.
+            reap(matches!(
+                ended.try_recv(),
+                Ok(Ended::Downstream { closed: true, .. })
+            ));
             result.map_err(|error| {
                 eprintln!("{}", error.diagnostic(Direction::ToSocket));
                 error.error
             })
         }
         // Everything the supervisor sent is already written and flushed.
-        Ok(Ended::Downstream { result, closed }) => match downstream_outcome(result, closed) {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                eprintln!("{}", error.diagnostic(Direction::FromSocket));
-                Err(error.error)
+        Ok(Ended::Downstream { result, closed }) => {
+            reap(closed);
+            match downstream_outcome(result, closed) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    eprintln!("{}", error.diagnostic(Direction::FromSocket));
+                    Err(error.error)
+                }
             }
-        },
+        }
         Err(_) => Err(fail()),
     }
 }
+
+/// How long a closed session's supervisor may take to end. It gives its git
+/// workers 5 s; a branch write that goes on for longer is not waited for.
+const SUPERVISOR_END_LIMIT: Duration = Duration::from_secs(8);
 
 /// How the supervisor's side ending counts. After a confirmed `Closed`, the
 /// socket going away, or a read error on it, is the clean end of the session

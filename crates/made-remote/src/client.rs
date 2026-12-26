@@ -45,7 +45,7 @@ impl ClientStream for SshProcess {
         SshProcess::poll(self)
     }
     fn detach(&mut self) {
-        self.cancel();
+        SshProcess::detach(self);
     }
     fn poll_prompt(&mut self) -> Option<PromptRequest> {
         SshProcess::poll_prompt(self)

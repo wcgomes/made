@@ -15,7 +15,7 @@
 //! - `create_private_file_new(&Path, bool) -> Result<File, _>`
 //! - `lock_private_file(&Path, Duration) -> Result<File, _>` held until drop
 //! - `read_private_file(&Path, usize) -> Result<Vec<u8>, _>`
-//! - `spawn_detached_command(&Path, &[OsString], &[u8], &Path) -> Result<(), _>`;
+//! - `spawn_detached_command(&Path, &[OsString], &[u8], &Path) -> Result<DetachedCommand, _>`;
 //!   the last argument is the caller's private runtime directory, the child's
 //!   cwd, which is created owner-only if missing and never removed
 //! - `exec_remote_child(&PtyRequest) -> Result<(), _>` does not return on success
@@ -215,6 +215,25 @@ pub fn read_private_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, Platf
     }
 }
 
+/// A detached child, for a caller that wants to see it end. Dropping it leaves
+/// the child running.
+#[derive(Debug)]
+pub struct DetachedCommand {
+    /// Disconnects once the child was reaped.
+    reaped: std::sync::mpsc::Receiver<()>,
+}
+
+impl DetachedCommand {
+    /// Wait until the child has ended and was reaped, at most `timeout`.
+    /// Returns whether it was.
+    pub fn wait(&self, timeout: Duration) -> bool {
+        matches!(
+            self.reaped.recv_timeout(timeout),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        )
+    }
+}
+
 /// Spawn `program` outside the caller's session.
 ///
 /// `stdin_payload` is written to a fresh pipe and that pipe is closed. Stdout
@@ -223,14 +242,14 @@ pub fn read_private_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, Platf
 /// absolute and should be under app-owned per-user storage: it is created or
 /// validated with [`ensure_private_directory`] (owner-only `0700`, no symlink
 /// at the final path), shared by every detached spawn that passes it, and never
-/// removed, because a live detached child may hold it as its cwd. The caller
-/// does not wait. Windows fails preflight.
+/// removed, because a live detached child may hold it as its cwd. This does not
+/// wait for the child; [`DetachedCommand::wait`] does. Windows fails preflight.
 pub fn spawn_detached_command(
     program: &Path,
     args: &[OsString],
     stdin_payload: &[u8],
     runtime: &Path,
-) -> Result<(), PlatformError> {
+) -> Result<DetachedCommand, PlatformError> {
     if stdin_payload.len() > DETACH_STDIN_MAX_BYTES {
         return Err(PlatformError::io(
             "spawn detached command",
@@ -520,6 +539,7 @@ fn ignore_sighup() -> io::Result<()> {
 mod unix {
     #[cfg(not(target_os = "macos"))]
     use super::ignore_sighup;
+    use super::DetachedCommand;
     use super::{close_extra_fds, signal_process_group, PlatformError};
     use crate::PtyRequest;
     use std::ffi::{CString, OsStr, OsString};
@@ -692,7 +712,7 @@ mod unix {
         args: &[OsString],
         stdin_payload: &[u8],
         runtime: &Path,
-    ) -> Result<(), PlatformError> {
+    ) -> Result<DetachedCommand, PlatformError> {
         if !program.is_absolute() {
             return Err(PlatformError::io(
                 "spawn detached command",
@@ -725,7 +745,7 @@ mod unix {
         args: &[OsString],
         stdin_payload: &[u8],
         runtime: &File,
-    ) -> Result<(), PlatformError> {
+    ) -> Result<DetachedCommand, PlatformError> {
         #[cfg(target_os = "macos")]
         return spawn_detached_posix(program, args, stdin_payload, runtime);
         #[cfg(not(target_os = "macos"))]
@@ -741,7 +761,7 @@ mod unix {
         args: &[OsString],
         stdin_payload: &[u8],
         runtime: &File,
-    ) -> Result<(), PlatformError> {
+    ) -> Result<DetachedCommand, PlatformError> {
         use std::os::fd::AsFd;
 
         let spawned = std::io::pipe().and_then(|(reader, writer)| {
@@ -764,8 +784,12 @@ mod unix {
         }
         // The child is in a new session. Reap it only if it exits while this
         // process is still alive; a parent hangup does not signal that session.
-        std::thread::spawn(move || child.wait());
-        Ok(())
+        let (done, reaped) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            child.wait();
+            drop(done);
+        });
+        Ok(DetachedCommand { reaped })
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -774,7 +798,7 @@ mod unix {
         args: &[OsString],
         stdin_payload: &[u8],
         runtime: &File,
-    ) -> Result<(), PlatformError> {
+    ) -> Result<DetachedCommand, PlatformError> {
         use std::os::unix::process::CommandExt;
         use std::process::Stdio;
 
@@ -828,10 +852,12 @@ mod unix {
         }
         // The child is in a new session. Reap it only if it exits while this
         // process is still alive; a parent hangup does not signal that session.
+        let (done, reaped) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = child.wait();
+            drop(done);
         });
-        Ok(())
+        Ok(DetachedCommand { reaped })
     }
 
     pub(super) fn exec_remote_child(request: &PtyRequest) -> Result<(), PlatformError> {

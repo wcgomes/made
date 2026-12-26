@@ -2733,3 +2733,58 @@ fn the_signal_ends_a_wait_from_another_thread() {
     assert!(after >= Duration::from_millis(250), "{after:?}");
     assert!(after < Duration::from_secs(5), "{after:?}");
 }
+
+/// Waits for ssh's first output, as a connection that was authenticated has.
+#[cfg(unix)]
+fn first_output(process: &mut made_platform::ssh::SshProcess) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !matches!(process.poll(), Some(made_platform::ssh::SshEvent::Data(_))) {
+        assert!(std::time::Instant::now() < deadline, "no output came");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// An ssh that is let go of ends by itself, with all it still had to say read:
+/// killed, it would leave the server's command without the parent that reaps it.
+#[test]
+#[cfg(unix)]
+fn a_detached_ssh_ends_by_itself_once_its_input_closes() {
+    use std::time::{Duration, Instant};
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut process = fake_ssh(
+        temp.path(),
+        "printf ready\ncat >/dev/null\nhead -c 3000000 /dev/zero || exit 1\n: > \"${0%/*}/ended\"",
+    );
+    first_output(&mut process);
+    process.detach();
+    drop(process);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !temp.path().join("ended").exists() {
+        assert!(Instant::now() < deadline, "ssh was killed or is stuck");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// One that ignores the end of its input is killed after all.
+#[test]
+#[cfg(unix)]
+fn a_detached_ssh_that_does_not_end_is_killed() {
+    use std::time::{Duration, Instant};
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut process = fake_ssh(
+        temp.path(),
+        "echo $$ > \"${0%/*}/pid\"\nprintf ready\nexec sleep 60",
+    );
+    first_output(&mut process);
+    let pid = std::fs::read_to_string(temp.path().join("pid")).unwrap();
+    let pid = pid.trim().parse().unwrap();
+    process.detach();
+    assert!(pid_alive(pid));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while pid_alive(pid) {
+        assert!(Instant::now() < deadline, "ssh was never killed");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
