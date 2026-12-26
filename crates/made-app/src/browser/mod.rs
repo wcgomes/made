@@ -1751,9 +1751,16 @@ mod tests {
             (agent(&["get", "title"]) == "answer:--json").then_some(())
         });
         // A link that opens a new tab can be followed and closed.
+        // Chrome may leave out a click that comes just as a dialog has closed.
         click(20, 240);
+        let mut clicked = Instant::now();
         let tab = until("a second tab", || {
-            first.page().tabs.into_iter().find(|tab| !tab.active)
+            let tab = first.page().tabs.into_iter().find(|tab| !tab.active);
+            if tab.is_none() && clicked.elapsed() > Duration::from_secs(5) {
+                click(20, 240);
+                clicked = Instant::now();
+            }
+            tab
         });
         first.select_tab(&tab.id);
         until("the second tab", || {

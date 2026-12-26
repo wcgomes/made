@@ -507,6 +507,16 @@ impl State {
                 if *done && self.resnapshot_done {
                     return Ok(());
                 }
+                // A tab that closes takes no more output. What waits would
+                // hold back the answer to the close behind it.
+                if self
+                    .pending
+                    .values()
+                    .any(|pending| matches!(pending.request.operation, Operation::Close))
+                {
+                    self.terminal.clear();
+                    return Ok(());
+                }
                 // Output that waits is joined, so that the window takes a
                 // burst in few steps.
                 if let (false, Some(QueuedTerminal::Output(last))) =
@@ -1755,8 +1765,53 @@ mod tests {
         // Everything arrives.
         let mut taken = 40;
         until("output was lost", || {
-            taken += usize::from(transport.poll().is_some());
+            while transport.poll().is_some() {
+                taken += 1;
+            }
             taken == FRAMES
+        });
+    }
+
+    /// Nobody takes the output of a tab that closes: the answer to the close
+    /// comes through all the same.
+    #[test]
+    fn output_nobody_takes_does_not_hold_back_the_answer_to_a_close() {
+        let stream = Counting::default();
+        let root = RemotePath::new(b"/project".to_vec()).unwrap();
+        let client =
+            RemoteClient::new(CountingStream(stream.clone(), 0), identity(), root).unwrap();
+        let identity = client.identity();
+        let output = WireEnvelope::new(
+            identity.clone(),
+            1u64 << 63,
+            Operation::TerminalOutput {
+                data: Chunk::new(vec![b'x'; MAX_CHUNK_BYTES]).unwrap(),
+                done: false,
+            },
+        );
+        for _ in 0..400 {
+            stream.feed(&output);
+        }
+        client.reset_for_close().unwrap();
+        let id = client.request(Operation::Close, None).unwrap();
+        stream.feed(&WireEnvelope::new(
+            identity,
+            id,
+            Operation::Closed {
+                confirmed: true,
+                write_continues: false,
+            },
+        ));
+        until("the close was not answered", || {
+            client.poll_reply().is_some_and(|reply| {
+                matches!(
+                    reply.operation,
+                    Operation::Closed {
+                        confirmed: true,
+                        ..
+                    }
+                )
+            })
         });
     }
 
