@@ -194,6 +194,20 @@ impl Bench {
         self.frame_with(Vec::new());
     }
 
+    /// Run frames until `check` holds: how long an animation takes to go on
+    /// depends on how busy the computer is.
+    fn frame_until(&mut self, what: &str, check: impl Fn(&Self) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            self.frame();
+            if check(self) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "timed out: {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn frame_with(&mut self, events: Vec<egui::Event>) {
         self.time += 1.0 / 60.0;
         let raw = egui::RawInput {
@@ -2686,18 +2700,18 @@ fn animated_svg_plays_in_rendered_markdown_and_html() {
     assert!(bench.images().is_image_animated(0));
     // Streaming SVG retains only the single displayed frame in decoded memory.
     assert_eq!(bench.images().stats().decoded_bytes, 40 * 40 * 4);
-    std::thread::sleep(Duration::from_millis(120));
-    bench.frame();
-    assert!(bench.images().image_frame_index(0).unwrap() >= 1);
+    bench.frame_until("a later frame", |bench| {
+        bench.images().image_frame_index(0).unwrap() >= 1
+    });
 
     // HTML <img> also animates the SVG.
     let html = "<html><body><img src=\"spinner.svg\" alt=\"s\"></body></html>";
     let mut html_bench = Bench::open(&service, root.path(), "doc.html", html);
     assert!(html_bench.images().is_image_animated(0));
     assert!(html_bench.images().image_frame_count(0).unwrap() >= 2);
-    std::thread::sleep(Duration::from_millis(120));
-    html_bench.frame();
-    assert!(html_bench.images().image_frame_index(0).unwrap() >= 1);
+    html_bench.frame_until("a later frame", |bench| {
+        bench.images().image_frame_index(0).unwrap() >= 1
+    });
 }
 
 #[test]
@@ -2716,14 +2730,11 @@ fn animated_svg_alpha_color_renders_across_frames() {
     let (_, tex0) = bench.shown()[0];
     let px0 = bench.pixels(tex0).pixels[0];
     assert_eq!(px0.a(), 0, "frame 0 should be transparent: {px0:?}");
-    std::thread::sleep(Duration::from_millis(200));
-    bench.frame();
-    let (_, tex1) = bench.shown()[0];
-    let px1 = bench.pixels(tex1).pixels[0];
-    assert!(
-        px1.a() > 0 && px1.r() > 0,
-        "later frame should render non-zero interpolated alpha: {px1:?}"
-    );
+    bench.frame_until("a later frame with some of the color", |bench| {
+        let (_, texture) = bench.shown()[0];
+        let pixel = bench.pixels(texture).pixels[0];
+        pixel.a() > 0 && pixel.r() > 0
+    });
 }
 
 /// An endless GIF of `side` x `side` whose frames, 20 ms each, draw one pixel.

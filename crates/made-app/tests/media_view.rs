@@ -1673,15 +1673,14 @@ fn animated_smil_and_css_svgs_play_in_rendered_mode_and_stop_in_source_mode() {
         assert_eq!(svg.is_animated(), expect_animated, "{label}");
         if expect_animated {
             assert!(svg.frame_count().unwrap() >= 2, "{label} frame count");
-            std::thread::sleep(Duration::from_millis(120));
-            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-                view.ui(ui);
-            });
-            out.textures_delta.clear();
-            assert!(
-                view.svg().unwrap().current_frame().unwrap() >= 1,
-                "{label} should advance frame"
-            );
+            while view.svg().unwrap().current_frame().unwrap() == 0 {
+                assert!(Instant::now() < deadline, "{label} should advance frame");
+                std::thread::sleep(Duration::from_millis(10));
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    view.ui(ui);
+                });
+                out.textures_delta.clear();
+            }
             // Switching to Source stops animation repaint scheduling.
             view.svg_mut().unwrap().set_mode(SvgMode::Source);
             let mut src_out = ctx.run_ui(egui::RawInput::default(), |ui| {

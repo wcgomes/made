@@ -2626,7 +2626,11 @@ mod tests {
         // The answer holds, also for a later connection and conversation.
         tab.host.detach();
         until("the loss", || {
-            tab.pane.open("localhost:2").then_some(())?;
+            let (pool, _) = tab.pane.joined.as_ref()?;
+            (!pool.server()?.is_connected()).then_some(())
+        });
+        assert!(tab.pane.open("localhost:2"));
+        until("why it does not open", || {
             let error = tab.pane.page().error?;
             error.contains("not connected").then_some(())
         });
