@@ -75,8 +75,11 @@ def read_exact(fd, count, deadline):
 
 
 def receive(fd, timeout=10):
-    deadline = time.monotonic() + timeout
-    size = struct.unpack('>I', read_exact(fd, 4, deadline))[0]
+    first = read_exact(fd, 1, time.monotonic() + timeout)
+    # The timeout ends the wait for a frame, never a frame that has begun: its
+    # bytes would be lost, and everything after them unreadable.
+    deadline = time.monotonic() + max(timeout, 30)
+    size = struct.unpack('>I', first + read_exact(fd, 3, deadline))[0]
     if not 0 < size <= LIMIT:
         raise ValueError('invalid frame length')
     return json.loads(read_exact(fd, size, deadline))
@@ -1923,6 +1926,9 @@ def staged_artifact_bytes(companion):
             source = native_antigravity_hook_path(companion)
         elif name == CODEX_HOOK_ARTIFACT:
             source = native_codex_hook_path(companion)
+        elif '/skills/made-browser/' in name:
+            # The build puts these into every plugin; only the package has them.
+            source = pathlib.Path(companion).parent / name
         else:
             source = REPO_ROOT / name
         files[name] = source.read_bytes()
@@ -2084,7 +2090,8 @@ def grok_update_in_place(h, fx, workspace, mutation=False):
             expected_mode = (0o700 if name in ('made-remote', NATIVE_HOOK_ARTIFACT,
                                                CLAUDE_HOOK_ARTIFACT,
                                                ANTIGRAVITY_HOOK_ARTIFACT,
-                                               CODEX_HOOK_ARTIFACT) else 0o600)
+                                               CODEX_HOOK_ARTIFACT)
+                             or name.endswith('/bin/made-browser') else 0o600)
             if path.stat().st_mode & 0o777 != expected_mode:
                 raise AssertionError(
                     f'{name} has mode {path.stat().st_mode & 0o777:o}, not '

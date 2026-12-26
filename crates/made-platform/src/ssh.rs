@@ -17,6 +17,9 @@ use std::{
 
 pub const SSH_CHUNK_BYTES: usize = 64 * 1024;
 pub const SSH_QUEUE_CHUNKS: usize = 256;
+/// Most reads of its output that wait: what comes after a Ctrl-C waits behind
+/// them.
+const SSH_OUTPUT_CHUNKS: usize = 32;
 
 #[derive(Clone)]
 pub struct SshDestination {
@@ -357,7 +360,7 @@ if test -e "$base/$target"; then
  existing=1
 fi
 if test "$existing" = 1 && test "$update" = 0; then
-for name in made-remote plugins/opencode-made/package.json plugins/opencode-made/tui.ts plugins/opencode-made/index.ts plugins/opencode-made/src/protocol.ts plugins/opencode-made/src/integration.ts plugins/grok-made/plugin.json plugins/grok-made/README.md plugins/grok-made/hooks/hooks.json plugins/grok-made/hooks/bin/made-grok-status plugins/claude-code-made/.claude-plugin/plugin.json plugins/claude-code-made/README.md plugins/claude-code-made/hooks/hooks.json plugins/claude-code-made/bin/made-claude-status plugins/antigravity-made/plugin.json plugins/antigravity-made/README.md plugins/antigravity-made/hooks.json plugins/antigravity-made/bin/made-antigravity-status plugins/codex-made/.agents/plugins/marketplace.json plugins/codex-made/plugins/made-codex/plugin.json plugins/codex-made/plugins/made-codex/hooks/hooks.json plugins/codex-made/plugins/made-codex/bin/made-codex-status; do
+for name in made-remote plugins/opencode-made/package.json plugins/opencode-made/tui.ts plugins/opencode-made/index.ts plugins/opencode-made/src/protocol.ts plugins/opencode-made/src/integration.ts plugins/grok-made/plugin.json plugins/grok-made/README.md plugins/grok-made/hooks/hooks.json plugins/grok-made/hooks/bin/made-grok-status plugins/claude-code-made/.claude-plugin/plugin.json plugins/claude-code-made/README.md plugins/claude-code-made/hooks/hooks.json plugins/claude-code-made/bin/made-claude-status plugins/antigravity-made/plugin.json plugins/antigravity-made/README.md plugins/antigravity-made/hooks.json plugins/antigravity-made/bin/made-antigravity-status plugins/codex-made/.agents/plugins/marketplace.json plugins/codex-made/plugins/made-codex/plugin.json plugins/codex-made/plugins/made-codex/hooks/hooks.json plugins/codex-made/plugins/made-codex/bin/made-codex-status plugins/opencode-made/skills/made-browser/SKILL.md plugins/opencode-made/skills/made-browser/bin/agent plugins/opencode-made/skills/made-browser/bin/made-browser plugins/grok-made/skills/made-browser/SKILL.md plugins/grok-made/skills/made-browser/bin/agent plugins/grok-made/skills/made-browser/bin/made-browser plugins/claude-code-made/skills/made-browser/SKILL.md plugins/claude-code-made/skills/made-browser/bin/agent plugins/claude-code-made/skills/made-browser/bin/made-browser plugins/antigravity-made/skills/made-browser/SKILL.md plugins/antigravity-made/skills/made-browser/bin/agent plugins/antigravity-made/skills/made-browser/bin/made-browser plugins/codex-made/plugins/made-codex/skills/made-browser/SKILL.md plugins/codex-made/plugins/made-codex/skills/made-browser/bin/agent plugins/codex-made/plugins/made-codex/skills/made-browser/bin/made-browser; do
  IFS= read -r size; IFS= read -r hash
  case "$size" in ""|*[!0-9]*) exit 64;; esac
  test ${#size} -le 9 && test "$size" -gt 0 && test "$size" -le 134217728 || exit 64
@@ -373,7 +376,7 @@ for name in made-remote plugins/opencode-made/package.json plugins/opencode-made
  if test "$checksum" = sha256sum; then actual=$(sha256sum "$file"); else actual=$(shasum -a 256 "$file"); fi
  case "$actual" in "$hash "*) ;; *) update_required;; esac
  case "$name" in
- made-remote|plugins/grok-made/hooks/bin/made-grok-status|plugins/claude-code-made/bin/made-claude-status|plugins/antigravity-made/bin/made-antigravity-status|plugins/codex-made/plugins/made-codex/bin/made-codex-status) test "$(mode_of "$file")" = 700 || update_required;;
+ made-remote|plugins/grok-made/hooks/bin/made-grok-status|plugins/claude-code-made/bin/made-claude-status|plugins/antigravity-made/bin/made-antigravity-status|plugins/codex-made/plugins/made-codex/bin/made-codex-status|plugins/opencode-made/skills/made-browser/bin/made-browser|plugins/grok-made/skills/made-browser/bin/made-browser|plugins/claude-code-made/skills/made-browser/bin/made-browser|plugins/antigravity-made/skills/made-browser/bin/made-browser|plugins/codex-made/plugins/made-codex/skills/made-browser/bin/made-browser) test "$(mode_of "$file")" = 700 || update_required;;
  *) test "$(mode_of "$file")" = 600 || update_required;;
  esac
 done
@@ -382,8 +385,8 @@ exit 0
 fi
 mkdir "$stage"
 stage_owned=1
-mkdir "$stage/plugins" "$stage/plugins/opencode-made" "$stage/plugins/opencode-made/src" "$stage/plugins/grok-made" "$stage/plugins/grok-made/hooks" "$stage/plugins/grok-made/hooks/bin" "$stage/plugins/claude-code-made" "$stage/plugins/claude-code-made/.claude-plugin" "$stage/plugins/claude-code-made/hooks" "$stage/plugins/claude-code-made/bin" "$stage/plugins/antigravity-made" "$stage/plugins/antigravity-made/bin" "$stage/plugins/codex-made" "$stage/plugins/codex-made/.agents" "$stage/plugins/codex-made/.agents/plugins" "$stage/plugins/codex-made/plugins" "$stage/plugins/codex-made/plugins/made-codex" "$stage/plugins/codex-made/plugins/made-codex/hooks" "$stage/plugins/codex-made/plugins/made-codex/bin"
-for name in made-remote plugins/opencode-made/package.json plugins/opencode-made/tui.ts plugins/opencode-made/index.ts plugins/opencode-made/src/protocol.ts plugins/opencode-made/src/integration.ts plugins/grok-made/plugin.json plugins/grok-made/README.md plugins/grok-made/hooks/hooks.json plugins/grok-made/hooks/bin/made-grok-status plugins/claude-code-made/.claude-plugin/plugin.json plugins/claude-code-made/README.md plugins/claude-code-made/hooks/hooks.json plugins/claude-code-made/bin/made-claude-status plugins/antigravity-made/plugin.json plugins/antigravity-made/README.md plugins/antigravity-made/hooks.json plugins/antigravity-made/bin/made-antigravity-status plugins/codex-made/.agents/plugins/marketplace.json plugins/codex-made/plugins/made-codex/plugin.json plugins/codex-made/plugins/made-codex/hooks/hooks.json plugins/codex-made/plugins/made-codex/bin/made-codex-status; do
+mkdir "$stage/plugins" "$stage/plugins/opencode-made" "$stage/plugins/opencode-made/src" "$stage/plugins/grok-made" "$stage/plugins/grok-made/hooks" "$stage/plugins/grok-made/hooks/bin" "$stage/plugins/claude-code-made" "$stage/plugins/claude-code-made/.claude-plugin" "$stage/plugins/claude-code-made/hooks" "$stage/plugins/claude-code-made/bin" "$stage/plugins/antigravity-made" "$stage/plugins/antigravity-made/bin" "$stage/plugins/codex-made" "$stage/plugins/codex-made/.agents" "$stage/plugins/codex-made/.agents/plugins" "$stage/plugins/codex-made/plugins" "$stage/plugins/codex-made/plugins/made-codex" "$stage/plugins/codex-made/plugins/made-codex/hooks" "$stage/plugins/codex-made/plugins/made-codex/bin" "$stage/plugins/opencode-made/skills" "$stage/plugins/opencode-made/skills/made-browser" "$stage/plugins/opencode-made/skills/made-browser/bin" "$stage/plugins/grok-made/skills" "$stage/plugins/grok-made/skills/made-browser" "$stage/plugins/grok-made/skills/made-browser/bin" "$stage/plugins/claude-code-made/skills" "$stage/plugins/claude-code-made/skills/made-browser" "$stage/plugins/claude-code-made/skills/made-browser/bin" "$stage/plugins/antigravity-made/skills" "$stage/plugins/antigravity-made/skills/made-browser" "$stage/plugins/antigravity-made/skills/made-browser/bin" "$stage/plugins/codex-made/plugins/made-codex/skills" "$stage/plugins/codex-made/plugins/made-codex/skills/made-browser" "$stage/plugins/codex-made/plugins/made-codex/skills/made-browser/bin"
+for name in made-remote plugins/opencode-made/package.json plugins/opencode-made/tui.ts plugins/opencode-made/index.ts plugins/opencode-made/src/protocol.ts plugins/opencode-made/src/integration.ts plugins/grok-made/plugin.json plugins/grok-made/README.md plugins/grok-made/hooks/hooks.json plugins/grok-made/hooks/bin/made-grok-status plugins/claude-code-made/.claude-plugin/plugin.json plugins/claude-code-made/README.md plugins/claude-code-made/hooks/hooks.json plugins/claude-code-made/bin/made-claude-status plugins/antigravity-made/plugin.json plugins/antigravity-made/README.md plugins/antigravity-made/hooks.json plugins/antigravity-made/bin/made-antigravity-status plugins/codex-made/.agents/plugins/marketplace.json plugins/codex-made/plugins/made-codex/plugin.json plugins/codex-made/plugins/made-codex/hooks/hooks.json plugins/codex-made/plugins/made-codex/bin/made-codex-status plugins/opencode-made/skills/made-browser/SKILL.md plugins/opencode-made/skills/made-browser/bin/agent plugins/opencode-made/skills/made-browser/bin/made-browser plugins/grok-made/skills/made-browser/SKILL.md plugins/grok-made/skills/made-browser/bin/agent plugins/grok-made/skills/made-browser/bin/made-browser plugins/claude-code-made/skills/made-browser/SKILL.md plugins/claude-code-made/skills/made-browser/bin/agent plugins/claude-code-made/skills/made-browser/bin/made-browser plugins/antigravity-made/skills/made-browser/SKILL.md plugins/antigravity-made/skills/made-browser/bin/agent plugins/antigravity-made/skills/made-browser/bin/made-browser plugins/codex-made/plugins/made-codex/skills/made-browser/SKILL.md plugins/codex-made/plugins/made-codex/skills/made-browser/bin/agent plugins/codex-made/plugins/made-codex/skills/made-browser/bin/made-browser; do
  IFS= read -r size; IFS= read -r hash
  case "$size" in ""|*[!0-9]*) exit 64;; esac
  test ${#size} -le 9 && test "$size" -gt 0 && test "$size" -le 134217728 || exit 64
@@ -396,7 +399,7 @@ for name in made-remote plugins/opencode-made/package.json plugins/opencode-made
  if test "$checksum" = sha256sum; then actual=$(sha256sum "$file"); else actual=$(shasum -a 256 "$file"); fi
  case "$actual" in "$hash "*) ;; *) exit 74;; esac
  case "$name" in
- made-remote|plugins/grok-made/hooks/bin/made-grok-status|plugins/claude-code-made/bin/made-claude-status|plugins/antigravity-made/bin/made-antigravity-status|plugins/codex-made/plugins/made-codex/bin/made-codex-status) chmod 700 "$file"; test "$(mode_of "$file")" = 700 || exit 74;;
+ made-remote|plugins/grok-made/hooks/bin/made-grok-status|plugins/claude-code-made/bin/made-claude-status|plugins/antigravity-made/bin/made-antigravity-status|plugins/codex-made/plugins/made-codex/bin/made-codex-status|plugins/opencode-made/skills/made-browser/bin/made-browser|plugins/grok-made/skills/made-browser/bin/made-browser|plugins/claude-code-made/skills/made-browser/bin/made-browser|plugins/antigravity-made/skills/made-browser/bin/made-browser|plugins/codex-made/plugins/made-codex/skills/made-browser/bin/made-browser) chmod 700 "$file"; test "$(mode_of "$file")" = 700 || exit 74;;
  *) test "$(mode_of "$file")" = 600 || exit 74;;
  esac
 done
@@ -966,6 +969,70 @@ const EXIT_OUTPUT_CEILING: Duration = Duration::from_secs(10);
 /// that ends closes its input before it can be found to have ended.
 const WRITE_FAILED_GRACE: Duration = Duration::from_secs(1);
 
+/// How long an ssh that was asked to end may take before it is killed. Longer
+/// than the companion waits for its supervisor, so that both are reaped on the
+/// server.
+const DETACH_GRACE: Duration = Duration::from_secs(10);
+
+/// How often a detached ssh is looked at until it ends.
+const DETACH_POLL: Duration = Duration::from_millis(20);
+
+/// How long [`end_all`] waits after its limit for the kills.
+const KILL_MARGIN: Duration = Duration::from_millis(250);
+
+/// The ssh processes of this process that run, and when the detached ones must
+/// have ended because this process is about to.
+struct Running {
+    count: usize,
+    end_by: Option<Instant>,
+}
+static RUNNING: Mutex<Running> = Mutex::new(Running {
+    count: 0,
+    end_by: None,
+});
+static RUNNING_CHANGED: Condvar = Condvar::new();
+
+fn running() -> std::sync::MutexGuard<'static, Running> {
+    RUNNING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Counts one ssh until it has exited.
+struct RunningSsh;
+impl RunningSsh {
+    fn new() -> Self {
+        running().count += 1;
+        Self
+    }
+}
+impl Drop for RunningSsh {
+    fn drop(&mut self) {
+        running().count -= 1;
+        RUNNING_CHANGED.notify_all();
+    }
+}
+
+/// This process is about to end, and with it the threads that would kill a
+/// [detached](SshProcess::detach) ssh that is stuck: give every ssh `limit` to
+/// end, then kill the detached ones. Returns as soon as none runs. One that is
+/// detached later has what is left of `limit`.
+pub fn end_all(limit: Duration) {
+    let end_by = Instant::now() + limit;
+    let mut state = running();
+    state.end_by = Some(end_by);
+    while state.count > 0 {
+        let left = (end_by + KILL_MARGIN).saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        state = match RUNNING_CHANGED.wait_timeout(state, left) {
+            Ok((state, _)) => state,
+            Err(error) => error.into_inner().0,
+        };
+    }
+}
+
 /// How often [`SshProcess::wait`] looks for an askpass prompt before ssh's
 /// first output, and for its exit where that cannot be watched: neither
 /// fires the signal.
@@ -1064,7 +1131,7 @@ impl SshProcess {
         let mut stdout = child.stdout.take().ok_or_else(SshFailure::io)?;
         let stderr = child.stderr.take().ok_or_else(SshFailure::io)?;
         let (input, rx) = mpsc::sync_channel::<Vec<u8>>(SSH_QUEUE_CHUNKS);
-        let (tx, output) = mpsc::sync_channel(SSH_QUEUE_CHUNKS);
+        let (tx, output) = mpsc::sync_channel(SSH_OUTPUT_CHUNKS);
         let stopped = Arc::new(AtomicBool::new(false));
         let stop = stopped.clone();
         let errors = tx.clone();
@@ -1351,6 +1418,61 @@ impl SshProcess {
     pub fn is_finished(&self) -> bool {
         self.finished
     }
+    /// Let go of the connection, as [`Self::cancel`] does, but let ssh end by
+    /// itself: its input closes, so the remote command ends and the server
+    /// reaps it. Killing ssh ends the server's session first, and the command
+    /// is left to a process 1 that may never reap it. Nothing that is still
+    /// queued is sent, and an ssh that does not end in [`DETACH_GRACE`] is
+    /// killed. Does not wait. A process that is about to end calls
+    /// [`end_all`].
+    ///
+    /// Before the first output this is a `cancel`: an ssh that still connects
+    /// could otherwise start a session on the server that nobody wants any more.
+    pub fn detach(&mut self) {
+        if !self.output_seen
+            || running()
+                .end_by
+                .is_some_and(|end_by| Instant::now() >= end_by)
+        {
+            self.cancel();
+            return;
+        }
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        if self.pending.is_none() {
+            self.pending = Some(SshEvent::Failed(SshFailure::cancelled()));
+        }
+        self.stopped.store(true, Ordering::Release);
+        self.input.take();
+        self.prompts.cancel();
+        let (_, empty) = mpsc::sync_channel(1);
+        // Read to its end: ssh cannot finish while its output is stuck.
+        let output = std::mem::replace(&mut self.output, empty);
+        #[cfg(windows)]
+        let job = self.job.take();
+        thread::spawn(move || {
+            let deadline = Instant::now() + DETACH_GRACE;
+            while Instant::now()
+                < running()
+                    .end_by
+                    .map_or(deadline, |end_by| end_by.min(deadline))
+            {
+                while output.try_recv().is_ok() {}
+                if !matches!(child.try_wait(), Ok(None)) {
+                    return;
+                }
+                thread::sleep(DETACH_POLL);
+            }
+            #[cfg(windows)]
+            if let Some(job) = job {
+                job.terminate();
+            }
+            signal_owned_process_group(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+    }
     /// Drop only the host attachment; never sends remote Close or signals the
     /// detached supervisor.
     pub fn cancel(&mut self) {
@@ -1585,6 +1707,7 @@ fn drain_stderr(mut stderr: impl Read, slot: &Mutex<StderrSlot>, signal: &SshSig
 #[cfg(unix)]
 fn watch_exit(child: &Child, signal: SshSignal) -> bool {
     let pid: libc::id_t = child.id();
+    let running = RunningSsh::new();
     thread::Builder::new()
         .spawn(move || {
             loop {
@@ -1598,6 +1721,7 @@ fn watch_exit(child: &Child, signal: SshSignal) -> bool {
                     break;
                 }
             }
+            drop(running);
             signal.notify();
         })
         .is_ok()
@@ -1611,6 +1735,7 @@ fn watch_exit(child: &Child, signal: SshSignal) -> bool {
     let Ok(process) = child.as_handle().try_clone_to_owned() else {
         return false;
     };
+    let running = RunningSsh::new();
     thread::Builder::new()
         .spawn(move || {
             // SAFETY: `process` is an owned, open process handle until dropped.
@@ -1621,6 +1746,7 @@ fn watch_exit(child: &Child, signal: SshSignal) -> bool {
                 );
             }
             drop(process);
+            drop(running);
             signal.notify();
         })
         .is_ok()

@@ -1,6 +1,6 @@
 # Update agent-browser
 
-The Agent Browser runs a pinned `agent-browser` release: version and SHA-256 per platform in [`agent-browser.json`](../../.github/scripts/agent-browser.json). It changes only with a Made release. `agent-browser upgrade` cannot change it: that command acts on a global npm, Homebrew or Cargo install. Chrome for Testing is separate and moves on its own: Made runs `agent-browser install` weekly for users who downloaded it.
+The Agent Browser runs a pinned `agent-browser` release: version and SHA-256 per platform in [`agent-browser.json`](../../.github/scripts/agent-browser.json). Each desktop package also carries the one of every server platform, in `remote/<target>/`, for SSH tabs. It changes only with a Made release. `agent-browser upgrade` cannot change it: that command acts on a global npm, Homebrew or Cargo install. Chrome for Testing is separate and moves on its own: Made runs `agent-browser install` weekly for users who downloaded it.
 
 Because the CLI is pinned, the agent's [skill](../../plugins/made-browser/SKILL.md) can only go stale in this procedure. Reviewing it is part of every update.
 
@@ -15,6 +15,8 @@ Because the CLI is pinned, the agent's [skill](../../plugins/made-browser/SKILL.
    - Keep it to core commands for development and debugging that `--help` alone would not lead to quickly. Everything else stays in `--help`.
    - Add a new command only when it replaces several steps of a common task.
 6. Use the browser in a release build: open a page, scroll, type, switch tabs, answer a `prompt`, quit. Debug builds are too slow to judge fluidity.
+
+7. Do the same in an SSH tab to a Linux container with Chromium and an agent. Close the tab and check with `ps` that nothing is left, dead processes included.
 
 ## Skill rules that upstream contradicts
 
@@ -31,6 +33,8 @@ A release can break these without a changelog entry. The code is in [`browser/`]
 
 | Detail | Symptom when it changes |
 |---|---|
+| `stream status` starts the background process and no Chrome. On a server Made runs it before the agent's first command, so that the process descends from `made-remote`, which then collects it when it ends | Dead browser processes stay in containers whose first process collects none |
+| `/.dockerenv` and the like, or root, make the CLI start Chrome without its sandbox | Chrome does not start in containers |
 | Files `b.pid` and `b.stream` of the session `b` in `AGENT_BROWSER_SOCKET_DIR` | The panel never shows a page, or browsers outlive their tab |
 | Stream messages (`frame`, `tabs`, input events) on the loopback WebSocket | Blank page, dead mouse or keyboard |
 | Only `--force-device-scale-factor`, given when Chrome starts, sets the density of the images; `set viewport` changes only what the page is told | Blurry page |

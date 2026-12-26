@@ -17,10 +17,8 @@ impl Watcher {
         let mut wait = Duration::ZERO;
         while matches!(end.recv_timeout(wait), Err(RecvTimeoutError::Timeout)) {
             wait = TITLE_POLL;
-            let Some(from) = chrome_address(&self.launcher.folder.0) else {
-                continue;
-            };
-            let Ok(pages) = listed_pages(from) else {
+            let line = self.launcher.connect(Door::Chrome);
+            let Ok(pages) = line.and_then(listed_pages) else {
                 continue;
             };
             // The titles do not wait for the icons.
@@ -31,7 +29,7 @@ impl Watcher {
                         let icon = page.icon.as_deref();
                         let label = PageLabel {
                             title: page.title.clone(),
-                            icon: icon.and_then(|icon| self.icon(icon, page, load, from, end)),
+                            icon: icon.and_then(|icon| self.icon(icon, page, load, end)),
                         };
                         (page.target.clone(), label)
                     })
@@ -55,7 +53,6 @@ impl Watcher {
         address: &str,
         page: &ListedPage,
         load: bool,
-        chrome: SocketAddr,
         end: &Receiver<()>,
     ) -> Option<SiteIcon> {
         if let Some(known) = lock(&self.icons).get(address) {
@@ -67,7 +64,8 @@ impl Watcher {
         let bytes = if address.starts_with("data:") {
             crate::rendered_images::data_address_bytes(address)
         } else {
-            load_icon(chrome, &page.target, address, end)
+            let line = self.launcher.connect(Door::Chrome).ok();
+            line.and_then(|line| load_icon(line, &page.target, address, end))
         };
         if bytes.is_none() && end.try_recv() == Err(mpsc::TryRecvError::Disconnected) {
             // Not tried to the end: the next connection loads it.
@@ -140,16 +138,15 @@ pub(super) struct ListedPage {
 /// Load an icon through its page, so that it comes from Chrome's cache, with
 /// the page's sign-ins, and Made itself connects to no site.
 pub(super) fn load_icon(
-    address: SocketAddr,
+    line: Line,
     target: &str,
     icon: &str,
     end: &Receiver<()>,
 ) -> Option<Vec<u8>> {
     const LIMIT: usize = 1024 * 1024;
-    let tcp = TcpStream::connect_timeout(&address, Duration::from_secs(1)).ok()?;
-    tcp.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
-    let page = format!("ws://{address}/devtools/page/{target}");
-    let (mut socket, _) = tungstenite::client(page, tcp).ok()?;
+    line.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
+    let page = format!("ws://127.0.0.1/devtools/page/{target}");
+    let (mut socket, _) = tungstenite::client(page, line).ok()?;
     // Short from here on, so that `end` is noticed.
     let wait = Some(Duration::from_millis(100));
     socket.get_ref().set_read_timeout(wait).ok()?;
@@ -212,30 +209,19 @@ pub(super) fn tab_title(title: &str, url: &str) -> String {
     address.trim_end_matches('/').to_owned()
 }
 
-/// Where the Chrome of the browser in `folder` listens, as it noted itself.
-/// Asking the CLI could start a browser that has just ended.
-pub(super) fn chrome_address(folder: &Path) -> Option<SocketAddr> {
-    let (_, note) = made_platform::browser_helper::chrome_note(folder)?;
-    let text = std::fs::read_to_string(note).ok()?;
-    let port = text.lines().next()?.trim().parse().ok()?;
-    Some((Ipv4Addr::LOCALHOST, port).into())
-}
-
 /// Ask Chrome for its pages.
-pub(super) fn listed_pages(address: SocketAddr) -> std::io::Result<Vec<ListedPage>> {
+pub(super) fn listed_pages(line: Line) -> std::io::Result<Vec<ListedPage>> {
     const LIMIT: usize = 4 * 1024 * 1024;
-    let tcp = TcpStream::connect_timeout(&address, Duration::from_secs(1))?;
-    tcp.set_read_timeout(Some(Duration::from_secs(1)))?;
-    let mut tcp = BufReader::new(tcp);
-    write!(
-        tcp.get_mut(),
-        "GET /json/list HTTP/1.1\r\nHost: {address}\r\n\r\n"
-    )?;
+    line.set_read_timeout(Some(Duration::from_secs(1)))?;
+    let mut chrome = BufReader::new(line);
+    chrome
+        .get_mut()
+        .write_all(b"GET /json/list HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?;
     // Chrome keeps the connection open: only the length tells the end.
     let mut length = 0;
     loop {
         let mut line = String::new();
-        if tcp.by_ref().take(8192).read_line(&mut line)? == 0 || line.trim().is_empty() {
+        if chrome.by_ref().take(8192).read_line(&mut line)? == 0 || line.trim().is_empty() {
             break;
         }
         if let Some((name, value)) = line.split_once(':') {
@@ -245,7 +231,7 @@ pub(super) fn listed_pages(address: SocketAddr) -> std::io::Result<Vec<ListedPag
         }
     }
     let mut body = vec![0; length.min(LIMIT)];
-    tcp.read_exact(&mut body)?;
+    chrome.read_exact(&mut body)?;
     let pages: Vec<Value> = serde_json::from_slice(&body)?;
     let text = |page: &Value, key: &str| page[key].as_str().map(str::to_owned);
     Ok(pages

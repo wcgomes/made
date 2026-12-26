@@ -164,9 +164,13 @@ jobs:
           else
             py=python
           fi
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin; do
+            "$py" .github/scripts/fetch-agent-browser.py --target "$target" --out "dist/agent-browsers/$target/agent-browser"
+          done
           "$py" .github/scripts/assemble-desktop-package.py \
             --stage "dist/made-development-${TARGET}" \
             --companions companion-artifacts \
+            --agent-browsers dist/agent-browsers \
             --askpass "askpass-artifact/made-askpass${EXE}" \
             --askpass-manifest askpass-artifact/manifest.json \
             --desktop-target "$TARGET"

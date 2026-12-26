@@ -123,6 +123,21 @@ impl TerminalTarget {
         // END remote-path
     }
 
+    /// The agent this target starts, on this computer or a server.
+    pub(crate) fn agent(self) -> Option<SessionProgram> {
+        match self {
+            Self::Shell | Self::RemoteShell { .. } => None,
+            Self::Tui(tui) => tui.session_program(),
+            // BEGIN remote-path (AIA-02)
+            Self::RemoteOpenCode { .. } => Some(SessionProgram::OpenCode),
+            Self::RemoteGrok { .. } => Some(SessionProgram::Grok),
+            Self::RemoteClaude { .. } => Some(SessionProgram::Claude),
+            Self::RemoteAntigravity { .. } => Some(SessionProgram::Antigravity),
+            Self::RemoteCodex { .. } => Some(SessionProgram::Codex),
+            // END remote-path
+        }
+    }
+
     /// Saved server for a remote target.
     pub fn authority(self) -> Option<AuthorityId> {
         match self {

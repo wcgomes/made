@@ -37,20 +37,29 @@ use crate::render::{
 use crate::tui::TerminalTarget;
 
 /// Maximum PTY events drained per frame.
-const MAX_PTY_EVENTS_PER_FRAME: usize = 128;
+const MAX_PTY_EVENTS_PER_FRAME: usize = 1024;
 
 /// Maximum PTY bytes parsed per frame. Input and rendering always take priority
 /// over a burst of background output.
-const MAX_PTY_BYTES_PER_FRAME: usize = 128 * 1024;
+const MAX_PTY_BYTES_PER_FRAME: usize = 4 * 1024 * 1024;
+
+/// How long the output of a visible terminal may be parsed in one frame. It
+/// leaves the rest of the frame's 14 ms to input and rendering.
+const VISIBLE_PUMP_BUDGET: std::time::Duration = std::time::Duration::from_millis(7);
 
 /// What the coalesced drain of a terminal nobody sees may take: it is not
 /// painted, and it runs once per [`crate::wake::HIDDEN_COALESCE`], so it takes
 /// more than a frame's share. A time budget keeps that frame short for the
-/// tab that is shown. Other frames drain a hidden terminal at the visible
-/// caps.
+/// tab that is shown.
 const MAX_HIDDEN_PTY_EVENTS_PER_DRAIN: usize = 8192;
-const MAX_HIDDEN_PTY_BYTES_PER_DRAIN: usize = 1024 * 1024;
+const MAX_HIDDEN_PTY_BYTES_PER_DRAIN: usize = 4 * 1024 * 1024;
 const HIDDEN_PUMP_BUDGET: std::time::Duration = std::time::Duration::from_millis(12);
+
+/// What a hidden terminal takes in the frames between those drains: next to
+/// nothing, so that several busy tabs do not lengthen every frame of the one
+/// that is shown.
+const HIDDEN_FRAME_BYTES: usize = 32 * 1024;
+const HIDDEN_FRAME_BUDGET: std::time::Duration = std::time::Duration::from_millis(1);
 
 /// A coalesced drain counts as due this much before its window ends, so the
 /// frame asked for at the window's end (or a wake that was coalesced with it
@@ -684,12 +693,6 @@ impl TerminalPane {
         self.input_submitted_at
     }
 
-    /// Whether an OSC 7 report arrived since the caller's `seen` count.
-    pub fn cwd_report_since(&self, seen: &mut u64) -> bool {
-        let count = self.core.cwd_report_count();
-        std::mem::replace(seen, count) != count
-    }
-
     /// Take the Program Status Protocol events received since the last call.
     pub fn take_protocol_events(&mut self) -> Vec<made_terminal::ProtocolEvent> {
         self.core.take_protocol_events()
@@ -718,10 +721,11 @@ impl TerminalPane {
         events
     }
 
-    /// Drop buffered OSC 7501 events so a reset tab integration (for example
-    /// after a remote transport disconnect) never replays pre-loss status.
-    /// Keeps `protocol_seq` monotonic so surviving cursors stay ahead.
+    /// Drop the status events received so far, taken from the core or not, so
+    /// a reset tab integration (for example after a remote transport
+    /// disconnect) never replays pre-loss status. Keeps `protocol_seq` monotonic so surviving cursors stay ahead.
     pub fn clear_protocol_log(&mut self) {
+        self.core.take_protocol_events();
         self.protocol_log.clear();
     }
 
@@ -924,18 +928,29 @@ impl TerminalPane {
         // window, not on every frame the window runs for other reasons.
         let started = Instant::now();
         let coalesced = self.hidden && self.hidden_drain_due_in() == Duration::ZERO;
-        let (max_events, max_bytes) = if coalesced {
+        let (max_events, max_bytes, budget) = if coalesced {
             self.last_hidden_drain = Some(started);
             (
                 MAX_HIDDEN_PTY_EVENTS_PER_DRAIN,
                 MAX_HIDDEN_PTY_BYTES_PER_DRAIN,
+                HIDDEN_PUMP_BUDGET,
+            )
+        } else if self.hidden {
+            (
+                MAX_PTY_EVENTS_PER_FRAME,
+                HIDDEN_FRAME_BYTES,
+                HIDDEN_FRAME_BUDGET,
             )
         } else {
-            (MAX_PTY_EVENTS_PER_FRAME, MAX_PTY_BYTES_PER_FRAME)
+            (
+                MAX_PTY_EVENTS_PER_FRAME,
+                MAX_PTY_BYTES_PER_FRAME,
+                VISIBLE_PUMP_BUDGET,
+            )
         };
         let mut out_of_time = false;
         while events < max_events && bytes < max_bytes {
-            if coalesced && events % 64 == 63 && started.elapsed() >= HIDDEN_PUMP_BUDGET {
+            if events > 0 && started.elapsed() >= budget {
                 out_of_time = true;
                 break;
             }
@@ -3359,7 +3374,7 @@ mod tests {
             Duration::ZERO,
             "first drain is due"
         );
-        let drain_began = Instant::now();
+        let mut drain_began = Instant::now();
         assert!(pane.pump(&mut log));
         // The window runs from the start of the drain, and draining a flood
         // can itself take a good part of it on a loaded runner.
@@ -3371,15 +3386,25 @@ mod tests {
             "the next coalesced drain waits for the window: due in {due_in:?} after a {drained_for:?} drain"
         );
         // Within the window the queue fills again; a frame for another
-        // reason drains at most the visible byte cap (plus the chunk that
-        // crossed it). Half the rest of the window keeps that frame in it.
-        std::thread::sleep(due_in / 2);
-        let before = pane.output_bytes();
-        let _ = pane.pump(&mut log);
-        let drained = usize::try_from(pane.output_bytes() - before).unwrap();
+        // reason drains at most the small byte cap (plus the chunk that
+        // crossed it). Half the rest of the window keeps that frame in it,
+        // unless a busy machine sleeps past its end: then the frame took the
+        // next coalesced drain, and its window is used instead.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let drained = loop {
+            std::thread::sleep(pane.hidden_drain_due_in() / 2);
+            let (before, window) = (pane.output_bytes(), pane.last_hidden_drain);
+            let began = Instant::now();
+            let _ = pane.pump(&mut log);
+            if pane.last_hidden_drain == window {
+                break usize::try_from(pane.output_bytes() - before).unwrap();
+            }
+            drain_began = began;
+            assert!(Instant::now() < deadline, "no frame fell within a window");
+        };
         assert!(
             // The reader's chunks are at most 16 KiB.
-            drained <= MAX_PTY_BYTES_PER_FRAME + 16 * 1024,
+            drained <= HIDDEN_FRAME_BYTES + 16 * 1024,
             "a frame within the window drained {drained} bytes"
         );
         assert!(pane.has_backlog(), "the flood is left for the next drain");

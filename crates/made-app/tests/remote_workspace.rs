@@ -1604,6 +1604,7 @@ fn codex_session_switches_the_remote_root_and_stale_state_cannot_steal_it() {
                         title: Some("Selected session".to_owned()),
                         working: true,
                     }),
+                    session_id: None,
                 },
             },
         )
@@ -1672,6 +1673,7 @@ fn claude_listing(revision: u64, background: &[(&str, &str)]) -> Operation {
                 .map(|(name, cwd)| ClaudeBackgroundEntry {
                     name: (*name).to_owned(),
                     cwd: path(cwd),
+                    session_id: String::new(),
                 })
                 .collect(),
         },

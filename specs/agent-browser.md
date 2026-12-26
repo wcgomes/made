@@ -2,15 +2,15 @@
 
 ## Purpose
 
-Defines the Agent Browser of Made, named after the `agent-browser` CLI that runs it: a browser for each agent conversation in a local tab, which its agent and the user share. In these requirements, "the browser" is the Chrome of one conversation, "conversation" is a session of an agent, "the panel" is where a tab shows the browser of its current conversation, and "agent" is a program of the integration catalog running in the tab. The user can also comment on the page in the panel and give the comments to the agent.
+Defines the Agent Browser of Made, named after the `agent-browser` CLI that runs it: a browser for each agent conversation in a local or SSH tab, which its agent and the user share. In an SSH tab it runs on the server. In these requirements, "the browser" is the Chrome of one conversation, "conversation" is a session of an agent, "the panel" is where a tab shows the browser of its current conversation, and "agent" is a program of the integration catalog running in the tab. The user can also comment on the page in the panel and give the comments to the agent.
 
 ## Requirements
 
 ### Requirement: One browser per conversation (AB-01)
 
-Every conversation of an agent in a local tab MUST have its own browser, shared by that conversation's agent and the user: both act on the same pages, and each sees what the other does. The panel of a tab MUST show the browser of the conversation that the tab shows, as far as the agent reveals it: by its own report where it makes one, and otherwise by the last conversation that the user started, resumed or prompted in the tab. Activity of a conversation in the background MUST NOT change the panel. While the agent reveals nothing new, the panel MUST keep the last known conversation. When the agent's program shows another conversation in the same tab, the panel MUST switch to that conversation's browser, or to the empty state when it has none, and the browser of the previous one MUST keep running for work that continues in the background. Showing a conversation again, in the same or another local tab, MUST show its browser again with its pages and sign-ins while it still runs. Two tabs that show the same conversation MUST show the same browser; different conversations MUST never share one, including those of grouped tabs. Subagents MUST use the browser of the conversation that started them. A browser that the user opened before the agent's conversation had an identifier MUST become the browser of the first conversation that the tab then shows; if that conversation already has one, the earlier browser ends. All of this holds equally for an agent typed in a shell tab. It holds within one running Made: a conversation open in two running Mades can have a browser in each.
+Every conversation of an agent in a tab MUST have its own browser, shared by that conversation's agent and the user: both act on the same pages, and each sees what the other does. The panel of a tab MUST show the browser of the conversation that the tab shows, as far as the agent reveals it: by its own report where it makes one, and otherwise by the last conversation that the user started, resumed or prompted in the tab. Activity of a conversation in the background MUST NOT change the panel. While the agent reveals nothing new, the panel MUST keep the last known conversation. When the agent's program shows another conversation in the same tab, the panel MUST switch to that conversation's browser, or to the empty state when it has none, and the browser of the previous one MUST keep running for work that continues in the background. Showing a conversation again, in the same or another tab, MUST show its browser again with its pages and sign-ins while it still runs. Two tabs that show the same conversation MUST show the same browser; different conversations MUST never share one, including those of grouped tabs. Subagents MUST use the browser of the conversation that started them. A browser that the user opened before the agent's conversation had an identifier MUST become the browser of the first conversation that the tab then shows; if that conversation already has one, the earlier browser ends. All of this holds equally for an agent typed in a shell tab. It holds within one running Made: a conversation open in two running Mades can have a browser in each.
 
-Each browser MUST use a temporary profile, never the user's own Chrome profile, and MUST ignore browser settings of the user, the project or the environment that would select another browser, session or saved profile. A CLI command that acts on every session, such as `close --all`, MUST reach only the browser of its own conversation. Remote tabs MUST have no browser. When browsers cannot be offered, for example because their files are missing, the terminal and its agent MUST start and work normally, no browser control MUST be shown, and Diagnostics MUST record the reason.
+Each browser MUST use a temporary profile, never the user's own Chrome profile, and MUST ignore browser settings of the user, the project or the environment that would select another browser, session or saved profile. A CLI command that acts on every session, such as `close --all`, MUST reach only the browser of its own conversation. The browser of a remote tab runs on its server, under AB-16. When browsers cannot be offered, for example because their files are missing, the terminal and its agent MUST start and work normally, no browser control MUST be shown, and Diagnostics MUST record the reason.
 
 #### Scenario: Agent and user share the page
 - Given a tab whose agent opened a page
@@ -46,11 +46,6 @@ Each browser MUST use a temporary profile, never the user's own Chrome profile, 
 - Given two conversations, each with a page open
 - When the agent of one runs `close --all`
 - Then the other conversation's browser keeps running
-
-#### Scenario: Remote tab
-- Given an SSH tab
-- When its launch is prepared and its controls are drawn
-- Then its launch is unchanged and it shows no browser control
 
 #### Scenario: Browser files missing
 - Given a build without the packaged browser files
@@ -464,3 +459,83 @@ Where the toolbar is narrow, an icon with the size in its tooltip MAY stand for 
 - Given a chosen size
 - When the browser ends, or an agent closes it, and a page is opened again, even at once
 - Then the page follows the panel
+
+### Requirement: Browser in SSH tabs (AB-16)
+
+A tab of an SSH server MUST offer the browser as a local tab does, running on that server, so that `localhost` in it is the server. AB-01 to AB-15 hold for it, with the differences below; "Made" there is, for commands on the server, the part of Made that runs with the tab, and "a local Made tab" in messages to agents becomes a tab of Made.
+
+**Connection.** Images, input and commands MUST travel only inside the tab's SSH connection: no port is forwarded or opened to the network. They MUST NOT hold up the terminal: with a page that changes all the time, typed text MUST still appear within 250 ms more than without it on a connection with 50 ms round trip and 20 Mbit/s. A hidden panel MUST cause no image traffic.
+
+**Page tools.** A page MUST NOT be offered to the browser of the user's own computer (AB-07), where `localhost` would be another one. The image and text of `Add to message` (AB-14) MUST be sent to the server under the rules of a pasted image (SSH-05), and the message MUST name the file there; when that fails the marks MUST stay and the panel MUST say so.
+
+**First use.** The browser command `agent-browser` of the server's platform comes with Made's desktop package; Made and the server MUST NOT download it. On the first use on a server that lacks it, by the agent or the user, the panel MUST ask before sending it, name the server, the size and that it is kept there for later, and offer `Send to server`; AB-04 governs when the panel appears and how long an agent's command waits. While it is sent the panel MUST show progress. A file that did not arrive whole MUST NOT be run, and a failure MUST show its reason and allow another try. It MUST be stored in the user's private data folder on the server, once for every tab; storing one MUST remove other versions that no tab used for a week. The question MUST NOT come again on that server for the same version while the file is there.
+
+**Chrome.** The Chrome or Chromium installed on the server MUST be used, looked for as AB-04 looks for an installed Chrome on that platform, in a separate instance with a temporary profile. Made MUST NOT download a Chrome to a server: without one, the panel and the agent's command MUST say that the server has no Chrome or Chromium and that one has to be installed there. AB-04 (download), AB-05 and the offers of AB-06 do not apply. Made MUST NOT turn Chrome's sandbox off; `agent-browser` itself runs Chrome without it as root and in Docker, Podman, Kubernetes and LXC containers, where the container is the isolation, and this is accepted and MUST be stated in `wiki/security.md`. Commands of an agent that need no browser run as `agent-browser` runs them, and Made uses nothing that `install` downloads; before `agent-browser` is stored they fail with the advice to run a command that uses the browser first, so that the user is asked.
+
+**Lifetime.** A lost connection MUST NOT end the browser, and the agent's commands MUST keep working meanwhile, except those that need an answer of the user, which MUST fail at once with the advice to try again when Made is connected. When the tab is connected again, its panel MUST show the browser as it is then. Closing the tab MUST end its browsers and discard their profiles as AB-03 says, on the server, and MUST leave no process of them, dead ones included, where SSH-16 holds. Quitting Made, which closes its SSH tabs, does the same. Otherwise a browser ends after 10 minutes without use (AB-02) or with the tab on the server (SSH-07). Quitting it from the panel works as locally.
+
+**Conversations.** A browser belongs to one SSH tab: a conversation shown in two SSH tabs of a server has its browser in the tab where it was first used, and the other tab does not show it (difference to AB-01). When the time of an Enter has to tell the tab (AB-11), only Enters of that tab are known: another tab of the server with an Enter within the same three seconds MAY be given the conversation (accepted limit).
+
+**Older parts.** With a companion on the server that does not support the browser, because the user declined its update or the tab was started by an earlier Made, the tab MUST work as before and show no browser control. The same holds when the desktop package lacks the command for the server's platform.
+
+**Privacy.** AB-12 holds on the server too. `wiki/security.md` MUST list as accepted that other users of the server could connect to the loopback ports of a running browser.
+
+#### Scenario: Agent opens a page on the server
+- Given an SSH tab to a development container with Chromium and a web server on port 3000 of the container, and `agent-browser` already sent
+- When the user asks the agent to open `localhost:3000`
+- Then the page appears in the tab's panel, a click of the user on it takes effect, and the agent reads what changed
+
+#### Scenario: First use asks before sending
+- Given a server without `agent-browser` and a hidden panel
+- When the agent opens a page
+- Then the panel appears beside the terminal and asks, nothing was sent, and after `Send to server` the panel shows progress and the same command completes
+
+#### Scenario: Second tab does not ask
+- Given a server to which it was sent once
+- When a new tab of that server opens a page
+- Then the page opens without a question
+
+#### Scenario: No Chrome on the server
+- Given a server without an installed Chrome or Chromium
+- When the agent or the user opens a page
+- Then the panel and the command say so, and nothing is downloaded
+
+#### Scenario: Lost connection
+- Given a tab whose agent uses a page with a filled field
+- When the connection is lost, the agent runs another command, and the tab connects again
+- Then the command worked, and the panel shows the page with the field still filled
+
+#### Scenario: Nothing left after closing
+- Given a container whose process 1 collects no ended process, and a tab with a page open
+- When the user closes the tab
+- Then within 10 seconds no process of the browser remains, dead or alive, its profile folder is gone, and other tabs' browsers run on
+
+#### Scenario: Terminal beside a moving page
+- Given a page with an animation on screen in the split panel
+- When the user types in the terminal
+- Then the text appears within 250 ms more than with the panel hidden, over a connection with 50 ms round trip and 20 Mbit/s
+
+#### Scenario: Comment on a page
+- Given a page of an SSH tab with a mark
+- When the user adds it to the message
+- Then the agent's message field names an image file on the server that shows the mark
+
+#### Scenario: Subagent
+- Given an OpenCode or Grok Build conversation in an SSH tab with a page open
+- When a subagent of it runs a browser command
+- Then it acts on that page
+
+#### Scenario: Two tabs of one server
+- Given two SSH tabs of one server with different conversations
+- When each agent opens a page and sets a cookie
+- Then each panel shows only its own page, and neither sees the other's cookie
+
+#### Scenario: Declined companion update
+- Given a server whose companion is older because the user declined its update
+- When an SSH tab is opened with it
+- Then the terminal and its agent work and no browser control is shown
+
+#### Scenario: Interrupted sending
+- Given the browser command is being sent
+- When the connection is lost
+- Then nothing incomplete is run, and the next use asks again

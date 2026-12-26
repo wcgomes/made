@@ -139,6 +139,12 @@ fn sync_is_newer(ready_at: Option<Instant>, completed_at: Option<Instant>) -> bo
 
 /// Coalesce explorer watcher bursts before reading git status again.
 const GIT_STATUS_DEBOUNCE: Duration = Duration::from_millis(200);
+
+/// While files keep changing, git status is read again no sooner than this many
+/// times the last read took, counted from its start and at most
+/// `GIT_STATUS_GAP_MAX`: a large repository would keep git running all the time.
+const GIT_STATUS_GAP: u32 = 4;
+const GIT_STATUS_GAP_MAX: Duration = Duration::from_secs(5);
 /// Extra backoff before retrying a transient local `git status` failure
 /// (e.g. `.git/index.lock` held while an agent commits).
 const GIT_STATUS_RETRY_BACKOFF: Duration = Duration::from_millis(300);
@@ -369,6 +375,17 @@ struct PendingUpload {
     begin_acked: bool,
     inflight_chunk: Option<u64>,
     commit_id: Option<u64>,
+    /// Who waits for its path: the comments on a page. Else it is a paste.
+    answer: Option<ImageAnswer>,
+}
+
+/// Hears where the image of the user's comments was saved.
+type ImageAnswer = std::sync::mpsc::Sender<Result<PathBuf, String>>;
+
+/// The image of the user's comments, for the server, while it is drawn.
+pub(crate) struct CommentImage {
+    pub(crate) drawn: std::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
+    pub(crate) answer: ImageAnswer,
 }
 
 struct RemoteTab {
@@ -477,6 +494,7 @@ struct RemoteTab {
     attached_once: bool,
     holding_input: bool,
     remote_target: Option<String>,
+    comment_image: Option<CommentImage>,
     upload: Option<PendingUpload>,
     next_upload: u64,
     /// Where the clean exit of this tab's TUI stands on the way to the remote
@@ -831,6 +849,7 @@ impl RemoteTab {
             attached_once: false,
             holding_input: false,
             remote_target: None,
+            comment_image: None,
             upload: None,
             next_upload: 1,
             shell_start: ShellStart::Idle,
@@ -1576,6 +1595,7 @@ impl Workbench {
             attached_once: false,
             holding_input: false,
             remote_target: None,
+            comment_image: None,
             upload: None,
             next_upload: 1,
             shell_start: ShellStart::Idle,
@@ -2089,7 +2109,7 @@ impl Workbench {
         };
         let mut contributions = Vec::new();
         let mut configured = false;
-        // Remote tabs have no browser.
+        // An SSH tab joins the browsers of its server once it is connected.
         if !target.is_remote() {
             self.browser.join(self.paths.as_ref(), &self.wake);
             if let Some(reason) = self.browser.take_failure() {
@@ -2693,14 +2713,20 @@ impl Workbench {
     /// The conversations that the tab's programs show, as far as they reveal
     /// them. A shell can have run several.
     pub(crate) fn displayed_conversations(&self) -> Vec<crate::browser::Conversation> {
-        if self.remote.is_some() {
-            return Vec::new();
-        }
         crate::integrations::rank_order(self.integrations)
             .into_iter()
             .filter_map(|index| {
                 let entry = self.integrations[index];
-                let id = if entry.follow() == FollowKind::SessionChannel {
+                // BEGIN remote-path (AIA-02)
+                let reported_by_server = self.remote.is_some()
+                    && matches!(
+                        entry.session_program(),
+                        Some(SessionProgram::Grok | SessionProgram::OpenCode)
+                    );
+                // END remote-path
+                let id = if reported_by_server {
+                    self.reported_session(entry.session_program()?)?
+                } else if entry.follow() == FollowKind::SessionChannel {
                     self.active_session()?.session_id.clone()
                 } else {
                     self.tab_states.get(index)?.displayed_conversation()?
@@ -2730,10 +2756,12 @@ impl Workbench {
     pub(crate) fn sync_browser(&mut self) {
         // While the program reveals nothing, the panel keeps the last one.
         let shown = self.displayed_conversations();
-        let opened_for = match self.terminal_target {
-            TerminalTarget::Tui(entry) => Some(entry.descriptor().key),
-            _ => None,
-        };
+        let agent = self.terminal_target.agent();
+        let opened_for = agent.and_then(|agent| {
+            let mut all = self.integrations.iter();
+            let entry = all.find(|entry| entry.session_program() == Some(agent))?;
+            Some(entry.descriptor().key)
+        });
         let nameless = opened_for.filter(|agent| shown.iter().all(|shown| shown.agent != *agent));
         let enter = self
             .terminal
@@ -6836,6 +6864,14 @@ impl Workbench {
                                         | TerminalTarget::RemoteAntigravity { .. }
                                         | TerminalTarget::RemoteCodex { .. }
                                 );
+                            let cli = remote.remote_target.as_deref();
+                            let cli = cli.and_then(crate::ssh_servers::browser_artifact);
+                            if let Some(cli) = cli.filter(|_| capabilities.browser) {
+                                let name = &remote.snapshot.server().metadata().display_name;
+                                if let Some(link) = client.browser_link() {
+                                    self.browser.join_server(name, cli, link, &self.wake);
+                                }
+                            }
                             arm_claude_state(remote, &client, &capabilities.helper_version);
                             remote.codex_supported = Some(capabilities.codex);
                             remote.codex_state_request = capabilities
@@ -7400,15 +7436,7 @@ impl Workbench {
             terminal.clear_protocol_log();
         }
         self.teardown_tab_states();
-        let uploading = self
-            .remote
-            .as_ref()
-            .is_some_and(|remote| remote.upload.is_some());
-        if uploading {
-            if let Some(terminal) = self.terminal.as_mut() {
-                terminal.fail_remote_image_paste();
-            }
-        }
+        self.fail_remote_upload();
         if let Some(remote) = self.remote.as_mut() {
             remote.workspace.disconnect();
             remote.companion_provisioned = false;
@@ -7469,28 +7497,37 @@ impl Workbench {
                     None
                 }
                 Operation::UploadResult { path, .. } => {
-                    let pasted = path.to_utf8().ok().map(str::to_owned);
-                    remote.upload = None;
-                    Some(pasted)
+                    let saved = path.to_utf8().ok().map(str::to_owned);
+                    match (saved, upload.answer.take()) {
+                        (Some(path), Some(answer)) => {
+                            remote.upload = None;
+                            let _ = answer.send(Ok(PathBuf::from(path)));
+                            self.wake.wake();
+                            return;
+                        }
+                        (Some(path), None) => {
+                            remote.upload = None;
+                            Some(Some(path))
+                        }
+                        (None, answer) => {
+                            upload.answer = answer;
+                            Some(None)
+                        }
+                    }
                 }
-                Operation::Error { .. } => {
-                    remote.upload = None;
-                    Some(None)
-                }
+                Operation::Error { .. } => Some(None),
                 _ => None,
             }
         };
         let Some(pasted) = outcome else {
             return;
         };
-        let Some(terminal) = self.terminal.as_mut() else {
+        let Some(path) = pasted else {
+            self.fail_remote_upload();
             return;
         };
-        match pasted {
-            Some(path) => {
-                let _ = terminal.finish_remote_image_paste(&path, self.diag.log_mut());
-            }
-            None => terminal.fail_remote_image_paste(),
+        if let Some(terminal) = self.terminal.as_mut() {
+            let _ = terminal.finish_remote_image_paste(&path, self.diag.log_mut());
         }
     }
 
@@ -8208,7 +8245,75 @@ impl Workbench {
         }
     }
 
+    /// Save the image of the user's comments on the server.
+    pub(crate) fn upload_comment_image(&mut self, image: CommentImage) {
+        if let Some(remote) = self.remote.as_mut() {
+            remote.comment_image = Some(image);
+        }
+    }
+
+    /// Start to send that image once it is drawn. Without a connection the
+    /// comments hear that at once.
+    fn pump_comment_image(&mut self) {
+        let Some(remote) = self.remote.as_mut() else {
+            return;
+        };
+        let Some(image) = &remote.comment_image else {
+            return;
+        };
+        let connected = remote.attach_request.is_none() && remote.client.is_some();
+        if connected && remote.upload.is_some() {
+            return;
+        }
+        let drawn = match image.drawn.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(_) => Err("drawing it stopped".to_owned()),
+            Ok(_) if !connected => Err("Made is not connected to the server".to_owned()),
+            Ok(drawn) => drawn,
+        };
+        let Some(CommentImage { answer, .. }) = remote.comment_image.take() else {
+            return;
+        };
+        match drawn {
+            Ok(bytes) => {
+                let upload_id = remote.next_upload;
+                remote.next_upload = remote.next_upload.saturating_add(1);
+                remote.upload = Some(PendingUpload {
+                    upload_id,
+                    bytes,
+                    offset: 0,
+                    begin_id: None,
+                    begin_acked: false,
+                    inflight_chunk: None,
+                    commit_id: None,
+                    answer: Some(answer),
+                });
+            }
+            Err(error) => {
+                let _ = answer.send(Err(error));
+                self.wake.wake();
+            }
+        }
+    }
+
+    /// End the upload in progress, if any, and tell who waits for it.
+    fn fail_remote_upload(&mut self) {
+        let Some(remote) = self.remote.as_mut() else {
+            return;
+        };
+        let Some(upload) = remote.upload.take() else {
+            return;
+        };
+        if let Some(answer) = upload.answer {
+            let _ = answer.send(Err("the server did not take it".to_owned()));
+            self.wake.wake();
+        } else if let Some(terminal) = self.terminal.as_mut() {
+            terminal.fail_remote_image_paste();
+        }
+    }
+
     fn pump_remote_upload(&mut self) {
+        self.pump_comment_image();
         let pending = self
             .terminal
             .as_mut()
@@ -8235,6 +8340,7 @@ impl Workbench {
                     begin_acked: false,
                     inflight_chunk: None,
                     commit_id: None,
+                    answer: None,
                 });
             }
         }
@@ -8259,7 +8365,6 @@ impl Workbench {
                 ) {
                     Ok(id) => upload.begin_id = Some(id),
                     Err(_) => {
-                        remote.upload = None;
                         failed = true;
                     }
                 }
@@ -8290,12 +8395,10 @@ impl Workbench {
                                 }
                             }
                             Err(_) => {
-                                remote.upload = None;
                                 failed = true;
                             }
                         },
                         Err(_) => {
-                            remote.upload = None;
                             failed = true;
                         }
                     }
@@ -8311,7 +8414,6 @@ impl Workbench {
                             }
                         }
                         Err(_) => {
-                            remote.upload = None;
                             failed = true;
                         }
                     }
@@ -8319,13 +8421,7 @@ impl Workbench {
             }
         }
         if failed {
-            self.fail_remote_paste();
-        }
-    }
-
-    fn fail_remote_paste(&mut self) {
-        if let Some(terminal) = self.terminal.as_mut() {
-            terminal.fail_remote_image_paste();
+            self.fail_remote_upload();
         }
     }
 
@@ -8487,7 +8583,7 @@ impl Workbench {
             false
         };
         if fs_activity {
-            self.note_git_fs_activity(now);
+            self.note_git_fs_activity(now, false);
         }
         if self.left_surface != LeftSurface::Preview
             && self
@@ -8521,7 +8617,7 @@ impl Workbench {
         }
         // The debounce ends at a deadline no event marks.
         if let Some(dirty_at) = self.git_status.dirty_at {
-            let due = dirty_at + GIT_STATUS_DEBOUNCE;
+            let due = self.git_status.due(dirty_at);
             if due > now {
                 ctx.request_repaint_after(due - now);
             }
@@ -9242,8 +9338,11 @@ impl Workbench {
             .is_some_and(|metadata| metadata.is_known() && metadata.is_worktree)
     }
 
-    fn note_git_fs_activity(&mut self, now: Instant) {
+    /// Files or the repository changed; `asked` when the user did it here and
+    /// waits to see it.
+    fn note_git_fs_activity(&mut self, now: Instant, asked: bool) {
         if self.is_git_repo() {
+            self.git_status.asked |= asked;
             self.git_status.dirty_at = Some(now);
             self.git_status.consecutive_failures = 0;
         }
@@ -9287,6 +9386,7 @@ impl Workbench {
         self.git_status.loading = true;
         self.git_status.attempted = true;
         self.git_status.request_started_at = Some(Instant::now());
+        self.git_status.asked = false;
         self.pending_git_status.offer(GitStatusJob {
             root,
             toplevel,
@@ -9332,6 +9432,10 @@ impl Workbench {
             }
             self.git_status.loading = false;
             self.git_status.serial += 1;
+            self.git_status.took = self
+                .git_status
+                .request_started_at
+                .map_or(Duration::ZERO, |started| started.elapsed());
             changed = true;
             match result.read {
                 GitStatusRead::Ready(snapshot) => {
@@ -9406,7 +9510,7 @@ impl Workbench {
             self.git_status.dirty_at = None;
             return false;
         }
-        if now.saturating_duration_since(dirty_at) < GIT_STATUS_DEBOUNCE {
+        if now < self.git_status.due(dirty_at) {
             return false;
         }
         if self.git_status.loading {
@@ -9499,7 +9603,7 @@ impl Workbench {
                 let generation = self.worktree.generation;
                 self.request_worktree(root, generation);
             }
-            self.note_git_fs_activity(now);
+            self.note_git_fs_activity(now, true);
             active = true;
         }
         self.branch_writing = writing;
@@ -9608,7 +9712,7 @@ impl Workbench {
                     self.branch_ops.request_list(gate, root);
                 }
             }
-            self.note_git_fs_activity(now);
+            self.note_git_fs_activity(now, true);
         }
         coordinator.tick();
         if let Some(due) = coordinator.next_deadline() {
@@ -9804,7 +9908,7 @@ impl Workbench {
             // What was written is read again: the rows, the head and the
             // counts may all be different now.
             self.discard_step = None;
-            self.note_git_fs_activity(now);
+            self.note_git_fs_activity(now, true);
             active = true;
         }
         active
@@ -10299,6 +10403,10 @@ struct GitStatusRuntime {
     attempted: bool,
     dirty_at: Option<Instant>,
     request_started_at: Option<Instant>,
+    /// How long the last read took.
+    took: Duration,
+    /// The change to read next was made by the user in this tab.
+    asked: bool,
     ready_started_at: Option<Instant>,
     consecutive_failures: u8,
     submodules: std::collections::BTreeSet<PathBuf>,
@@ -10316,6 +10424,8 @@ impl Default for GitStatusRuntime {
             attempted: false,
             dirty_at: None,
             request_started_at: None,
+            took: Duration::ZERO,
+            asked: false,
             ready_started_at: None,
             consecutive_failures: 0,
             submodules: std::collections::BTreeSet::new(),
@@ -10324,6 +10434,17 @@ impl Default for GitStatusRuntime {
 }
 
 impl GitStatusRuntime {
+    /// When a change seen at `dirty_at` is read.
+    fn due(&self, dirty_at: Instant) -> Instant {
+        let gap = if self.asked {
+            Duration::ZERO
+        } else {
+            (self.took * GIT_STATUS_GAP).min(GIT_STATUS_GAP_MAX)
+        };
+        let next = self.request_started_at.map(|started| started + gap);
+        (dirty_at + GIT_STATUS_DEBOUNCE).max(next.unwrap_or(dirty_at))
+    }
+
     fn clear(&mut self) {
         *self = Self {
             generation: self.generation,
@@ -16146,6 +16267,12 @@ mod tests {
                 b"\x1b]7501;state=working:app=claude-code\x07",
             );
             assert!(bench.workbench.claude_tab().unwrap().present());
+            // Output that came with the loss, which no tab has read yet.
+            bench
+                .workbench
+                .terminal_mut()
+                .unwrap()
+                .feed_remote_output(b"\x1b]7501;state=blocked:app=claude-code\x07");
             bench
                 .workbench
                 .remote
@@ -17408,6 +17535,7 @@ mod tests {
                         background: vec![made_remote::protocol::ClaudeBackgroundEntry {
                             name: "Spec task".to_owned(),
                             cwd: remote_path("/bg-spec"),
+                            session_id: String::new(),
                         }],
                     },
                 },
@@ -17508,6 +17636,7 @@ mod tests {
                         background: vec![made_remote::protocol::ClaudeBackgroundEntry {
                             name: "Spec task".to_owned(),
                             cwd: remote_path("/bg-spec"),
+                            session_id: String::new(),
                         }],
                     },
                 },
@@ -24315,6 +24444,7 @@ mod tests {
                         begin_acked: false,
                         inflight_chunk: None,
                         commit_id: None,
+                        answer: None,
                     });
                     if route == "client" {
                         lose(&mut bench);
@@ -29646,6 +29776,28 @@ mod tests {
                 !sync_is_newer(Some(t1), Some(t2)),
                 "older git status never masks newer worktree metadata"
             );
+        }
+
+        #[test]
+        fn a_slow_repository_is_read_less_often_while_it_keeps_changing() {
+            let now = Instant::now();
+            let mut status = GitStatusRuntime::default();
+            // The first change, and any in a small repository, is read at once.
+            assert_eq!(status.due(now), now + GIT_STATUS_DEBOUNCE);
+            status.request_started_at = Some(now);
+            status.took = Duration::from_millis(30);
+            assert_eq!(status.due(now), now + GIT_STATUS_DEBOUNCE);
+            status.took = Duration::from_secs(1);
+            assert_eq!(status.due(now), now + Duration::from_secs(4));
+            status.took = Duration::from_secs(30);
+            assert_eq!(status.due(now), now + GIT_STATUS_GAP_MAX);
+            // What the user did here is not held back.
+            status.asked = true;
+            assert_eq!(status.due(now), now + GIT_STATUS_DEBOUNCE);
+            status.asked = false;
+            // Long after the last read a change waits for nothing.
+            let later = now + Duration::from_secs(60);
+            assert_eq!(status.due(later), later + GIT_STATUS_DEBOUNCE);
         }
 
         #[test]

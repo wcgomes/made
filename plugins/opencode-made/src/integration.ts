@@ -422,7 +422,7 @@ export function createBrowserNote(
   };
 }
 
-/** The skill of the package at `root`. Only the desktop build of Made adds it. */
+/** The skill of the package at `root`. Made's packages add it, for this computer and for servers. */
 export function findBrowserSkill(root: string): string | undefined {
   try {
     const path = fileURLToPath(new URL("./skills/made-browser/SKILL.md", root));

@@ -2,6 +2,8 @@
 //! The PTY spawn case is Unix-only; Windows remotes are unsupported and that
 //! test is not treated as a pass there.
 #[cfg(unix)]
+mod frames;
+#[cfg(unix)]
 #[path = "../../made-app/tests/isolated_home/mod.rs"]
 mod isolated_home;
 
@@ -123,7 +125,14 @@ fn a_frame_the_wire_refuses_is_skipped_and_the_attachment_keeps_writing() {
     let (data_tx, data_rx) = mpsc::sync_channel(8);
     let (queued, signals) = writer_signals();
     let writer = thread::spawn(move || {
-        writer_loop(server, control_rx, data_rx, &AtomicUsize::new(0), &signals)
+        writer_loop(
+            server,
+            control_rx,
+            data_rx,
+            &AtomicUsize::new(0),
+            &AtomicUsize::new(0),
+            &signals,
+        )
     });
     let identity = test_identity();
     for (id, operation) in [
@@ -182,7 +191,16 @@ fn a_refused_frame_of_a_reply_in_parts_gives_its_place_back() {
     let places = Arc::new(AtomicUsize::new(1));
     let taken = Arc::clone(&places);
     let (queued, signals) = writer_signals();
-    let writer = thread::spawn(move || writer_loop(server, control_rx, data_rx, &taken, &signals));
+    let writer = thread::spawn(move || {
+        writer_loop(
+            server,
+            control_rx,
+            data_rx,
+            &taken,
+            &AtomicUsize::new(usize::MAX),
+            &signals,
+        )
+    });
     let refused = Operation::DocumentImageResult {
         document: RemotePath::new(b"/project/a.md".to_vec()).unwrap(),
         target: LinkBytes::new("a.png").unwrap(),
@@ -650,8 +668,9 @@ fn attached_reader_survives_idle_reads_and_close_confirms_over_a_real_socket() {
     if isolated("attached_reader_survives_idle_reads_and_close_confirms_over_a_real_socket") {
         return;
     }
+    use crate::frames::read_envelope;
     use made_remote::supervisor::{
-        capability_bytes, read_envelope, write_envelope, ChildLaunch, Endpoint, Supervisor,
+        capability_bytes, write_envelope, ChildLaunch, Endpoint, Supervisor,
     };
     use std::io::{ErrorKind, Write};
     use std::net::TcpStream;
@@ -780,8 +799,9 @@ mod live {
     //! Real supervisor, real PTY child and the real `made-remote` companion
     //! over a loopback socket, which is the transport the SSH frontend relays.
     use super::*;
+    use crate::frames::read_envelope;
     use made_remote::supervisor::{
-        capability_bytes, read_envelope, write_envelope, ChildLaunch, Endpoint, Supervisor,
+        capability_bytes, write_envelope, ChildLaunch, Endpoint, Supervisor,
     };
     use std::ffi::OsString;
     use std::io::{ErrorKind, Write};
@@ -1646,7 +1666,7 @@ fn browser_reaches_the_attached_client_and_is_dropped_while_detached() {
     let quiet_until = Instant::now() + Duration::from_millis(1500);
     let mut resnapshot_done = false;
     while Instant::now() < quiet_until {
-        match made_remote::supervisor::read_envelope(&mut stream) {
+        match crate::frames::read_envelope(&mut stream) {
             Ok(frame) => {
                 assert!(
                     !matches!(frame.operation, Operation::OpenUrlRequest { .. }),
@@ -2164,6 +2184,75 @@ mod editing {
         session.close(stream);
     }
 
+    /// Terminal output fills the queue of a client that reads slowly. What the
+    /// browsers have to say waits then, and the connection stays. It waits
+    /// behind little: on a slow connection that is what a Ctrl-C waits for too.
+    #[test]
+    fn a_browser_message_waits_behind_a_flood_of_output() {
+        if crate::isolated_home::isolated(
+            "editing::a_browser_message_waits_behind_a_flood_of_output",
+        ) {
+            return;
+        }
+        let folder = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+        let places = made_remote::browser_host::Places {
+            data: folder.path().join("data"),
+            run: folder.path().join("run"),
+            chrome: || None,
+        };
+        let host = made_remote::browser_host::BrowserHost::start(places, None).unwrap();
+        let (session, mut stream) = live::Session::start_tuned(
+            &["--noprofile", "--norc"],
+            false,
+            |_| {},
+            &[],
+            |_| {},
+            |supervisor| supervisor.with_browser(Some(host)),
+        );
+        session.type_text(&mut stream, 2, "yes 'a line of a flood of output'\n");
+        thread::sleep(Duration::from_secs(3));
+        let hello = made_remote::browser_link::ToHost::Hello {
+            density: 1.0,
+            offered: String::new(),
+            shown: Vec::new(),
+            nameless: None,
+        };
+        let mut message = serde_json::to_vec(&hello).unwrap();
+        message.push(0);
+        let mut data = u32::try_from(message.len()).unwrap().to_be_bytes().to_vec();
+        data.extend(message);
+        let data = Chunk::new(data).unwrap();
+        session.request(&mut stream, 3, Operation::BrowserLink { credit: 0, data });
+        thread::sleep(Duration::from_secs(1));
+
+        let limit = Instant::now() + Duration::from_secs(30);
+        let mut before = 0;
+        let answer = loop {
+            assert!(Instant::now() < limit, "the browsers said nothing");
+            match crate::frames::read_envelope(&mut stream) {
+                Ok(frame) => match frame.operation {
+                    Operation::BrowserLink { data, .. } => break data,
+                    Operation::TerminalOutput { data, .. } => before += data.as_bytes().len(),
+                    _ => {}
+                },
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(error) => panic!("the connection ended: {error:?}"),
+            }
+        };
+        let answer = String::from_utf8_lossy(answer.as_bytes()).into_owned();
+        assert!(answer.contains("\"chrome\":false"), "{answer}");
+        assert!(
+            before < 2 * 1024 * 1024,
+            "{before} bytes of output came first"
+        );
+        session.type_text(&mut stream, 4, "\x03");
+        session.close(stream);
+    }
+
     #[test]
     fn diff_branch_and_recoverability_run_hardened_on_the_server_and_no_hook_marker_is_written() {
         if crate::isolated_home::isolated("editing::diff_branch_and_recoverability_run_hardened_on_the_server_and_no_hook_marker_is_written") {
@@ -2585,7 +2674,7 @@ mod editing {
         let mut answers: std::collections::HashMap<u64, Vec<Operation>> = Default::default();
         while !answers.contains_key(&30) {
             assert!(Instant::now() < limit, "no answer to the delete check");
-            match made_remote::supervisor::read_envelope(&mut stream) {
+            match crate::frames::read_envelope(&mut stream) {
                 Ok(frame) => {
                     if frame.request_id == 31 {
                         gate.open();
@@ -2666,7 +2755,7 @@ mod editing {
         // Nothing for the cancelled request ever arrives.
         let until = Instant::now() + Duration::from_millis(1_500);
         while Instant::now() < until {
-            match made_remote::supervisor::read_envelope(&mut stream) {
+            match crate::frames::read_envelope(&mut stream) {
                 Ok(frame) => assert_ne!(frame.request_id, 5, "{:?}", frame.operation),
                 Err(error)
                     if matches!(
@@ -3675,7 +3764,7 @@ mod discard {
         let limit = Instant::now() + Duration::from_secs(2);
         let mut resnapshot = false;
         while Instant::now() < limit {
-            let Ok(frame) = made_remote::supervisor::read_envelope(&mut peer.stream) else {
+            let Ok(frame) = crate::frames::read_envelope(&mut peer.stream) else {
                 continue;
             };
             assert!(
@@ -6193,7 +6282,7 @@ mod rendered_documents {
             )
             .unwrap();
             loop {
-                let frame = made_remote::supervisor::read_envelope(&mut tab.stream).unwrap();
+                let frame = crate::frames::read_envelope(&mut tab.stream).unwrap();
                 if frame.request_id == tab.next {
                     assert_eq!(
                         frame.operation,
@@ -6434,7 +6523,7 @@ mod rendered_documents {
         let limit = Instant::now() + Duration::from_secs(60);
         while !waiting.is_empty() || !echo.contains(marker) {
             assert!(Instant::now() < limit, "{seen:?} {waiting:?}");
-            let Ok(frame) = made_remote::supervisor::read_envelope(&mut tab.stream) else {
+            let Ok(frame) = crate::frames::read_envelope(&mut tab.stream) else {
                 continue;
             };
             match &frame.operation {
@@ -6591,7 +6680,7 @@ mod rendered_documents {
                     Instant::now() < limit,
                     "{frames} frames, then {answered:?} of {later:?}"
                 );
-                let Ok(frame) = made_remote::supervisor::read_envelope(&mut tab.stream) else {
+                let Ok(frame) = crate::frames::read_envelope(&mut tab.stream) else {
                     continue;
                 };
                 if frame.request_id < first {
@@ -6642,7 +6731,7 @@ mod rendered_documents {
             let limit = Instant::now() + Duration::from_secs(30);
             while frames != [80, 80] {
                 assert!(Instant::now() < limit, "{frames:?}");
-                let Ok(frame) = made_remote::supervisor::read_envelope(&mut tab.stream) else {
+                let Ok(frame) = crate::frames::read_envelope(&mut tab.stream) else {
                     continue;
                 };
                 if frame.request_id >= first {
@@ -6659,9 +6748,9 @@ mod frontend_exit {
     //! The real `made-remote --stdio` frontend between a pipe pair (what sshd
     //! provides) and a real supervisor.
     use super::*;
+    use crate::frames::read_envelope;
     use made_remote::supervisor::{
-        capability_bytes, read_envelope, runtime_directory, write_envelope, ChildLaunch, Endpoint,
-        Supervisor,
+        capability_bytes, runtime_directory, write_envelope, ChildLaunch, Endpoint, Supervisor,
     };
     use std::ffi::OsString;
     use std::path::Path;
@@ -7096,12 +7185,13 @@ mod sync {
     //! is acknowledged at once, git runs on its own thread under the tab's one
     //! write slot, and the client asks for the end.
     use super::*;
+    use crate::frames::read_envelope;
     use made_remote::{
         discard_protocol::{RunningWrite, WriteKind},
         git::{GitLimits, GitRunner},
         git_branch::BranchWrite,
         git_sync::{SyncFailureKind, SyncOp, SyncOutcome, SyncRefusal},
-        supervisor::{read_envelope, write_envelope},
+        supervisor::write_envelope,
     };
     use std::{
         fs,

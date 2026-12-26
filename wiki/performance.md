@@ -54,6 +54,17 @@ While a TUI animates or streams, CPU is frames times cost per frame. Contract: R
 - **Compositor parked.** Skipping the egui pass for terminal-only frames needs Made's own winit loop instead of eframe; its readiness review found the terminal pump, wake channel and many eframe behaviors (system font provider, Dock icon, hidden-until-first-paint, Wayland redraw timeout, IME output order) to port, for a measured gain of about 0.6 CPU points. Proposal and findings: commit `7257264`.
 - **VT core kept.** `libghostty-vt` would not lower CPU (parsing is a small share); it stays an option only for ZWJ sequences or Kitty images ([0004](decisions/0004-alacritty-terminal-fallback.md)).
 
+### Large output
+
+A burst is limited by how much a frame takes from the queue, not by parsing.
+
+- **Reads are joined while they wait** (`crates/made-terminal/src/output.rs`, and `client.rs` and `supervisor.rs` of `made-remote`): macOS gives 1 KiB per PTY read and Linux up to 4 KiB, and every queue is bounded in chunks. Without joining, a frame took at most 128 of them. On a server, the output that waits is also bounded in bytes (128 KiB between the program and Made's process there, and 128 KiB in the queue to the client, with bounded socket buffers): whatever comes after a Ctrl-C waits behind it on a slow connection.
+- **A visible terminal parses for at most 7 ms per frame** (`VISIBLE_PUMP_BUDGET`), whatever the bytes, so a fast computer takes more and a slow one still paints and reads keys.
+- 2026-12-26, Apple M4 Pro, release build, `cat` of 58 MB of coloured lines: local 7.0 s before, 0.7 s after; SSH tab to a container on the same computer 4 to 9 s before, 0.7 s after. Endless output (`yes`) takes about 0.8 of a core now, 0.2 before, for more than ten times the output.
+- Unchanged by this: idle 0.0% CPU, spinner at 20 Hz 2%, stream at 60 Hz 4%. While an agent animates, the main thread waits 99.5% of the time.
+
+Git status of a local tab is read again no sooner than four times what the last read took (at most 5 s) while files keep changing; the first change is still read after 200 ms.
+
 ### Measuring terminal CPU
 
 - Harness: `scripts/perf/terminal-cpu.sh <spinner|stream> <hz> [runs]` and `scripts/perf/ghostty-cpu.sh ... --cols C --rows R`; compare medians of **instructions retired** per second.

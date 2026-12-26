@@ -14,6 +14,12 @@ pub(super) const RESTART_AFTER: Duration = Duration::from_millis(300);
 /// Until the stream starts again for a new narrow page without an image.
 pub(super) const IMAGE_LATE: Duration = Duration::from_secs(1);
 
+/// Until the stream starts again when a new connection brought no image.
+pub(super) const FIRST_IMAGE_LATE: Duration = Duration::from_secs(3);
+
+/// Connections in a row without an image before that stops.
+pub(super) const MAX_IMAGELESS: u32 = 3;
+
 /// The size that the page was given, as the stream tells it. When the page is
 /// narrower than Chrome's window, Chrome sends images as wide as its window,
 /// with the page at their left, and leaves out the image after a change of the

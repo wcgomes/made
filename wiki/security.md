@@ -134,10 +134,12 @@ A child's `$BROWSER <url>` is untrusted terminal content and never opens anythin
 
 - **Who may command it:** the `made-browser` helper finds Made through a file in Made's private data folder and a private socket (a pipe limited to the user on Windows). Made runs a command only for a conversation that an open tab shows, and answers with the exact variables of that conversation's browser; variables of the CLI that the caller had are dropped.
 - **Agents' own limits stay:** Made never loosens an agent's sandbox or approvals. Codex asks the user before a browser command leaves its sandbox.
-- **Isolation:** each conversation has its own Chrome and temporary profile in a private folder, removed when it ends. Chrome's sandbox is never turned off.
+- **Isolation:** each conversation has its own Chrome and temporary profile in a private folder, removed when it ends. Made never turns Chrome's sandbox off. `agent-browser` itself starts Chrome without it as root and in Docker, Podman, Kubernetes and LXC, where the container is the isolation; this is accepted.
 - **Page content:** addresses, titles and page text reach neither the log nor the diagnostics. Page icons are loaded by the page's own Chrome, never by Made.
 - **Page text in a message:** when the user comments on a page, labels that the page chose are cut, cleaned of control and direction characters, and quoted; the kind of an element comes from a fixed list. The user sees them in the message field; Made never sends it. What the user typed into fields and editors is not read, but the image shows what the page shows.
-- **Downloads:** only Chrome for Testing, by the pinned `agent-browser`, after the user agreed. Made updates and removes only what it downloaded itself.
+- **Downloads:** only Chrome for Testing, by the pinned `agent-browser`, after the user agreed. Made updates and removes only what it downloaded itself. To a server nothing is downloaded: Chrome or Chromium has to be installed there.
+- **SSH tabs:** the browser runs on the server, commanded by the tab's `made-remote` process with the same rules. Images, input and commands travel inside the tab's SSH connection; no port is forwarded. `agent-browser` is copied from the desktop package after the user agreed, checked by its hash before it can run, and kept in the user's private data folder there.
+- **Accepted on servers:** Chrome and `agent-browser` listen on loopback ports, so other users of the same server could connect to a running browser.
 
 Contract: AB-12 in [`agent-browser`](../specs/agent-browser.md).
 

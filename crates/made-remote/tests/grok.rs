@@ -1445,13 +1445,28 @@ fn install_skips_equal_and_newer_and_installs_missing_or_older_exactly_once() {
         "a newer install stays in place"
     );
 
+    // An equal copy without the browser skill of the shipped one is older. The
+    // fake installer brings no skill, so it is written beside it.
+    let skill = "skills/made-browser";
+    std::fs::create_dir_all(staged.join(skill)).unwrap();
+    std::fs::write(staged.join(skill).join("SKILL.md"), "skill").unwrap();
+    let installed = home.join("installed-plugins/grok-made");
+    write_manifest(&installed, "0.1.0");
+    let report = install_retrying_busy(&fake, &home, &staged, INSTALL_BUDGET);
+    assert_eq!(report.outcome, InstallOutcome::Installed);
+    assert_eq!(fake.argv().len(), ran_once * 2);
+    std::fs::create_dir_all(installed.join(skill)).unwrap();
+    std::fs::write(installed.join(skill).join("SKILL.md"), "skill").unwrap();
+    let report = install_retrying_busy(&fake, &home, &staged, INSTALL_BUDGET);
+    assert_eq!(report.outcome, InstallOutcome::Skipped);
+
     // Older installed copy: exactly one more run.
     write_manifest(&home.join("installed-plugins/grok-made"), "0.0.1");
     let report = install_retrying_busy(&fake, &home, &staged, INSTALL_BUDGET);
     assert_eq!(report.outcome, InstallOutcome::Installed);
     assert_eq!(
         fake.argv().len(),
-        ran_once * 2,
+        ran_once * 3,
         "missing or older installs run exactly once"
     );
 }

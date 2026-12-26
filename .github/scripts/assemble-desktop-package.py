@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Assemble three remote companions, the hash manifest, and native askpass.
+"""Assemble three remote companions with the browser CLI of each, the hash
+manifest, and native askpass.
 
 Missing, empty, oversized, or hash-mismatched artifacts fail this process.
 Nothing here downloads a companion. Callers must already have the build
@@ -10,11 +11,18 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import shutil
 import stat
 import sys
 from pathlib import Path
+
+_spec = importlib.util.spec_from_file_location(
+    "fetch_agent_browser", Path(__file__).with_name("fetch-agent-browser.py")
+)
+fetch_agent_browser = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(fetch_agent_browser)
 
 TARGETS = (
     "x86_64-unknown-linux-gnu",
@@ -27,6 +35,8 @@ CODEX_FILES = (
     "plugins/codex-made/plugins/made-codex/hooks/hooks.json",
     "plugins/codex-made/plugins/made-codex/bin/made-codex-status",
 )
+# The plugin packages, in the order the companion lists their browser skill.
+PACKAGES = ("opencode-made", "grok-made", "claude-code-made", "antigravity-made", "codex-made/plugins/made-codex")
 FILES = (
     "made-remote",
     "plugins/opencode-made/package.json",
@@ -47,6 +57,11 @@ FILES = (
     "plugins/antigravity-made/hooks.json",
     "plugins/antigravity-made/bin/made-antigravity-status",
     *CODEX_FILES,
+    *(
+        f"plugins/{package}/skills/made-browser/{name}"
+        for package in PACKAGES
+        for name in ("SKILL.md", "bin/agent", "bin/made-browser")
+    ),
 )
 MAX_BYTES = 128 * 1024 * 1024
 
@@ -162,10 +177,11 @@ def copy_tree(source: Path, destination: Path) -> None:
         "plugins/claude-code-made/bin/made-claude-status",
         "plugins/antigravity-made/bin/made-antigravity-status",
         CODEX_FILES[-1],
+        *(name for name in FILES if name.endswith("/bin/made-browser")),
     ):
         hook = destination / name
         if not hook.is_file() or hook.stat().st_size <= 0:
-            fail(f"copied native hook is missing or empty: {hook}")
+            fail(f"copied native executable is missing or empty: {hook}")
         # Workflow artifact download does not preserve modes, so the executable
         # bit is restored here exactly like the companion's.
         hook.chmod(hook.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
@@ -235,6 +251,22 @@ def verify_open_url(askpass: Path, manifest_path: Path) -> tuple[Path, dict]:
     return path, {"name": path.name, "size": size, "sha256": digest}
 
 
+def add_agent_browser(source: Path, destination: Path, target: str) -> dict:
+    """Put the pinned browser CLI for `target` beside its companion.
+
+    It is not one of the staged files: Made sends it to a server only when the
+    user first allows the browser there."""
+    version, asset = fetch_agent_browser.pinned(target)
+    if not source.is_file() or source.is_symlink():
+        fail(f"agent-browser missing for {target}: {source}")
+    shutil.copyfile(source, destination)
+    destination.chmod(0o755)
+    digest = sha256(destination)
+    if digest != asset["sha256"]:
+        fail(f"hash mismatch for {target}: {source} is not {asset['name']} {version}")
+    return {"name": destination.name, "version": version, "size": destination.stat().st_size, "sha256": digest}
+
+
 def rehash_installed(stage: Path, target: str, expected: list[dict]) -> None:
     root = stage / "remote" / target
     for record in expected:
@@ -247,6 +279,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--stage", type=Path, required=True)
     parser.add_argument("--companions", type=Path, required=True)
+    parser.add_argument("--agent-browsers", type=Path, required=True, help="folder with <target>/agent-browser")
     parser.add_argument("--askpass", type=Path, required=True)
     parser.add_argument("--askpass-manifest", type=Path, required=True)
     parser.add_argument("--desktop-target", required=True)
@@ -287,6 +320,9 @@ def main() -> None:
             if leftover.exists():
                 leftover.unlink()
         rehash_installed(stage, target, verified[target]["files"])
+        verified[target]["agent_browser"] = add_agent_browser(
+            args.agent_browsers / target / "agent-browser", remote / target / "agent-browser", target
+        )
 
     destination_askpass = stage / askpass["name"]
     if destination_askpass.exists():
@@ -320,7 +356,8 @@ def main() -> None:
     if reread != package_manifest:
         fail("written hash manifest does not round-trip")
     for target in TARGETS:
-        rehash_installed(stage, target, reread["targets"][target]["files"])
+        record = reread["targets"][target]
+        rehash_installed(stage, target, [*record["files"], record["agent_browser"]])
     if sha256(destination_askpass) != reread["askpass"]["sha256"]:
         fail("askpass diverged from the written manifest")
     if sha256(destination_open_url) != reread["open_url"]["sha256"]:

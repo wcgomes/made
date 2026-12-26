@@ -59,8 +59,10 @@ const IMMEDIATE: Duration = Duration::from_millis(120);
 const WATCHED: Duration = Duration::from_millis(400);
 /// Follow changes show within the existing session-follow budget.
 const FOLLOW: Duration = Duration::from_millis(500);
-/// A source that starts a process (git) before it delivers.
-const SPAWNED: Duration = Duration::from_millis(300);
+/// A source that starts a process (git) before it delivers. How long that
+/// takes depends on the machine (470 ms seen on macOS CI): that the result
+/// came by a wake and not by a timer is told by what asked for the frame.
+const SPAWNED: Duration = Duration::from_secs(3);
 /// Slice of idle time run between checks of what is shown.
 const STEP: Duration = Duration::from_millis(4);
 

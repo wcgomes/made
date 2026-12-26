@@ -413,3 +413,12 @@ Every published release MUST be updatable in-app from the immediately previous p
 - Given an installed build with a downloaded update and a running Made instance of that install
 - When the command-line entry is invoked with the apply flag
 - Then it exits non-zero with a message naming the running instance, changes no installed files, and the running instance is unaffected
+
+### Requirement: Browser command for servers (REL-13)
+
+Every release package MUST carry the pinned `agent-browser` for each companion platform beside that companion, unchanged and verified against the pinned hash when it is packaged, with its notices. A package without one of them MUST fail the release.
+
+#### Scenario: Package contents
+- Given a release package of any desktop platform
+- When its companion folders are listed
+- Then each of the three has `agent-browser` with the pinned hash

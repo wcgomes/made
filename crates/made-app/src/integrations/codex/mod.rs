@@ -345,12 +345,14 @@ impl CodexTabState {
 }
 
 impl TabState for CodexTabState {
-    /// A server's snapshot carries no identifier, so a remote tab reports none.
     fn reported_session(&self) -> Option<String> {
         self.tracker.as_ref()?.session_id().map(str::to_owned)
     }
 
     fn displayed_conversation(&self) -> Option<String> {
+        if let Some(remote) = &self.remote {
+            return remote.session_id.clone();
+        }
         self.tracker
             .as_ref()?
             .displayed_session_id()

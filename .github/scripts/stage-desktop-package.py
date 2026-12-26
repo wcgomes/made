@@ -33,11 +33,17 @@ ROOT = Path(__file__).resolve().parents[2]
 UPDATE_REPO = "wcgomes/made"
 BROWSER_NOTICES = "THIRD-PARTY-NOTICES-browser.txt"
 
-_spec = importlib.util.spec_from_file_location(
-    "fetch_agent_browser", Path(__file__).with_name("fetch-agent-browser.py")
-)
-fetch_agent_browser = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(fetch_agent_browser)
+
+def sibling(name: str):
+    """Another script of this folder, as a module."""
+    spec = importlib.util.spec_from_file_location(name.replace("-", "_"), Path(__file__).with_name(f"{name}.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+fetch_agent_browser = sibling("fetch-agent-browser")
+stage_browser_skill = sibling("stage-browser-skill").stage_browser_skill
 
 COMPANION_TARGETS = [
     "x86_64-unknown-linux-gnu",
@@ -106,29 +112,6 @@ def metadata(root: Path, profile: str, target: str, windows: bool) -> dict:
         data["installer"] = "none"
         data["auto_update"] = "none"
     return data
-
-
-def stage_browser_skill(root: Path, helper: Path, exe: str, plugins: Path) -> None:
-    """Add the browser skill to every plugin package.
-
-    Not part of the packages' own scripts: SSH companions share those, and have
-    no browser."""
-    if not helper.is_file() or helper.stat().st_size <= 0:
-        fail(f"browser helper missing or empty: {helper}")
-    source = root / "plugins/made-browser"
-    for entry in json.loads((source / "agents.json").read_text(encoding="utf-8")):
-        package = plugins / entry["folder"]
-        if not package.is_dir():
-            fail(f"no {entry['folder']} package for the browser skill")
-        binaries = package / "skills/made-browser/bin"
-        binaries.mkdir(parents=True)
-        shutil.copyfile(source / "SKILL.md", binaries.parent / "SKILL.md")
-        program = binaries / f"made-browser{exe}"
-        shutil.copyfile(helper, program)
-        if os.name != "nt":
-            program.chmod(0o755)
-        # The helper reads which agent it belongs to.
-        (binaries / "agent").write_bytes(f"{entry['agent']} {entry['variable']}\n".encode())
 
 
 def stage_agent_browser(root: Path, browser: Path, target: str, exe: str, out: Path) -> None:

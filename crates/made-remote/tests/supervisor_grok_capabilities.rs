@@ -3,15 +3,15 @@
 //! so this file holds exactly one test that sets it.
 #![cfg(unix)]
 
+mod frames;
 #[path = "../../made-app/tests/isolated_home/mod.rs"]
 mod isolated_home;
 
+use frames::read_envelope;
 use isolated_home::isolated;
 use made_remote::{
     protocol::*,
-    supervisor::{
-        capability_bytes, read_envelope, write_envelope, ChildLaunch, Endpoint, Supervisor,
-    },
+    supervisor::{capability_bytes, write_envelope, ChildLaunch, Endpoint, Supervisor},
 };
 use std::{
     ffi::OsString,

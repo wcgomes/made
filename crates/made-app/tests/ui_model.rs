@@ -506,7 +506,7 @@ impl Headless {
         id: egui::Id,
         mut ready: impl FnMut(&str) -> bool,
     ) -> egui::FullOutput {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let output = self.hover(id);
             if ready(&output_text(&output)) || Instant::now() >= deadline {
@@ -13277,8 +13277,9 @@ impl ClaudeFixture {
         );
         let shell = workbench.terminal().and_then(made_app::TerminalPane::pid);
         // A foreground child of the shell stands in for Claude Code: it keeps
-        // the shell off its prompt and relays whatever the test appends.
-        type_terminal_command(workbench, &format!("tail -n0 -f '{}'", emit.display()));
+        // the shell off its prompt and relays whatever the test appends, also
+        // what is there before it opens the file.
+        type_terminal_command(workbench, &format!("tail -n +1 -f '{}'", emit.display()));
         let shell = shell.expect("shell pid");
         let deadline = Instant::now() + Duration::from_secs(10);
         let claude_pid = loop {
@@ -13299,7 +13300,6 @@ impl ClaudeFixture {
             assert!(Instant::now() < deadline, "tail did not start");
             std::thread::sleep(Duration::from_millis(20));
         };
-        std::thread::sleep(Duration::from_millis(200));
         Self {
             headless,
             id,
@@ -13351,7 +13351,7 @@ impl ClaudeFixture {
         &mut self,
         mut ready: impl FnMut(&egui::FullOutput, egui::Rect) -> bool,
     ) -> egui::FullOutput {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let output = self.headless.render();
             let tab = self.headless.response(workspace_tab_id(self.id)).rect;

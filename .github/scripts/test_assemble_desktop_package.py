@@ -81,6 +81,19 @@ class AssembleDesktopPackageTest(unittest.TestCase):
             (root / "manifest.json").write_text(json.dumps(manifest))
             (root / "SHA256SUMS").write_text("".join(f"{r['sha256']}  {r['name']}\n" for r in records))
 
+        self.browsers = self.tmp / "browsers"
+        assets = {}
+        for target in assemble.TARGETS:
+            data = f"browser for {target}".encode()
+            (self.browsers / target).mkdir(parents=True)
+            (self.browsers / target / "agent-browser").write_bytes(data)
+            assets[target] = {"name": f"agent-browser-{target}", "sha256": digest(data)}
+        pins = self.tmp / "pins.json"
+        pins.write_text(json.dumps({"version": "1.2.3", "assets": assets}))
+        patched = mock.patch.object(assemble.fetch_agent_browser, "PINS", pins)
+        patched.start()
+        self.addCleanup(patched.stop)
+
         self.askpass_dir = self.tmp / "askpass"
         self.askpass_dir.mkdir()
         self.askpass = self.askpass_dir / "made-askpass"
@@ -112,6 +125,7 @@ class AssembleDesktopPackageTest(unittest.TestCase):
             "assemble-desktop-package.py",
             "--stage", str(self.stage),
             "--companions", str(self.companions),
+            "--agent-browsers", str(self.browsers),
             "--askpass", str(self.askpass),
             "--askpass-manifest", str(self.askpass_dir / "manifest.json"),
             "--desktop-target", DESKTOP_TARGET,
@@ -134,6 +148,40 @@ class AssembleDesktopPackageTest(unittest.TestCase):
         manifest = json.loads((self.stage / "remote/manifest.json").read_text())
         self.assertEqual(manifest["open_url"]["name"], "made-open")
 
+    @unittest.skipIf(os.name == "nt", "Windows has no executable bits")
+    def test_browser_parts_of_a_server_can_run(self) -> None:
+        for target in assemble.TARGETS:
+            for path in (self.companions / target).rglob("*"):
+                if path.is_file():
+                    path.chmod(0o644)
+        self.run_assembly()
+        for target in assemble.TARGETS:
+            root = self.stage / "remote" / target
+            helpers = [path for path in root.rglob("made-browser") if path.is_file()]
+            self.assertEqual(len(helpers), 5, target)
+            for path in [*helpers, root / "agent-browser"]:
+                self.assertTrue(path.stat().st_mode & stat.S_IXUSR, path)
+
+    def test_the_browser_of_each_server_is_the_pinned_one(self) -> None:
+        self.run_assembly()
+        targets = json.loads((self.stage / "remote/manifest.json").read_text())["targets"]
+        for target in assemble.TARGETS:
+            data = (self.stage / "remote" / target / "agent-browser").read_bytes()
+            self.assertEqual(data, f"browser for {target}".encode())
+            self.assertEqual(targets[target]["agent_browser"]["sha256"], digest(data))
+            self.assertNotIn("agent-browser", [item["name"] for item in targets[target]["files"]])
+
+    def test_missing_or_tampered_browser_of_a_server_fails(self) -> None:
+        path = self.browsers / assemble.TARGETS[1] / "agent-browser"
+        path.write_bytes(b"tampered")
+        self.assert_refuses("is not agent-browser-")
+        path.unlink()
+        path.parent.rmdir()
+        for leftover in sorted((self.stage / "remote").rglob("*"), reverse=True):
+            leftover.rmdir() if leftover.is_dir() else leftover.unlink()
+        (self.stage / "remote").rmdir()
+        self.assert_refuses("agent-browser missing for")
+
     def test_missing_or_tampered_made_open_fails(self) -> None:
         (self.askpass_dir / "made-open").write_bytes(b"tampered")
         self.assert_refuses("made-open hash or size")
@@ -141,7 +189,7 @@ class AssembleDesktopPackageTest(unittest.TestCase):
         self.assert_refuses("made-open missing")
 
     def test_each_companion_set_carries_22_artifacts_and_target_hooks(self) -> None:
-        self.assertEqual(len(assemble.FILES), 22)
+        self.assertEqual(len(assemble.FILES), 37)
         for name in CLAUDE_FILES + CODEX_FILES:
             self.assertIn(name, assemble.FILES)
         self.run_assembly()

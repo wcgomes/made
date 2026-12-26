@@ -890,6 +890,7 @@ fn grok_capabilities_are_backward_safe_and_session_snapshot_is_not_overloaded() 
         python3: false,
         watch_dirs: false,
         start_shell: false,
+        browser: false,
         ..caps
     })
     .unwrap();
@@ -1083,7 +1084,7 @@ fn the_claude_listing_trigger_carries_no_input_or_title_bytes() {
 }
 
 #[test]
-fn claude_listing_results_relay_only_pid_cwd_and_background_name_cwd() {
+fn claude_listing_results_relay_only_pid_cwd_and_background_name_cwd_and_id() {
     // The owned pid's listed directory rides the session it belongs to.
     let session = serde_json::to_value(claude_session("s1", 7)).unwrap();
     let mut keys: Vec<&str> = session
@@ -1110,14 +1111,19 @@ fn claude_listing_results_relay_only_pid_cwd_and_background_name_cwd() {
         background: vec![ClaudeBackgroundEntry {
             name: "Spec task".to_owned(),
             cwd: path("/work/spec"),
+            session_id: "s2".to_owned(),
         }],
     };
     let encoded = serde_json::to_value(&listing).unwrap();
     assert_eq!(
         encoded["background"][0].as_object().unwrap().len(),
-        2,
-        "only name and cwd"
+        3,
+        "only name, cwd and session id"
     );
+    // A companion from before the browser sends no id.
+    let older = serde_json::json!({"name": "x", "cwd": [47]});
+    let older: ClaudeBackgroundEntry = serde_json::from_value(older).unwrap();
+    assert_eq!(older.session_id, "");
     assert_eq!(
         serde_json::from_value::<ClaudeListingResult>(encoded).unwrap(),
         listing
@@ -1192,6 +1198,7 @@ fn claude_frames_are_bounded_and_oversized_ones_are_rejected() {
     let entry = |name: &str| ClaudeBackgroundEntry {
         name: name.to_owned(),
         cwd: path("/work"),
+        session_id: String::new(),
     };
     listing(vec![entry("a"); MAX_CLAUDE_BACKGROUND])
         .validate()
@@ -3723,6 +3730,7 @@ mod rendered_documents {
             python3: false,
             watch_dirs: false,
             start_shell: false,
+            browser: false,
             editing: false,
             media: false,
             file_ops: false,
@@ -4756,6 +4764,7 @@ fn codex_state_is_additive_and_rejects_unsanitized_session_metadata() {
             title: Some("Session title".into()),
             working: true,
         }),
+        session_id: Some("thread-1".into()),
     };
     let reply = response(
         &asked,

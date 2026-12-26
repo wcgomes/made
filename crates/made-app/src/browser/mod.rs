@@ -7,19 +7,21 @@
 //! is temporary: the browser's end discards its sign-ins.
 
 use std::collections::{HashMap, VecDeque};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::io::{BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine as _;
 use eframe::egui;
+use made_platform::browser_folder::Folder;
 use made_platform::{AppPaths, PlatformFamily};
+use made_remote::browser_link::{BrowserInfo, Door, PanelLink};
 use serde_json::{json, Value};
 use tungstenite::protocol::Role;
 use tungstenite::{Message, WebSocket};
@@ -33,6 +35,7 @@ mod feedback;
 mod feedback_view;
 mod pages;
 mod pool;
+mod server;
 mod session;
 mod size_view;
 mod stream;
@@ -52,6 +55,7 @@ pub(crate) use pool::Known;
 pub(crate) use pool::Places;
 use pool::TabId;
 pub(crate) use pool::{end_all, Conversation, Pool};
+use server::{Host, Line, ServerBrowser, NO_CHROME};
 use session::*;
 use stream::*;
 use tasks::*;
@@ -63,7 +67,7 @@ use viewport::*;
 const TOOLS_DIR: &str = "browser";
 /// How the errors begin that downloading a Chrome may solve.
 const NOT_STARTED: &str = "The browser did not start";
-const NOT_FOUND: &str = "No Chrome was found on this computer";
+const NOT_FOUND: &str = "No Chrome was found";
 
 /// The packaged CLI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -348,6 +352,29 @@ impl PaneBrowser {
         }
     }
 
+    /// Let an SSH tab have the browsers of its server, which the user calls
+    /// `name`, through `link`. `cli` is the browser command for that server.
+    pub(crate) fn join_server(
+        &mut self,
+        name: &str,
+        cli: PathBuf,
+        link: PanelLink,
+        wake: &AppWake,
+    ) {
+        if self.joined.is_none() {
+            self.join_pool(Pool::of_server(name.to_owned(), cli, wake));
+        }
+        if let Some((pool, _)) = &self.joined {
+            pool.connect(link);
+        }
+    }
+
+    /// The server of an SSH tab, the megabytes to send there, and why that
+    /// failed before.
+    pub(crate) fn server_question(&self) -> Option<(String, u64, Option<String>)> {
+        Some(self.joined.as_ref()?.0.server()?.question())
+    }
+
     pub(crate) fn join_pool(&mut self, pool: Arc<Pool>) {
         let tab = pool.open_tab();
         self.joined = Some((pool, tab));
@@ -599,10 +626,11 @@ impl PaneBrowser {
 
     /// Whether a browser waits for the user's answer about a download.
     pub(crate) fn asks(&self) -> bool {
-        self.waiting() == Some(Setup::Ask)
+        matches!(self.waiting(), Some(Setup::Ask | Setup::Send))
     }
 
-    /// The answer: download a Chrome, or use the installed one.
+    /// The answer: download a Chrome, or use the installed one. For an SSH tab:
+    /// send the browser command to its server.
     pub(crate) fn choose_chrome(&mut self, download: bool) {
         if let Some((pool, _)) = &self.joined {
             let saved = pool.choose_chrome(download);
@@ -786,8 +814,9 @@ mod tests {
     #[test]
     fn the_newest_profile_tells_where_chrome_listens() {
         let folder = tempfile::tempdir().unwrap();
-        assert_eq!(chrome_address(&folder.path().join("none")), None);
-        assert_eq!(chrome_address(folder.path()), None);
+        let chrome_port = |path: PathBuf| Folder(path).chrome_port();
+        assert_eq!(chrome_port(folder.path().join("none")), None);
+        assert_eq!(chrome_port(folder.path().into()), None);
         std::fs::write(folder.path().join("b.pid"), "1").unwrap();
         let now = std::time::SystemTime::now();
         for (profile, text, ago) in [("b", "51222\n/devtools/browser/x", 0), ("a", "1\n/x", 9)] {
@@ -797,8 +826,7 @@ mod tests {
             let file = std::fs::File::options().write(true).open(&note).unwrap();
             file.set_modified(now - Duration::from_secs(ago)).unwrap();
         }
-        let found = chrome_address(folder.path());
-        assert_eq!(found, Some("127.0.0.1:51222".parse().unwrap()));
+        assert_eq!(chrome_port(folder.path().into()), Some(51222));
     }
 
     #[test]
@@ -1059,7 +1087,16 @@ mod tests {
 
     /// What Chrome says of all its tabs.
     fn chrome_tabs(browser: &Browser) -> String {
-        let host = chrome_address(&browser.launcher.folder.0).unwrap();
+        let host = std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            browser
+                .launcher
+                .local()
+                .unwrap()
+                .folder
+                .chrome_port()
+                .unwrap(),
+        ));
         let mut stream = TcpStream::connect(host).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
@@ -1108,7 +1145,11 @@ mod tests {
     #[test]
     #[ignore = "runs the staged agent-browser and an installed Chrome"]
     fn live_unused_browser_closes_and_a_watched_one_stays() {
-        let limit = Duration::from_millis(IDLE_TIMEOUT_MS.parse().unwrap());
+        let limit = Duration::from_millis(
+            made_platform::browser_folder::IDLE_TIMEOUT_MS
+                .parse()
+                .unwrap(),
+        );
         assert_eq!(limit, Duration::from_secs(600));
         assert!(KEEP_OPEN_EVERY * 2 < limit);
         let temp = short_temp();
@@ -1126,7 +1167,14 @@ mod tests {
         });
         // As in every frame.
         pane.set_watching(true);
-        let folder = pane.browser().unwrap().launcher.folder.clone();
+        let folder = pane
+            .browser()
+            .unwrap()
+            .launcher
+            .local()
+            .unwrap()
+            .folder
+            .clone();
         let pid = || std::fs::read_to_string(folder.pid_file()).ok();
         let first = pid();
         // Nobody does anything: Made asks something now and then.
@@ -1561,7 +1609,7 @@ mod tests {
         let browser = pool.obtain(first_tab).unwrap();
         assert!(browser.start().wait_ready(&|| true));
         let agent = |args: &[&str]| command(&pool.browser(first_tab).unwrap(), args);
-        let pid_file = browser.launcher.folder.pid_file();
+        let pid_file = browser.launcher.local().unwrap().folder.pid_file();
         drop(browser);
         assert!(!pid_file.exists(), "nothing runs before it is needed");
 
@@ -1594,7 +1642,14 @@ mod tests {
         assert_eq!(agent(&["eval", "devicePixelRatio"]), "1.5");
         assert!(first.page().url.ends_with("/agent"));
         // A page of another site cannot watch it.
-        let port = pool.browser(first_tab).unwrap().launcher.folder.port_file();
+        let port = pool
+            .browser(first_tab)
+            .unwrap()
+            .launcher
+            .local()
+            .unwrap()
+            .folder
+            .port_file();
         let port = std::fs::read_to_string(port).unwrap().trim().to_owned();
         let knock = |origin: &str| {
             let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
@@ -1696,9 +1751,16 @@ mod tests {
             (agent(&["get", "title"]) == "answer:--json").then_some(())
         });
         // A link that opens a new tab can be followed and closed.
+        // Chrome may leave out a click that comes just as a dialog has closed.
         click(20, 240);
+        let mut clicked = Instant::now();
         let tab = until("a second tab", || {
-            first.page().tabs.into_iter().find(|tab| !tab.active)
+            let tab = first.page().tabs.into_iter().find(|tab| !tab.active);
+            if tab.is_none() && clicked.elapsed() > Duration::from_secs(5) {
+                click(20, 240);
+                clicked = Instant::now();
+            }
+            tab
         });
         first.select_tab(&tab.id);
         until("the second tab", || {
@@ -1819,7 +1881,16 @@ mod tests {
         second.set_watching(true);
         until("the same image", || second.take_frame());
         first.show(talk("three"));
-        let folder = |tab| pool.browser(tab).unwrap().launcher.folder.0.clone();
+        let folder = |tab| {
+            pool.browser(tab)
+                .unwrap()
+                .launcher
+                .local()
+                .unwrap()
+                .folder
+                .0
+                .clone()
+        };
         let (shared, own) = (folder(second_tab), folder(first_tab));
         first.shutdown();
         until("the end of the closed tab's browser", || {
@@ -1829,7 +1900,14 @@ mod tests {
 
         // A browser whose background process was killed is not running, and the
         // next address starts it again.
-        let pid_file = pool.browser(second_tab).unwrap().launcher.folder.pid_file();
+        let pid_file = pool
+            .browser(second_tab)
+            .unwrap()
+            .launcher
+            .local()
+            .unwrap()
+            .folder
+            .pid_file();
         let pid = std::fs::read_to_string(&pid_file).unwrap();
         let (program, arguments) = match PlatformFamily::current() {
             PlatformFamily::Windows => ("taskkill", ["/F", "/PID"].as_slice()),
@@ -1887,13 +1965,13 @@ mod tests {
         assert_eq!(second.page().error, None);
         // One that runs stays when a command fails.
         runner.run_task(&Task::SelectTab("t9".into())).unwrap_err();
-        assert!(runner.launcher.folder.is_alive());
+        assert!(runner.launcher.local().unwrap().folder.is_alive());
         // An agent may close it and open it again while Made asks.
         let asking = AtomicBool::new(true);
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 while asking.load(Ordering::Acquire) {
-                    if runner.launcher.folder.is_alive() {
+                    if runner.launcher.local().unwrap().folder.is_alive() {
                         let _ = runner.run_task(&Task::CheckDialog);
                     }
                 }
@@ -1905,15 +1983,20 @@ mod tests {
                         runner.launcher.run(&["open", "about:blank"])
                     };
                     // A command that comes just as Made ends the browser of its
-                    // own question may fail in these ways, but not again.
-                    reopen().or_else(|error| {
-                        let ended = ["no response came back", "exited during startup"];
-                        if !ended.iter().any(|ending| error.contains(ending)) {
-                            return Err(error);
+                    // own question may fail in these ways. Made asks without a
+                    // pause here, so this can happen a few times in a row.
+                    let ended = ["no response came back", "exited during startup"];
+                    let mut result = reopen();
+                    for _ in 0..4 {
+                        match &result {
+                            Err(error) if ended.iter().any(|ending| error.contains(ending)) => {
+                                eprintln!("reopened again after: {error}");
+                                result = reopen();
+                            }
+                            _ => break,
                         }
-                        eprintln!("reopened again after: {error}");
-                        reopen()
-                    })
+                    }
+                    result
                 })
                 .collect();
             asking.store(false, Ordering::Release);
@@ -2013,7 +2096,7 @@ mod tests {
         drop(shown);
 
         // It ends with the last tab that showed it.
-        let folder = early.launcher.folder.0.clone();
+        let folder = early.launcher.local().unwrap().folder.0.clone();
         drop((early, other));
         pool.show(two, talk("a"));
         pool.close_tab(one);
@@ -2219,9 +2302,9 @@ mod tests {
 
     #[test]
     fn the_cli_is_never_told_of_ci_which_ends_the_sandbox() {
-        let launcher = Launcher {
+        let local = Local {
             tools: BrowserTools { cli: "cli".into() },
-            folder: session::Folder("b".into()),
+            folder: Folder("b".into()),
             chrome: pool::Places {
                 tools: BrowserTools { cli: "cli".into() },
                 run: "run".into(),
@@ -2229,11 +2312,9 @@ mod tests {
                 home: "home".into(),
             }
             .chrome(),
-            density: 1.0,
             started: Arc::default(),
-            failed: Arc::default(),
         };
-        let command = launcher.command(&["open"]);
+        let command = local.command(Vec::new(), &["open"]);
         assert!(command
             .get_envs()
             .any(|(name, value)| name == "CI" && value.is_none()));
@@ -2244,26 +2325,32 @@ mod tests {
         let library = "✗ driver_failed_to_start: Auto-launch failed: Chrome exited early\n\
             Chrome stderr (last 1 lines):\n  libnss3.so: cannot open";
         assert_eq!(
-            start_error(library).as_deref(),
+            start_error(library, "computer").as_deref(),
             Some("The browser did not start: libnss3.so: cannot open")
         );
         assert_eq!(
-            start_error("✗ driver_failed_to_start: no port").as_deref(),
+            start_error("✗ driver_failed_to_start: no port", "computer").as_deref(),
             Some("The browser did not start: no port")
         );
         // As `format_chrome_launch_error` of the pinned CLI writes them.
         let sandbox = "✗ driver_failed_to_start: Auto-launch failed: Chrome exited early (exit code: 133)\n\
             Chrome stderr:\n  [4242:4242:1224/101500.123456:FATAL:zygote_host_impl_linux.cc(128)] No usable sandbox!";
         assert_eq!(
-            start_error(sandbox).as_deref(),
+            start_error(sandbox, "computer").as_deref(),
             Some("The browser did not start: No usable sandbox!")
         );
         let apparmor = format!(
             "{sandbox}\nHint: AppArmor restricts unprivileged user namespaces on this system \
              (kernel.apparmor_restrict_unprivileged_userns=1), which likely blocks the sandbox"
         );
-        assert!(start_error(&apparmor).unwrap().contains("AppArmor"));
-        assert!(start_error("✗ engine_not_installed: Chrome not found. Checked:\n  /a").is_some());
+        assert!(start_error(&apparmor, "computer")
+            .unwrap()
+            .contains("AppArmor"));
+        assert!(start_error(
+            "✗ engine_not_installed: Chrome not found. Checked:\n  /a",
+            "computer"
+        )
+        .is_some());
         // As the loader of glibc writes it.
         let loader =
             "✗ driver_failed_to_start: Auto-launch failed: Chrome exited early (exit code: 127)\n\
@@ -2271,10 +2358,13 @@ mod tests {
             error while loading shared libraries: libnss3.so: cannot open shared object file: \
             No such file or directory";
         assert_eq!(
-            start_error(loader).as_deref(),
+            start_error(loader, "computer").as_deref(),
             Some("The browser did not start: this computer lacks the library libnss3.so")
         );
-        assert_eq!(start_error("✗ net::ERR_CONNECTION_REFUSED"), None);
+        assert_eq!(
+            start_error("✗ net::ERR_CONNECTION_REFUSED", "computer"),
+            None
+        );
     }
 
     /// A Chrome that cannot start for the agent's command shows why in the
@@ -2456,7 +2546,9 @@ mod tests {
         let agent = std::thread::spawn(move || start.wait_ready(&|| true));
         let browser = pane.browser().unwrap();
         until("a question", || pane.asks().then_some(()));
-        assert!(!agent.is_finished() && !browser.launcher.folder.pid_file().exists());
+        assert!(
+            !agent.is_finished() && !browser.launcher.local().unwrap().folder.pid_file().exists()
+        );
         pane.choose_chrome(false);
         assert!(agent.join().unwrap());
         command(&browser, &["open", "about:blank"]);
@@ -2469,5 +2561,207 @@ mod tests {
         drop(browser);
         pane.shutdown();
         until("no browser", || (folders(&run) == 0).then_some(()));
+    }
+
+    /// A tab whose browsers run on a server, which is this computer with
+    /// folders of its own.
+    struct ServerTab {
+        pane: PaneBrowser,
+        host: made_remote::browser_host::BrowserHost,
+        temp: tempfile::TempDir,
+    }
+
+    impl ServerTab {
+        fn new(cli: PathBuf, chrome: fn() -> Option<PathBuf>) -> Self {
+            let temp = short_temp();
+            let places = made_remote::browser_host::Places {
+                data: temp.path().join("data"),
+                run: temp.path().join("run"),
+                chrome,
+            };
+            let host = made_remote::browser_host::BrowserHost::start(places, None).unwrap();
+            let mut tab = Self {
+                pane: PaneBrowser::default(),
+                host,
+                temp,
+            };
+            tab.connect(cli);
+            tab
+        }
+
+        fn connect(&mut self, cli: PathBuf) {
+            let panel = PanelLink::new(|| {});
+            let link = made_remote::browser_link::HostLink::new(|| {});
+            self.host.attach(link.clone());
+            made_remote::browser_link::carry(panel.clone(), link);
+            self.pane.join_server("devbox", cli, panel, &AppWake::new());
+            until("the server's first word", || {
+                let (pool, _) = self.pane.joined.as_ref()?;
+                pool.server()?.is_connected().then_some(())
+            });
+        }
+
+        /// Open `address` and agree to send the browser.
+        fn open(&mut self, address: &str) {
+            assert!(self.pane.open(address));
+            until("the question", || self.pane.asks().then_some(()));
+            let (server, _, failure) = self.pane.server_question().unwrap();
+            assert_eq!((server.as_str(), failure), ("devbox", None));
+            self.pane.choose_chrome(true);
+        }
+    }
+
+    /// The server names agents, which must be known here.
+    fn server_talk(id: &str) -> Conversation {
+        Conversation {
+            agent: "claude-code",
+            ..talk(id)
+        }
+    }
+
+    #[test]
+    fn a_server_tab_asks_before_it_sends_and_says_when_there_is_no_chrome() {
+        if PlatformFamily::current() == PlatformFamily::Windows {
+            return;
+        }
+        let folder = short_temp();
+        let cli = folder.path().join("agent-browser");
+        // Its answers are those of a browser that cannot start.
+        std::fs::write(&cli, "#!/bin/sh\necho 'net::ERR_FAILED' >&2\nexit 1\n").unwrap();
+        let mut tab = ServerTab::new(cli.clone(), || Some("/chrome".into()));
+        tab.pane.show(server_talk("a"));
+        tab.open("localhost:1");
+        let error = until("the command's own error", || tab.pane.page().error);
+        assert_eq!(error, "net::ERR_FAILED");
+        assert!(!tab.pane.asks());
+
+        // The answer holds, also for a later connection and conversation.
+        tab.host.detach();
+        until("the loss", || {
+            let (pool, _) = tab.pane.joined.as_ref()?;
+            (!pool.server()?.is_connected()).then_some(())
+        });
+        assert!(tab.pane.open("localhost:2"));
+        until("why it does not open", || {
+            let error = tab.pane.page().error?;
+            error.contains("not connected").then_some(())
+        });
+        tab.connect(cli.clone());
+        tab.pane.show(server_talk("b"));
+        assert!(tab.pane.open("localhost:3"));
+        until("no question", || tab.pane.page().error);
+        assert!(!tab.pane.asks());
+
+        let mut bare = ServerTab::new(cli, || None);
+        assert!(bare.pane.open("localhost:1"));
+        let error = until("why there is none", || bare.pane.page().error);
+        assert!(error.contains("no Chrome or Chromium"), "{error}");
+        assert!(!bare.pane.asks());
+    }
+
+    /// Every browser takes threads here, so a server cannot have any number.
+    #[test]
+    fn a_server_cannot_name_more_browsers_than_a_tab_may_have() {
+        let mut pane = PaneBrowser::default();
+        let panel = PanelLink::new(|| {});
+        let server = made_remote::browser_link::HostLink::new(|| {});
+        made_remote::browser_link::carry(panel.clone(), server.clone());
+        pane.join_server("devbox", "agent-browser".into(), panel, &AppWake::new());
+        assert!(server.receive().is_some());
+        let browsers = (1..=5000).map(|number| BrowserInfo {
+            browser: number * 2,
+            key: Some(made_remote::browser_link::Key {
+                agent: "claude-code".to_owned(),
+                id: number.to_string(),
+            }),
+            ..BrowserInfo::default()
+        });
+        let state = made_remote::browser_link::HostState {
+            browsers: browsers.collect(),
+            ..Default::default()
+        };
+        server.send(&made_remote::browser_link::ToPanel::State(state));
+        let (pool, _) = pane.joined.as_ref().unwrap();
+        until("the server's word", || {
+            pool.server()?.is_connected().then_some(())
+        });
+        let told = pool.server().unwrap().told();
+        assert_eq!(told.browsers.len(), made_remote::browser_host::MAX_BROWSERS);
+        server.close();
+    }
+
+    #[test]
+    #[ignore = "needs scripts/stage-browser.sh and an installed Chrome"]
+    fn a_page_of_a_server_is_shown_clicked_and_kept_over_a_lost_connection() {
+        if PlatformFamily::current() == PlatformFamily::Windows {
+            return;
+        }
+        let cli = BrowserTools::in_dir(&build_dir().join(TOOLS_DIR))
+            .unwrap()
+            .cli;
+        let mut tab = ServerTab::new(cli.clone(), made_platform::installed_chrome);
+        tab.pane.show(server_talk("a"));
+        let page = "data:text/html,<title>before</title><body style='margin:0'>\
+            <button style='width:100vw;height:100vh' onclick=\"document.title='clicked'\">x";
+        tab.open("localhost:1");
+        until("a browser", || {
+            let page = tab.pane.page();
+            (page.running && !page.busy).then_some(())
+        });
+        tab.pane.set_watching(true);
+        let run = |tab: &ServerTab, args: &[&str]| {
+            let browser = tab.pane.browser().unwrap();
+            let output = browser.launcher.output(args).unwrap();
+            let printed = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert!(
+                output.success,
+                "{args:?}: {printed:?} {:?}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        };
+        run(&tab, &["open", page]);
+        image(&mut tab.pane, "of the page");
+        let title = |tab: &ServerTab, wanted: &str| {
+            until(wanted, || {
+                let page = tab.pane.page();
+                page.tabs.iter().any(|it| it.title == wanted).then_some(())
+            });
+        };
+        title(&tab, "before");
+        for kind in ["mousePressed", "mouseReleased"] {
+            tab.pane.input(
+                json!({"type": "input_mouse", "eventType": kind, "x": 50, "y": 50,
+                "button": "left", "clickCount": 1}),
+            );
+        }
+        title(&tab, "clicked");
+
+        // The page stays while the server cannot be reached, and goes on after.
+        let process = tab.pane.browser().unwrap().launcher.process();
+        assert!(process.is_some());
+        tab.host.detach();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(tab.pane.page().running);
+        tab.pane.reload();
+        until("why it did not reload", || tab.pane.page().error);
+        tab.connect(cli);
+        until("no error", || tab.pane.page().error.is_none().then_some(()));
+        until("the same browser", || {
+            let browser = tab.pane.browser()?;
+            (browser.launcher.process() == process).then_some(())
+        });
+        run(&tab, &["eval", "document.body.style.background = 'red'"]);
+        image(&mut tab.pane, "after the connection came back");
+        title(&tab, "clicked");
+
+        // Nothing is left when it is closed.
+        tab.pane.quit();
+        let runs = tab.temp.path().join("run");
+        until("its end", || (folders(&runs) == 0).then_some(()));
+        until("no process", || {
+            made_platform::process_parent(process?)
+                .is_none()
+                .then_some(())
+        });
     }
 }

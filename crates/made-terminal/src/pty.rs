@@ -38,7 +38,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
+use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -47,7 +47,10 @@ use made_platform::{
     ExitStatus, Platform, PlatformError, PtyRequest, PtySession, PtySize, RedactedEnv, ShellSpec,
 };
 
-const READ_BUFFER: usize = 16 * 1024;
+use crate::output::{output_queue, OutputReceiver, OutputSender};
+
+/// Maximum bytes in one queued chunk of output.
+pub const READ_CHUNK_MAX: usize = 16 * 1024;
 /// How long after the child's exit its output may still be in flight before
 /// `poll` reports the exit anyway, for a PTY a background process holds open.
 const DEFAULT_EXIT_OUTPUT_CEILING: Duration = Duration::from_millis(500);
@@ -305,7 +308,7 @@ pub struct PtyProcess {
     session: Arc<dyn PtySession>,
     write_queue: Arc<WriteQueue>,
     options: PtyOptions,
-    data_rx: Receiver<PtyEvent>,
+    data_rx: OutputReceiver,
     exit: Arc<ExitState>,
     /// When the reader last handed over output, for sessions whose reader
     /// never ends.
@@ -373,8 +376,7 @@ impl PtyProcess {
             }
         };
 
-        let capacity = options.channel_capacity.max(1);
-        let (data_tx, data_rx) = mpsc::sync_channel(capacity);
+        let (data_tx, data_rx) = output_queue(options.channel_capacity);
         let exit = Arc::new(ExitState::default());
         let write_queue = Arc::new(WriteQueue::new(options.write_queue_capacity.max(1)));
 
@@ -755,7 +757,7 @@ impl Drop for PtyProcess {
 
 fn spawn_reader(
     mut reader: Box<dyn Read + Send>,
-    sender: SyncSender<PtyEvent>,
+    sender: OutputSender,
     output: Arc<OutputClock>,
     wake: WakeSlot,
     monitor: Arc<MonitorSignal>,
@@ -763,7 +765,7 @@ fn spawn_reader(
     thread::Builder::new()
         .name("made-pty-reader".into())
         .spawn(move || {
-            let mut buffer = vec![0u8; READ_BUFFER];
+            let mut buffer = vec![0u8; READ_CHUNK_MAX];
             loop {
                 match reader.read(&mut buffer) {
                     Ok(0) => {
@@ -777,11 +779,10 @@ fn spawn_reader(
                     }
                     Ok(read) => {
                         output.read_one();
-                        if sender
-                            .send(PtyEvent::Data(buffer[..read].to_vec()))
-                            .is_err()
-                        {
-                            break;
+                        match sender.send_data(&buffer[..read]) {
+                            Ok(true) => output.joined_one(),
+                            Ok(false) => {}
+                            Err(_) => break,
                         }
                         wake.call();
                     }
@@ -1076,6 +1077,11 @@ impl OutputClock {
         // Nothing else is published through the clock.
         self.last_ms.store(now, Ordering::Relaxed);
         self.read.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The chunk joined one that was waiting, with which it is received.
+    fn joined_one(&self) {
+        self.read.fetch_sub(1, Ordering::AcqRel);
     }
 
     /// The consumer received a chunk.

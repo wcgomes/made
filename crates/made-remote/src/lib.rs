@@ -2,6 +2,8 @@
 //!
 //! The executable is `made-remote`. It does not probe, require, or fall back to tmux.
 pub mod antigravity;
+pub mod browser_host;
+pub mod browser_link;
 pub mod claude;
 pub mod client;
 pub mod clipboard;
@@ -18,6 +20,7 @@ pub mod git_recoverable;
 pub mod git_sync;
 pub mod git_worktree;
 pub mod grok;
+pub mod grok_subagents;
 pub mod integration;
 pub mod launch;
 pub mod protocol;

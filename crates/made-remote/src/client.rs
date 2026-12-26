@@ -1,5 +1,6 @@
 //! Bounded asynchronous client. A transport break invalidates queues, not the
 //! remote session. Reconnection always constructs a fresh client/epoch.
+use crate::browser_link::PanelLink;
 use crate::protocol::*;
 use made_platform::ssh::{SshEvent, SshProcess, SshSignal};
 use made_platform::ssh_askpass::{PromptAnswer, PromptRequest};
@@ -45,7 +46,7 @@ impl ClientStream for SshProcess {
         SshProcess::poll(self)
     }
     fn detach(&mut self) {
-        self.cancel();
+        SshProcess::detach(self);
     }
     fn poll_prompt(&mut self) -> Option<PromptRequest> {
         SshProcess::poll_prompt(self)
@@ -64,6 +65,9 @@ impl ClientStream for SshProcess {
 /// How many cancelled or expired request ids are remembered. A peer answers
 /// late within moments, so only the most recent ones matter.
 const MAX_ABANDONED_IDS: usize = 256;
+/// Terminal output that waits for the UI, in bytes: the rest waits on the
+/// server, so that what follows a Ctrl-C shows soon.
+const MAX_WAITING_OUTPUT: usize = 2 * 1024 * 1024;
 
 /// The reply to a request nobody on the UI thread waits for, see
 /// [`RemoteClient::request_background`].
@@ -132,6 +136,14 @@ enum QueuedTerminal {
     Output(TerminalFrame),
     Other(PtyEvent),
 }
+impl QueuedTerminal {
+    fn size(&self) -> usize {
+        match self {
+            Self::Output(frame) => frame.bytes.len(),
+            Self::Other(_) => 0,
+        }
+    }
+}
 struct State {
     identity: Identity,
     root: RemotePath,
@@ -182,6 +194,8 @@ struct State {
     background: HashMap<u64, Arc<Slot>>,
     /// How many times a root change discarded the pending work.
     resets: u64,
+    /// The browser's channel, once the tab asked for it.
+    browser: Option<PanelLink>,
 }
 /// Fire what [`State::kick`] or [`State::drained`] returned, outside the lock.
 fn fire(signal: Option<SshSignal>) {
@@ -227,7 +241,20 @@ impl State {
             slot.put(BackgroundAnswer::Lost);
         }
     }
+    /// The next piece of the browser's channel, behind everything else.
+    fn next_browser_piece(&mut self) -> Option<WireEnvelope> {
+        let (credit, data) = self.browser.as_ref()?.next_piece()?;
+        let id = self.internal_id().ok()?;
+        let piece = Operation::BrowserLink { credit, data };
+        Some(WireEnvelope::new(self.identity.clone(), id, piece))
+    }
+    fn close_browser(&mut self) {
+        if let Some(browser) = self.browser.take() {
+            browser.close();
+        }
+    }
     fn disconnect(&mut self) {
+        self.close_browser();
         self.lose_background();
         self.note_wake(Delivery::Other);
         self.connected = false;
@@ -480,7 +507,30 @@ impl State {
                 if *done && self.resnapshot_done {
                     return Ok(());
                 }
-                if self.terminal.len() >= MAX_QUEUED_CHUNKS {
+                // A tab that closes takes no more output. What waits would
+                // hold back the answer to the close behind it.
+                if self
+                    .pending
+                    .values()
+                    .any(|pending| matches!(pending.request.operation, Operation::Close))
+                {
+                    self.terminal.clear();
+                    return Ok(());
+                }
+                // Output that waits is joined, so that the window takes a
+                // burst in few steps.
+                if let (false, Some(QueuedTerminal::Output(last))) =
+                    (*done, self.terminal.back_mut())
+                {
+                    let bytes = data.as_bytes();
+                    if !last.done && last.bytes.len() + bytes.len() <= MAX_CHUNK_BYTES {
+                        last.bytes.extend_from_slice(bytes);
+                        self.note_wake(Delivery::TerminalOutput);
+                        return Ok(());
+                    }
+                }
+                let waiting: usize = self.terminal.iter().map(QueuedTerminal::size).sum();
+                if self.terminal.len() >= MAX_QUEUED_CHUNKS || waiting >= MAX_WAITING_OUTPUT {
                     return Err(ProtocolError::Limit);
                 }
                 if *done {
@@ -506,6 +556,13 @@ impl State {
                 self.note_wake(Delivery::Other);
                 self.terminal
                     .push_back(QueuedTerminal::Other(PtyEvent::Exited(status)));
+                return Ok(());
+            }
+            Operation::BrowserLink { credit, data } => {
+                if let Some(browser) = &self.browser {
+                    // Nonsense in it ends the channel, not the tab.
+                    let _ = browser.accept(*credit, data.as_bytes());
+                }
                 return Ok(());
             }
             _ => {}
@@ -672,6 +729,7 @@ impl State {
             }
         }
         if closed {
+            self.close_browser();
             self.lose_background();
             self.note_wake(Delivery::Other);
             self.connected = false;
@@ -827,6 +885,7 @@ impl RemoteClient {
             drain_wanted: false,
             background: HashMap::new(),
             resets: 0,
+            browser: None,
         }));
         let weak = Arc::downgrade(&state);
         std::thread::spawn(move || run(stream, weak, heartbeat));
@@ -993,6 +1052,20 @@ impl RemoteClient {
         });
         fire(kick);
     }
+    /// A new channel to the browsers of this tab, in place of an earlier one.
+    /// It is closed when the connection ends. Only for a server that announced
+    /// `Capabilities::browser`.
+    pub fn browser_link(&self) -> Option<PanelLink> {
+        let mut state = self.state.lock().ok()?;
+        if !state.connected {
+            return None;
+        }
+        state.close_browser();
+        let signal = state.signal.clone();
+        let link = PanelLink::new(move || fire(signal.clone()));
+        state.browser = Some(link.clone());
+        Some(link)
+    }
     pub fn is_connected(&self) -> bool {
         self.state.lock().is_ok_and(|s| s.connected)
     }
@@ -1109,6 +1182,7 @@ fn run(mut stream: impl ClientStream, weak: Weak<Mutex<State>>, heartbeat_interv
             busy = true;
             state.cancel(id);
             if stop {
+                state.close_browser();
                 state.lose_background();
                 state.connected = false;
                 state.status = TransportStatus::Disconnected;
@@ -1155,7 +1229,9 @@ fn run(mut stream: impl ClientStream, weak: Weak<Mutex<State>>, heartbeat_interv
         // Finish the current frame before priority changes; never interleave
         // frame bytes or terminal chunks midway through an escape sequence.
         if sending.is_none() {
-            if let Some(frame) = state.control.pop_front().or_else(|| state.data.pop_front()) {
+            let frame = state.control.pop_front();
+            let frame = frame.or_else(|| state.data.pop_front());
+            if let Some(frame) = frame.or_else(|| state.next_browser_piece()) {
                 match encode(&frame) {
                     Ok(bytes) => sending = Some((bytes, 0)),
                     Err(_) => state.disconnect(),
@@ -1186,7 +1262,9 @@ fn run(mut stream: impl ClientStream, weak: Weak<Mutex<State>>, heartbeat_interv
         // The stream ended in this pass: what it delivered before the end is
         // decoded first, and nothing is read after it.
         let mut ended = false;
-        if held.is_none() && state.connected {
+        // Only once what was read before is decoded: while the UI takes less
+        // than arrives, the rest waits on the server and not in memory here.
+        if held.is_none() && state.connected && inbound.is_empty() {
             for _ in 0..16 {
                 match stream.poll() {
                     None => break,
@@ -1219,6 +1297,7 @@ fn run(mut stream: impl ClientStream, weak: Weak<Mutex<State>>, heartbeat_interv
                     }
                 }
             }
+            busy |= offset > 0;
             inbound.drain(..offset);
         }
         // A `Closed` reply already ended the session and kept its reply.
@@ -1644,6 +1723,96 @@ mod tests {
         let before = woke();
         client.disconnect();
         until("a disconnect did not wake the UI", || woke() > before);
+    }
+
+    /// A UI that takes output slowly holds the stream back: what it did not
+    /// take is not gathered in memory.
+    #[test]
+    fn output_the_ui_does_not_take_is_not_read_from_the_stream() {
+        const FRAMES: usize = 400;
+        let stream = Counting::default();
+        let root = RemotePath::new(b"/project".to_vec()).unwrap();
+        let client =
+            RemoteClient::new(CountingStream(stream.clone(), 0), identity(), root).unwrap();
+        let frame = WireEnvelope::new(
+            client.identity(),
+            1u64 << 63,
+            Operation::TerminalOutput {
+                data: Chunk::new(vec![b'x'; MAX_CHUNK_BYTES]).unwrap(),
+                done: false,
+            },
+        );
+        for _ in 0..FRAMES {
+            stream.feed(&frame);
+        }
+        let left = || stream.inbound.lock().unwrap().len();
+        let settled = || {
+            let mut before = usize::MAX;
+            until("the client went on reading", || {
+                std::mem::replace(&mut before, left()) == left()
+            });
+            left()
+        };
+        // The queue, and at most two reads of 16 pieces.
+        let queue = MAX_WAITING_OUTPUT / MAX_CHUNK_BYTES;
+        assert!(FRAMES - settled() <= queue + 32, "{} left", left());
+        let mut transport = client.terminal_transport();
+        for _ in 0..40 {
+            assert!(transport.poll().is_some());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(FRAMES - settled() <= 40 + queue + 32, "{} left", left());
+        // Everything arrives.
+        let mut taken = 40;
+        until("output was lost", || {
+            while transport.poll().is_some() {
+                taken += 1;
+            }
+            taken == FRAMES
+        });
+    }
+
+    /// Nobody takes the output of a tab that closes: the answer to the close
+    /// comes through all the same.
+    #[test]
+    fn output_nobody_takes_does_not_hold_back_the_answer_to_a_close() {
+        let stream = Counting::default();
+        let root = RemotePath::new(b"/project".to_vec()).unwrap();
+        let client =
+            RemoteClient::new(CountingStream(stream.clone(), 0), identity(), root).unwrap();
+        let identity = client.identity();
+        let output = WireEnvelope::new(
+            identity.clone(),
+            1u64 << 63,
+            Operation::TerminalOutput {
+                data: Chunk::new(vec![b'x'; MAX_CHUNK_BYTES]).unwrap(),
+                done: false,
+            },
+        );
+        for _ in 0..400 {
+            stream.feed(&output);
+        }
+        client.reset_for_close().unwrap();
+        let id = client.request(Operation::Close, None).unwrap();
+        stream.feed(&WireEnvelope::new(
+            identity,
+            id,
+            Operation::Closed {
+                confirmed: true,
+                write_continues: false,
+            },
+        ));
+        until("the close was not answered", || {
+            client.poll_reply().is_some_and(|reply| {
+                matches!(
+                    reply.operation,
+                    Operation::Closed {
+                        confirmed: true,
+                        ..
+                    }
+                )
+            })
+        });
     }
 
     /// A wake says whether it announces terminal output alone, so the UI can

@@ -28,7 +28,6 @@ pub(crate) struct AntigravityTabState {
     tab: Option<AntigravityTab>,
     cursor: LogCursor,
     protocol_cursor: u64,
-    cwd_reports_seen: u64,
     liveness_checked_at: Instant,
     present_since: Option<Instant>,
     applied_directory: Option<PathBuf>,
@@ -61,7 +60,6 @@ impl AntigravityTabState {
             tab: None,
             cursor,
             protocol_cursor: 0,
-            cwd_reports_seen: 0,
             liveness_checked_at: Instant::now(),
             present_since: None,
             applied_directory: None,
@@ -196,7 +194,6 @@ impl TabState for AntigravityTabState {
 
     fn on_spawned(&mut self, pid: Option<u32>) {
         self.protocol_cursor = 0;
-        self.cwd_reports_seen = 0;
         if let Some(path) = self.log_path.as_deref() {
             self.cursor.seek_to_end(path);
         }
@@ -224,11 +221,9 @@ impl TabState for AntigravityTabState {
                 tab.set_root(pid);
             }
             tab.note_submitted(terminal.input_submitted_at());
-            let prompt_reported = terminal.cwd_report_since(&mut self.cwd_reports_seen);
-            tab.apply_terminal_reports(
-                terminal.protocol_events_since(&mut self.protocol_cursor),
-                prompt_reported,
-            );
+            for event in terminal.protocol_events_since(&mut self.protocol_cursor) {
+                tab.note_protocol(event);
+            }
             tab.set_child_running(terminal.is_running());
         }
         if !io.remote && tab.root_known() {

@@ -21,6 +21,7 @@
 //!   platform registers it (task 3.1). No `cfg(target_os)` is added here.
 use crate::{
     antigravity::AntigravityTracker,
+    browser_host::BrowserHost,
     claude::{self, ClaudeSpool, ClaudeTracker, ListingWorker},
     clipboard::Uploads,
     codex,
@@ -762,6 +763,8 @@ struct OutputQueue {
     data: SyncSender<WireEnvelope>,
     /// Streamed frames that are queued or being written.
     streamed: Arc<AtomicUsize>,
+    /// Bytes of terminal output that are queued or being written.
+    terminal: Arc<AtomicUsize>,
     /// The writer's bell, rung for every queued frame.
     queued: Arc<Bell>,
     /// Shared by every clone, after the senders: the last clone dropped tells
@@ -779,6 +782,18 @@ impl OutputQueue {
             let sent = self.data.try_send(frame);
             if sent.is_err() {
                 self.streamed.fetch_sub(1, Ordering::Relaxed);
+            }
+            sent
+        } else if let Operation::TerminalOutput { data, .. } = &frame.operation {
+            let size = data.as_bytes().len();
+            let queued = self.terminal.fetch_add(size, Ordering::Relaxed);
+            let sent = if queued > 0 && queued + size > MAX_QUEUED_OUTPUT {
+                Err(TrySendError::Full(frame))
+            } else {
+                self.data.try_send(frame)
+            };
+            if sent.is_err() {
+                self.terminal.fetch_sub(size, Ordering::Relaxed);
             }
             sent
         } else if is_data(&frame.operation) {
@@ -861,6 +876,7 @@ fn is_data(operation: &Operation) -> bool {
             | Operation::ClaudeSnapshot { .. }
             | Operation::ClaudeEvent { .. }
             | Operation::ClaudeListing { .. }
+            | Operation::BrowserLink { .. }
     )
 }
 
@@ -884,7 +900,16 @@ struct Attachment {
     /// Those of images, sent only when no other reply is held back. They are of
     /// one read of each kind at a time.
     pending_images: std::collections::VecDeque<WireEnvelope>,
+    /// A piece of the browsers' channel that the data lane had no room for.
+    pending_browser: Option<WireEnvelope>,
 }
+
+/// Most bytes of terminal output in the data lane at once. On a slow connection
+/// everything behind them waits, also what follows a Ctrl-C.
+pub const MAX_QUEUED_OUTPUT: usize = 128 * 1024;
+
+/// Most chunks of output that wait between the PTY and that lane.
+const PTY_QUEUE_CHUNKS: usize = MAX_QUEUED_OUTPUT / made_terminal::pty::READ_CHUNK_MAX;
 
 /// Most frames of multi-frame replies in the data lane at once. Terminal output
 /// and every other reply wait behind these only, however large the rest is.
@@ -906,6 +931,7 @@ fn is_streamed(operation: &Operation) -> bool {
             | Operation::DiffResult { .. }
             | Operation::BranchListResult { .. }
             | Operation::HistoryResult { .. }
+            | Operation::BrowserLink { .. }
     )
 }
 
@@ -996,6 +1022,7 @@ pub fn generation_exempt(operation: &Operation) -> bool {
             | Operation::TerminalInput { .. }
             | Operation::TerminalResize { .. }
             | Operation::StartShell { .. }
+            | Operation::BrowserLink { .. }
             | Operation::SessionState
             | Operation::Focus { .. }
             | Operation::GrokState
@@ -1067,6 +1094,8 @@ pub struct Supervisor {
     codex_state_pending: Option<WireEnvelope>,
     codex_subscribed: bool,
     codex_sent_revision: u64,
+    /// The tab's browsers. Absent when they could not be offered.
+    browser: Option<BrowserHost>,
     lease: Lease,
     attachment: Option<Attachment>,
     attached_once: bool,
@@ -1360,7 +1389,8 @@ impl Supervisor {
             .with_size(PtySize {
                 rows: *rows,
                 cols: *cols,
-            });
+            })
+            .with_channel_capacity(PTY_QUEUE_CHUNKS);
         let bell = Arc::new(Bell::default());
         let mut session = NativeSession::spawn(&made_platform::host_platform(), options)?;
         session.vt.core.set_resume_token(resume_token);
@@ -1462,6 +1492,7 @@ impl Supervisor {
                 CodexSetup::Unknown
             },
             session: None,
+            session_id: None,
         };
         let writes = WriteGate::default();
         Ok(Self {
@@ -1495,6 +1526,7 @@ impl Supervisor {
             codex_state_pending: None,
             codex_subscribed: false,
             codex_sent_revision: 0,
+            browser: None,
             lease: Lease::new(Instant::now()),
             attachment: None,
             attached_once: false,
@@ -1646,6 +1678,7 @@ impl Supervisor {
             control: control_tx,
             data: data_tx,
             streamed: Arc::default(),
+            terminal: Arc::default(),
             queued: Arc::clone(&queued),
             _closed: Arc::new(RingOnDrop(Arc::clone(&queued))),
         };
@@ -1662,6 +1695,7 @@ impl Supervisor {
         let mut reader = stream.try_clone().map_err(io_error)?;
         let writer = stream.try_clone().map_err(io_error)?;
         reader.set_read_timeout(None).map_err(io_error)?;
+        made_platform::tcp_buffers::limit_tcp_buffers(&writer, MAX_QUEUED_OUTPUT);
         // Attached is queued and the new streams exist. Only then replace the
         // previous frontend and confirm the epoch.
         self.detach_frontend();
@@ -1708,7 +1742,10 @@ impl Supervisor {
             drained: Some(self.bell.waker()),
             passes: self.counters.as_ref().map(|(_, writer)| Arc::clone(writer)),
         };
-        thread::spawn(move || writer_loop(writer, control_rx, data_rx, &streamed, &signals));
+        let terminal = Arc::clone(&output.terminal);
+        thread::spawn(move || {
+            writer_loop(writer, control_rx, data_rx, &streamed, &terminal, &signals);
+        });
         // A TUI cannot be assumed to repaint from a text snapshot. A shell
         // prompt is left alone unless something full-screen runs inside it.
         self.redraw =
@@ -1736,6 +1773,7 @@ impl Supervisor {
             pending_control: Vec::new(),
             pending_stream: std::collections::VecDeque::new(),
             pending_images: std::collections::VecDeque::new(),
+            pending_browser: None,
         });
         Ok(())
     }
@@ -1750,10 +1788,18 @@ impl Supervisor {
         // subscribes again after its resnapshot.
         self.filesystem.cancel_watch();
         self.git_reads.current.set(None);
+        if let Some(browser) = &self.browser {
+            browser.detach();
+        }
         if let Some(attachment) = self.attachment.take() {
             let _ = attachment.stream.shutdown(Shutdown::Both);
             drop(attachment);
         }
+    }
+
+    pub fn with_browser(mut self, browser: Option<BrowserHost>) -> Self {
+        self.browser = browser;
+        self
     }
 
     pub fn run(mut self) -> Result<(), ErrorCode> {
@@ -1841,6 +1887,8 @@ impl Supervisor {
                     if close {
                         thread::sleep(Duration::from_millis(20));
                         self.detach_frontend();
+                        // Not with a write that goes on after the close.
+                        drop(self.browser.take());
                         if !self.write_running() {
                             break Ok(());
                         }
@@ -1855,12 +1903,15 @@ impl Supervisor {
         };
         self.detach_frontend();
         self.stop_work();
+        // Ended before the terminal's program, whose commands it answers.
+        drop(self.browser.take());
         let _ = self.session.terminate();
         self.await_work();
         if let Some(integration) = &self.integration {
             let _ = integration.verify_config();
         }
         let _ = fs::remove_dir_all(&self.runtime);
+        made_platform::orphans::collect_dead_children();
         ended
     }
 
@@ -2052,6 +2103,7 @@ impl Supervisor {
                     grok: self.grok_detected,
                     codex: true,
                     start_shell: true,
+                    browser: self.browser.is_some(),
                     watch_dirs: true,
                     editing: true,
                     media: true,
@@ -2360,6 +2412,11 @@ impl Supervisor {
             }
             TerminalInput { data } => {
                 self.session.write(data.as_bytes())?;
+                if let Some(browser) = &self.browser {
+                    if data.as_bytes().contains(&b'\r') {
+                        browser.note_enter();
+                    }
+                }
                 Ack
             }
             TerminalResize { rows, cols } => {
@@ -2368,6 +2425,20 @@ impl Supervisor {
                 self.pty_size = (*rows, *cols);
                 self.redraw = None;
                 Ack
+            }
+            BrowserLink { credit, data } => {
+                let Some(browser) = &self.browser else {
+                    return Ok(Vec::new());
+                };
+                let link = browser.link().unwrap_or_else(|| {
+                    let bell = Arc::clone(&self.bell);
+                    let link = crate::browser_link::HostLink::new(move || bell.ring());
+                    browser.attach(link.clone());
+                    link
+                });
+                // Nonsense in it ends the channel, not the tab.
+                let _ = link.accept(*credit, data.as_bytes());
+                return Ok(Vec::new());
             }
             StartShell {
                 directory,
@@ -2675,7 +2746,8 @@ impl Supervisor {
             .with_size(PtySize {
                 rows: self.pty_size.0,
                 cols: self.pty_size.1,
-            });
+            })
+            .with_channel_capacity(PTY_QUEUE_CHUNKS);
         let pieces = self
             .session
             .restart(&made_platform::host_platform(), options)?;
@@ -2691,6 +2763,9 @@ impl Supervisor {
         self.shell_plan = Some(plan);
         self.exit_reported = false;
         self.shell_target = true;
+        if let Some(browser) = &self.browser {
+            browser.forget_program();
+        }
         self.shell_cwd = Some(path.clone());
         self.redraw = None;
         // Output and state of the exited child belong to it alone.
@@ -2984,11 +3059,19 @@ impl Supervisor {
                 working: session.working,
             })
         });
-        if setup != self.codex_snapshot.setup || session != self.codex_snapshot.session {
+        let session_id = self.codex.as_ref().and_then(|tracker| {
+            let id = tracker.displayed_session_id()?;
+            Some(id.to_owned())
+        });
+        if setup != self.codex_snapshot.setup
+            || session != self.codex_snapshot.session
+            || session_id != self.codex_snapshot.session_id
+        {
             self.codex_snapshot = CodexSessionSnapshot {
                 revision: self.codex_snapshot.revision.saturating_add(1),
                 setup,
                 session,
+                session_id,
             };
         }
         let Some(attachment) = self
@@ -3057,7 +3140,9 @@ impl Supervisor {
         let settling =
             (self.attachment.is_some() && !self.exit_reported && self.session.has_ended())
                 .then(|| now + EXIT_SETTLE_POLL);
-        let draining = (self.closed && self.write_running()).then(|| now + DRAIN_POLL);
+        // Also when the write ended since the loop looked: nothing rings then,
+        // and the next pass ends the supervisor.
+        let draining = self.closed.then(|| now + DRAIN_POLL);
         [
             self.lease.deadline(),
             self.redraw.as_ref().map(|nudge| nudge.due),
@@ -3073,8 +3158,50 @@ impl Supervisor {
         .min()
     }
 
+    /// Pass on what the browsers have for Made, behind every other reply.
+    fn flush_browser(&mut self) {
+        let Some(link) = self.browser.as_ref().and_then(BrowserHost::link) else {
+            return;
+        };
+        while let Some(attachment) = &mut self.attachment {
+            let held = &attachment.pending_stream;
+            if !held.is_empty()
+                || !attachment.snapshot_closed
+                || attachment.output.streamed.load(Ordering::Relaxed) >= MAX_STREAMED
+            {
+                return;
+            }
+            let frame = attachment.pending_browser.take().or_else(|| {
+                let (credit, data) = link.next_piece()?;
+                let piece = Operation::BrowserLink { credit, data };
+                Some(WireEnvelope::new(
+                    attachment.identity.clone(),
+                    attachment.request,
+                    piece,
+                ))
+            });
+            let Some(frame) = frame else {
+                return;
+            };
+            match attachment.output.try_send(frame) {
+                Ok(()) => {}
+                // Terminal output fills the lane. A piece that is lost would
+                // break the channel.
+                Err(TrySendError::Full(frame)) => {
+                    attachment.pending_browser = Some(frame);
+                    return;
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    self.detach_frontend();
+                    return;
+                }
+            }
+        }
+    }
+
     fn flush_attachment(&mut self) {
         self.flush_stream();
+        self.flush_browser();
         let Some(attachment) = self.attachment.as_mut() else {
             return;
         };
@@ -3141,6 +3268,7 @@ impl Supervisor {
     /// with more possibly queued.
     fn observe_pty(&mut self) -> bool {
         const MAX_PTY_EVENTS_PER_TICK: usize = 256;
+        const MAX_PTY_BYTES_PER_TICK: usize = 256 * 1024;
         let snapshot_pending = self
             .attachment
             .as_ref()
@@ -3152,7 +3280,12 @@ impl Supervisor {
         // behind the shell's startup output and command output. Drain the
         // reader queue in one pass; the bounded output queue is the
         // backpressure point.
+        let mut taken = 0;
         for _ in 0..MAX_PTY_EVENTS_PER_TICK {
+            // Requests are answered between two passes.
+            if taken >= MAX_PTY_BYTES_PER_TICK {
+                break;
+            }
             if let Some(bytes) = self
                 .attachment
                 .as_mut()
@@ -3177,7 +3310,16 @@ impl Supervisor {
                 return false;
             };
             match event {
-                PtyEvent::Data(bytes) => {
+                PtyEvent::Data(mut bytes) => {
+                    // What is there already goes in one frame. An exit found
+                    // here is not lost: every later poll reports it.
+                    while bytes.len() + made_terminal::pty::READ_CHUNK_MAX <= MAX_CHUNK_BYTES {
+                        let Some(PtyEvent::Data(more)) = self.session.poll() else {
+                            break;
+                        };
+                        bytes.extend(more);
+                    }
+                    taken += bytes.len();
                     self.session.observe(&bytes);
                     if self.attachment.is_some() && !self.relay_terminal(bytes.clone()) {
                         if let Some(attachment) = self.attachment.as_mut() {
@@ -3250,6 +3392,7 @@ pub fn writer_loop(
     control_rx: Receiver<WireEnvelope>,
     data_rx: Receiver<WireEnvelope>,
     streamed: &AtomicUsize,
+    terminal: &AtomicUsize,
     signals: &WriterSignals,
 ) {
     loop {
@@ -3276,6 +3419,10 @@ pub fn writer_loop(
         let bytes = encode(&frame);
         // Written or dropped, it no longer holds a place of the streamed ones.
         let streams = is_streamed(&frame.operation);
+        let output = match &frame.operation {
+            Operation::TerminalOutput { data, .. } => data.as_bytes().len(),
+            _ => 0,
+        };
         if let Ok(bytes) = bytes {
             if write_bytes_retry(&mut writer, &bytes).is_err() {
                 break;
@@ -3284,6 +3431,7 @@ pub fn writer_loop(
         if streams {
             streamed.fetch_sub(1, Ordering::Relaxed);
         }
+        terminal.fetch_sub(output, Ordering::Relaxed);
     }
 }
 
@@ -3429,6 +3577,7 @@ mod tests {
             control,
             data,
             streamed: Arc::default(),
+            terminal: Arc::default(),
             queued: Arc::clone(&queued),
             _closed: Arc::new(RingOnDrop(queued)),
         };

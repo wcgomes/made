@@ -611,23 +611,22 @@ fn a_tab_with_an_unknown_root_ingests_nothing() {
 // ---- terminal reports ---------------------------------------------------------
 
 #[test]
-fn protocol_events_apply_before_the_prompt_report_of_the_same_frame() {
+fn a_prompt_ends_the_status_before_it_and_not_the_one_after() {
     // claude's last emission and the shell prompt that followed its exit arrive
     // in one frame: the prompt is the later fact and must win.
     let mut tab = ClaudeTab::new(ROOT, false);
-    tab.apply_terminal_reports(vec![status(ProtocolState::Working)], true);
+    tab.note_protocol(status(ProtocolState::Working));
+    tab.note_protocol(ProtocolEvent::Prompt);
     assert!(
         !tab.present(),
         "the prompt ends the status that preceded it"
     );
     assert!(tab.dots().is_empty());
 
-    // Without a prompt the status stands.
-    tab.apply_terminal_reports(vec![status(ProtocolState::Working)], false);
+    // The prompt at which claude was started, then its first emission.
+    tab.note_protocol(ProtocolEvent::Prompt);
+    tab.note_protocol(status(ProtocolState::Working));
     assert_eq!(tab.dots(), vec![ClaudeActivity::Busy]);
-    // A prompt alone ends it too.
-    tab.apply_terminal_reports(Vec::new(), true);
-    assert!(!tab.present());
 }
 
 // ---- sessions, liveness and the directory ----------------------------------

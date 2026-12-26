@@ -14,8 +14,7 @@ use super::view::{band, button, cut_to, image_rect, paint_page};
 use super::{BrowserLayout, PageState};
 use crate::terminal_view::TerminalPane;
 use crate::theme::{self, Layout};
-use crate::tui::TerminalTarget;
-use crate::workbench::Workbench;
+use crate::workbench::{CommentImage, Workbench};
 
 /// A pointer that moved less than this while it was down clicked.
 const DRAG_FROM: f32 = 4.0;
@@ -131,9 +130,10 @@ impl Workbench {
 
     /// Whether an agent is there to get a message.
     fn takes_feedback(&self) -> bool {
-        match self.terminal_target {
-            TerminalTarget::Tui(_) => self.terminal().is_some_and(TerminalPane::is_running),
-            _ => !self.displayed_conversations().is_empty(),
+        if self.terminal_target.agent().is_some() {
+            self.terminal().is_some_and(TerminalPane::is_running)
+        } else {
+            !self.displayed_conversations().is_empty()
         }
     }
 
@@ -164,18 +164,34 @@ impl Workbench {
     fn save_feedback(&mut self) {
         let folder = self.paths.as_ref().map(|paths| paths.temp_dir.clone());
         let wake = self.wake.clone();
+        let on_server = self.terminal_target.is_remote();
         let Some(feedback) = &mut self.browser_mut().feedback else {
             return;
         };
         feedback.problem = None;
         feedback.open = None;
         feedback.leaving = false;
+        let picture = feedback.picture();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        if on_server {
+            // The agent reads it there, as it does a pasted image.
+            feedback.saving = Some(receiver);
+            let (done, drawn) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let png = picture.draw().and_then(|image| image.to_png());
+                let _ = done.send(png.map_err(|error| error.to_string()));
+                wake.wake();
+            });
+            self.upload_comment_image(CommentImage {
+                drawn,
+                answer: sender,
+            });
+            return;
+        }
         let Some(folder) = folder else {
             feedback.problem = Some("There is no folder for the image.".to_owned());
             return;
         };
-        let picture = feedback.picture();
-        let (sender, receiver) = std::sync::mpsc::channel();
         feedback.saving = Some(receiver);
         std::thread::spawn(move || {
             let saved = picture

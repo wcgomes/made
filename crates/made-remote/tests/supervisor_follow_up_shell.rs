@@ -4,17 +4,19 @@
 //! socket; nothing here reaches a remote host.
 #![cfg(unix)]
 
+mod frames;
 #[path = "../../made-app/tests/isolated_home/mod.rs"]
 mod isolated_home;
 
+use frames::read_envelope;
 use isolated_home::isolated;
 use made_remote::{
     client::{ClientStream, RemoteClient},
     integration::Integration,
     protocol::*,
     supervisor::{
-        capability_bytes, read_envelope, write_envelope, ChildLaunch, Endpoint, FollowUpShell,
-        Supervisor, SCROLLBACK_LINES,
+        capability_bytes, write_envelope, ChildLaunch, Endpoint, FollowUpShell, Supervisor,
+        SCROLLBACK_LINES,
     },
 };
 use made_terminal::{MouseMode, PtyEvent, TerminalCore, TerminalSize, TerminalTransport};

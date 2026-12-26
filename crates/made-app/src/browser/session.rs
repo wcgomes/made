@@ -2,103 +2,186 @@
 
 use super::*;
 
-/// A browser nobody uses closes itself, also when Made did not exit cleanly.
-/// Commands and input are use.
-pub(super) const IDLE_TIMEOUT_MS: &str = "600000";
-/// macOS limits a socket path to 104 bytes, Linux to 108.
-const MAX_SOCKET_PATH: usize = 100;
-/// The CLI's name of the browser. Each one has a folder of its own, so that a
-/// command for all of a folder's browsers reaches no other conversation's.
-const SESSION: &str = "b";
-
-/// The files of one browser, in its own folder: the CLI's files, and Chrome's
-/// temporary profile, by which its processes are recognized.
-#[derive(Debug, Clone)]
-pub(super) struct Folder(pub(super) PathBuf);
-
-impl Folder {
-    pub(super) fn pid_file(&self) -> PathBuf {
-        self.0.join(format!("{SESSION}.pid"))
-    }
-
-    pub(super) fn port_file(&self) -> PathBuf {
-        self.0.join(format!("{SESSION}.stream"))
-    }
-
-    fn config(&self) -> PathBuf {
-        self.0.join("config.json")
-    }
-
-    /// Whether the CLI's background process runs. A crashed one leaves its
-    /// files behind.
-    pub(super) fn is_alive(&self) -> bool {
-        std::fs::read_to_string(self.pid_file())
-            .ok()
-            .and_then(|pid| pid.trim().parse().ok())
-            .is_some_and(|pid| made_platform::process_parent(pid).is_some())
-    }
-
-    /// End every process of the browser now.
-    pub(super) fn end_processes(&self, cli: &Path) {
-        let _ = made_platform::end_browser_processes(&self.0, &self.pid_file(), cli);
-        for file in ["pid", "sock", "port", "stream"] {
-            let _ = std::fs::remove_file(self.0.join(SESSION).with_extension(file));
-        }
-    }
-
-    /// End the browser at once and remove all it kept, sign-ins included.
-    ///
-    /// An empty file takes the folder's place until a later Made clears it: a
-    /// command that still waits for the browser would otherwise start another
-    /// one there, which nobody ends. So it is there before the processes end.
-    pub(super) fn discard(&self, cli: &Path) {
-        let gone = self.0.with_extension("gone");
-        for _ in 0..20 {
-            // Windows refuses to move a folder that a process uses.
-            if !self.0.is_file() && std::fs::rename(&self.0, &gone).is_err() {
-                self.end_processes(cli);
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-            let replaced = self.0.is_file() || std::fs::File::create_new(&self.0).is_ok();
-            // Another thread may still be at it.
-            if gone.is_dir() {
-                let pid_file = Self(gone.clone()).pid_file();
-                let _ = made_platform::end_browser_processes(&self.0, &pid_file, cli);
-                // Chrome may still write while its processes end.
-                let _ = std::fs::remove_dir_all(&gone);
-            }
-            if replaced && !gone.exists() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-    }
-}
-
-/// How the CLI is started for one browser.
+/// How the CLI is started for one browser, wherever it runs.
 #[derive(Debug, Clone)]
 pub(super) struct Launcher {
-    pub(super) tools: BrowserTools,
-    pub(super) folder: Folder,
-    pub(super) chrome: Chrome,
+    pub(super) place: Place,
     /// Pixels of one page point, so that text is as sharp as the screen allows.
     pub(super) density: f32,
-    /// The Chrome this browser started with, once it did. The CLI starts a
-    /// running one again, without its pages, when a command names another.
-    pub(super) started: Arc<Mutex<Option<Started>>>,
     /// No Chrome started, though the CLI's process runs: each command takes
     /// the Chrome that is chosen now.
     pub(super) failed: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum Place {
+    Local(Local),
+    /// On the server of an SSH tab.
+    Server(ServerBrowser),
+}
+
+/// A browser of this computer.
+#[derive(Debug, Clone)]
+pub(super) struct Local {
+    pub(super) tools: BrowserTools,
+    pub(super) folder: Folder,
+    pub(super) chrome: Chrome,
+    /// The Chrome this browser started with, once it did. The CLI starts a
+    /// running one again, without its pages, when a command names another.
+    pub(super) started: Arc<Mutex<Option<Started>>>,
 }
 
 /// The program of a running browser; `None` when the CLI looked for one.
 #[derive(Debug, Clone)]
 pub(super) struct Started(Option<PathBuf>);
 
+/// How a command of the CLI ended.
+pub(super) struct Output {
+    pub(super) success: bool,
+    pub(super) stdout: Vec<u8>,
+    pub(super) stderr: Vec<u8>,
+}
+
 impl Launcher {
-    fn executable(&self) -> Option<PathBuf> {
+    /// The browser, when it is one of this computer.
+    pub(super) fn local(&self) -> Option<&Local> {
+        match &self.place {
+            Place::Local(local) => Some(local),
+            Place::Server(_) => None,
+        }
+    }
+
+    pub(super) fn is_alive(&self) -> bool {
+        match &self.place {
+            Place::Local(local) => local.folder.is_alive(),
+            Place::Server(browser) => browser.process().is_some(),
+        }
+    }
+
+    /// The CLI's background process, which another one can replace.
+    pub(super) fn process(&self) -> Option<u32> {
+        match &self.place {
+            Place::Local(local) => local.folder.process(),
+            Place::Server(browser) => browser.process(),
+        }
+    }
+
+    /// Whether it runs and streams its page.
+    pub(super) fn streams(&self) -> bool {
+        match &self.place {
+            Place::Local(local) => {
+                if local.folder.stream_port().is_none() {
+                    return false;
+                }
+                let alive = local.folder.is_alive();
+                if !alive {
+                    // It crashed: its Chrome must not stay, nor stand in the
+                    // next one's way.
+                    self.end_processes();
+                }
+                alive
+            }
+            Place::Server(browser) => browser.streams(),
+        }
+    }
+
+    /// Whether a change of the browser is only noticed by looking at it. A
+    /// server tells it.
+    pub(super) fn needs_polling(&self) -> bool {
+        match &self.place {
+            Place::Local(_) => true,
+            Place::Server(browser) => browser.is_connected() && browser.streams(),
+        }
+    }
+
+    pub(super) fn connect(&self, door: Door) -> std::io::Result<Line> {
+        match &self.place {
+            Place::Local(local) => {
+                let port = match door {
+                    Door::Stream => local.folder.stream_port(),
+                    Door::Chrome => local.folder.chrome_port(),
+                };
+                Line::local(port.ok_or(ErrorKind::NotFound)?)
+            }
+            Place::Server(browser) => browser.connect(door),
+        }
+    }
+
+    /// End every process of the browser now.
+    pub(super) fn end_processes(&self) {
+        match &self.place {
+            Place::Local(local) => local.folder.end_processes(&local.tools.cli),
+            Place::Server(browser) => browser.end_processes(),
+        }
+    }
+
+    /// End the browser at once and remove all it kept, sign-ins included.
+    pub(super) fn discard(&self) {
+        match &self.place {
+            Place::Local(local) => local.folder.discard(&local.tools.cli),
+            Place::Server(browser) => browser.discard(),
+        }
+    }
+
+    /// What may help when no Chrome starts.
+    pub(super) fn repair(&self) -> Repair {
+        self.local()
+            .map_or_else(Repair::default, |local| local.chrome.repair())
+    }
+
+    /// The short time limit of a test, from its own home folder.
+    #[cfg(test)]
+    pub(super) fn test_idle(&self) -> Option<Duration> {
+        self.local()?.test_idle()
+    }
+
+    pub(super) fn run(&self, args: &[&str]) -> Result<String, String> {
+        self.answer(&self.output(args)?)
+    }
+
+    pub(super) fn output(&self, args: &[&str]) -> Result<Output, String> {
+        match &self.place {
+            Place::Local(local) => local.output(self.env_of(local), args),
+            Place::Server(browser) => browser.output(args),
+        }
+    }
+
+    fn env_of(&self, local: &Local) -> Vec<(OsString, OsString)> {
+        let executable = local.executable(self.failed.load(Ordering::Acquire));
+        local.folder.env(self.density, executable.as_deref(), &[])
+    }
+
+    /// The variables that make the CLI use this browser and no other.
+    pub(super) fn env(&self) -> Vec<(OsString, OsString)> {
+        self.local()
+            .map_or_else(Vec::new, |local| self.env_of(local))
+    }
+
+    /// What a command printed, or its error in short.
+    pub(super) fn answer(&self, output: &Output) -> Result<String, String> {
+        if output.success {
+            return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+        }
+        let text = String::from_utf8_lossy(&output.stderr);
+        let computer = match self.place {
+            Place::Local(_) => "computer",
+            Place::Server(_) => "server",
+        };
+        if let Some(error) = start_error(&text, computer) {
+            return Err(error);
+        }
+        let line = text.lines().rfind(|line| !line.trim().is_empty());
+        Err(line.map_or_else(
+            || "The browser did not answer.".to_owned(),
+            |line| line.trim().trim_start_matches("✗ ").to_owned(),
+        ))
+    }
+}
+
+impl Local {
+    fn executable(&self, failed: bool) -> Option<PathBuf> {
         let mut started = lock(&self.started);
-        if self.failed.load(Ordering::Acquire) || !self.folder.is_alive() {
+        if failed || !self.folder.is_alive() {
             *started = None;
         }
         started
@@ -107,54 +190,9 @@ impl Launcher {
             .clone()
     }
 
-    /// The variables that make the CLI use this browser and no other. They
-    /// replace every variable of the CLI that the caller inherited.
-    pub(super) fn env(&self) -> Vec<(OsString, OsString)> {
-        let dir = self.folder.0.as_os_str();
-        // Without a page to start with, Chrome loads Google's new tab page,
-        // which nobody asked for.
-        let args = format!("--force-device-scale-factor={}\nabout:blank", self.density);
-        let config = self.folder.config();
-        let mut pairs: Vec<(&str, &OsStr)> = vec![
-            ("AGENT_BROWSER_SESSION", SESSION.as_ref()),
-            ("AGENT_BROWSER_SOCKET_DIR", dir),
-            // An explicit file replaces the user's and the project's, which
-            // could name another browser or a saved profile.
-            ("AGENT_BROWSER_CONFIG", config.as_os_str()),
-            ("AGENT_BROWSER_ARGS", args.as_ref()),
-            ("AGENT_BROWSER_IDLE_TIMEOUT_MS", IDLE_TIMEOUT_MS.as_ref()),
-            ("AGENT_BROWSER_NO_VERSION_CHECK", "1".as_ref()),
-            ("AGENT_BROWSER_STREAM_QUALITY", "85".as_ref()),
-            // Above any page Made asks for, so that frames keep every pixel.
-            ("AGENT_BROWSER_STREAM_MAX_WIDTH", "7680".as_ref()),
-            ("AGENT_BROWSER_STREAM_MAX_HEIGHT", "4320".as_ref()),
-        ];
-        // The profile is made in the temporary folder.
-        if PlatformFamily::current() == PlatformFamily::Windows {
-            pairs.extend([("TMP", dir), ("TEMP", dir)]);
-        } else {
-            pairs.push(("TMPDIR", dir));
-        }
-        let executable = self.executable();
-        if let Some(executable) = &executable {
-            pairs.push(("AGENT_BROWSER_EXECUTABLE_PATH", executable.as_os_str()));
-        }
-        pairs
-            .into_iter()
-            .map(|(key, value)| (key.into(), value.to_owned()))
-            .collect()
-    }
-
-    pub(super) fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(&self.tools.cli);
-        for (key, _) in std::env::vars_os() {
-            if key.to_string_lossy().starts_with("AGENT_BROWSER_") {
-                command.env_remove(key);
-            }
-        }
-        // With it the CLI turns Chrome's sandbox off.
-        command.env_remove("CI");
-        command.envs(self.env()).args(args).stdin(Stdio::null());
+    pub(super) fn command(&self, env: Vec<(OsString, OsString)>, args: &[&str]) -> Command {
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut command = Folder::command(&self.tools.cli, env, args);
         // An installed Chrome does not start on Windows with another home.
         #[cfg(test)]
         if PlatformFamily::current() != PlatformFamily::Windows || !self.chrome.is_installed() {
@@ -167,52 +205,36 @@ impl Launcher {
                 idle.as_millis().to_string(),
             );
         }
-        made_platform::hide_console_window(&mut command);
         command
     }
 
-    /// The short time limit of a test, from its own home folder.
     #[cfg(test)]
-    pub(super) fn test_idle(&self) -> Option<Duration> {
+    fn test_idle(&self) -> Option<Duration> {
         let idle = std::fs::read_to_string(self.chrome.home().join("idle")).ok()?;
         idle.parse().ok().map(Duration::from_millis)
     }
 
-    pub(super) fn run(&self, args: &[&str]) -> Result<String, String> {
-        Self::answer(&self.output(args)?)
-    }
-
-    pub(super) fn output(&self, args: &[&str]) -> Result<Output, String> {
-        let mut command = self.command(args);
+    fn output(&self, env: Vec<(OsString, OsString)>, args: &[&str]) -> Result<Output, String> {
+        let mut command = self.command(env, args);
         let output = if PlatformFamily::current() == PlatformFamily::Windows {
             made_platform::browser_helper::output_with_repeat(&mut command, &self.folder.0)
         } else {
             command.output()
         };
-        output.map_err(|error| format!("The browser could not be started: {error}"))
-    }
-
-    /// What a command printed, or its error in short.
-    pub(super) fn answer(output: &Output) -> Result<String, String> {
-        if output.status.success() {
-            return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
-        }
-        let text = String::from_utf8_lossy(&output.stderr);
-        if let Some(error) = start_error(&text) {
-            return Err(error);
-        }
-        let line = text.lines().rfind(|line| !line.trim().is_empty());
-        Err(line.map_or_else(
-            || "The browser did not answer.".to_owned(),
-            |line| line.trim().trim_start_matches("✗ ").to_owned(),
-        ))
+        let output =
+            output.map_err(|error| format!("The browser could not be started: {error}"))?;
+        Ok(Output {
+            success: output.status.success(),
+            stdout: output.stdout,
+            stderr: output.stderr,
+        })
     }
 }
 
 /// The CLI's report that no browser could be started, in short.
-pub(super) fn start_error(text: &str) -> Option<String> {
+pub(super) fn start_error(text: &str, computer: &str) -> Option<String> {
     if text.contains("engine_not_installed:") {
-        return Some(format!("{NOT_FOUND}."));
+        return Some(format!("{NOT_FOUND} on this {computer}."));
     }
     let (_, reason) = text.split_once("driver_failed_to_start:")?;
     if reason.contains("apparmor_restrict_unprivileged_userns=1") {
@@ -237,7 +259,7 @@ pub(super) fn start_error(text: &str) -> Option<String> {
     if let Some((_, missing)) = said.split_once("error while loading shared libraries: ") {
         let library = missing.split(':').next().unwrap_or(missing);
         return Some(format!(
-            "{NOT_STARTED}: this computer lacks the library {library}"
+            "{NOT_STARTED}: this {computer} lacks the library {library}"
         ));
     }
     Some(format!("{NOT_STARTED}: {said}"))
@@ -249,40 +271,40 @@ pub(super) struct Browser {
     pub(super) launcher: Launcher,
     pub(super) shared: Arc<Shared>,
     pub(super) signals: Sender<Signal>,
+    /// A server said that it has it.
+    pub(super) told: AtomicBool,
+    /// How many commands of agents that server counted.
+    commands: AtomicU64,
     /// `None` once it ends.
     tasks: Option<Sender<Task>>,
     runner: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Browser {
-    pub(super) fn new(
+    /// One of this computer, with a folder of its own below `run`.
+    pub(super) fn local(
         tools: BrowserTools,
-        dir: PathBuf,
+        run: &Path,
         chrome: Chrome,
         density: f32,
         wake: &AppWake,
     ) -> Result<Self, String> {
-        let folder = Folder(dir);
-        let socket = folder.0.join(format!("{SESSION}.sock"));
-        // Windows uses a port in place of the socket.
-        if PlatformFamily::current() != PlatformFamily::Windows
-            && socket.as_os_str().len() > MAX_SOCKET_PATH
-        {
-            return Err(format!(
-                "browser unavailable: the socket path is too long ({} bytes)",
-                socket.as_os_str().len()
-            ));
-        }
-        let failed = |error: std::io::Error| format!("browser unavailable: {error}");
-        made_platform::ensure_app_directory(&folder.0)
-            .map_err(|error| format!("browser unavailable: {error}"))?;
-        std::fs::write(folder.config(), "{}").map_err(failed)?;
-        let launcher = Launcher {
+        let folder = Folder::new_in(run);
+        folder.create()?;
+        let local = Local {
             tools,
             folder,
             chrome,
-            density,
             started: Arc::default(),
+        };
+        Self::new(Place::Local(local), density, wake)
+    }
+
+    pub(super) fn new(place: Place, density: f32, wake: &AppWake) -> Result<Self, String> {
+        let failed = |error: std::io::Error| format!("browser unavailable: {error}");
+        let launcher = Launcher {
+            place,
+            density,
             failed: Arc::default(),
         };
         let shared = Arc::new(Shared::default());
@@ -315,9 +337,30 @@ impl Browser {
             launcher,
             shared,
             signals,
+            told: AtomicBool::default(),
+            commands: AtomicU64::default(),
             tasks: Some(tasks),
             runner: Some(runner),
         })
+    }
+
+    /// Take over what the server says of it. `chrome` tells whether one is
+    /// installed there.
+    pub(super) fn follow(&self, info: &BrowserInfo, chrome: bool) {
+        self.told.store(true, Ordering::Release);
+        if self.commands.swap(info.commands, Ordering::AcqRel) < info.commands {
+            *lock(&self.shared.used) = Some(Instant::now());
+        }
+        let mut page = lock(&self.shared.page);
+        // It is connected again.
+        page.error
+            .take_if(|error| error == super::server::NOT_CONNECTED);
+        if !chrome {
+            // An agent asked for it: only its command hears why.
+            page.error.get_or_insert_with(|| NO_CHROME.to_owned());
+        }
+        drop(page);
+        let _ = self.signals.send(Signal::Look);
     }
 
     /// Run `task` after those asked before.
@@ -359,7 +402,10 @@ impl Start {
     /// Wait until the browser may start, asking the user if needed. Returns
     /// whether it may; `asking` tells whether the caller still waits.
     pub(super) fn wait_ready(&self, asking: &dyn Fn() -> bool) -> bool {
-        let chrome = &self.launcher.chrome;
+        let Some(Local { chrome, .. }) = self.launcher.local() else {
+            // The server answers the commands of its agents.
+            return false;
+        };
         if chrome.is_ready() {
             let _ = self.signals.send(Signal::Look);
             if self.launcher.failed.load(Ordering::Acquire) {
@@ -393,12 +439,12 @@ impl Drop for Browser {
         chrome::notify_change();
         let launcher = self.launcher.clone();
         let runner = self.runner.take();
-        let ending = Ending::new(&launcher);
+        let ending = launcher.local().map(Ending::new);
         // The tab does not wait for it.
         let _ = std::thread::Builder::new()
             .name("made-browser-close".to_owned())
             .spawn(move || {
-                launcher.folder.discard(&launcher.tools.cli);
+                launcher.discard();
                 // A command that was running fails now.
                 if let Some(runner) = runner {
                     let _ = runner.join();
@@ -414,9 +460,9 @@ static ENDING: Mutex<Vec<(PathBuf, PathBuf)>> = Mutex::new(Vec::new());
 struct Ending(PathBuf);
 
 impl Ending {
-    fn new(launcher: &Launcher) -> Self {
-        let dir = launcher.folder.0.clone();
-        lock(&ENDING).push((dir.clone(), launcher.tools.cli.clone()));
+    fn new(local: &Local) -> Self {
+        let dir = local.folder.0.clone();
+        lock(&ENDING).push((dir.clone(), local.tools.cli.clone()));
         Self(dir)
     }
 }
@@ -437,7 +483,7 @@ pub(super) fn end_closing() {
 
 /// Wait until the browser may start and show what for. Returns whether it is
 /// still wanted.
-pub(super) fn prepare_chrome(chrome: &Chrome, shared: &Shared, wake: &AppWake) -> bool {
+pub(super) fn prepare(launcher: &Launcher, shared: &Shared, wake: &AppWake) -> bool {
     let show = |setup: Option<Setup>| {
         let mut page = lock(&shared.page);
         if page.setup != setup {
@@ -446,10 +492,14 @@ pub(super) fn prepare_chrome(chrome: &Chrome, shared: &Shared, wake: &AppWake) -
             wake.wake();
         }
     };
-    let result = chrome.prepare(&mut |setup| {
+    let mut waiting = |setup| {
         show(Some(setup));
         !shared.stop.load(Ordering::Acquire)
-    });
+    };
+    let result = match &launcher.place {
+        Place::Local(local) => local.chrome.prepare(&mut waiting),
+        Place::Server(browser) => browser.prepare(&mut waiting).then_some(Ok(())),
+    };
     show(None);
     if let Some(Err(reason)) = &result {
         let mut notice = format!(

@@ -4,7 +4,9 @@
 use made_bridge::{config, config_guard::ConfigSnapshot, remote_rpc::RpcConnection};
 use made_platform::{Environment, PathsInputs, Platform, PlatformFamily, PtyRequest};
 use made_remote::{
-    antigravity, claude, codex,
+    antigravity,
+    browser_host::{self, BrowserHost},
+    claude, codex,
     filesystem::{native, remote, Filesystem},
     git::GitRunner,
     git_branch::WriteControl,
@@ -132,6 +134,7 @@ fn capabilities() -> io::Result<Capabilities> {
         codex: true,
         watch_dirs: true,
         start_shell: true,
+        browser: true,
         editing: true,
         media: true,
         file_ops: true,
@@ -203,6 +206,7 @@ fn frontend() -> io::Result<()> {
         &paths.data_dir,
         &first.identity,
     ))?;
+    let mut supervisor = None;
     match &first.operation {
         Operation::Open {
             directory,
@@ -235,12 +239,12 @@ fn frontend() -> io::Result<()> {
             // The open frame is the stdin payload, never argv. The supervisor's
             // cwd is one private directory under this user's data root, shared
             // by every supervisor and never removed.
-            convert(made_platform::spawn_detached_command(
+            supervisor = Some(convert(made_platform::spawn_detached_command(
                 &executable,
                 &[OsString::from("--supervisor")],
                 &encode(&first).map_err(|_| fail())?,
                 &paths.data_dir.join("remote/detach"),
-            ))?;
+            ))?);
         }
         Operation::Attach { .. } => {}
         _ => return Err(fail()),
@@ -278,6 +282,7 @@ fn frontend() -> io::Result<()> {
     )?;
     let mut stream = connection.into_stream();
     stream.set_read_timeout(None)?;
+    made_platform::tcp_buffers::limit_tcp_buffers(&stream, supervisor::MAX_QUEUED_OUTPUT);
     write_envelope(&mut stream, &first)?;
     // Each direction runs on its own thread and the first to end decides: a
     // blocked stdin read must not keep this process alive once the supervisor
@@ -302,26 +307,46 @@ fn frontend() -> io::Result<()> {
         // Raw framing is verified at the authenticated supervisor. No retry/replay.
         let _ = ended_tx.send(Ended::Upstream(relay(io::stdin().lock(), &mut upstream)));
     });
+    // A session closed on request ends its supervisor. The one this process
+    // started is its child: it is reaped here, because process 1 of a container
+    // may never do it.
+    let reap = |closed: bool| {
+        if let Some(supervisor) = supervisor.as_ref().filter(|_| closed) {
+            supervisor.wait(SUPERVISOR_END_LIMIT);
+        }
+    };
     match ended.recv() {
         Ok(Ended::Upstream(result)) => {
             let _ = stream.shutdown(std::net::Shutdown::Both);
             let _ = reader.join();
+            // The client leaves as soon as it has read `Closed`.
+            reap(matches!(
+                ended.try_recv(),
+                Ok(Ended::Downstream { closed: true, .. })
+            ));
             result.map_err(|error| {
                 eprintln!("{}", error.diagnostic(Direction::ToSocket));
                 error.error
             })
         }
         // Everything the supervisor sent is already written and flushed.
-        Ok(Ended::Downstream { result, closed }) => match downstream_outcome(result, closed) {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                eprintln!("{}", error.diagnostic(Direction::FromSocket));
-                Err(error.error)
+        Ok(Ended::Downstream { result, closed }) => {
+            reap(closed);
+            match downstream_outcome(result, closed) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    eprintln!("{}", error.diagnostic(Direction::FromSocket));
+                    Err(error.error)
+                }
             }
-        },
+        }
         Err(_) => Err(fail()),
     }
 }
+
+/// How long a closed session's supervisor may take to end. It gives its git
+/// workers 5 s; a branch write that goes on for longer is not waited for.
+const SUPERVISOR_END_LIMIT: Duration = Duration::from_secs(8);
 
 /// How the supervisor's side ending counts. After a confirmed `Closed`, the
 /// socket going away, or a read error on it, is the clean end of the session
@@ -1065,6 +1090,7 @@ fn browse_worktree_add(
 }
 
 fn daemon() -> io::Result<()> {
+    made_platform::orphans::collect_orphans();
     let first = read_envelope(&mut io::stdin().lock())?;
     let Operation::Open {
         directory,
@@ -1209,12 +1235,24 @@ fn daemon() -> io::Result<()> {
             .ok()
         }) as supervisor::IntegrationStart
     });
-    supervisor = supervisor.with_follow_up_shell(FollowUpShell {
-        program: shell_program,
-        args: shell_args,
-        env: composed.follow_up,
-        integration,
-    });
+    // Nothing of the tab depends on it: without it there is no browser.
+    let direct = match target {
+        LaunchTarget::Shell => None,
+        LaunchTarget::OpenCode => Some("opencode"),
+        LaunchTarget::Grok => Some("grok"),
+        LaunchTarget::Claude => Some("claude-code"),
+        LaunchTarget::Antigravity => Some("antigravity"),
+        LaunchTarget::Codex => Some("codex"),
+    };
+    let browser = BrowserHost::start(browser_host::Places::new(&paths), direct).ok();
+    supervisor = supervisor
+        .with_browser(browser)
+        .with_follow_up_shell(FollowUpShell {
+            program: shell_program,
+            args: shell_args,
+            env: composed.follow_up,
+            integration,
+        });
     convert(supervisor.run())
 }
 fn child(state: &Path) -> io::Result<()> {
@@ -1321,6 +1359,25 @@ const CLAUDE_ARTIFACTS: &[&str] = &[
     "plugins/claude-code-made/hooks/hooks.json",
     "plugins/claude-code-made/bin/made-claude-status",
 ];
+/// The browser skill of every plugin package, with its helper built for this
+/// target.
+const BROWSER_ARTIFACTS: &[&str] = &[
+    "plugins/opencode-made/skills/made-browser/SKILL.md",
+    "plugins/opencode-made/skills/made-browser/bin/agent",
+    "plugins/opencode-made/skills/made-browser/bin/made-browser",
+    "plugins/grok-made/skills/made-browser/SKILL.md",
+    "plugins/grok-made/skills/made-browser/bin/agent",
+    "plugins/grok-made/skills/made-browser/bin/made-browser",
+    "plugins/claude-code-made/skills/made-browser/SKILL.md",
+    "plugins/claude-code-made/skills/made-browser/bin/agent",
+    "plugins/claude-code-made/skills/made-browser/bin/made-browser",
+    "plugins/antigravity-made/skills/made-browser/SKILL.md",
+    "plugins/antigravity-made/skills/made-browser/bin/agent",
+    "plugins/antigravity-made/skills/made-browser/bin/made-browser",
+    "plugins/codex-made/plugins/made-codex/skills/made-browser/SKILL.md",
+    "plugins/codex-made/plugins/made-codex/skills/made-browser/bin/agent",
+    "plugins/codex-made/plugins/made-codex/skills/made-browser/bin/made-browser",
+];
 /// Every staged artifact: the fixed list above plus the complete shipped
 /// grok-made and claude-code-made packages, coordinated with the fixed
 /// platform staging list.
@@ -1332,6 +1389,7 @@ fn all_artifacts() -> Vec<&'static str> {
         .chain(CLAUDE_ARTIFACTS.iter().copied())
         .chain(antigravity::ANTIGRAVITY_ARTIFACTS.iter().copied())
         .chain(codex::ARTIFACTS.iter().copied())
+        .chain(BROWSER_ARTIFACTS.iter().copied())
         .collect()
 }
 /// Fixed marker shared with the platform stage script and its classifier.
@@ -1361,7 +1419,7 @@ fn executable_artifact(name: &str) -> bool {
             | "plugins/claude-code-made/bin/made-claude-status"
             | "plugins/antigravity-made/bin/made-antigravity-status"
             | "plugins/codex-made/plugins/made-codex/bin/made-codex-status"
-    )
+    ) || name.ends_with("/skills/made-browser/bin/made-browser")
 }
 
 /// One already-written staging artifact must match size, hash and mode.
@@ -2008,6 +2066,21 @@ mod tests {
                 "plugins/codex-made/plugins/made-codex/plugin.json",
                 "plugins/codex-made/plugins/made-codex/hooks/hooks.json",
                 "plugins/codex-made/plugins/made-codex/bin/made-codex-status",
+                "plugins/opencode-made/skills/made-browser/SKILL.md",
+                "plugins/opencode-made/skills/made-browser/bin/agent",
+                "plugins/opencode-made/skills/made-browser/bin/made-browser",
+                "plugins/grok-made/skills/made-browser/SKILL.md",
+                "plugins/grok-made/skills/made-browser/bin/agent",
+                "plugins/grok-made/skills/made-browser/bin/made-browser",
+                "plugins/claude-code-made/skills/made-browser/SKILL.md",
+                "plugins/claude-code-made/skills/made-browser/bin/agent",
+                "plugins/claude-code-made/skills/made-browser/bin/made-browser",
+                "plugins/antigravity-made/skills/made-browser/SKILL.md",
+                "plugins/antigravity-made/skills/made-browser/bin/agent",
+                "plugins/antigravity-made/skills/made-browser/bin/made-browser",
+                "plugins/codex-made/plugins/made-codex/skills/made-browser/SKILL.md",
+                "plugins/codex-made/plugins/made-codex/skills/made-browser/bin/agent",
+                "plugins/codex-made/plugins/made-codex/skills/made-browser/bin/made-browser",
             ],
             "the legacy --stage manifest must accept exactly the fixed \
              platform/app staging list"

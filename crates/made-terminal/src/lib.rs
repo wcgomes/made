@@ -39,6 +39,7 @@
 
 pub mod emulation;
 pub mod input;
+mod output;
 pub mod pty;
 mod resume;
 pub mod transport;

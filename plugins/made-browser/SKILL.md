@@ -5,7 +5,7 @@ description: Use the browser that Made shows beside this conversation, which the
 
 # The browser of this conversation
 
-In Made, a terminal app, this conversation has its own headless Chrome. The user sees the same page live and can click and type in it, so the page may have changed since your last command. It starts with your first `open`; signing in there lasts until the user closes the tab or quits the browser, or nobody uses it for ten minutes.
+In Made, a terminal app, this conversation has its own headless Chrome, on the computer where you run. The user sees the same page live and can click and type in it, so the page may have changed since your last command. It starts with your first `open`; signing in there lasts until the user closes the tab or quits the browser, or nobody uses it for ten minutes.
 
 You drive it with the program `bin/made-browser` in the folder of this SKILL.md. **In the examples `made-browser` stands for its full path**, which you must write out, in quotes:
 
@@ -18,7 +18,7 @@ In PowerShell put `&` before it: `& "C:\path\to\this\skill\bin\made-browser.exe"
 ## When a command gets no browser
 
 - Exit code 77: this session has no browser. The message says why. Tell the user if they can change it, and otherwise use another tool.
-- Exit code 75: not ready yet. The very first use on a computer waits until the user answers in the browser panel whether to download a browser. Tell the user to look at that panel, then run the command again.
+- Exit code 75: not ready yet. The very first use on a computer waits until the user answers a question in the browser panel. Tell the user to look at that panel, then run the command again.
 - The message says that the sandbox blocked the connection: ask the user to approve running this command outside the sandbox. If your settings do not let you ask, say so, and that the user can change the permission settings for this folder. Do not look for a way around it, and do not open the page in another browser instead without telling the user.
 
 ## Working loop

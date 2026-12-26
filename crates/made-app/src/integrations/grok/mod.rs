@@ -3,7 +3,6 @@
 pub(crate) mod diagnostics;
 pub(crate) mod follow;
 pub(crate) mod plugin;
-mod subagents;
 pub(crate) mod tab;
 
 use made_remote::sessions::SessionProgram;
@@ -52,7 +51,10 @@ impl Integration for Grok {
     }
 
     fn root_conversation(&self) -> Option<fn(&str) -> Option<String>> {
-        Some(subagents::root_session)
+        Some(|id| {
+            let environment = made_platform::Environment::current();
+            made_remote::grok_subagents::root_session(&environment, id)
+        })
     }
 
     fn follow(&self) -> FollowKind {

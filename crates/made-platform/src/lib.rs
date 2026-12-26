@@ -3262,6 +3262,7 @@ pub fn in_memory_clipboard() -> InMemoryClipboard {
     InMemoryClipboard::new()
 }
 pub mod browser_endpoint;
+pub mod browser_folder;
 pub mod browser_helper;
 mod detach;
 mod entry_state;
@@ -3271,6 +3272,7 @@ mod local_socket;
 pub mod locale;
 mod open_regular;
 pub mod open_url;
+pub mod orphans;
 mod os_bytes;
 mod private_input;
 mod private_socket;
@@ -3279,12 +3281,13 @@ pub mod shell_integration;
 mod spawn_gate;
 pub mod ssh;
 pub mod ssh_askpass;
+pub mod tcp_buffers;
 mod windows_names;
 pub use detach::{
     create_private_directory_new, create_private_file_new, ensure_private_directory,
     exec_remote_child, lock_private_file, read_private_file, remote_path_bytes,
     remote_path_from_bytes, remote_program_version_supported, remote_target,
-    spawn_detached_command,
+    spawn_detached_command, DetachedCommand,
 };
 pub use detach::{kill_child_and_group, kill_reaped_child_group, own_process_group};
 pub use entry_state::{entry_state, EntryKind, EntryState};

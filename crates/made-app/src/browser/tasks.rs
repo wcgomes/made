@@ -137,7 +137,7 @@ impl TaskRunner {
                 if task == Task::CheckDialog {
                     std::thread::sleep(DIALOG_DELAY);
                 }
-                if !task.is_navigation() && !self.launcher.folder.is_alive() {
+                if !task.is_navigation() && !self.launcher.is_alive() {
                     // Any command would start a browser that just closed.
                     lock(&self.shared.page).dialog = None;
                     continue;
@@ -154,7 +154,7 @@ impl TaskRunner {
                         continue;
                     }
                 };
-                if !prepare_chrome(&self.launcher.chrome, &self.shared, &self.wake) {
+                if !prepare(&self.launcher, &self.shared, &self.wake) {
                     return;
                 }
                 if let Task::Viewport(width, height) = task {
@@ -179,29 +179,27 @@ impl TaskRunner {
         if task.is_navigation() {
             return self.launcher.run(&args);
         }
-        let folder = &self.launcher.folder;
-        let pid = || std::fs::read_to_string(folder.pid_file()).ok();
-        let before = pid();
+        let before = self.launcher.process();
         let output = self.launcher.output(&args)?;
         // When a browser ends during a question, the CLI starts another one to
         // ask it again. Nobody wants that one. One that an agent's command
         // started stays; a command that came just after this one fails.
         // Without a pid none came back: an agent's command closed the browser,
         // and the next one may be starting another.
-        let now = pid();
+        let now = self.launcher.process();
         if now.is_some() && now != before && started_browser(&output) {
-            folder.end_processes(&self.launcher.tools.cli);
+            self.launcher.end_processes();
             return Err("The browser was closed.".to_owned());
         }
-        Launcher::answer(&output)
+        self.launcher.answer(&output)
     }
 
     /// Change the Chrome that does not start, if `task` asks for it. Returns
     /// what to open with the other one.
     fn repaired(&self, task: &Task) -> Option<Result<Task, String>> {
-        let chrome = &self.launcher.chrome;
+        let Local { chrome, folder, .. } = self.launcher.local()?;
         let done = match task {
-            Task::Reinstall => chrome.reinstall(&self.launcher.folder.pid_file()),
+            Task::Reinstall => chrome.reinstall(&folder.pid_file()),
             Task::UseInstalled => chrome.choose(false),
             _ => return None,
         };
@@ -213,14 +211,14 @@ impl TaskRunner {
     }
 
     fn end_failed(&self) {
-        self.launcher.folder.end_processes(&self.launcher.tools.cli);
+        self.launcher.end_processes();
         self.launcher.failed.store(false, Ordering::Release);
         let _ = self.signals.send(Signal::Look);
     }
 
     /// Asking starts a browser when none is left, so not while one ends.
     pub(super) fn look_for_dialog(&self) {
-        if !self.shared.stop.load(Ordering::Acquire) && self.launcher.folder.is_alive() {
+        if !self.shared.stop.load(Ordering::Acquire) && self.launcher.is_alive() {
             self.read_dialog(self.run_task(&Task::CheckDialog));
         }
     }
@@ -254,7 +252,7 @@ impl TaskRunner {
                     _ => return,
                 };
                 page.error = Some(error);
-                page.repair = Some(self.launcher.chrome.repair());
+                page.repair = Some(self.launcher.repair());
                 // The CLI's own process stays: the agent may try again now.
             }
             Task::CopySelection | Task::CutSelection => {
@@ -314,11 +312,11 @@ impl TaskRunner {
                 }
                 page.busy = false;
                 page.error = result.err();
-                page.repair = cannot_start.then(|| self.launcher.chrome.repair());
+                page.repair = cannot_start.then(|| self.launcher.repair());
                 drop(page);
                 if cannot_start {
                     // The CLI's own process stays without a browser.
-                    self.launcher.folder.end_processes(&self.launcher.tools.cli);
+                    self.launcher.end_processes();
                 }
                 if failed {
                     // A dialog blocks navigation.
@@ -349,7 +347,7 @@ pub(super) fn started_browser(output: &Output) -> bool {
             .iter()
             .any(|printed| String::from_utf8_lossy(printed).contains(text))
     };
-    if !output.status.success() {
+    if !output.success {
         return !says("it was not retried");
     }
     String::from_utf8_lossy(&output.stderr).contains("launched browser")
