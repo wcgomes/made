@@ -60,8 +60,6 @@ const END_WAIT: Duration = Duration::from_secs(5);
 const UNUSED: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const MAX_CLI_BYTES: u64 = 256 * 1024 * 1024;
 
-const UNSUPPORTED: &str = "The Linux of this server cannot run the browser: it needs the GNU C \
-    library (glibc). Tell the user.";
 const NOT_CONNECTED: &str = "The browser is not on this server yet and Made is not connected to \
     ask the user: run this command again when they are back.";
 const ENDED: &str = "The user closed this conversation's browser.";
@@ -77,8 +75,6 @@ pub struct Places {
     pub chrome: fn() -> Option<PathBuf>,
     /// The user's home folder, where a download goes.
     pub home: PathBuf,
-    /// Whether a Chrome and the browser command can run here.
-    pub supported: bool,
 }
 
 impl Places {
@@ -88,7 +84,6 @@ impl Places {
             run: paths.temp_dir.join("browser"),
             chrome: made_platform::installed_chrome,
             home: std::env::home_dir().unwrap_or_else(|| paths.data_dir.clone()),
-            supported: browser_chrome::can_run(),
         }
     }
 
@@ -491,9 +486,7 @@ impl Inner {
     }
 
     fn chrome(&self, state: &State) -> ServerChrome {
-        if !self.places.supported {
-            ServerChrome::Unsupported
-        } else if self.places.chrome().is_some() {
+        if self.places.chrome().is_some() {
             ServerChrome::Found
         } else if let Some((done, total)) = state.downloading {
             ServerChrome::Downloading { done, total }
@@ -694,9 +687,6 @@ impl Inner {
         let refused = |reason: &str| Answer::Refused(reason.to_owned());
         let id = self.obtain(key).map_err(Answer::Refused)?;
         self.tell();
-        if !self.places.supported {
-            return Err(refused(UNSUPPORTED));
-        }
         let mut waits = false;
         let mut state = lock(&self.state);
         let result = loop {
@@ -1225,7 +1215,6 @@ echo "$@ with $AGENT_BROWSER_EXECUTABLE_PATH"
             run: temp.path().join("run"),
             chrome,
             home: temp.path().join("home"),
-            supported: true,
         }
     }
 
@@ -1646,21 +1635,6 @@ echo "$@ with $AGENT_BROWSER_EXECUTABLE_PATH"
         assert!(made_platform::process_parent(pid).is_none());
         let browsers = tab.places.home.join(".agent-browser/browsers");
         assert_eq!(fs::read_dir(browsers).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn a_server_that_cannot_run_it_says_so_and_asks_for_nothing() {
-        if made_platform::PlatformFamily::current() == made_platform::PlatformFamily::Windows {
-            return;
-        }
-        let mut tab = Tab::new(|temp| Places {
-            supported: false,
-            ..places(temp)
-        });
-        tab.connect(&[key("a")]);
-        assert_eq!(tab.state.chrome, ServerChrome::Unsupported);
-        let answer = tab.host.inner.prepare(&key("a"), &|| true);
-        assert_eq!(answer, Err(Answer::Refused(UNSUPPORTED.to_owned())));
     }
 
     #[test]

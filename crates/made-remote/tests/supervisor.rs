@@ -2200,7 +2200,6 @@ mod editing {
             run: folder.path().join("run"),
             chrome: || None,
             home: folder.path().join("home"),
-            supported: true,
         };
         let host = made_remote::browser_host::BrowserHost::start(places, None).unwrap();
         let (session, mut stream) = live::Session::start_tuned(

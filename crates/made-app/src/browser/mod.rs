@@ -55,7 +55,7 @@ pub(crate) use pool::Places;
 use pool::TabId;
 pub(crate) use pool::{end_all, Conversation, Pool};
 pub(crate) use server::ServerQuestion;
-use server::{Host, Line, ServerBrowser, UNSUPPORTED};
+use server::{Host, Line, ServerBrowser};
 use session::*;
 use stream::*;
 use tasks::*;
@@ -2618,7 +2618,6 @@ mod tests {
                 run: temp.path().join("run"),
                 chrome,
                 home: temp.path().join("home"),
-                supported: true,
             };
             let host = made_remote::browser_host::BrowserHost::start(places, None).unwrap();
             let mut tab = Self {

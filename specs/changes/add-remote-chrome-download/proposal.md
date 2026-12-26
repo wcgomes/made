@@ -6,12 +6,13 @@ In an SSH tab the Agent Browser needs a Chrome that is already on the server. Mo
 ## Scope
 - Domain `agent-browser`: AB-16 modified.
 - One question for all that a server lacks; download, progress, failure, updates and removal of old versions on the server.
-- A command to copy when system libraries are missing, and a clear answer on systems that cannot run Chrome.
+- A command to copy when system libraries are missing.
 
 ## Non-goals
 - Installing system libraries: it needs administrator rights and a package manager, which AB-06 rules out for Made.
 - Downloading through the user's computer for servers without network.
 - Listing or uninstalling in About what is on servers.
+- Systems without glibc, such as Alpine Linux: the companion itself does not run there, so their tabs have no browser.
 
 ## Decision index
 - **The server downloads, not Made:** 200 MB would otherwise go twice through the network of the user. `agent-browser install`, already pinned and used locally, does it.

@@ -169,8 +169,6 @@ pub enum ServerChrome {
         done: u64,
         total: u64,
     },
-    /// This system can run neither Chrome nor the browser command.
-    Unsupported,
 }
 
 impl Default for ServerChrome {

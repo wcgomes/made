@@ -21,8 +21,6 @@ const LOOK_WAIT: Duration = Duration::from_secs(3);
 const STORED_POLL: Duration = Duration::from_secs(2);
 
 pub(super) const NOT_CONNECTED: &str = "Made is not connected to the server.";
-pub(super) const UNSUPPORTED: &str = "The Linux of this server cannot run the browser: it needs \
-    the GNU C library (glibc), which Alpine Linux, for one, does not have.";
 
 /// What the user is asked before anything is brought to a server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -377,7 +375,6 @@ impl Host {
             return None;
         }
         match (&state.sending, &state.told.chrome) {
-            (_, ServerChrome::Unsupported) => None,
             (Sending::Yes(sent), _) => Some(Setup::Sending(
                 sent / MEGABYTE,
                 self.size.div_ceil(MEGABYTE),
@@ -580,9 +577,6 @@ impl ServerBrowser {
         let mut state = lock(&self.host.state);
         let link = state.link.clone().filter(|_| state.heard);
         let link = link.ok_or(NOT_CONNECTED)?;
-        if state.told.chrome == ServerChrome::Unsupported {
-            return Err(UNSUPPORTED.to_owned());
-        }
         state.number += 1;
         let call = state.number;
         state.calls.insert(call, sender);

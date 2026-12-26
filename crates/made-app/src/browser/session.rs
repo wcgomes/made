@@ -344,9 +344,8 @@ impl Browser {
         })
     }
 
-    /// Take over what the server says of it. `supported` tells whether a
-    /// browser can run there.
-    pub(super) fn follow(&self, info: &BrowserInfo, supported: bool) {
+    /// Take over what the server says of it.
+    pub(super) fn follow(&self, info: &BrowserInfo) {
         self.told.store(true, Ordering::Release);
         if self.commands.swap(info.commands, Ordering::AcqRel) < info.commands {
             *lock(&self.shared.used) = Some(Instant::now());
@@ -355,10 +354,6 @@ impl Browser {
         // It is connected again.
         page.error
             .take_if(|error| error == super::server::NOT_CONNECTED);
-        if !supported {
-            // An agent asked for it: only its command hears why.
-            page.error.get_or_insert_with(|| UNSUPPORTED.to_owned());
-        }
         drop(page);
         let _ = self.signals.send(Signal::Look);
     }

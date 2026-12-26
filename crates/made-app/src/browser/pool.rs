@@ -248,10 +248,7 @@ impl Pool {
                     Err(_) => continue,
                 }
             };
-            browser.follow(
-                info,
-                told.chrome != made_remote::browser_link::ServerChrome::Unsupported,
-            );
+            browser.follow(info);
             match info.key.as_ref().map(own) {
                 Some(Some(key)) => {
                     if tab.shown.is_empty() {

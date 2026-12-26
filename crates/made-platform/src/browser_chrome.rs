@@ -480,21 +480,6 @@ impl Chrome {
     }
 }
 
-/// Whether this system can run `agent-browser` and Google's Chrome. On Linux
-/// both need the GNU C library, which Alpine, for one, does not have.
-#[must_use]
-pub fn can_run() -> bool {
-    if PlatformFamily::current() != PlatformFamily::Linux {
-        return true;
-    }
-    let loader = if cfg!(target_arch = "aarch64") {
-        "/lib/ld-linux-aarch64.so.1"
-    } else {
-        "/lib64/ld-linux-x86-64.so.2"
-    };
-    Path::new(loader).exists()
-}
-
 /// The command by which the user installs the libraries that Chrome needs,
 /// where `cli` knows how to. It asks for administrator rights itself.
 #[must_use]
