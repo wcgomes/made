@@ -1416,7 +1416,8 @@ fn deleting_the_last_usable_agent_root_clears_an_open_preview() {
 }
 
 /// The root goes and is back between two looks of the worker, which saw it
-/// there both times.
+/// there both times. Windows keeps the folder a shell is in.
+#[cfg(unix)]
 fn root_gone_and_back_between_two_looks(shell_error: bool) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
@@ -1472,6 +1473,7 @@ fn root_gone_and_back_between_two_looks(shell_error: bool) {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_root_back_before_the_next_look_is_shown_again() {
     if isolated("a_root_back_before_the_next_look_is_shown_again") {
@@ -1480,6 +1482,7 @@ fn a_root_back_before_the_next_look_is_shown_again() {
     root_gone_and_back_between_two_looks(false);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_root_that_is_back_is_shown_again_after_a_shell_error() {
     if isolated("a_root_that_is_back_is_shown_again_after_a_shell_error") {

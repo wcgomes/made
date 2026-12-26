@@ -8741,14 +8741,7 @@ impl Workbench {
         ) {
             ShellRootTransition::Unchanged => {}
             ShellRootTransition::BecameUnavailable(detail) => {
-                self.diag.log_mut().record(
-                    LogLevel::Warn,
-                    format!(
-                        "shell directory unavailable at {}: {}; keeping the last usable tree",
-                        result.path.display(),
-                        detail
-                    ),
-                );
+                self.log_shell_root_unavailable(&result.path, &detail);
                 self.invalidate_preview_for_unavailable_root(detail);
                 self.last_activity = now;
             }
@@ -8777,6 +8770,16 @@ impl Workbench {
                 self.last_activity = now;
             }
         }
+    }
+
+    fn log_shell_root_unavailable(&mut self, root: &Path, detail: &str) {
+        self.diag.log_mut().record(
+            LogLevel::Warn,
+            format!(
+                "shell directory unavailable at {}: {detail}; keeping the last usable tree",
+                root.display()
+            ),
+        );
     }
 
     /// Tell the worker which root to watch: the shell-owned one, at the
@@ -9136,6 +9139,9 @@ impl Workbench {
     /// clear the preview and return to the explicit unavailable state. The
     /// worker did not see it go, so it is told to look again: otherwise a root
     /// that is back before its next look would stay marked.
+    ///
+    /// The one look here on the frame path only words the mark: the root is
+    /// already known to be unusable.
     fn settle_no_active_root(&mut self, root: &Path) {
         if usable_directory(root) {
             self.shell_root_unavailable = None;
@@ -9146,10 +9152,13 @@ impl Workbench {
             let detail = probe_directory(root)
                 .err()
                 .unwrap_or_else(|| format!("the effective root {} is unavailable", root.display()));
-            self.shell_root_unavailable = Some(ShellRootUnavailable {
-                path: root.to_path_buf(),
-                detail: detail.clone(),
-            });
+            if let ShellRootTransition::BecameUnavailable(detail) = apply_shell_root_availability(
+                &mut self.shell_root_unavailable,
+                root,
+                &Err(detail.clone()),
+            ) {
+                self.log_shell_root_unavailable(root, &detail);
+            }
             self.shell_root_recheck = true;
             self.invalidate_preview_for_unavailable_root(detail);
         }
