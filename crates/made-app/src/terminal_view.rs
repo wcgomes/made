@@ -37,11 +37,15 @@ use crate::render::{
 use crate::tui::TerminalTarget;
 
 /// Maximum PTY events drained per frame.
-const MAX_PTY_EVENTS_PER_FRAME: usize = 128;
+const MAX_PTY_EVENTS_PER_FRAME: usize = 1024;
 
 /// Maximum PTY bytes parsed per frame. Input and rendering always take priority
 /// over a burst of background output.
-const MAX_PTY_BYTES_PER_FRAME: usize = 128 * 1024;
+const MAX_PTY_BYTES_PER_FRAME: usize = 4 * 1024 * 1024;
+
+/// How long the output of a visible terminal may be parsed in one frame. It
+/// leaves the rest of the frame's 14 ms to input and rendering.
+const VISIBLE_PUMP_BUDGET: std::time::Duration = std::time::Duration::from_millis(7);
 
 /// What the coalesced drain of a terminal nobody sees may take: it is not
 /// painted, and it runs once per [`crate::wake::HIDDEN_COALESCE`], so it takes
@@ -49,7 +53,7 @@ const MAX_PTY_BYTES_PER_FRAME: usize = 128 * 1024;
 /// tab that is shown. Other frames drain a hidden terminal at the visible
 /// caps.
 const MAX_HIDDEN_PTY_EVENTS_PER_DRAIN: usize = 8192;
-const MAX_HIDDEN_PTY_BYTES_PER_DRAIN: usize = 1024 * 1024;
+const MAX_HIDDEN_PTY_BYTES_PER_DRAIN: usize = 4 * 1024 * 1024;
 const HIDDEN_PUMP_BUDGET: std::time::Duration = std::time::Duration::from_millis(12);
 
 /// A coalesced drain counts as due this much before its window ends, so the
@@ -924,18 +928,23 @@ impl TerminalPane {
         // window, not on every frame the window runs for other reasons.
         let started = Instant::now();
         let coalesced = self.hidden && self.hidden_drain_due_in() == Duration::ZERO;
-        let (max_events, max_bytes) = if coalesced {
+        let (max_events, max_bytes, budget) = if coalesced {
             self.last_hidden_drain = Some(started);
             (
                 MAX_HIDDEN_PTY_EVENTS_PER_DRAIN,
                 MAX_HIDDEN_PTY_BYTES_PER_DRAIN,
+                HIDDEN_PUMP_BUDGET,
             )
         } else {
-            (MAX_PTY_EVENTS_PER_FRAME, MAX_PTY_BYTES_PER_FRAME)
+            (
+                MAX_PTY_EVENTS_PER_FRAME,
+                MAX_PTY_BYTES_PER_FRAME,
+                VISIBLE_PUMP_BUDGET,
+            )
         };
         let mut out_of_time = false;
         while events < max_events && bytes < max_bytes {
-            if coalesced && events % 64 == 63 && started.elapsed() >= HIDDEN_PUMP_BUDGET {
+            if events > 0 && started.elapsed() >= budget {
                 out_of_time = true;
                 break;
             }

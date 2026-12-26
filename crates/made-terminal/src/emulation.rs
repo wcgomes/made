@@ -1376,12 +1376,15 @@ impl OscScanner {
     /// Scan `bytes`, returning how many were consumed. Stops right after the
     /// terminator of a capability probe so the caller can answer it in order.
     fn advance(&mut self, bytes: &[u8]) -> usize {
-        for (index, &byte) in bytes.iter().enumerate() {
+        let mut index = 0;
+        while let Some(&byte) = bytes.get(index) {
             match self.state {
                 OscState::Ground => {
-                    if byte == 0x1b {
-                        self.state = OscState::Escape;
-                    }
+                    let Some(escape) = memchr::memchr(0x1b, &bytes[index..]) else {
+                        break;
+                    };
+                    index += escape;
+                    self.state = OscState::Escape;
                 }
                 OscState::Escape => {
                     if byte == b']' {
@@ -1415,8 +1418,9 @@ impl OscScanner {
                     }
                 }
             }
+            index += 1;
             if self.probe {
-                return index + 1;
+                return index;
             }
         }
         bytes.len()

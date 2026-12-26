@@ -496,6 +496,18 @@ impl State {
                 if *done && self.resnapshot_done {
                     return Ok(());
                 }
+                // Output that waits is joined, so that the window takes a
+                // burst in few steps.
+                if let (false, Some(QueuedTerminal::Output(last))) =
+                    (*done, self.terminal.back_mut())
+                {
+                    let bytes = data.as_bytes();
+                    if !last.done && last.bytes.len() + bytes.len() <= MAX_CHUNK_BYTES {
+                        last.bytes.extend_from_slice(bytes);
+                        self.note_wake(Delivery::TerminalOutput);
+                        return Ok(());
+                    }
+                }
                 if self.terminal.len() >= MAX_QUEUED_CHUNKS {
                     return Err(ProtocolError::Limit);
                 }

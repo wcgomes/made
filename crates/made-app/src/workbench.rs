@@ -139,6 +139,12 @@ fn sync_is_newer(ready_at: Option<Instant>, completed_at: Option<Instant>) -> bo
 
 /// Coalesce explorer watcher bursts before reading git status again.
 const GIT_STATUS_DEBOUNCE: Duration = Duration::from_millis(200);
+
+/// While files keep changing, git status is read again no sooner than this many
+/// times the last read took, counted from its start and at most
+/// `GIT_STATUS_GAP_MAX`: a large repository would keep git running all the time.
+const GIT_STATUS_GAP: u32 = 4;
+const GIT_STATUS_GAP_MAX: Duration = Duration::from_secs(5);
 /// Extra backoff before retrying a transient local `git status` failure
 /// (e.g. `.git/index.lock` held while an agent commits).
 const GIT_STATUS_RETRY_BACKOFF: Duration = Duration::from_millis(300);
@@ -8611,7 +8617,7 @@ impl Workbench {
         }
         // The debounce ends at a deadline no event marks.
         if let Some(dirty_at) = self.git_status.dirty_at {
-            let due = dirty_at + GIT_STATUS_DEBOUNCE;
+            let due = self.git_status.due(dirty_at);
             if due > now {
                 ctx.request_repaint_after(due - now);
             }
@@ -9422,6 +9428,10 @@ impl Workbench {
             }
             self.git_status.loading = false;
             self.git_status.serial += 1;
+            self.git_status.took = self
+                .git_status
+                .request_started_at
+                .map_or(Duration::ZERO, |started| started.elapsed());
             changed = true;
             match result.read {
                 GitStatusRead::Ready(snapshot) => {
@@ -9496,7 +9506,7 @@ impl Workbench {
             self.git_status.dirty_at = None;
             return false;
         }
-        if now.saturating_duration_since(dirty_at) < GIT_STATUS_DEBOUNCE {
+        if now < self.git_status.due(dirty_at) {
             return false;
         }
         if self.git_status.loading {
@@ -10389,6 +10399,8 @@ struct GitStatusRuntime {
     attempted: bool,
     dirty_at: Option<Instant>,
     request_started_at: Option<Instant>,
+    /// How long the last read took.
+    took: Duration,
     ready_started_at: Option<Instant>,
     consecutive_failures: u8,
     submodules: std::collections::BTreeSet<PathBuf>,
@@ -10406,6 +10418,7 @@ impl Default for GitStatusRuntime {
             attempted: false,
             dirty_at: None,
             request_started_at: None,
+            took: Duration::ZERO,
             ready_started_at: None,
             consecutive_failures: 0,
             submodules: std::collections::BTreeSet::new(),
@@ -10414,6 +10427,13 @@ impl Default for GitStatusRuntime {
 }
 
 impl GitStatusRuntime {
+    /// When a change seen at `dirty_at` is read.
+    fn due(&self, dirty_at: Instant) -> Instant {
+        let gap = (self.took * GIT_STATUS_GAP).min(GIT_STATUS_GAP_MAX);
+        let next = self.request_started_at.map(|started| started + gap);
+        (dirty_at + GIT_STATUS_DEBOUNCE).max(next.unwrap_or(dirty_at))
+    }
+
     fn clear(&mut self) {
         *self = Self {
             generation: self.generation,
@@ -29739,6 +29759,24 @@ mod tests {
                 !sync_is_newer(Some(t1), Some(t2)),
                 "older git status never masks newer worktree metadata"
             );
+        }
+
+        #[test]
+        fn a_slow_repository_is_read_less_often_while_it_keeps_changing() {
+            let now = Instant::now();
+            let mut status = GitStatusRuntime::default();
+            // The first change, and any in a small repository, is read at once.
+            assert_eq!(status.due(now), now + GIT_STATUS_DEBOUNCE);
+            status.request_started_at = Some(now);
+            status.took = Duration::from_millis(30);
+            assert_eq!(status.due(now), now + GIT_STATUS_DEBOUNCE);
+            status.took = Duration::from_secs(1);
+            assert_eq!(status.due(now), now + Duration::from_secs(4));
+            status.took = Duration::from_secs(30);
+            assert_eq!(status.due(now), now + GIT_STATUS_GAP_MAX);
+            // Long after the last read a change waits for nothing.
+            let later = now + Duration::from_secs(60);
+            assert_eq!(status.due(later), later + GIT_STATUS_DEBOUNCE);
         }
 
         #[test]

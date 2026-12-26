@@ -3274,7 +3274,15 @@ impl Supervisor {
                 return false;
             };
             match event {
-                PtyEvent::Data(bytes) => {
+                PtyEvent::Data(mut bytes) => {
+                    // What is there already goes in one frame. An exit found
+                    // here is not lost: every later poll reports it.
+                    while bytes.len() + made_terminal::pty::READ_CHUNK_MAX <= MAX_CHUNK_BYTES {
+                        let Some(PtyEvent::Data(more)) = self.session.poll() else {
+                            break;
+                        };
+                        bytes.extend(more);
+                    }
                     self.session.observe(&bytes);
                     if self.attachment.is_some() && !self.relay_terminal(bytes.clone()) {
                         if let Some(attachment) = self.attachment.as_mut() {
