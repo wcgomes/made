@@ -704,7 +704,7 @@ mod protocol {
 
     #[test]
     fn a_prompt_and_a_status_in_one_read_keep_their_order() {
-        let prompt = "\x1b]7;file:///tmp\x07";
+        let prompt = "\x1b]7;file:///C:/tmp\x07";
         let working = "\x1b]7501;state=working:app=claude-code\x07";
         let mut core = terminal(4, 40);
         core.feed(format!("{prompt}$ claude\r\n{working}").as_bytes());
