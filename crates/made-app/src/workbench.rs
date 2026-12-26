@@ -8729,8 +8729,8 @@ impl Workbench {
             return;
         }
 
-        // A mark for a folder the shell moved to and cannot use is not about
-        // this root.
+        // With a folder the shell moved to and cannot use, the mark may be
+        // about that one, so it stays.
         let marked = self.shell_cwd_error.is_none()
             && self
                 .explorer

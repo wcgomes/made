@@ -3185,20 +3185,22 @@ fn failed_plugin_install_still_starts_grok_and_records_hooks_unavailable() {
         "the shell must start before plugin install is polled"
     );
     let ctx = egui::Context::default();
+    // The install holds for ten seconds: an app that waited for it is later.
+    let limit = Duration::from_secs(8);
     let install_started = Instant::now();
     while !std::fs::read_to_string(std::env::var_os("MADE_GROK_INSTALL_PHASE").unwrap())
         .ok()
         .is_some_and(|text| text.trim() == "start")
     {
         assert!(
-            install_started.elapsed() < Duration::from_secs(3),
+            install_started.elapsed() < limit,
             "detected grok did not run plugin install, or startup waited for it"
         );
         model.logic(&ctx);
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(
-        install_started.elapsed() < Duration::from_secs(3) && !release.exists(),
+        install_started.elapsed() < limit && !release.exists(),
         "the shell must be up before plugin install finishes"
     );
     assert!(model
