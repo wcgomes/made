@@ -181,7 +181,7 @@ fn names_folder(command_line: &[u8], folder: &[u8]) -> bool {
 /// Each process is stopped before its children are looked up, so none can
 /// start another one unseen.
 #[cfg(unix)]
-fn end_trees(roots: &[u32]) -> Vec<u32> {
+pub(crate) fn end_trees(roots: &[u32]) -> Vec<u32> {
     let signal = |pid: u32, signal| {
         if let Ok(pid) = libc::pid_t::try_from(pid) {
             // SAFETY: a positive pid names one process. ESRCH means it is gone.
@@ -227,7 +227,7 @@ fn end_trees(roots: &[u32]) -> Vec<u32> {
 /// keep naming it as their parent after it ended. So each one is ended at
 /// once, and its children are looked up until there is no new one.
 #[cfg(windows)]
-fn end_trees(roots: &[u32]) -> Vec<u32> {
+pub(crate) fn end_trees(roots: &[u32]) -> Vec<u32> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::Threading::{
         TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
@@ -344,6 +344,39 @@ pub(crate) fn is_running(pid: u32) -> bool {
     })
 }
 
+/// When `pid` started, in the system's own unit: with the number it names one
+/// process, also after the number was given to another.
+#[cfg(target_os = "linux")]
+pub(crate) fn start_of(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Field 22; the name before the third one may hold anything.
+    stat[stat.rfind(')')? + 1..]
+        .split_ascii_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
+}
+
+/// When `pid` started, in the system's own unit: with the number it names one
+/// process, also after the number was given to another.
+#[cfg(target_os = "macos")]
+pub(crate) fn start_of(pid: u32) -> Option<u64> {
+    // SAFETY: the structure holds numbers and characters only.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = i32::try_from(size_of::<libc::proc_bsdinfo>()).ok()?;
+    // SAFETY: `info` is writable for the size given.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            i32::try_from(pid).ok()?,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            std::ptr::from_mut(&mut info).cast(),
+            size,
+        )
+    };
+    (written == size).then(|| info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+}
+
 /// The file that `pid` runs.
 #[cfg(target_os = "linux")]
 fn executable(pid: u32) -> Option<std::path::PathBuf> {
@@ -393,7 +426,7 @@ fn executable(pid: u32) -> Option<std::path::PathBuf> {
 
 /// Reads the arguments of processes, one after the other. Those of another
 /// user or of a process that ended have none.
-struct CommandLines {
+pub(crate) struct CommandLines {
     #[cfg(target_os = "macos")]
     buffer: Vec<u8>,
     /// Of `u64`, because the system writes a structure at its start.
@@ -403,7 +436,7 @@ struct CommandLines {
 
 #[cfg(target_os = "linux")]
 impl CommandLines {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {}
     }
 
@@ -412,7 +445,7 @@ impl CommandLines {
     }
 
     /// The arguments and the environment, each part ended by NUL.
-    fn with_environment(&mut self, pid: u32) -> Option<Vec<u8>> {
+    pub(crate) fn with_environment(&mut self, pid: u32) -> Option<Vec<u8>> {
         let mut text = self.of(pid)?;
         text.extend(std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default());
         Some(text)
@@ -421,7 +454,7 @@ impl CommandLines {
 
 #[cfg(target_os = "macos")]
 impl CommandLines {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         // SAFETY: sysconf reads one constant, the most that arguments and
         // environment can take together.
         let most = unsafe { libc::sysconf(libc::_SC_ARG_MAX) };
@@ -435,7 +468,7 @@ impl CommandLines {
     }
 
     /// The arguments and the environment, each part ended by NUL.
-    fn with_environment(&mut self, pid: u32) -> Option<Vec<u8>> {
+    pub(crate) fn with_environment(&mut self, pid: u32) -> Option<Vec<u8>> {
         self.read(pid).map(<[u8]>::to_vec)
     }
 

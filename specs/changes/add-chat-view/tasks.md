@@ -43,10 +43,10 @@ One branch, `feat/chat-view`, and one pull request, on which the user tries the 
 ## 2. First two connections (CV-04 to CV-10, CV-12, CV-14 on the side of the connection)
 
 - [x] 2.1 OpenCode: find or start its service as its interface does, state, events with a fresh read after every reconnect, actions; tests against a scripted local server. (path: crates/made-chat/src/opencode/) (executor: builder, tier: standard) [P]
-- [ ] 2.2 Claude Code: process, control messages, partial text, history from the transcript, subagents and background tasks, orderly end; tests against a scripted program. (path: crates/made-chat/src/claude/) (executor: builder, tier: standard) [P]
+- [x] 2.2 Claude Code: process, control messages, partial text, history from the transcript, subagents and background tasks, orderly end; tests against a scripted program. (path: crates/made-chat/src/claude/) (executor: builder, tier: standard) [P]
 
 ## Checkpoint
-- [ ] `#[ignore]` tests pass with the real programs: answer, approval, refusal, question, image, stop, reopen
+- [x] `#[ignore]` tests pass with the real programs: answer, approval, refusal, question, image, stop, reopen
 
 ## 3. Drawing (CV-04 to CV-10, CV-13)
 

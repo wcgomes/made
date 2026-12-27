@@ -129,6 +129,8 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod agent_child;
+pub use agent_child::{AgentChild, AgentPipes};
 mod pipe;
 pub use pipe::ChildPipe;
 mod piped_child;

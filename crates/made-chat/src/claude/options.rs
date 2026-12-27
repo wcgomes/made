@@ -1,0 +1,237 @@
+//! Model, effort, permission mode, commands and skills.
+
+use serde_json::Value;
+
+use super::tools::{flag, list, string};
+use crate::{AgentOption, Command, CommandKind, OptionKind, OptionValue, Text, ValueId};
+
+/// The modes with Claude Code's names for them, in the order of its interface.
+const MODES: [(&str, &str, &str); 6] = [
+    ("default", "Default", "Asks before edits and commands"),
+    (
+        "acceptEdits",
+        "Accept edits",
+        "Edits files in the folder without asking",
+    ),
+    ("plan", "Plan", "Reads and plans, changes nothing"),
+    (
+        "dontAsk",
+        "Don't ask",
+        "Refuses what the rules do not already allow",
+    ),
+    (
+        "auto",
+        "Auto",
+        "Runs without asking, with a check in the background",
+    ),
+    (
+        BYPASS,
+        "Bypass permissions",
+        "Runs everything without asking",
+    ),
+];
+
+pub(super) const BYPASS: &str = "bypassPermissions";
+
+pub(super) fn mode_name(mode: &str) -> Option<&'static str> {
+    MODES
+        .iter()
+        .find(|(id, ..)| *id == mode)
+        .map(|(_, name, _)| *name)
+}
+
+pub(super) fn skips_approvals(mode: &str) -> bool {
+    matches!(mode, BYPASS | "auto")
+}
+
+pub(super) struct Model {
+    value: String,
+    resolved: Option<String>,
+    name: String,
+    description: Option<String>,
+    efforts: Vec<String>,
+    auto: bool,
+}
+
+/// What is set, and what can be.
+#[derive(Default)]
+pub(super) struct Settings {
+    pub models: Vec<Model>,
+    /// The model the user chose, by its value in the list.
+    pub chosen: Option<String>,
+    /// The complete name of the model in use.
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub mode: Option<String>,
+    /// Claude Code changes to this mode only when it began in it.
+    pub bypass: bool,
+}
+
+impl Settings {
+    pub(super) fn set_models(&mut self, models: &[Value]) {
+        self.models = models
+            .iter()
+            .filter_map(|model| {
+                let value = string(model, "value")?.to_owned();
+                Some(Model {
+                    name: string(model, "displayName").unwrap_or(&value).to_owned(),
+                    resolved: string(model, "resolvedModel").map(str::to_owned),
+                    description: string(model, "description").map(str::to_owned),
+                    efforts: list(model, "supportedEffortLevels")
+                        .iter()
+                        .filter_map(|level| level.as_str().map(str::to_owned))
+                        .collect(),
+                    auto: flag(model, "supportsAutoMode"),
+                    value,
+                })
+            })
+            .collect();
+    }
+
+    /// The entry in use. Several stand for the same model: the one that was
+    /// chosen goes first.
+    fn current(&self) -> Option<&Model> {
+        let is_used = |model: &&Model| {
+            self.model.is_none()
+                || model.resolved == self.model
+                || self.model == Some(model.value.clone())
+        };
+        let chosen = self.chosen.as_ref();
+        self.models
+            .iter()
+            .find(|model| Some(&model.value) == chosen && is_used(model))
+            .or_else(|| {
+                self.model.as_ref()?;
+                self.models.iter().find(is_used)
+            })
+    }
+
+    pub(super) fn options(&self) -> Vec<AgentOption> {
+        let current = self.current();
+        let mut models: Vec<_> = self
+            .models
+            .iter()
+            .map(|model| described(&model.value, &model.name, model.description.as_deref()))
+            .collect();
+        let used = match (current, &self.model) {
+            (Some(model), _) => Some(ValueId::from(model.value.as_str())),
+            // One that the user configured and the list does not have.
+            (None, Some(model)) => {
+                models.push(OptionValue::new(model.as_str(), model.as_str()));
+                Some(model.as_str().into())
+            }
+            (None, None) => None,
+        };
+        let efforts = current.map_or(&[][..], |model| &model.efforts);
+        let efforts = efforts
+            .iter()
+            .map(|effort| OptionValue::new(effort.as_str(), effort_name(effort)))
+            .collect();
+        let auto = current.is_some_and(|model| model.auto);
+        let mode = self.mode.as_deref();
+        let modes = MODES
+            .iter()
+            .filter(|(id, ..)| {
+                mode == Some(id) || (*id != "auto" || auto) && (*id != BYPASS || self.bypass)
+            })
+            .map(|(id, name, description)| {
+                let mut value = described(id, name, Some(description));
+                value.skips_approvals = skips_approvals(id);
+                value
+            })
+            .collect();
+        vec![
+            AgentOption::new(OptionKind::Model, used, models),
+            AgentOption::new(
+                OptionKind::Effort,
+                self.effort.as_deref().map(ValueId::from),
+                efforts,
+            ),
+            AgentOption::new(OptionKind::Permission, mode.map(ValueId::from), modes),
+        ]
+    }
+}
+
+fn described(id: &str, name: &str, description: Option<&str>) -> OptionValue {
+    let mut value = OptionValue::new(id, name);
+    value.description = description.filter(|text| !text.is_empty()).map(Text::from);
+    value
+}
+
+fn effort_name(effort: &str) -> String {
+    match effort {
+        "xhigh" => "Extra high".to_owned(),
+        _ => {
+            let mut letters = effort.chars();
+            letters
+                .next()
+                .map(|first| first.to_uppercase().chain(letters).collect())
+                .unwrap_or_default()
+        }
+    }
+}
+
+/// Commands that work only in the program's own interface or that it uses
+/// itself. More of the first kind come with the first answer.
+const HIDDEN: [&str; 7] = [
+    "__remote-workflow",
+    "workflow-launch-exec",
+    "auto-mode-setup",
+    "doctor",
+    "color",
+    "focus",
+    "reload-plugins",
+];
+
+/// The commands and skills as last reported.
+#[derive(Default)]
+pub(super) struct Catalog {
+    commands: Vec<Value>,
+    skills: Vec<String>,
+    terminal: Vec<String>,
+}
+
+impl Catalog {
+    pub(super) fn set_commands(&mut self, commands: &[Value]) {
+        self.commands = commands.to_vec();
+    }
+
+    /// From the message that begins an answer.
+    pub(super) fn set_kinds(&mut self, begin: &Value) {
+        let names = |key: &str| {
+            list(begin, key)
+                .iter()
+                .filter_map(|name| name.as_str().map(str::to_owned))
+                .collect()
+        };
+        self.skills = names("skills");
+        self.terminal = names("terminal_slash_commands");
+    }
+
+    pub(super) fn commands(&self) -> Vec<Command> {
+        self.commands
+            .iter()
+            .filter_map(|command| {
+                let name = string(command, "name").filter(|name| !name.is_empty())?;
+                if HIDDEN.contains(&name) || self.terminal.iter().any(|known| known == name) {
+                    return None;
+                }
+                let is_skill =
+                    self.skills.iter().any(|skill| skill == name) || !flag(command, "builtin");
+                Some(Command {
+                    id: name.into(),
+                    kind: if is_skill {
+                        CommandKind::Skill
+                    } else {
+                        CommandKind::Command
+                    },
+                    name: name.into(),
+                    description: string(command, "description").unwrap_or_default().into(),
+                    hint: string(command, "argumentHint")
+                        .filter(|hint| !hint.is_empty())
+                        .map(Text::from),
+                })
+            })
+            .collect()
+    }
+}
