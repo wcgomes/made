@@ -1245,6 +1245,7 @@ fn daemon() -> io::Result<()> {
         LaunchTarget::Codex => Some("codex"),
     };
     let browser = BrowserHost::start(browser_host::Places::new(&paths), direct).ok();
+    made_platform::old_versions::remove_in_background(&paths.data_dir, env!("CARGO_PKG_VERSION"));
     supervisor = supervisor
         .with_browser(browser)
         .with_follow_up_shell(FollowUpShell {

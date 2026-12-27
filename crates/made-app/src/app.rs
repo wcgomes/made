@@ -4683,6 +4683,9 @@ impl AppModel {
                 session.secret.authenticated();
             }
             if ended {
+                // The version stored there may be gone: another computer with a
+                // newer Made removes it. The next try stores it again.
+                self.screen_staged.retain(|staged| *staged != id);
                 screen.resuming = None;
                 session.secret.failed(end_failure);
                 if screen
@@ -9959,6 +9962,26 @@ mod tests {
         );
         assert_eq!(fixture.model.seams.probes.len(), 1);
         assert_eq!(fixture.connection(), HostConnection::Connecting);
+    }
+
+    /// Its version may have been removed there, which only storing it repairs.
+    #[test]
+    fn a_browse_that_ends_makes_the_next_one_store_the_version_again() {
+        if crate::isolated_home::isolated(
+            "app::tests::a_browse_that_ends_makes_the_next_one_store_the_version_again",
+        ) {
+            return;
+        }
+        let mut fixture = Fixture::opened(Some("/srv"), None);
+        assert!(fixture.model.screen_staged.contains(&fixture.id));
+        fixture
+            .server()
+            .event(SshEvent::Failed(made_platform::ssh::classify_ssh_stderr(
+                b"sh: made-remote: No such file or directory",
+            )));
+        fixture.sync();
+        assert!(fixture.link_is(|link| matches!(link, RemoteLink::Stopped(_))));
+        assert!(!fixture.model.screen_staged.contains(&fixture.id));
     }
 
     #[test]

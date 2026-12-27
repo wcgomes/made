@@ -128,6 +128,28 @@ fn processes_naming(folders: &[std::path::PathBuf]) -> Vec<u32> {
         .collect()
 }
 
+/// Whether a process other than this one runs a program inside `folder`, or
+/// names the folder or a path inside it in its arguments or its environment.
+/// Also when the processes cannot be listed, since one may.
+///
+/// `folder` must have no links in its path. What the system does not tell is
+/// not seen: much about the processes of other users, and on macOS the
+/// environment of its own programs.
+#[cfg(unix)]
+pub(crate) fn is_folder_in_use(folder: &Path) -> bool {
+    let own = std::process::id();
+    let name = folder.as_os_str().as_encoded_bytes();
+    let mut command_lines = CommandLines::new();
+    let processes = process_parent_map();
+    processes.is_empty()
+        || processes.into_keys().filter(|&pid| pid != own).any(|pid| {
+            executable(pid).is_some_and(|program| program.starts_with(folder))
+                || command_lines
+                    .with_environment(pid)
+                    .is_some_and(|text| names_folder(&text, name))
+        })
+}
+
 /// Whether a command line has the path `folder` itself or one inside it. The
 /// arguments are separated by NUL on Unix and are one quoted text on Windows.
 fn names_folder(command_line: &[u8], folder: &[u8]) -> bool {
@@ -388,6 +410,13 @@ impl CommandLines {
     fn of(&mut self, pid: u32) -> Option<Vec<u8>> {
         std::fs::read(format!("/proc/{pid}/cmdline")).ok()
     }
+
+    /// The arguments and the environment, each part ended by NUL.
+    fn with_environment(&mut self, pid: u32) -> Option<Vec<u8>> {
+        let mut text = self.of(pid)?;
+        text.extend(std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default());
+        Some(text)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -402,6 +431,16 @@ impl CommandLines {
     }
 
     fn of(&mut self, pid: u32) -> Option<Vec<u8>> {
+        arguments(self.read(pid)?).map(<[u8]>::to_vec)
+    }
+
+    /// The arguments and the environment, each part ended by NUL.
+    fn with_environment(&mut self, pid: u32) -> Option<Vec<u8>> {
+        self.read(pid).map(<[u8]>::to_vec)
+    }
+
+    /// What `KERN_PROCARGS2` gives.
+    fn read(&mut self, pid: u32) -> Option<&[u8]> {
         let mut name = [
             libc::CTL_KERN,
             libc::KERN_PROCARGS2,
@@ -423,7 +462,7 @@ impl CommandLines {
         if result != 0 {
             return None;
         }
-        arguments(&self.buffer[..size]).map(<[u8]>::to_vec)
+        Some(&self.buffer[..size])
     }
 }
 
@@ -739,6 +778,60 @@ mod tests {
         end_trees(&[root.id()]);
         root.wait().unwrap();
         gone(&[child]);
+    }
+
+    /// What the next test starts.
+    #[test]
+    #[ignore = "waits"]
+    fn waits_for_its_input() {
+        let _ = std::io::stdin().read_line(&mut String::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_is_in_use_by_program_argument_or_environment() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().canonicalize().unwrap().join("1.2.3");
+        std::fs::create_dir(&folder).unwrap();
+        let own = std::env::current_exe().unwrap();
+        let program = folder.join("program");
+        std::fs::copy(&own, &program).unwrap();
+        // Of the system's own programs macOS does not tell the environment.
+        let waiting = |program: &Path| {
+            let mut command = Command::new(program);
+            command.args(["--ignored", "waits_for_its_input"]);
+            command
+        };
+        let mut by_program = waiting(&program);
+        // Its own name for itself says nothing about where it is.
+        std::os::unix::process::CommandExt::arg0(&mut by_program, "program");
+        let mut by_argument = waiting(&own);
+        by_argument.arg(&program);
+        let mut by_environment = waiting(&own);
+        by_environment.env("MADE_TEST_PLUGIN", &program);
+        let mut by_longer_name = waiting(&own);
+        by_longer_name.arg(folder.with_file_name("1.2.34"));
+        for (what, command, used) in [
+            ("program", &mut by_program, true),
+            ("argument", &mut by_argument, true),
+            ("environment", &mut by_environment, true),
+            ("longer name", &mut by_longer_name, false),
+        ] {
+            assert!(!is_folder_in_use(&folder), "before the {what}");
+            let mut child = command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while used && !is_folder_in_use(&folder) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let found = is_folder_in_use(&folder);
+            child.kill().unwrap();
+            child.wait().unwrap();
+            assert_eq!(found, used, "{what}");
+        }
     }
 
     #[test]
