@@ -29,10 +29,8 @@ mod unix {
     const REMOVED: &str = ".removed-";
 
     /// A version that a tab was opened with or that was stored this recently is
-    /// kept, because not every use of it is a process here now: the home folder
-    /// can be shared with other computers, and a Made older than 0.8.3 that is
-    /// still open does not store its version again to browse the server.
-    const RECENT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+    /// kept: a connection that is about to start it has no process here yet.
+    const RECENT: Duration = Duration::from_secs(10 * 60);
 
     pub(super) fn remove_in_background(data: &Path, own: &str) {
         let program = std::env::current_exe();
@@ -116,7 +114,7 @@ mod unix {
             time::SystemTime,
         };
 
-        /// A stored version that was last used two weeks ago.
+        /// A stored version that was last used a while ago.
         fn store(folder: &Path, name: &str) -> PathBuf {
             let path = folder.join(name);
             fs::create_dir_all(path.join("target/plugins")).unwrap();

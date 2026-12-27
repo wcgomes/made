@@ -19,6 +19,6 @@ This spec was recorded after the implementation, at the user's request.
 
 ## Decision index
 - **On the server, not from the app:** only the server knows which processes run, and SSH-06 allows no general remote delete command.
-- **7 days:** a shared home folder and an open older app use a release in ways that no process shows. The `Open workspace` screen of a Made up to 0.8.2 stores its release once per run and does not recover when it is gone. A shorter time saves little space.
+- **Removed as soon as nothing uses it, with 10 minutes of margin:** the user chose this over keeping a release for 7 days, which would have protected a shared home folder and an open older app. The margin covers a connection that has stored a release and not started it yet.
 - **The environment counts:** a background Claude Code session keeps the plugin path of the release that started it.
 - **Renamed before it is removed:** another program finds a release whole or not at all.
