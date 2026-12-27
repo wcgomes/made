@@ -2,7 +2,7 @@
 
 Readiness: `analyze` must pass before implementation; review runs `verify` against the persisted spec.
 
-One branch, `feat/chat-view`, and one pull request, on which the user tries the result and asks for adjustments. Claude Code's chat is compiled in but left out of release builds until the user records that it may ship (CV-12); nothing else waits.
+One branch, `feat/chat-view`, and one pull request, on which the user tries the result and asks for adjustments.
 
 ## Global constraints
 
@@ -31,7 +31,6 @@ One branch, `feat/chat-view`, and one pull request, on which the user tries the 
 
 ## 0. Facts from real sessions
 
-- [x] 0.0 The question to Anthropic about Claude Code's streaming mode, written for the user to send. (executor: main)
 - [x] 0.1 With the user's consent, already given for disposable sessions, record in `design.md` and correct the spec in place where a fact differs: Codex through its shared server from chat to interface and back, within a minute of closing the interface, and its question tool in and out of planning; whether each agent's commands, skills, file references, images, plan approval, subagents, background commands and stop work through its connection, and what each reports; whether instructions, skills and Made's plugin load there; how to read a Claude Code transcript as history; how each agent's store marks a conversation begun through its connection (Grok Build's `session_kind`, Antigravity's summary, a `threadSource` for Codex); how the permission mode in use is learned from each interface and set on both sides; whether Codex accepts `decline`; which conversation variable and process ancestry a command of each connection carries, for the browser helper; whether the browser's CLI opens a local file or needs a page served on loopback. Delete the sessions. (executor: main)
 
 ## Checkpoint
@@ -63,7 +62,7 @@ One branch, `feat/chat-view`, and one pull request, on which the user tries the 
 
 ## 4. Tabs, choice and switch
 
-- [ ] 4.1 Tab mode, connection lifetime, status, name, explorer following, `BROWSER` and the closing question from the connection; screens for an old version and a missing sign-in; the switch for leaving an agent out of a release (CV-01, CV-12, CV-15, AIA-07); `V1_SCOPE.chat_ui` and the scope tests follow the modified requirement. (path: crates/made-app/src/workbench.rs, app.rs, integrations/, integration_status.rs, tests/scope_boundary.rs, tests/integration_modules.rs, tests/degraded.rs) (executor: builder, tier: standard, effort: raised; open decision: how the two modes share the per-tab state of an integration)
+- [ ] 4.1 Tab mode, connection lifetime, status, name, explorer following, `BROWSER` and the closing question from the connection; screens for an old version and a missing sign-in (CV-01, CV-12, CV-15, AIA-07); `V1_SCOPE.chat_ui` and the scope tests follow the modified requirement. (path: crates/made-app/src/workbench.rs, app.rs, integrations/, integration_status.rs, tests/scope_boundary.rs, tests/integration_modules.rs, tests/degraded.rs) (executor: builder, tier: standard, effort: raised; open decision: how the two modes share the per-tab state of an integration)
 - [ ] 4.2 First question, remembered choice and trusted folders with their reach (CV-02, CV-11), in the preference store without losing the update preference. (path: crates/made-app/src/preferences.rs, open_workspace.rs, ui.rs) (executor: builder, tier: scoped)
 - [ ] 4.3 (CV-03) Switch button beside the globe, its questions, waiting for the end, transition and failure. (path: crates/made-app/src/ui.rs, chat_view/, browser/view.rs) (executor: builder, tier: standard)
 - [ ] 4.4 Identifiers of conversations begun in the chat, their place in the session list, and the mode in which resumed and active sessions open. (path: crates/made-remote/src/sessions/, crates/made-app/src/recent_sessions.rs, open_workspace.rs) (executor: builder, tier: standard)

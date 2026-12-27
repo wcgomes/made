@@ -29,7 +29,7 @@ Chat mode MUST NOT add a model, an account, a sign-in or a provider of Made's ow
 
 The first time the user opens an agent in an agent tab, Made MUST ask, before starting anything, whether to use the chat or the terminal, with one sentence about each and a note that it can be changed in the tab at any time. Closing the question without an answer MUST open nothing and MUST ask again next time. From then on a new agent tab, including one opened for a stored session, MUST open in the mode that the user last chose, by the question or by the switch, for whichever agent. The choice MUST survive restarts. A choice that cannot be read MUST lead to the question, never to an error.
 
-When Made knows before the launch that the chat cannot be used, which is for a session that only the agent's interface can reach (`Open Workspace Active Sessions`) or an agent whose chat this release does not offer (CV-12), the tab MUST open in terminal mode without the question and without changing the remembered choice. What Made learns only on connecting is handled by CV-12.
+When Made knows before the launch that the chat cannot be used, which is for a session that only the agent's interface can reach (`Open Workspace Active Sessions`), the tab MUST open in terminal mode without the question and without changing the remembered choice. What Made learns only on connecting is handled by CV-12.
 
 #### Scenario: First agent
 - Given a new installation
@@ -291,7 +291,7 @@ Before the first chat in a folder, and before anything of the agent runs there, 
 
 ### Requirement: Availability and versions (CV-12)
 
-Made MUST offer chat mode for an agent only with a version that provides the connection. It MUST learn the version when it connects, not during detection. With an older version the tab MUST say which version is needed and which is installed, and offer the terminal. When the agent is not signed in, the chat MUST say so and offer to continue in the terminal, where the agent's own sign-in runs. A newer version with unknown additions MUST keep working for what is known (CV-04). The chat of one agent MUST be possible to leave out of a release without affecting the others: such an agent opens in terminal mode with no switch. The chat of Claude Code MUST be left out of every release until the user records in this change that it may ship. Diagnostics MUST name, per agent, whether the chat is available and the fixed reason when it is not, without conversation content.
+Made MUST offer chat mode for an agent only with a version that provides the connection. It MUST learn the version when it connects, not during detection. With an older version the tab MUST say which version is needed and which is installed, and offer the terminal. When the agent is not signed in, the chat MUST say so and offer to continue in the terminal, where the agent's own sign-in runs. A newer version with unknown additions MUST keep working for what is known (CV-04). Made MUST start each agent's program as its maker published it, MUST leave signing in to the program's own flow with every method it offers, and MUST NOT read, keep, pass on or pay for the user's credentials or plan. It names an agent only to say that it runs it. Diagnostics MUST name, per agent, whether the chat is available and the fixed reason when it is not, without conversation content.
 
 #### Scenario: Old version
 - Given an installed agent older than the needed version
@@ -303,10 +303,10 @@ Made MUST offer chat mode for an agent only with a version that provides the con
 - When its chat opens
 - Then the chat says so and one action continues in the terminal
 
-#### Scenario: Agent left out
-- Given a release build without the chat of Claude Code, and the chat as remembered choice
-- When the user opens Claude Code and then OpenCode
-- Then the first opens in terminal mode without a switch, and the second in chat mode
+#### Scenario: Agent not signed in
+- Given an agent that is not signed in
+- When the user opens its chat and accepts the offer
+- Then the agent's own interface opens in the tab and handles signing in, and Made received no credential
 
 ### Requirement: Lightness and fluidity (CV-13)
 
