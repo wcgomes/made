@@ -30,6 +30,7 @@ const SUPPORTED_TARGETS: &[&str] = &[
 const WORKSPACE_CRATES: &[&str] = &[
     "made-app",
     "made-bridge",
+    "made-chat",
     "made-claude-hook",
     "made-explorer",
     "made-grok-hook",

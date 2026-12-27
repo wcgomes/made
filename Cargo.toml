@@ -4,6 +4,7 @@ members = [
     "crates/made-antigravity-hook",
     "crates/made-app",
     "crates/made-bridge",
+    "crates/made-chat",
     "crates/made-claude-hook",
     "crates/made-codex-hook",
     "crates/made-explorer",

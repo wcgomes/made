@@ -2204,6 +2204,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "made-chat"
+version = "0.0.0-dev"
+
+[[package]]
 name = "made-claude-hook"
 version = "0.0.0-dev"
 dependencies = [

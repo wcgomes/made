@@ -20,10 +20,7 @@ One branch, `feat/chat-view`, and one pull request, on which the user tries the 
 
 ## Interfaces
 
-- 1.1 produces, in `made_chat`:
-  - `Conversation`, a list of `Item { id, parent, kind, state }` with `kind` one of `User`, `Answer`, `Thinking`, `Tool`, `Plan`, `Notice`, `Unknown`, plus `requests`, `tasks`, `options`, `commands`, `queue` and `activity`; `apply(&mut self, Event) -> Change`, where `Change` says which items changed and whether text was only appended.
-  - `trait Connection: Send { fn capabilities(&self) -> Capabilities; fn send(&self, Action) -> Result<(), ChatError>; fn close(self: Box<Self>, limit: Duration); }`, with events delivered to a `Sender<Event>` given at opening.
-  - `Action::{Prompt, Command, Answer { request, answer }, Stop, SetOption, StopTask, LoadOlder}`; `Open { program, folder, environment, conversation: Option<String>, model, effort, mode }`; `ChatError` with fixed reasons: too old, signed out, in use, not found, ended, protocol.
+- 1.1 produced the interface of `crates/made-chat`, documented in its `lib.rs`, `event.rs` and `connection.rs`, which are authoritative. It differs from the first plan where the facts of 0.1 asked for it: capabilities arrive with `Event::Opened`, commands are part of `Action::Prompt`, `Open.options` carries model, effort, mode and permission, and an answer names the ticket of the request on screen.
 - 1.1 is used by every later task. 2.x and 5.x produce one `fn open(Open, Sender<Event>, Waker) -> Result<Box<dyn Connection>, ChatError>` each.
 - 3.1 produces `rendered_view::document`, a document without background or scroll area that lays out for a width, reports its height, paints a visible range and accepts appended text; used by 3.2.
 - 3.2 produces `ChatView::show(&mut self, ui, &Conversation) -> Vec<ChatIntent>`; used by 4.x and 6.x.
@@ -38,10 +35,10 @@ One branch, `feat/chat-view`, and one pull request, on which the user tries the 
 
 ## 1. Conversation model
 
-- [ ] 1.1 Create `made-chat` with the model, the interface, a scripted fake connection, and tests: order, appended text, late and repeated events, requests withdrawn or answered twice, unknown items, bounds, content absent from `Debug`. (path: crates/made-chat/) (executor: builder, tier: standard, effort: raised; open decision: shape of the event and item types)
+- [x] 1.1 Create `made-chat` with the model, the interface, a scripted fake connection, and tests: order, appended text, late and repeated events, requests withdrawn or answered twice, unknown items, bounds, content absent from `Debug`. (path: crates/made-chat/) (executor: builder, tier: standard, effort: raised; open decision: shape of the event and item types)
 
 ## Checkpoint
-- [ ] verify Unknown content; Withdrawn request; Queue and stop, all against the fake
+- [x] verify Unknown content; Withdrawn request; Queue and stop, all against the fake
 
 ## 2. First two connections (CV-04 to CV-10, CV-12, CV-14 on the side of the connection)
 
