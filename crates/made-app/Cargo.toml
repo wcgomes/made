@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 made-bridge = { path = "../made-bridge" }
+made-chat = { path = "../made-chat" }
 made-explorer = { path = "../made-explorer", features = ["media-decode", "markup"] }
 made-platform = { path = "../made-platform", default-features = true }
 made-remote = { path = "../made-remote" }

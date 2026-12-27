@@ -23,7 +23,7 @@ One branch, `feat/chat-view`, and one pull request, on which the user tries the 
 - 1.1 produced the interface of `crates/made-chat`, documented in its `lib.rs`, `event.rs` and `connection.rs`, which are authoritative. It differs from the first plan where the facts of 0.1 asked for it: capabilities arrive with `Event::Opened`, commands are part of `Action::Prompt`, `Open.options` carries model, effort, mode and permission, and an answer names the ticket of the request on screen.
 - 1.1 is used by every later task. 2.x and 5.x produce one `fn open(Open, Sender<Event>, Waker) -> Result<Box<dyn Connection>, ChatError>` each.
 - 3.1 produces `rendered_view::document`, a document without background or scroll area that lays out for a width, reports its height, paints a visible range and accepts appended text; used by 3.2.
-- 3.2 produces `ChatView::show(&mut self, ui, &Conversation) -> Vec<ChatIntent>`; used by 4.x and 6.x.
+- `crates/made-app/src/chat_view/mod.rs` holds the contract between 3.2 and 4.x (`ChatView`, `ChatContext`, `ChatIntent`), written before both so that they can be built at the same time. The view draws and tells; the tab acts.
 - 4.1 produces `Integration::chat() -> Option<ChatDecl>` and `Workbench::mode() -> TabMode::{Terminal, Chat}`; used by 4.2 onwards.
 
 ## 0. Facts from real sessions

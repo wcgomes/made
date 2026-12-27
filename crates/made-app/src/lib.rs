@@ -14,6 +14,7 @@ pub mod app;
 pub mod branch_switcher;
 pub mod browser;
 mod cell_glyphs;
+pub mod chat_view;
 pub mod cli;
 pub mod commit_graph;
 pub mod commit_history_view;
