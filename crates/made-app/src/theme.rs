@@ -3969,7 +3969,7 @@ mod tests {
                 "ANSI red / terminal",
                 srgb(ansi_red),
                 srgb(palette.background),
-                4.76,
+                8.06,
                 4.5,
             ),
             (
@@ -4413,6 +4413,24 @@ mod tests {
         assert!(truncated.contains('…'));
         assert!(truncated.starts_with("a-lon"));
         assert!(truncated.ends_with(".rs"));
+    }
+
+    #[test]
+    fn terminal_and_code_colors_meet_aa_contrast() {
+        let palette = terminal_palette();
+        for index in (1..=6).chain(8..=14) {
+            let ratio = contrast_ratio(srgb(palette.ansi[index]), srgb(palette.background));
+            assert!(ratio >= 4.5, "ANSI {index}: {ratio:.2}");
+        }
+        let source = "// a\nfn b() { let c = 1; d!(\"e\\n\"); }\nstruct F;\n";
+        let result = made_explorer::highlight::Highlighter::new()
+            .with_time_limit(std::time::Duration::MAX)
+            .highlight(std::path::Path::new("a.rs"), source);
+        for span in result.lines.iter().flat_map(|line| &line.spans) {
+            let color = span.style.foreground;
+            let ratio = contrast_ratio(srgb([color.r, color.g, color.b]), srgb_of(BG_CARD));
+            assert!(ratio >= 4.5, "{:?}: {ratio:.2}", span.text);
+        }
     }
 
     #[test]

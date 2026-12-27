@@ -369,43 +369,93 @@ fn documents_over_the_highlight_limit_are_plain_even_for_new_grammars() {
 }
 
 #[test]
-fn non_stylesheet_languages_keep_pure_nord_colors() {
-    use syntect::easy::HighlightLines;
-    use two_face::theme::EmbeddedThemeName;
+fn code_uses_a_distinct_color_for_each_token_kind() {
+    let highlighter = Highlighter::new();
+    let rust = highlighter.colored(
+        Path::new("main.rs"),
+        "// note\nstruct Cart;\nfn total() { let n = 42; let s = \"text\"; }\n",
+    );
+    assert_distinct(
+        &["note", "struct", "Cart", "total", "42", "text"].map(|token| color_of(&rust, token)),
+        "Rust",
+    );
 
-    let source = "const N: u32 = 1;\nfn main() { let _ = (N, 2.5, \"s\"); }\n";
-    let syntaxes = two_face::syntax::extra_newlines();
-    let nord = two_face::theme::extra()
-        .get(EmbeddedThemeName::Nord)
-        .clone();
-    let syntax = syntaxes.find_syntax_by_extension("rs").unwrap();
-    let mut expected = Vec::new();
-    let mut lines = HighlightLines::new(syntax, &nord);
-    for line in syntect::util::LinesWithEndings::from(source) {
-        for (style, text) in lines.highlight_line(line, &syntaxes).unwrap() {
-            let c = style.foreground;
-            expected.push((text.to_owned(), (c.r, c.g, c.b)));
-        }
+    let ts = highlighter.colored(
+        Path::new("cart.ts"),
+        "// note\ninterface Cart { id: number }\nfunction total() { return `text ${name}` + 42; }\n",
+    );
+    assert_distinct(
+        &["note", "function", "Cart", "total", "42", "text"].map(|token| color_of(&ts, token)),
+        "TypeScript",
+    );
+    // Code inside a template string is not painted as the string.
+    assert_ne!(color_of(&ts, "name"), color_of(&ts, "text"));
+}
+
+#[test]
+fn code_inside_a_string_or_a_markdown_fence_is_not_painted_as_a_string() {
+    let highlighter = Highlighter::new();
+    for (name, source, string, code) in [
+        ("a.sh", "x=\"text $name\"\n", "text", "name"),
+        ("a.sh", "x=\"text ${name}\"\n", "text", "name"),
+        ("a.sh", "x=\"text $(echo name)\"\n", "text", "name"),
+        ("a.php", "<?php $x = \"text $name\";\n", "text", "name"),
+        ("a.dart", "var x = 'text $name';\n", "'text $", "name"),
+        ("a.kt", "val x = \"text $name\"\n", "text", "$name"),
+        (
+            "a.md",
+            "```js\nconst name = \"text\";\n```\n",
+            "text",
+            "name",
+        ),
+        (
+            "a.md",
+            "```xml\n<a b=\"text\">name</a>\n```\n",
+            "text",
+            "name",
+        ),
+    ] {
+        let result = highlighter.colored(Path::new(name), source);
+        assert_ne!(
+            color_of(&result, code),
+            color_of(&result, string),
+            "{name}: {source}"
+        );
     }
+}
 
-    let actual = Highlighter::new().colored(Path::new("main.rs"), source);
-    let actual: Vec<_> = actual
-        .lines
-        .iter()
-        .flat_map(|line| &line.spans)
-        .map(|span| {
-            let c = span.style.foreground;
-            (span.text.clone(), (c.r, c.g, c.b))
-        })
-        .collect();
-    let strip = |spans: Vec<(String, (u8, u8, u8))>| {
-        spans
-            .into_iter()
-            .map(|(text, color)| (text.trim_end_matches('\n').to_owned(), color))
-            .filter(|(text, _)| !text.is_empty())
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(strip(actual), strip(expected));
+#[test]
+fn markup_attributes_and_json_keys_have_one_color() {
+    let highlighter = Highlighter::new();
+    let html = highlighter.colored(
+        Path::new("a.html"),
+        "<p class=\"x\" id=\"y\" title=\"z\"></p>\n",
+    );
+    let title = color_of(&html, "title");
+    assert_eq!(color_of(&html, "class"), title);
+    assert_eq!(color_of(&html, "id"), title);
+
+    let json = highlighter.colored(Path::new("a.json"), "{\"key\": 1}\n");
+    assert_eq!(color_of(&json, "\""), color_of(&json, "key"));
+}
+
+#[test]
+fn a_pseudo_class_is_painted_as_a_selector() {
+    let highlighter = Highlighter::new();
+    for name in ["a.css", "a.scss"] {
+        let source = ".card { color: red; }\n:root { color: red; }\n";
+        let result = highlighter.colored(Path::new(name), source);
+        assert_eq!(
+            color_of(&result, "root"),
+            color_of(&result, "card"),
+            "{name}"
+        );
+        assert_ne!(
+            color_of(&result, "root"),
+            color_of(&result, "red"),
+            "{name}"
+        );
+    }
 }
 
 // --- bounded work -----------------------------------------------------------

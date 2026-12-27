@@ -19,12 +19,11 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use syntect::highlighting::{
-    Color, FontStyle, HighlightIterator, HighlightState, Highlighter as ThemeHighlighter,
-    ScopeSelectors, Style, StyleModifier, Theme, ThemeItem,
+    FontStyle, HighlightIterator, HighlightState, Highlighter as ThemeHighlighter, Style, Theme,
 };
 use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
-use two_face::theme::EmbeddedThemeName;
 
+use crate::code_theme::code_theme;
 use crate::preview::BINARY_SNIFF_LEN;
 
 /// Maximum text size that is syntax-highlighted (256 KiB).
@@ -58,46 +57,6 @@ pub const HIGHLIGHT_LINE_LIMIT: usize = 1024;
 /// so it is colored whole; a debug build is about ten times slower and may hit
 /// the limit on a large file.
 pub const HIGHLIGHT_TIME_LIMIT: Duration = Duration::from_secs(3);
-
-/// Theme used for every document.
-///
-/// The former `base16-ocean.dark` leaves property names, most values and
-/// punctuation in the default text color, so a stylesheet looked uncolored
-/// apart from its selectors. Nord colors those scopes and keeps
-/// every color readable on the dark file view card.
-const DEFAULT_THEME: EmbeddedThemeName = EmbeddedThemeName::Nord;
-
-/// Stylesheet scope overrides layered on Nord, as `(scope selector, RGB)`.
-///
-/// Nord paints a class or id selector, a property name and a color keyword with
-/// the same nord7, so a SCSS file looked monochrome. These rules give tags,
-/// property names, values, numbers and variables their own Nord-palette colors.
-/// Every selector ends in `.css`, `.sass` or `.less`, so other languages keep
-/// pure Nord. Class and id selectors stay nord7.
-const STYLESHEET_OVERRIDES: &[(&str, (u8, u8, u8))] = &[
-    // nord9: tag selectors.
-    ("entity.name.tag.css", (0x81, 0xA1, 0xC1)),
-    // nord8: property names.
-    ("support.type.property-name.css", (0x88, 0xC0, 0xD0)),
-    // nord4: keyword values such as `red`.
-    (
-        "support.constant.color.w3c-standard-color-name.css",
-        (0xD8, 0xDE, 0xE9),
-    ),
-    ("support.constant.property-value.css", (0xD8, 0xDE, 0xE9)),
-    // nord15: numbers, units and hex colors.
-    ("constant.numeric.css", (0xB4, 0x8E, 0xAD)),
-    ("constant.numeric.value.css", (0xB4, 0x8E, 0xAD)),
-    ("constant.numeric.suffix.css", (0xB4, 0x8E, 0xAD)),
-    ("constant.numeric.integer.decimal.css", (0xB4, 0x8E, 0xAD)),
-    ("constant.numeric.float.decimal.css", (0xB4, 0x8E, 0xAD)),
-    ("keyword.other.unit.css", (0xB4, 0x8E, 0xAD)),
-    ("constant.other.color.rgb-value.css", (0xB4, 0x8E, 0xAD)),
-    // nord6: Sass and LESS variables.
-    ("variable.other.sass", (0xEC, 0xEF, 0xF4)),
-    ("variable.declaration.sass", (0xEC, 0xEF, 0xF4)),
-    ("variable.declaration.less", (0xEC, 0xEF, 0xF4)),
-];
 
 /// Lookup keys whose grammar is fixed regardless of what the bundled set
 /// registers: `(lowercase key, grammar name, name shown to the user)`.
@@ -223,7 +182,7 @@ impl HighlightedFile {
 
 /// Reusable pure-Rust syntax highlighter.
 ///
-/// Construction loads the bundled default syntax and theme sets once. The value
+/// Construction loads the bundled default syntax set and Made's theme once. The value
 /// is immutable afterwards and can be reused across preview loads, including on
 /// a background thread.
 #[derive(Debug, Clone)]
@@ -237,13 +196,12 @@ pub struct Highlighter {
 }
 
 impl Highlighter {
-    /// Creates a highlighter with the default syntax and theme sets.
+    /// Creates a highlighter with the default syntax set and Made's theme.
     #[must_use]
     pub fn new() -> Self {
         let syntaxes = two_face::syntax::extra_newlines();
         let index = build_index(&syntaxes);
-        let mut theme = two_face::theme::extra().get(DEFAULT_THEME).clone();
-        theme.scopes.extend(stylesheet_overrides());
+        let theme = code_theme();
         let default_style = default_style(&theme);
         Self {
             syntaxes,
@@ -459,20 +417,6 @@ fn styled_line(spans: Vec<(Style, &str)>) -> HighlightedLine {
         })
         .collect();
     HighlightedLine { spans }
-}
-
-fn stylesheet_overrides() -> impl Iterator<Item = ThemeItem> {
-    STYLESHEET_OVERRIDES
-        .iter()
-        .map(|&(selector, (r, g, b))| ThemeItem {
-            scope: selector
-                .parse::<ScopeSelectors>()
-                .expect("stylesheet override selectors are valid"),
-            style: StyleModifier {
-                foreground: Some(Color { r, g, b, a: 0xFF }),
-                ..StyleModifier::default()
-            },
-        })
 }
 
 fn default_style(theme: &Theme) -> TextStyle {
