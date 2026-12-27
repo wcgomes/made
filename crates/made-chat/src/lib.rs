@@ -37,6 +37,7 @@ mod event;
 pub mod fake;
 mod item;
 mod items;
+pub mod opencode;
 mod options;
 mod output;
 mod prompt;

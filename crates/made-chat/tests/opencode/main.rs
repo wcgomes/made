@@ -1,0 +1,1465 @@
+//! The connection to OpenCode against a scripted service.
+
+mod real;
+mod server;
+
+use std::time::Duration;
+
+use made_chat::*;
+use serde_json::{json, Value};
+use server::{model, service_file, Server, User, FOLDER, PASSWORD, SESSION};
+
+fn message(id: &str, text: &str) -> Value {
+    json!({ "id": id, "type": "user", "text": text })
+}
+
+fn said(id: &str, text: &str) -> Value {
+    json!({
+        "id": id, "type": "assistant", "time": { "completed": 5 }, "finish": "stop",
+        "content": [{ "type": "text", "text": text }],
+    })
+}
+
+fn call(id: &str, name: &str, state: Value) -> Value {
+    json!({ "type": "tool", "id": id, "name": name, "state": state })
+}
+
+fn step(message: &str) -> Value {
+    json!({ "assistantMessageID": message })
+}
+
+fn text(message: &str, key: &str, text: &str) -> Value {
+    json!({ "assistantMessageID": message, "ordinal": 0, key: text })
+}
+
+fn tool(message: &str, call: &str, rest: Value) -> Value {
+    let mut data = json!({ "assistantMessageID": message, "id": call });
+    for (key, value) in rest.as_object().unwrap() {
+        data[key] = value.clone();
+    }
+    data
+}
+
+/// An open conversation without messages.
+fn fresh(server: &Server) -> User {
+    let mut user = User::open(server, Some(SESSION));
+    assert_eq!(user.until_idle(), Outcome::None);
+    user
+}
+
+/// The service takes the last message that was sent, and begins to answer.
+fn deliver(server: &Server) -> String {
+    let sent = server.wait_for("POST", &format!("/api/session/{SESSION}/prompt"));
+    let id = sent.body["id"].as_str().unwrap().to_owned();
+    let item = json!({ "type": "user", "payload": sent.body });
+    server.says(
+        "session.inbox.enqueued",
+        json!({ "inboxID": id, "item": item }),
+    );
+    server.says("session.execution.started", json!({}));
+    server.says("session.inbox.delivered", json!({ "inboxID": id }));
+    id
+}
+
+fn begin_call(server: &Server, name: &str, input: Value) {
+    server.says("session.step.started", step("m2"));
+    server.says(
+        "session.tool.input.started",
+        tool("m2", "c1", json!({ "name": name })),
+    );
+    server.says(
+        "session.tool.called",
+        tool("m2", "c1", json!({ "input": input })),
+    );
+}
+
+fn working(server: &Server) -> User {
+    let mut user = fresh(server);
+    server.says("session.execution.started", json!({}));
+    user.until("work", |user| user.conversation.is_working());
+    user
+}
+
+fn tool_item(user: &User) -> &Tool {
+    let items = user.conversation.items(None).iter();
+    let mut tools = items.filter_map(|item| match &item.kind {
+        ItemKind::Tool(tool) => Some(&**tool),
+        _ => None,
+    });
+    tools.next_back().expect("a tool call")
+}
+
+fn permission(user: &mut User) -> Permission {
+    user.until("a request", |user| user.conversation.needs_attention());
+    match &user.conversation.requests()[0].kind {
+        RequestKind::Permission(permission) => permission.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_new_conversation_begins_with_its_first_message() {
+    let server = Server::new();
+    let mut user = User::open(&server, None);
+    user.until_idle();
+    assert_eq!(user.conversation.id(), None);
+    assert_eq!(user.conversation.version().unwrap().as_str(), "2.6.7");
+    assert!(user.conversation.capabilities().prompt_during_answer);
+    assert!(
+        server.asked("POST", "/api/session").is_empty(),
+        "no empty session"
+    );
+    assert_eq!(
+        user.count(|event| matches!(event, Event::History { .. })),
+        0
+    );
+
+    let action = user
+        .conversation
+        .set_option(OptionKind::Mode, &"plan".into());
+    user.act(action.unwrap());
+    user.say("hello");
+    deliver(&server);
+    let made = server.wait_for("POST", "/api/session").body;
+    assert_eq!(made["location"]["directory"], FOLDER);
+    assert_eq!(made["agent"], "plan");
+    user.until("the message", |user| user.conversation.queue().is_empty());
+    assert_eq!(user.conversation.id().unwrap().as_str(), SESSION);
+
+    server.says("session.renamed", json!({ "title": "Greeting" }));
+    server.says("session.step.started", step("m2"));
+    server.says("session.reasoning.started", text("m2", "x", ""));
+    server.says("session.reasoning.delta", text("m2", "delta", "Hm"));
+    server.says("session.text.started", text("m2", "x", ""));
+    server.says("session.reasoning.ended", text("m2", "text", "Hmm"));
+    server.says("session.text.delta", text("m2", "delta", "Good "));
+    server.says("session.text.delta", text("m2", "delta", "day"));
+    user.until("the text", |user| {
+        user.lines().last().is_some_and(|line| line.contains("day"))
+    });
+    assert_eq!(
+        user.lines(),
+        [
+            "user: hello Done",
+            "thinking: Hmm Done",
+            "answer: Good day Running"
+        ]
+    );
+    server.says("session.text.ended", text("m2", "text", "Good day!"));
+    server.says("session.execution.succeeded", json!({}));
+    assert_eq!(user.until_idle(), Outcome::Completed);
+    assert_eq!(user.lines()[2], "answer: Good day! Done");
+    assert_eq!(user.conversation.title().unwrap().as_str(), "Greeting");
+}
+
+#[test]
+fn history_comes_newest_first_in_pages() {
+    let server = Server::new();
+    let messages = (0..120)
+        .map(|n| message(&format!("m{n}"), &format!("{n}")))
+        .collect();
+    server.state().messages.insert(SESSION.into(), messages);
+    let mut user = User::open(&server, Some(SESSION));
+    user.until_idle();
+    assert_eq!(user.lines().len(), 50);
+    assert_eq!(user.lines()[49], "user: 119 Done");
+    assert_eq!(user.conversation.title().unwrap().as_str(), "Rain");
+    assert_eq!(
+        user.conversation.directory().unwrap().as_path(),
+        std::path::Path::new(FOLDER)
+    );
+    let order: Vec<_> = user
+        .log
+        .iter()
+        .filter_map(|event| match event {
+            Event::Opened(_) => Some("opened"),
+            Event::Activity(Activity::Loading) => Some("loading"),
+            Event::History { .. } => Some("history"),
+            Event::Activity(Activity::Idle(_)) => Some("idle"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, ["opened", "loading", "history", "idle"]);
+
+    for wanted in [100, 120] {
+        let action = user.conversation.load_older(None).expect("more");
+        user.act(action);
+        user.until("a page", |user| user.lines().len() == wanted);
+    }
+    assert_eq!(user.lines()[0], "user: 0 Done");
+    assert!(user.conversation.load_older(None).is_none());
+}
+
+#[test]
+fn every_kind_of_stored_message_has_its_item() {
+    let server = Server::new();
+    let messages = json!([
+        { "id": "a", "type": "system", "description": "New instructions" },
+        { "id": "b", "type": "user", "text": "/pdf read it", "skills": [
+            { "id": "pdf", "name": "pdf", "mention": { "start": 0, "end": 4, "text": "/pdf" } } ],
+          "files": [ { "mime": "image/png", "data": "AQID", "source": { "type": "inline" } } ] },
+        { "id": "c", "type": "assistant", "time": { "completed": 1 }, "content": [
+            { "type": "reasoning", "text": "Hm" },
+            call("1", "shell", json!({ "status": "completed", "input": { "command": "ls" },
+                "content": [{ "type": "text", "text": "a\n" }, { "type": "text", "text": "Exit code: 1" }],
+                "metadata": { "exit": 1 } })),
+            call("2", "edit", json!({ "status": "completed", "input": { "path": "a.rs" },
+                "metadata": { "files": [{ "file": "a.rs", "patch": "@@", "status": "modified" }] } })),
+            call("3", "write", json!({ "status": "error", "input": { "path": "b.rs", "content": "x" },
+                "error": { "type": "permission.rejected", "message": "no" } })),
+            call("4", "read", json!({ "status": "completed", "input": { "path": "i.png" },
+                "content": [{ "type": "file", "mime": "image/png", "uri": "data:image/png;base64,AQID" }] })),
+            call("5", "acme_find", json!({ "status": "completed", "input": { "deep": 1 } })),
+            { "type": "hologram" },
+          ] },
+        { "id": "d", "type": "assistant", "content": [ call("6", "question", json!({
+            "status": "completed",
+            "input": { "questions": [{ "question": "Tea?", "options": [{ "label": "Yes" }] }] },
+            "metadata": { "answers": [["Yes", "with milk"]] } })) ],
+          "error": { "type": "provider.rate-limit", "message": "slow down" } },
+        { "id": "e", "type": "synthetic", "description": "Plan approved" },
+        { "id": "f", "type": "compaction", "status": "completed", "summary": "long" },
+        { "id": "g", "type": "shell", "command": "pwd", "status": "exited", "exit": 0,
+          "output": { "output": "/work\n" } },
+        message("h", "again"),
+        { "id": "i", "type": "idle", "outcome": "failed", "error": { "type": "provider", "message": "gone" } },
+        { "id": "j", "type": "novelty" },
+        { "id": "k", "type": "synthetic", "text": "for the model" },
+    ]);
+    let messages = messages.as_array().unwrap().clone();
+    server.state().messages.insert(SESSION.into(), messages);
+    let mut user = User::open(&server, Some(SESSION));
+    user.until_idle();
+    assert_eq!(
+        user.lines(),
+        [
+            "user: read it Done",
+            "thinking: Hm Done",
+            "tool: $ ls Failed",
+            "tool: edit a.rs Done",
+            "tool: edit b.rs Refused",
+            "tool: read i.png Done",
+            "tool: other acme_find Done",
+            "unknown: hologram Done",
+            "question: 1 Done",
+            "Limit: slow down Done",
+            "Information: Plan approved Done",
+            "Compaction:  Done",
+            "tool: $ pwd Done",
+            "user: again Done",
+            "Error: gone Done",
+            "unknown: novelty Done",
+        ]
+    );
+    let items: Vec<&ItemKind> = user
+        .conversation
+        .items(None)
+        .iter()
+        .map(|item| &item.kind)
+        .collect();
+    let ItemKind::User(first) = items[0] else {
+        panic!()
+    };
+    assert_eq!(first.command.as_ref().unwrap().as_str(), "skill:pdf");
+    assert!(
+        matches!(&first.images[0].source, ImageSource::Data { bytes, .. } if **bytes == [1, 2, 3])
+    );
+    let ItemKind::Tool(shell) = items[2] else {
+        panic!()
+    };
+    assert_eq!(
+        (shell.output.head(), shell.exit_code),
+        ("a\nExit code: 1", Some(1))
+    );
+    let ItemKind::Tool(edit) = items[3] else {
+        panic!()
+    };
+    assert_eq!(edit.changes[0].diff, Diff::Patch("@@".into()));
+    let ItemKind::Tool(read) = items[5] else {
+        panic!()
+    };
+    assert_eq!(read.images.len(), 1);
+    let ItemKind::Tool(other) = items[6] else {
+        panic!()
+    };
+    assert!(other.input.as_ref().unwrap().contains("deep"));
+    let ItemKind::Question(asked) = items[8] else {
+        panic!()
+    };
+    assert_eq!(asked.replies[0].selected[0].as_str(), "Yes");
+    assert_eq!(
+        asked.replies[0].written.as_ref().unwrap().as_str(),
+        "with milk"
+    );
+}
+
+#[test]
+fn a_command_is_shown_with_the_output_that_it_writes() {
+    let server = Server::new();
+    let output = json!({ "data": { "output": "tick\n", "cursor": 5, "size": 5 } });
+    server
+        .state()
+        .answers
+        .insert("GET /api/shell/sh_1/output".into(), (200, output));
+    let mut user = working(&server);
+    begin_call(
+        &server,
+        "shell",
+        json!({ "command": "make", "description": "Builds" }),
+    );
+    let progress = json!({ "metadata": { "shellID": "sh_1" } });
+    server.says("session.tool.progress", tool("m2", "c1", progress));
+    user.until("output", |user| {
+        !user.lines().is_empty() && !tool_item(user).output.is_empty()
+    });
+    assert_eq!(user.lines(), ["tool: $ make Running"]);
+    assert_eq!(tool_item(&user).output.head(), "tick\n");
+    assert_eq!(
+        tool_item(&user).description.as_ref().unwrap().as_str(),
+        "Builds"
+    );
+    server.says(
+        "session.tool.success",
+        tool(
+            "m2",
+            "c1",
+            json!({
+                "content": [{ "type": "text", "text": "tick\ntock\n" }],
+                "metadata": { "status": "completed", "exit": 0 },
+            }),
+        ),
+    );
+    user.until("the end", |user| user.lines() == ["tool: $ make Done"]);
+    assert_eq!(tool_item(&user).output.head(), "tick\ntock\n");
+    assert_eq!(tool_item(&user).exit_code, Some(0));
+
+    server.says("session.execution.interrupted", json!({ "reason": "user" }));
+    assert_eq!(user.until_idle(), Outcome::Stopped);
+    // Connected and idle, it asks for nothing.
+    let before = server.state().asked.len();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(server.state().asked.len(), before);
+}
+
+#[test]
+fn a_permission_shows_the_whole_command_and_what_always_saves() {
+    let server = Server::new();
+    let mut user = working(&server);
+    begin_call(
+        &server,
+        "shell",
+        json!({ "command": "for i in 1 2; do echo $i; done" }),
+    );
+    let asked = json!({
+        "id": "per_1", "action": "shell", "resources": ["echo $i"], "save": ["echo *"],
+        "source": { "type": "tool", "messageID": "m2", "id": "c1" },
+    });
+    server.says("permission.asked", asked.clone());
+    let shown = permission(&mut user);
+    assert_eq!(shown.incomplete, None);
+    let Subject::Command { command, directory } = &shown.subjects[0] else {
+        panic!()
+    };
+    assert_eq!(command.as_str(), "for i in 1 2; do echo $i; done");
+    assert_eq!(
+        directory.as_ref().unwrap().as_path(),
+        std::path::Path::new(FOLDER)
+    );
+    let always = shown
+        .choices
+        .iter()
+        .find(|choice| choice.lasts == Lasts::Always)
+        .unwrap();
+    assert_eq!(always.covers, [Cover::Rule("shell echo *".into())]);
+    assert!(always.stored.is_some());
+    let request = user.conversation.requests()[0].clone();
+    assert_eq!(
+        request.item,
+        Some(user.conversation.items(None)[0].id.clone())
+    );
+
+    user.choose("always");
+    let reply = format!("/api/session/{SESSION}/permission/per_1/reply");
+    assert_eq!(
+        server.wait_for("POST", &reply).body,
+        json!({ "decision": "always" })
+    );
+    user.until("the end of it", |user| !user.conversation.needs_attention());
+    server.says(
+        "permission.replied",
+        json!({ "requestID": "per_1", "reply": "always" }),
+    );
+    server.says("permission.asked", asked);
+    user.settle();
+    assert_eq!(user.count(|event| matches!(event, Event::Request(_))), 1);
+    assert_eq!(
+        user.count(|event| matches!(event, Event::RequestEnded(_))),
+        1
+    );
+    let late = Action::Answer {
+        request: request.id,
+        answer: Answer::Skip,
+    };
+    let error = user.connection.as_ref().unwrap().send(late).unwrap_err();
+    assert_eq!(*error.reason(), Reason::Withdrawn);
+}
+
+#[test]
+fn refusing_gives_the_agent_a_reason_or_stops_it() {
+    let server = Server::new();
+    let mut user = working(&server);
+    let ask = |id: &str| {
+        server.says(
+            "permission.asked",
+            json!({
+                "id": id, "action": "webfetch", "resources": ["https://example.com/a"],
+            }),
+        );
+    };
+    let sent = |id: &str| {
+        let path = format!("/api/session/{SESSION}/permission/{id}/reply");
+        server.wait_for("POST", &path).body
+    };
+    ask("per_1");
+    let shown = permission(&mut user);
+    assert_eq!(
+        shown.subjects,
+        [Subject::Address("https://example.com/a".into())]
+    );
+    assert!(shown
+        .choices
+        .iter()
+        .all(|choice| choice.lasts != Lasts::Always));
+    user.answer(Answer::Choice {
+        choice: "refuse".into(),
+        reason: Some("not there".into()),
+    });
+    assert_eq!(
+        sent("per_1"),
+        json!({ "decision": "reject", "message": "not there" })
+    );
+    user.until("the end", |user| !user.conversation.needs_attention());
+
+    ask("per_2");
+    permission(&mut user);
+    user.choose("refuse");
+    let body = sent("per_2");
+    assert!(
+        !body["message"].as_str().unwrap().is_empty(),
+        "or the agent stops"
+    );
+    user.until("the end", |user| !user.conversation.needs_attention());
+
+    ask("per_3");
+    permission(&mut user);
+    user.choose("refuse-and-stop");
+    assert_eq!(sent("per_3"), json!({ "decision": "reject" }));
+}
+
+#[test]
+fn what_is_not_known_completely_cannot_be_approved() {
+    let server = Server::new();
+    let mut user = working(&server);
+    // The call is not in the message that the service gives.
+    server.says(
+        "permission.asked",
+        json!({
+            "id": "per_1", "action": "shell", "resources": ["rm x"], "save": ["rm *"],
+            "source": { "type": "tool", "messageID": "m9", "id": "c9" },
+        }),
+    );
+    let shown = permission(&mut user);
+    assert_eq!(shown.incomplete, Some(Incomplete::Missing));
+    let request = user.conversation.requests()[0].clone();
+    assert!(request
+        .choices()
+        .all(|choice| choice.effect != Effect::Allow));
+    // Not even when something asks for it past the view.
+    let answer = Answer::Choice {
+        choice: "once".into(),
+        reason: None,
+    };
+    let action = Action::Answer {
+        request: request.id,
+        answer,
+    };
+    user.connection.as_ref().unwrap().send(action).unwrap();
+    user.until("a refusal", |user| {
+        user.count(|event| matches!(event, Event::AnswerRefused { .. })) == 1
+    });
+    assert!(server
+        .asked(
+            "POST",
+            &format!("/api/session/{SESSION}/permission/per_1/reply")
+        )
+        .is_empty());
+
+    // A tool that a program of the agent calls.
+    begin_call(&server, "execute", json!({ "code": "acme.drop()" }));
+    server.says(
+        "permission.asked",
+        json!({
+            "id": "per_2", "action": "acme_drop", "resources": ["*"],
+            "source": { "type": "tool", "messageID": "m2", "id": "c1" },
+        }),
+    );
+    user.until("two", |user| user.conversation.requests().len() == 2);
+    let RequestKind::Permission(nested) = &user.conversation.requests()[1].kind else {
+        panic!()
+    };
+    assert_eq!(nested.incomplete, Some(Incomplete::Missing));
+
+    // An edit whose changes do not cover all files.
+    server.says(
+        "permission.asked",
+        json!({
+            "id": "per_3", "action": "edit", "resources": ["a.rs", "b.rs"],
+            "metadata": { "files": [{ "file": "a.rs", "patch": "@@", "status": "modified" }] },
+        }),
+    );
+    user.until("three", |user| user.conversation.requests().len() == 3);
+    let RequestKind::Permission(edit) = &user.conversation.requests()[2].kind else {
+        panic!()
+    };
+    assert_eq!(edit.incomplete, Some(Incomplete::Missing));
+}
+
+#[test]
+fn an_edit_shows_its_changes_before_it_is_allowed() {
+    let server = Server::new();
+    let mut user = working(&server);
+    server.says(
+        "permission.asked",
+        json!({
+            "id": "per_1", "action": "edit", "resources": ["a.rs"], "save": ["*"],
+            "metadata": { "files": [{ "file": "a.rs", "patch": "@@ -1 +1", "status": "added" }] },
+        }),
+    );
+    let shown = permission(&mut user);
+    assert_eq!(shown.incomplete, None);
+    let Subject::Changes(changes) = &shown.subjects[0] else {
+        panic!()
+    };
+    assert_eq!(changes[0].kind, FileChangeKind::Added);
+    assert_eq!(changes[0].diff, Diff::Patch("@@ -1 +1".into()));
+}
+
+fn form(fields: Value) -> Value {
+    json!({ "form": {
+        "id": "frm_1", "sessionID": SESSION, "title": "Settings", "fields": fields,
+    } })
+}
+
+#[test]
+fn a_form_is_answered_with_values_of_its_types() {
+    let server = Server::new();
+    let mut user = working(&server);
+    let options = json!([{ "value": "a", "label": "A" }, { "value": "b", "label": "B" }]);
+    server.says(
+        "form.created",
+        form(json!([
+            { "key": "one", "title": "One", "type": "string", "options": options, "custom": true },
+            { "key": "many", "title": "Many", "type": "multiselect", "options": options },
+            { "key": "count", "title": "Count", "type": "integer", "required": true },
+            { "key": "sure", "title": "Sure", "type": "boolean" },
+        ])),
+    );
+    user.until("a request", |user| user.conversation.needs_attention());
+    let RequestKind::Questions(asked) = &user.conversation.requests()[0].kind else {
+        panic!()
+    };
+    assert_eq!(asked.text.as_ref().unwrap().as_str(), "Settings");
+    assert_eq!(asked.questions[0].written, Written::Text);
+    assert!(asked.questions[1].multiple);
+    assert_eq!(asked.questions[2].written, Written::Number);
+    assert_eq!(asked.questions[3].options.len(), 2);
+    assert_eq!(user.lines(), ["question: 4 Running"]);
+    let reply = |question: &str, selected: &[&str], written: Option<&str>| Reply {
+        question: question.into(),
+        selected: selected.iter().map(|id| (*id).into()).collect(),
+        written: written.map(Into::into),
+    };
+    let replies = vec![
+        reply("one", &[], Some("own")),
+        reply("many", &["a", "b"], None),
+        reply("count", &[], Some("3")),
+        reply("sure", &["true"], None),
+    ];
+    let path = format!("/api/session/{SESSION}/form/frm_1/reply");
+    let refusal = (400, json!({ "message": "count is too small" }));
+    server
+        .state()
+        .answers
+        .insert(format!("POST {path}"), refusal);
+    user.answer(Answer::Replies(replies.clone()));
+    user.until("a refusal", |user| {
+        user.count(|event| matches!(event, Event::AnswerRefused { .. })) == 1
+    });
+    assert!(user.conversation.needs_attention());
+
+    server.state().answers.clear();
+    user.answer(Answer::Replies(replies));
+    user.until("the end", |user| user.lines() == ["question: 4 Done"]);
+    let answer = json!({ "one": "own", "many": ["a", "b"], "count": 3, "sure": true });
+    assert_eq!(
+        server.wait_for("POST", &path).body,
+        json!({ "answer": answer })
+    );
+    let ItemKind::Question(record) = &user.conversation.items(None)[0].kind else {
+        panic!()
+    };
+    assert_eq!(record.replies.len(), 4);
+}
+
+#[test]
+fn a_form_that_cannot_be_shown_whole_is_only_refused() {
+    for field in [
+        json!({ "key": "a", "type": "string", "when": { "key": "b", "is": 1 } }),
+        json!({ "key": "a", "type": "external", "url": "https://example.com" }),
+        json!({ "key": "a", "type": "string", "hidden": true }),
+        json!({ "key": "a", "type": "hologram" }),
+    ] {
+        let server = Server::new();
+        let mut user = working(&server);
+        server.says(
+            "form.created",
+            form(json!([{ "key": "ok", "type": "string" }, field])),
+        );
+        user.until("a request", |user| user.conversation.needs_attention());
+        let request = &user.conversation.requests()[0];
+        assert!(
+            matches!(request.kind, RequestKind::Unknown { .. }),
+            "{field}"
+        );
+        assert!(request
+            .choices()
+            .all(|choice| choice.effect != Effect::Allow));
+        user.choose("skip");
+        let sent = server.wait_for("DELETE", &format!("/api/session/{SESSION}/form/frm_1"));
+        assert!(
+            sent.query.starts_with("message=The%20user"),
+            "or the agent stops"
+        );
+        user.until("the end", |user| !user.conversation.needs_attention());
+    }
+}
+
+#[test]
+fn stopping_takes_back_what_the_agent_has_not_read_and_ends_requests() {
+    let server = Server::new();
+    let mut user = fresh(&server);
+    user.say("first");
+    deliver(&server);
+    user.until("the message", |user| user.conversation.queue().is_empty());
+    begin_call(
+        &server,
+        "question",
+        json!({ "questions": [{ "question": "Tea?", "options": [] }] }),
+    );
+    server.says(
+        "form.created",
+        json!({ "form": {
+        "id": "frm_1", "sessionID": SESSION, "title": "Questions",
+        "metadata": { "kind": "question", "tool": { "messageID": "m2", "id": "c1" } },
+        "fields": [{ "key": "q0", "description": "Tea?", "type": "string", "custom": true }],
+    } }),
+    );
+    user.until("a question", |user| user.conversation.needs_attention());
+    assert_eq!(user.lines().last().unwrap(), "question: 1 Running");
+
+    user.say("and this");
+    let prompts = format!("/api/session/{SESSION}/prompt");
+    user.settle();
+    let second = server.asked("POST", &prompts)[1].body.clone();
+    assert_eq!(second["delivery"], "steer");
+    let id = second["id"].as_str().unwrap().to_owned();
+
+    let action = user.conversation.stop().unwrap();
+    user.act(action);
+    server.wait_for("POST", &format!("/api/session/{SESSION}/interrupt"));
+    server.wait_for("DELETE", &format!("/api/session/{SESSION}/inbox/{id}"));
+    let error = json!({ "type": "aborted", "message": "Tool execution interrupted" });
+    server.says(
+        "session.tool.failed",
+        tool("m2", "c1", json!({ "error": error })),
+    );
+    server.says(
+        "session.step.failed",
+        json!({ "assistantMessageID": "m2", "error": error }),
+    );
+    server.says("session.execution.interrupted", json!({ "reason": "user" }));
+    server.says("session.inbox.cancelled", json!({ "inboxID": id }));
+    assert_eq!(user.until_idle(), Outcome::Stopped);
+    user.settle();
+    assert!(!user.conversation.needs_attention());
+    assert_eq!(
+        user.conversation.queue().len(),
+        1,
+        "back in the user's hands"
+    );
+    assert_eq!(
+        user.lines(),
+        ["user: first Done", "question: 1 Interrupted"]
+    );
+}
+
+#[test]
+fn a_message_during_an_answer_belongs_to_it() {
+    let server = Server::new();
+    let mut user = fresh(&server);
+    user.say("first");
+    deliver(&server);
+    user.until("the message", |user| user.conversation.queue().is_empty());
+    user.say("second");
+    user.settle();
+    let sent = server.asked("POST", &format!("/api/session/{SESSION}/prompt"));
+    server.says(
+        "session.inbox.delivered",
+        json!({ "inboxID": sent[1].body["id"] }),
+    );
+    user.until("the second", |user| user.lines().len() == 2);
+    server.says("session.execution.succeeded", json!({}));
+    user.until_idle();
+    assert_eq!(user.lines(), ["user: first Done", "user: second Done"]);
+    assert_eq!(
+        user.count(|event| matches!(event, Event::PromptAccepted(_))),
+        2
+    );
+    let idle = |event: &Event| matches!(event, Event::Activity(Activity::Idle(Outcome::Completed)));
+    assert_eq!(user.count(idle), 1);
+}
+
+#[test]
+fn images_and_files_go_with_the_message() {
+    let server = Server::new();
+    let mut user = fresh(&server);
+    let limits = user.conversation.capabilities().images.clone().unwrap();
+    assert!(limits.media_types.contains(&"image/png"));
+    let path = std::path::Path::new(FOLDER).join("a b.rs");
+    user.write(Prompt {
+        text: "é @a b.rs?".into(),
+        command: None,
+        mentions: vec![Mention {
+            path: path.into(),
+            folder: false,
+            at: 3..10,
+        }],
+        images: vec![Image {
+            source: ImageSource::Data {
+                media_type: "image/png".into(),
+                bytes: vec![1, 2, 3].into(),
+            },
+            name: Some("shot.png".into()),
+        }],
+    });
+    deliver(&server);
+    let files = server
+        .wait_for("POST", &format!("/api/session/{SESSION}/prompt"))
+        .body["files"]
+        .clone();
+    assert!(files[0]["uri"]
+        .as_str()
+        .unwrap()
+        .ends_with("/work/a%20b.rs"));
+    assert_eq!(
+        files[0]["mention"],
+        json!({ "start": 2, "end": 9, "text": "@a b.rs" })
+    );
+    assert_eq!(
+        files[1],
+        json!({ "uri": "data:image/png;base64,AQID", "name": "shot.png" })
+    );
+}
+
+#[test]
+fn commands_and_skills_are_shown_as_typed() {
+    let server = Server::new();
+    let mut user = fresh(&server);
+    let known: Vec<_> = user
+        .conversation
+        .commands()
+        .iter()
+        .map(|one| one.id.as_str())
+        .collect();
+    assert_eq!(known, ["command:review", "skill:pdf"]);
+    let typed = |command: &str, text: &str| Prompt {
+        text: text.into(),
+        command: Some(command.into()),
+        ..Prompt::default()
+    };
+    user.write(typed("command:review", "the diff"));
+    let sent = server
+        .wait_for("POST", &format!("/api/session/{SESSION}/command"))
+        .body;
+    assert_eq!(
+        (&sent["name"], &sent["text"]),
+        (&json!("review"), &json!("the diff"))
+    );
+    // The command makes its message only later.
+    let stored = message("msg_9", "You are a reviewer. the diff");
+    server
+        .state()
+        .messages
+        .insert(SESSION.into(), vec![stored.clone()]);
+    server.says(
+        "session.inbox.enqueued",
+        json!({
+            "inboxID": "msg_9", "item": { "type": "user", "payload": stored },
+        }),
+    );
+    server.says("session.execution.started", json!({}));
+    server.says("session.inbox.delivered", json!({ "inboxID": "msg_9" }));
+    server.says("session.execution.succeeded", json!({}));
+    user.until("the message", |user| user.conversation.queue().is_empty());
+    user.until_idle();
+    user.settle();
+    assert_eq!(user.lines(), ["user: the diff Done"]);
+
+    // A skill with words is a message, one without is used by itself.
+    user.write(typed("skill:pdf", "read it"));
+    let sent = server
+        .wait_for("POST", &format!("/api/session/{SESSION}/prompt"))
+        .body;
+    assert_eq!(sent["skills"], json!([{ "id": "pdf" }]));
+    deliver(&server);
+    server.says("session.execution.succeeded", json!({}));
+    user.until("the message", |user| user.conversation.queue().is_empty());
+    user.until_idle();
+    assert_eq!(user.lines()[1], "user: read it Done");
+
+    user.write(typed("skill:pdf", ""));
+    server.wait_for(
+        "POST",
+        &format!("/api/experimental/session/{SESSION}/skill"),
+    );
+    let skill = json!({ "id": "msg_a", "type": "skill", "skill": "pdf", "name": "pdf" });
+    server
+        .state()
+        .messages
+        .get_mut(SESSION)
+        .unwrap()
+        .push(skill);
+    server.says("session.skill.activated", json!({ "id": "pdf" }));
+    server.says("session.execution.started", json!({}));
+    server.says("session.execution.succeeded", json!({}));
+    user.until("the skill", |user| user.conversation.queue().is_empty());
+    user.until_idle();
+    assert_eq!(user.lines().len(), 3);
+}
+
+#[test]
+fn a_command_without_a_message_ends_by_itself() {
+    let server = Server::new();
+    let mut user = fresh(&server);
+    user.write(Prompt {
+        command: Some("command:review".into()),
+        ..Prompt::default()
+    });
+    user.until("the command", |user| user.conversation.queue().is_empty());
+    assert_eq!(user.until_idle(), Outcome::Completed);
+    assert_eq!(user.lines(), ["user:  Done"]);
+
+    let missing = (404, json!({ "message": "Command not found" }));
+    let path = format!("POST /api/session/{SESSION}/command");
+    server.state().answers.insert(path, missing);
+    user.write(Prompt {
+        command: Some("command:review".into()),
+        ..Prompt::default()
+    });
+    user.until("a refusal", |user| {
+        user.count(|event| matches!(event, Event::PromptRefused { .. })) == 1
+    });
+}
+
+#[test]
+fn model_effort_and_mode_are_checked_before_they_are_sent() {
+    let server = Server::new();
+    let kept = vec![
+        (OptionKind::Model, "acme/big/one".into()),
+        (OptionKind::Effort, "high".into()),
+    ];
+    let mut user = User::open_with(&server, Some(SESSION), kept);
+    let effort = |user: &User| {
+        let option = user.conversation.option(OptionKind::Effort);
+        option.and_then(|option| option.current.as_ref().map(|id| id.as_str().to_owned()))
+    };
+    user.until("the effort", |user| effort(user).as_deref() == Some("high"));
+    let path = format!("/api/session/{SESSION}/model");
+    let sent = server.wait_for("POST", &path).body;
+    assert_eq!(
+        sent["model"],
+        json!({ "id": "big/one", "providerID": "acme", "variant": "high" })
+    );
+
+    let values = |user: &User, kind| -> Vec<String> {
+        let option = user.conversation.option(kind).unwrap();
+        option
+            .values
+            .iter()
+            .map(|value| value.id.as_str().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        values(&user, OptionKind::Model),
+        ["acme/big/one", "acme/small"]
+    );
+    assert_eq!(
+        values(&user, OptionKind::Effort),
+        ["default", "low", "high"]
+    );
+    assert_eq!(values(&user, OptionKind::Mode), ["build", "plan"]);
+    assert!(user.conversation.option(OptionKind::Permission).is_none());
+
+    let action = user
+        .conversation
+        .set_option(OptionKind::Model, &"acme/small".into());
+    user.act(action.unwrap());
+    user.until("no efforts", |user| {
+        user.conversation.option(OptionKind::Effort).is_none()
+    });
+
+    let bad = Action::SetOption {
+        option: OptionKind::Model,
+        value: "acme/none".into(),
+    };
+    let before = server.asked("POST", &path).len();
+    user.act(bad);
+    user.until("a refusal", |user| {
+        user.count(|event| matches!(event, Event::OptionRefused { .. })) == 1
+    });
+    assert_eq!(server.asked("POST", &path).len(), before);
+
+    server.says("session.agent.selected", json!({ "agent": "plan" }));
+    server.state().models.push(model("third", &[]));
+    server.says("model.updated", json!({}));
+    user.until("the new list", |user| {
+        values(user, OptionKind::Model).len() == 3
+    });
+    let mode = user.conversation.option(OptionKind::Mode).unwrap();
+    assert_eq!(mode.current.as_ref().unwrap().as_str(), "plan");
+}
+
+#[test]
+fn subagents_are_sessions_of_their_own() {
+    let server = Server::new();
+    let mut user = working(&server);
+    begin_call(
+        &server,
+        "subagent",
+        json!({ "description": "Look", "prompt": "Look around" }),
+    );
+    server.says(
+        "session.created",
+        json!({
+            "sessionID": "ses_2", "parentID": SESSION, "title": "Look",
+        }),
+    );
+    server.says(
+        "session.tool.progress",
+        tool(
+            "m2",
+            "c1",
+            json!({
+                "metadata": { "sessionID": "ses_2", "status": "running" },
+            }),
+        ),
+    );
+    let child = TaskId::from("ses_2");
+    user.until("the prompt", |user| {
+        user.conversation
+            .task(&child)
+            .is_some_and(|task| task.prompt.is_some())
+    });
+    let mut said_there = text("n1", "text", "found it");
+    said_there["sessionID"] = "ses_2".into();
+    server.says("session.text.ended", said_there);
+    server.says(
+        "permission.asked",
+        json!({
+            "id": "per_1", "sessionID": "ses_2", "action": "read", "resources": ["/etc/hosts"],
+        }),
+    );
+    permission(&mut user);
+    assert_eq!(user.conversation.requests()[0].task, Some(child.clone()));
+    user.choose("once");
+    server.wait_for("POST", "/api/session/ses_2/permission/per_1/reply");
+    assert!(user.lines_of(Some(&child)).is_empty());
+
+    let stored = vec![message("n0", "Look around"), said("n1", "found it")];
+    server.state().messages.insert("ses_2".into(), stored);
+    user.act(Action::Follow {
+        task: child.clone(),
+        open: true,
+    });
+    user.until("its steps", |user| user.lines_of(Some(&child)).len() == 2);
+    let mut more = text("n2", "text", "and more");
+    more["sessionID"] = "ses_2".into();
+    server.says("session.text.ended", more);
+    user.until("a new step", |user| user.lines_of(Some(&child)).len() == 3);
+    assert_eq!(user.lines(), ["tool: delegate Look Running"]);
+
+    let action = user.conversation.stop_task(&child).unwrap();
+    user.act(action);
+    server.wait_for("POST", "/api/experimental/job/ses_2/cancel");
+    server.says(
+        "session.tool.success",
+        tool(
+            "m2",
+            "c1",
+            json!({
+                "content": [{ "type": "text", "text": "It is there." }],
+                "metadata": { "sessionID": "ses_2", "status": "completed" },
+            }),
+        ),
+    );
+    user.until("the result", |user| {
+        user.conversation
+            .task(&child)
+            .is_some_and(|task| task.result.is_some())
+    });
+    assert_eq!(
+        user.conversation.task(&child).unwrap().state,
+        TaskState::Done
+    );
+}
+
+#[test]
+fn a_command_in_the_background_is_a_task_that_outlives_the_answer() {
+    let server = Server::new();
+    let output = json!({ "data": { "output": "up\n", "cursor": 3 } });
+    server
+        .state()
+        .answers
+        .insert("GET /api/shell/sh_1/output".into(), (200, output));
+    let mut user = working(&server);
+    begin_call(
+        &server,
+        "shell",
+        json!({ "command": "serve", "background": true }),
+    );
+    server.says(
+        "session.tool.success",
+        tool(
+            "m2",
+            "c1",
+            json!({
+                "content": [{ "type": "text", "text": "moved to the background" }],
+                "metadata": { "status": "running", "shellID": "sh_1" },
+            }),
+        ),
+    );
+    server.says("session.execution.succeeded", json!({}));
+    user.until_idle();
+    let id = TaskId::from("sh_1");
+    let task = user.conversation.task(&id).unwrap();
+    assert_eq!((task.state, task.can_stop), (TaskState::Running, true));
+    assert_eq!(tool_item(&user).task, Some(id.clone()));
+    user.act(Action::Follow {
+        task: id.clone(),
+        open: true,
+    });
+    user.until("output", |user| {
+        user.conversation
+            .task(&id)
+            .is_some_and(|task| task.output.head() == "up\n")
+    });
+    let result = json!({
+        "type": "synthetic", "payload": {
+            "text": "<background-result id=\"sh_1\">\nup\ndown\n</background-result>",
+            "metadata": { "source": "shell", "shellID": "sh_1", "state": "completed" } },
+    });
+    server.says(
+        "session.inbox.enqueued",
+        json!({ "inboxID": "s1", "item": result }),
+    );
+    server.says("session.execution.started", json!({}));
+    server.says("session.inbox.delivered", json!({ "inboxID": "s1" }));
+    user.until("its end", |user| {
+        user.conversation
+            .task(&id)
+            .is_some_and(|task| task.state == TaskState::Done)
+    });
+    assert_eq!(user.lines(), ["tool: $ serve Done"]);
+}
+
+#[test]
+fn a_lost_stream_loses_and_doubles_nothing() {
+    let server = Server::new();
+    server.state().messages.insert(
+        SESSION.into(),
+        vec![message("m0", "old"), said("m1", "yes")],
+    );
+    let mut user = fresh(&server);
+    user.say("go on");
+    let sent = deliver(&server);
+    server.says("session.step.started", step("m2"));
+    server.says("session.text.started", text("m2", "x", ""));
+    server.says("session.text.delta", text("m2", "delta", "one "));
+    user.until("a piece", |user| user.lines().len() == 4);
+    server.says(
+        "permission.asked",
+        json!({ "id": "per_1", "action": "glob", "resources": ["*"] }),
+    );
+    user.until("a request", |user| user.conversation.needs_attention());
+
+    // While it is away: more text, the request ends, another begins.
+    let mut partial = said("m2", "one two ");
+    partial["time"] = json!({});
+    {
+        let mut state = server.state();
+        let messages = state.messages.get_mut(SESSION).unwrap();
+        messages.extend([message(&sent, "go on"), partial]);
+        state.active = vec![SESSION.into()];
+        state.permissions = vec![json!({
+            "id": "per_2", "sessionID": SESSION, "action": "glob", "resources": ["b"],
+        })];
+        state.refuse_streams = 2;
+    }
+    server.drop_streams();
+    user.until("the loss", |user| {
+        *user.conversation.activity() == Activity::Connecting
+    });
+    user.until("the return", |user| {
+        *user.conversation.activity() == Activity::Working
+    });
+    assert_eq!(server.state().streams_begun, 2);
+    let expected = [
+        "user: old Done",
+        "answer: yes Done",
+        "user: go on Done",
+        "answer: one two  Running",
+    ];
+    assert_eq!(user.lines(), expected);
+    assert_eq!(user.conversation.requests()[0].id.as_str(), "per_2");
+    assert_eq!(user.conversation.requests().len(), 1);
+
+    // A piece may be in what was read already, so the message is read again.
+    server.says("session.text.delta", text("m2", "delta", "two "));
+    server.state().messages.get_mut(SESSION).unwrap()[3]["content"][0]["text"] =
+        "one two three".into();
+    user.until("the text", |user| user.lines()[3].contains("three"));
+    server.state().permissions.clear();
+    server.says("session.text.ended", text("m2", "text", "one two three."));
+    server.says("session.execution.succeeded", json!({}));
+    user.until_idle();
+    assert_eq!(user.lines()[3], "answer: one two three. Done");
+    assert_eq!(user.lines().len(), 4);
+    assert_eq!(
+        user.count(|event| matches!(event, Event::History { .. })),
+        1
+    );
+    assert_eq!(
+        user.count(|event| matches!(event, Event::PromptAccepted(_))),
+        1
+    );
+}
+
+#[test]
+fn a_message_whose_answer_was_lost_is_sent_again_with_its_identifier() {
+    let server = Server::new();
+    let mut user = fresh(&server);
+    let path = format!("/api/session/{SESSION}/prompt");
+    server.state().hang_up.push(format!("POST {path}"));
+    user.say("hello");
+    user.until("the loss", |user| {
+        *user.conversation.activity() == Activity::Connecting
+    });
+    user.until_idle();
+    deliver(&server);
+    user.until("the message", |user| user.conversation.queue().is_empty());
+    assert_eq!(user.lines(), ["user: hello Done"]);
+    let sent = server.asked("POST", &path);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].body["id"], sent[1].body["id"]);
+
+    // One that the service had and that is nowhere now comes back.
+    user.say("and this");
+    user.settle();
+    server.says("session.execution.succeeded", json!({}));
+    let stored = message(sent[0].body["id"].as_str().unwrap(), "hello");
+    server.state().messages.insert(SESSION.into(), vec![stored]);
+    server.drop_streams();
+    user.until("a refusal", |user| {
+        user.count(|event| matches!(event, Event::PromptRefused { .. })) == 1
+    });
+    assert_eq!(server.asked("POST", &path).len(), 3);
+}
+
+#[test]
+fn taking_back_messages_reloads_the_conversation() {
+    let server = Server::new();
+    let stored = vec![
+        message("m0", "a"),
+        said("m1", "b"),
+        message("m2", "c"),
+        said("m3", "d"),
+    ];
+    server.state().messages.insert(SESSION.into(), stored);
+    let mut user = fresh(&server);
+    assert_eq!(user.lines().len(), 4);
+    server.says(
+        "session.revert.staged",
+        json!({ "revert": { "messageID": "m2" } }),
+    );
+    user.until("two", |user| {
+        user.lines() == ["user: a Done", "answer: b Done"]
+    });
+    server.says("session.revert.cleared", json!({}));
+    user.until("four", |user| user.lines().len() == 4);
+}
+
+#[test]
+fn title_folder_and_end_follow_the_session() {
+    let server = Server::new();
+    let mut user = working(&server);
+    server.says("session.renamed", json!({ "title": "New" }));
+    server.says(
+        "session.moved",
+        json!({ "location": { "directory": "/other" } }),
+    );
+    server.says(
+        "session.retry.scheduled",
+        json!({
+            "assistantMessageID": "m2", "attempt": 1, "at": 5,
+            "error": { "type": "provider.rate-limit", "message": "busy" },
+        }),
+    );
+    server.says(
+        "session.execution.failed",
+        json!({
+            "error": { "type": "provider.auth", "message": "no key" },
+        }),
+    );
+    assert_eq!(user.until_idle(), Outcome::Failed);
+    assert_eq!(user.conversation.title().unwrap().as_str(), "New");
+    assert_eq!(
+        user.conversation.directory().unwrap().as_path(),
+        std::path::Path::new("/other")
+    );
+    assert_eq!(user.lines(), ["Limit: busy Done", "Error: no key Done"]);
+    server.says("session.deleted", json!({}));
+    assert_eq!(*user.until_ended().reason(), Reason::NotFound);
+    let error = user
+        .connection
+        .as_ref()
+        .unwrap()
+        .send(Action::Stop)
+        .unwrap_err();
+    assert_eq!(*error.reason(), Reason::Ended);
+}
+
+#[test]
+fn an_opening_that_fails_says_why() {
+    let server = Server::new();
+    let missing = (404, json!({ "message": "Session not found" }));
+    server
+        .state()
+        .answers
+        .insert(format!("GET /api/session/{SESSION}"), missing);
+    let error = User::open(&server, Some(SESSION)).until_ended();
+    assert_eq!(*error.reason(), Reason::NotFound);
+
+    let server = Server::new();
+    server.state().version = "2.6.6".into();
+    let error = User::open(&server, None).until_ended();
+    let too_old = Reason::TooOld {
+        needed: "2.6.7",
+        installed: "2.6.6".into(),
+    };
+    assert_eq!(*error.reason(), too_old);
+
+    let server = Server::new();
+    server.state().models.clear();
+    let error = User::open(&server, None).until_ended();
+    assert_eq!(*error.reason(), Reason::SignedOut);
+}
+
+#[test]
+fn closing_leaves_the_answer_and_the_requests_alone() {
+    let server = Server::new();
+    let mut user = working(&server);
+    server.says(
+        "permission.asked",
+        json!({ "id": "per_1", "action": "glob", "resources": ["*"] }),
+    );
+    user.until("a request", |user| user.conversation.needs_attention());
+    let reads = |server: &Server| {
+        server
+            .state()
+            .asked
+            .iter()
+            .filter(|one| one.method != "GET")
+            .count()
+    };
+    let before = std::time::Instant::now();
+    user.connection
+        .take()
+        .unwrap()
+        .close(Duration::from_secs(5));
+    assert!(before.elapsed() < Duration::from_secs(2));
+    assert_eq!(reads(&server), 0);
+    user.settle();
+    assert_eq!(
+        user.count(|event| matches!(event, Event::RequestEnded(_))),
+        0
+    );
+}
+
+fn open_at(state: &tempfile::TempDir, program: &str) -> Open {
+    Open {
+        program: program.into(),
+        arguments: Vec::new(),
+        folder: state.path().into(),
+        environment: vec![
+            ("XDG_STATE_HOME".into(), state.path().into()),
+            ("XDG_CONFIG_HOME".into(), state.path().join("config").into()),
+        ],
+        conversation: None,
+        options: Vec::new(),
+    }
+}
+
+#[test]
+fn only_a_private_file_that_names_this_computer_is_trusted() {
+    let (state, _) = service_file("http://192.0.2.1:4096", "2.6.7");
+    let open = open_at(&state, "no-such-program");
+    let error = User::from(open, state).until_ended();
+    assert_eq!(*error.reason(), Reason::NotStarted);
+
+    let empty = tempfile::tempdir().unwrap();
+    let open = open_at(&empty, "no-such-program");
+    assert_eq!(
+        *User::from(open, empty).until_ended().reason(),
+        Reason::NotStarted
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let server = Server::new();
+        let (state, file) = service_file(&server.url, "2.6.7");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let open = open_at(&state, "no-such-program");
+        assert_eq!(
+            *User::from(open, state).until_ended().reason(),
+            Reason::NotStarted
+        );
+        assert!(server.state().asked.is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_service_is_started_when_none_runs() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = Server::new();
+    let (state, file) = service_file(&server.url, "2.6.7");
+    let ready = state.path().join("ready.json");
+    std::fs::rename(&file, &ready).unwrap();
+    let program = state.path().join("opencode-program");
+    let script = |version: &str| {
+        let text = format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'opencode v{version}'; exit; fi\n\
+             echo \"$*\" >> '{0}/started'\nmv '{1}' '{2}'\nsleep 2\ntouch '{0}/outlived'\n",
+            state.path().display(),
+            ready.display(),
+            file.display(),
+        );
+        std::fs::write(&program, text).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    script("2.6.7");
+    let folder = state.path().to_owned();
+    let open = open_at(&state, program.to_str().unwrap());
+    let mut user = User::from(open, state);
+    user.until_idle();
+    user.connection
+        .take()
+        .unwrap()
+        .close(Duration::from_secs(5));
+    let started = std::fs::read_to_string(folder.join("started")).unwrap();
+    assert_eq!(started, "serve --service\n");
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while !folder.join("outlived").exists() {
+        assert!(std::time::Instant::now() < until, "it was stopped");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let state = tempfile::tempdir().unwrap();
+    let old = state.path().join("old");
+    std::fs::write(&old, "#!/bin/sh\necho 1.18.3\n").unwrap();
+    std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let open = open_at(&state, old.to_str().unwrap());
+    let error = User::from(open, state).until_ended();
+    assert!(matches!(error.reason(), Reason::TooOld { .. }));
+}
+
+#[test]
+fn neither_content_nor_the_password_reaches_debug_or_errors() {
+    const MARKER: &str = "MARKER-content-7f3a";
+    let server = Server::new();
+    {
+        let mut state = server.state();
+        state.session["title"] = MARKER.into();
+        let mut broken = said("m1", MARKER);
+        broken["error"] = json!({ "type": "provider", "message": MARKER });
+        state
+            .messages
+            .insert(SESSION.into(), vec![message("m0", MARKER), broken]);
+    }
+    let mut user = User::open(&server, Some(SESSION));
+    user.until_idle();
+    let refusal = (400, json!({ "message": format!("{MARKER} {PASSWORD}") }));
+    let path = format!("POST /api/session/{SESSION}/prompt");
+    server.state().answers.insert(path, refusal);
+    user.say(MARKER);
+    user.until("a refusal", |user| {
+        user.count(|event| matches!(event, Event::PromptRefused { .. })) == 1
+    });
+    server.says("session.execution.started", json!({}));
+    begin_call(
+        &server,
+        "shell",
+        json!({ "command": MARKER, "description": MARKER }),
+    );
+    server.says(
+        "session.tool.progress",
+        tool("m2", "c1", json!({ "metadata": { "note": MARKER } })),
+    );
+    server.says(
+        "permission.asked",
+        json!({
+            "id": "per_1", "action": "shell", "resources": [MARKER], "save": [MARKER],
+            "message": MARKER, "source": { "type": "tool", "messageID": "m2", "id": "c1" },
+        }),
+    );
+    server.says(
+        "form.created",
+        form(json!([{ "key": "a", "title": MARKER, "type": "string" }])),
+    );
+    user.until("two requests", |user| {
+        user.conversation.requests().len() == 2
+    });
+    server.says(
+        "session.execution.failed",
+        json!({ "error": { "type": "x", "message": MARKER } }),
+    );
+    user.until_idle();
+    let failed = (404, json!({ "message": format!("{MARKER} {PASSWORD}") }));
+    server
+        .state()
+        .answers
+        .insert("GET /api/model".into(), failed);
+    server.says(
+        "session.moved",
+        json!({ "location": { "directory": format!("/{MARKER}") } }),
+    );
+    let error = user.until_ended();
+    let text = format!(
+        "{:?} {:?} {error} {error:?}",
+        user.log,
+        user.conversation.requests()
+    );
+    assert!(!text.contains("MARKER"), "{text}");
+}

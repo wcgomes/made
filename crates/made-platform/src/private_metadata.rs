@@ -17,6 +17,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const MAX_PRIVATE_METADATA_BYTES: usize = 16 * 1024 * 1024;
 static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(windows)]
+pub(crate) use backend::owned_by_user_or_administrators;
+
 fn invalid() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
@@ -404,11 +407,11 @@ mod backend {
     use windows_sys::Win32::Security::{
         AclSizeInformation, AddAccessAllowedAce, AddAccessAllowedAceEx, CreateWellKnownSid,
         EqualSid, GetAce, GetAclInformation, GetLengthSid, GetSecurityDescriptorControl,
-        GetTokenInformation, InitializeAcl, IsValidSid, TokenUser, WinCreatorOwnerRightsSid,
-        ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, ACL_SIZE_INFORMATION, CONTAINER_INHERIT_ACE,
-        DACL_SECURITY_INFORMATION, INHERITED_ACE, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
-        PROTECTED_DACL_SECURITY_INFORMATION, PSID, SECURITY_MAX_SID_SIZE, SE_DACL_PRESENT,
-        SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
+        GetTokenInformation, InitializeAcl, IsValidSid, TokenUser, WinBuiltinAdministratorsSid,
+        WinCreatorOwnerRightsSid, ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, ACL_SIZE_INFORMATION,
+        CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, INHERITED_ACE, OBJECT_INHERIT_ACE,
+        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID,
+        SECURITY_MAX_SID_SIZE, SE_DACL_PRESENT, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
     };
     use windows_sys::Win32::Storage::FileSystem::{FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT};
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -558,6 +561,53 @@ mod backend {
 
     #[repr(C, align(4))]
     struct AclBuf([u8; 256]);
+
+    /// Files that an elevated program of the user creates belong to the
+    /// administrators' group.
+    pub fn owned_by_user_or_administrators(file: &File) -> io::Result<bool> {
+        let mut owner = std::ptr::null_mut();
+        let mut descriptor = std::ptr::null_mut();
+        // SAFETY: the handle is live. GetSecurityInfo allocates `descriptor`;
+        // the owner points into it until LocalFree.
+        let status = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle() as _,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut descriptor,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        let _descriptor = Descriptor(descriptor);
+        if owner_is_current_user(owner)? {
+            return Ok(true);
+        }
+        if owner.is_null() {
+            return Ok(false);
+        }
+        let mut administrators = SidBuf([0; SECURITY_MAX_SID_SIZE as usize]);
+        let mut size = SECURITY_MAX_SID_SIZE;
+        // SAFETY: the buffer holds SECURITY_MAX_SID_SIZE writable bytes.
+        let known = unsafe {
+            CreateWellKnownSid(
+                WinBuiltinAdministratorsSid,
+                std::ptr::null_mut(),
+                administrators.0.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        if known == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: both are valid SIDs that live until the end of the call.
+        Ok(unsafe { EqualSid(owner, administrators.as_psid()) } != 0)
+    }
 
     fn owner_is_current_user(owner: PSID) -> io::Result<bool> {
         if owner.is_null() || unsafe { IsValidSid(owner) } == 0 {

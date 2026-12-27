@@ -3327,6 +3327,7 @@ mod spawn_gate;
 pub mod ssh;
 pub mod ssh_askpass;
 pub mod tcp_buffers;
+mod user_secret;
 mod windows_names;
 pub use detach::{
     create_private_directory_new, create_private_file_new, ensure_private_directory,
@@ -3356,6 +3357,7 @@ pub use shell_integration::{
 };
 pub use spawn_gate::{no_more_spawns, spawning, Spawning};
 pub use ssh_askpass::askpass_file_name;
+pub use user_secret::read_user_secret;
 pub use windows_names::{means_something_else_on_windows, NAMES_RESOLVE_AS_ON_WINDOWS};
 
 #[cfg(test)]

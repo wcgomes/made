@@ -1,0 +1,224 @@
+//! Model, effort and mode, commands and skills.
+
+use serde_json::{json, Value};
+
+use super::content::str_of;
+use crate::{AgentOption, Command, CommandId, CommandKind, OptionKind, OptionValue, Text, ValueId};
+
+const COMMAND: &str = "command:";
+const SKILL: &str = "skill:";
+/// The service's own word for no variant chosen.
+const NO_VARIANT: &str = "default";
+
+/// What the service offers in one folder.
+#[derive(Default, PartialEq)]
+pub(super) struct Offer {
+    pub(super) models: Vec<Value>,
+    pub(super) agents: Vec<Value>,
+    pub(super) commands: Vec<Value>,
+    pub(super) skills: Vec<Value>,
+    /// The model of a conversation that has not chosen one.
+    pub(super) model: Value,
+}
+
+/// What the conversation uses. `Null` where it has chosen nothing.
+#[derive(Default, Clone, PartialEq)]
+pub(super) struct InUse {
+    pub(super) agent: Option<String>,
+    pub(super) model: Value,
+}
+
+pub(super) fn skill_id(skill: &str) -> CommandId {
+    format!("{SKILL}{skill}").into()
+}
+
+/// A command or skill by the identifier that was reported for it.
+pub(super) enum Chosen<'a> {
+    Command(&'a str),
+    Skill(&'a str),
+}
+
+pub(super) fn chosen(id: &CommandId) -> Option<Chosen<'_>> {
+    let id = id.as_str();
+    match id.strip_prefix(COMMAND) {
+        Some(command) => Some(Chosen::Command(command)),
+        None => id.strip_prefix(SKILL).map(Chosen::Skill),
+    }
+}
+
+fn model_id(model: &Value) -> Option<String> {
+    let provider = str_of(model, "providerID")?;
+    Some(format!("{provider}/{}", str_of(model, "id")?))
+}
+
+impl Offer {
+    /// Whether any provider can answer.
+    pub(super) fn has_models(&self) -> bool {
+        self.models.iter().any(|model| model["enabled"] != false)
+    }
+
+    fn agent<'a>(&'a self, used: &'a InUse) -> Option<&'a str> {
+        used.agent
+            .as_deref()
+            .or_else(|| self.modes().next().and_then(|agent| str_of(agent, "id")))
+    }
+
+    fn modes(&self) -> impl Iterator<Item = &Value> {
+        self.agents
+            .iter()
+            .filter(|agent| agent["mode"] != "subagent" && agent["hidden"] != true)
+    }
+
+    /// The model that answers: the conversation's, its agent's or the default.
+    fn model<'a>(&'a self, used: &'a InUse) -> &'a Value {
+        if !used.model.is_null() {
+            return &used.model;
+        }
+        let agent = self.agent(used);
+        let agent = self
+            .agents
+            .iter()
+            .find(|known| known["id"].as_str() == agent);
+        match agent.map(|agent| &agent["model"]) {
+            Some(model) if !model.is_null() => model,
+            _ => &self.model,
+        }
+    }
+
+    fn known_model(&self, id: &str) -> Option<&Value> {
+        self.models
+            .iter()
+            .find(|model| model["enabled"] != false && model_id(model).as_deref() == Some(id))
+    }
+
+    fn efforts(&self, model: &Value) -> Vec<&str> {
+        let known = model_id(model).and_then(|id| self.known_model(&id));
+        let variants = known.and_then(|known| known["variants"].as_array());
+        variants
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|variant| str_of(variant, "id"))
+            .collect()
+    }
+
+    pub(super) fn options(&self, used: &InUse) -> Vec<AgentOption> {
+        let model = self.model(used);
+        let models = self
+            .models
+            .iter()
+            .filter(|model| model["enabled"] != false)
+            .filter_map(|model| {
+                let mut value = OptionValue::new(model_id(model)?, name(model)?);
+                value.description = str_of(model, "providerID").map(Text::from);
+                Some(value)
+            })
+            .collect();
+        let mut options = vec![AgentOption::new(
+            OptionKind::Model,
+            model_id(model).map(ValueId::from),
+            models,
+        )];
+
+        let efforts = self.efforts(model);
+        if !efforts.is_empty() {
+            let mut values: Vec<OptionValue> = efforts
+                .iter()
+                .map(|effort| OptionValue::new(*effort, capitalized(effort)))
+                .collect();
+            if !efforts.contains(&NO_VARIANT) {
+                values.insert(0, OptionValue::new(NO_VARIANT, "Default"));
+            }
+            let current = str_of(model, "variant").unwrap_or(NO_VARIANT);
+            options.push(AgentOption::new(
+                OptionKind::Effort,
+                Some(current.into()),
+                values,
+            ));
+        }
+
+        let modes = self
+            .modes()
+            .filter_map(|agent| {
+                let mut value = OptionValue::new(str_of(agent, "id")?, name(agent)?);
+                value.description = str_of(agent, "description").map(Text::from);
+                Some(value)
+            })
+            .collect();
+        options.push(AgentOption::new(
+            OptionKind::Mode,
+            self.agent(used).map(ValueId::from),
+            modes,
+        ));
+        options
+    }
+
+    /// The use after a change; `None` when the value is not offered. The
+    /// service takes any value, also one that no answer can come from.
+    pub(super) fn change(&self, used: &InUse, kind: OptionKind, value: &str) -> Option<InUse> {
+        let mut used = used.clone();
+        match kind {
+            OptionKind::Model => {
+                let known = self.known_model(value)?;
+                let effort = str_of(self.model(&used), "variant")
+                    .filter(|effort| self.efforts(known).contains(effort))
+                    .map(str::to_owned);
+                used.model = json!({ "id": known["id"], "providerID": known["providerID"] });
+                if let Some(effort) = effort {
+                    used.model["variant"] = effort.into();
+                }
+            }
+            OptionKind::Effort => {
+                let model = self.model(&used);
+                let efforts = self.efforts(model);
+                let mut changed = json!({ "id": model["id"], "providerID": model["providerID"] });
+                if efforts.contains(&value) {
+                    changed["variant"] = value.into();
+                } else if value != NO_VARIANT || efforts.is_empty() {
+                    return None;
+                }
+                used.model = changed;
+            }
+            OptionKind::Mode => {
+                self.modes()
+                    .find(|agent| agent["id"].as_str() == Some(value))?;
+                used.agent = Some(value.to_owned());
+            }
+            OptionKind::Permission => return None,
+        }
+        Some(used)
+    }
+
+    pub(super) fn commands(&self) -> Vec<Command> {
+        let command = |prefix: &str, id: &str, kind, value: &Value| Command {
+            id: format!("{prefix}{id}").into(),
+            kind,
+            name: id.into(),
+            description: str_of(value, "description").unwrap_or_default().into(),
+            hint: None,
+        };
+        let commands = self.commands.iter().filter_map(|value| {
+            let name = str_of(value, "name")?;
+            Some(command(COMMAND, name, CommandKind::Command, value))
+        });
+        let skills = self.skills.iter().filter_map(|value| {
+            let id = str_of(value, "id")?;
+            Some(command(SKILL, id, CommandKind::Skill, value))
+        });
+        commands.chain(skills).collect()
+    }
+}
+
+fn name(value: &Value) -> Option<&str> {
+    str_of(value, "name")
+        .filter(|name| !name.is_empty())
+        .or_else(|| str_of(value, "id"))
+}
+
+fn capitalized(word: &str) -> String {
+    let mut letters = word.chars();
+    letters
+        .next()
+        .map(|first| first.to_uppercase().chain(letters).collect())
+        .unwrap_or_default()
+}

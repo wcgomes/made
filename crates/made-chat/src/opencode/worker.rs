@@ -1,0 +1,1056 @@
+//! The thread that owns a conversation: finding the service, reading the
+//! state, and doing so again after the connection was lost.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use super::actions::Sent;
+use super::content::{self, str_of};
+use super::events::{LiveCall, LiveText, Waiting};
+use super::http::{escape, Client, HttpError, Sockets};
+use super::service::Finder;
+use super::settings::{InUse, Offer};
+use super::{stream, Pending};
+use crate::{
+    Action, Activity, AnswerText, Capabilities, ChatError, Event, ImageLimits, Item, ItemId,
+    ItemKind, ItemState, Open, Opened, OptionKind, Outcome, Outlet, PromptId, Reason, RequestId,
+    Task, TaskId, TaskKind, TaskState, Text, Thinking, UserMessage, ValueId,
+};
+
+/// Messages of a page. A page that is too large is asked for again with fewer.
+const PAGE: [usize; 3] = [50, 10, 1];
+/// Pages that are read to find where a lost connection left off. After more,
+/// the conversation is loaded anew.
+const GAP: usize = 4;
+/// Pages that are read to find where a conversation was taken back to.
+const REVERTED: usize = 40;
+
+/// How long an agent that reports no model gets to load its settings.
+const SETTLE: Duration = Duration::from_secs(8);
+/// How long a model or mode that is to be kept gets to appear.
+const SETTLE_CHOICE: Duration = Duration::from_secs(2);
+const SETTLE_LOOK: Duration = Duration::from_millis(250);
+
+const FIRST_PAUSE: Duration = Duration::from_millis(250);
+const LONGEST_PAUSE: Duration = Duration::from_secs(30);
+const ATTEMPTS: u32 = 12;
+/// A lost service that does not come back by then is started, as the
+/// interface does.
+const RESPAWN: Duration = Duration::from_secs(5);
+/// A connection that lasted this long is a good one.
+const LASTED: Duration = Duration::from_secs(10);
+
+const MIB: usize = 1024 * 1024;
+const IMAGES: ImageLimits = ImageLimits {
+    // It makes images smaller for the model itself.
+    bytes: 20 * MIB,
+    per_prompt: 20,
+    media_types: &["image/png", "image/jpeg", "image/gif", "image/webp"],
+};
+
+pub(super) enum Input {
+    Action(Action),
+    /// With the number of the stream it came from.
+    Event(u64, Value),
+    Lost(u64),
+    /// A command was run, or could not be.
+    CommandRan(PromptId, Result<Value, HttpError>),
+    Close,
+}
+
+/// Why the thread cannot go on as it is.
+pub(super) enum Halt {
+    /// Connect again and read the state afresh.
+    Lost,
+    End(ChatError),
+    /// The owner is gone or has closed the connection.
+    Closed,
+}
+
+impl From<ChatError> for Halt {
+    fn from(error: ChatError) -> Self {
+        Self::End(error)
+    }
+}
+
+/// What a failed reading of the state means.
+impl From<HttpError> for Halt {
+    fn from(error: HttpError) -> Self {
+        match error {
+            HttpError::Lost => Self::Lost,
+            HttpError::TooLarge => Self::End(Reason::Protocol.into()),
+            // Another service has another password, and one that ends or
+            // starts is busy.
+            HttpError::Status {
+                status: 401 | 500..,
+                ..
+            } => Self::Lost,
+            HttpError::Status { message, .. } => {
+                Self::End(ChatError::with_detail(Reason::Protocol, message))
+            }
+        }
+    }
+}
+
+pub(super) type Step<T = ()> = Result<T, Halt>;
+
+/// One session of the service: the conversation or a subagent.
+#[derive(Default)]
+pub(super) struct Talk {
+    /// `None` for the conversation itself.
+    pub(super) task: Option<TaskId>,
+    /// Its items are reported. Those of a subagent only while the user looks.
+    pub(super) shown: bool,
+    pub(super) running: bool,
+    /// Messages whose items were reported.
+    pub(super) seen: HashSet<String>,
+    /// The newest message that an error can belong to.
+    pub(super) last: String,
+    /// Where the older messages begin; `None` when there are none.
+    pub(super) older: Option<String>,
+}
+
+pub(super) struct Known {
+    pub(super) task: Task,
+    /// Bytes of a command's output that were read.
+    pub(super) read: u64,
+}
+
+struct Page {
+    /// Oldest first.
+    messages: Vec<Value>,
+    older: Option<String>,
+}
+
+pub(super) struct Worker {
+    outlet: Outlet,
+    pub(super) sockets: Sockets,
+    pub(super) pending: Pending,
+    pub(super) sender: Sender<Input>,
+    inputs: Receiver<Input>,
+    finder: Finder,
+    pub(super) client: Option<Client>,
+    generation: u64,
+    opened: bool,
+    /// The conversation's history was reported.
+    pub(super) loaded: bool,
+    /// The owner no longer takes events.
+    gone: bool,
+
+    pub(super) session: Option<String>,
+    pub(super) folder: PathBuf,
+    /// The folder as the service names it in events.
+    pub(super) place: String,
+    title: String,
+    /// The user took the conversation back to before this message.
+    pub(super) revert: Option<String>,
+    options: Vec<(OptionKind, ValueId)>,
+    pub(super) offer: Offer,
+    pub(super) used: InUse,
+    pub(super) outcome: Outcome,
+
+    pub(super) talks: HashMap<String, Talk>,
+    pub(super) texts: HashMap<ItemId, LiveText>,
+    pub(super) calls: HashMap<ItemId, LiveCall>,
+    /// Bytes of a running command's output that were reported, and its session.
+    pub(super) outputs: HashMap<ItemId, (String, u64)>,
+    pub(super) requests: HashMap<RequestId, Waiting>,
+    pub(super) settled: HashSet<RequestId>,
+    pub(super) tasks: HashMap<TaskId, Known>,
+    pub(super) results: HashMap<TaskId, (TaskState, Text)>,
+    pub(super) followed: HashSet<TaskId>,
+    /// Messages on their way to the agent, by identifier.
+    pub(super) inbox: HashMap<String, Value>,
+    pub(super) sent: Vec<Sent>,
+    /// What the user wrote, for messages that the agent has in other words.
+    pub(super) typed: HashMap<String, UserMessage>,
+
+    pub(super) settings_due: Option<Instant>,
+    pub(super) texts_due: Option<Instant>,
+    pub(super) output_due: Option<Instant>,
+    /// Commands that ran and have no message yet.
+    pub(super) commands_due: Vec<(Instant, PromptId)>,
+}
+
+impl Worker {
+    pub(super) fn new(
+        open: Open,
+        outlet: Outlet,
+        sockets: Sockets,
+        pending: Pending,
+        sender: Sender<Input>,
+        inputs: Receiver<Input>,
+    ) -> Self {
+        Self {
+            outlet,
+            sockets,
+            pending,
+            sender,
+            inputs,
+            finder: Finder::new(&open),
+            client: None,
+            generation: 0,
+            opened: false,
+            loaded: false,
+            gone: false,
+            session: open.conversation.map(|id| id.as_str().to_owned()),
+            folder: open.folder,
+            place: String::new(),
+            title: String::new(),
+            revert: None,
+            options: open.options,
+            offer: Offer::default(),
+            used: InUse::default(),
+            outcome: Outcome::None,
+            talks: HashMap::new(),
+            texts: HashMap::new(),
+            calls: HashMap::new(),
+            outputs: HashMap::new(),
+            requests: HashMap::new(),
+            settled: HashSet::new(),
+            tasks: HashMap::new(),
+            results: HashMap::new(),
+            followed: HashSet::new(),
+            inbox: HashMap::new(),
+            sent: Vec::new(),
+            typed: HashMap::new(),
+            settings_due: None,
+            texts_due: None,
+            output_due: None,
+            commands_due: Vec::new(),
+        }
+    }
+
+    pub(super) fn emit(&mut self, event: Event) {
+        self.gone = self.gone || self.sockets.is_closed() || !self.outlet.send(event);
+    }
+
+    pub(super) fn activity(&mut self, activity: Activity) {
+        self.emit(Event::Activity(activity));
+    }
+
+    pub(super) fn run(mut self) {
+        self.activity(Activity::Connecting);
+        let end = self.live();
+        *self.pending.lock() = None;
+        if let Some(reason) = end {
+            self.activity(Activity::Ended(reason));
+        }
+        self.sockets.close();
+    }
+
+    /// Connects and serves until the end; `None` when the owner wanted it.
+    fn live(&mut self) -> Option<ChatError> {
+        let mut attempt = 0;
+        let mut lost: Option<Instant> = None;
+        loop {
+            let mut since = None;
+            let start = lost.is_none_or(|lost| lost.elapsed() >= RESPAWN);
+            let Err(halt) = self.connect(start).and_then(|()| {
+                since = Some(Instant::now());
+                self.serve()
+            });
+            if self.gone || self.sockets.is_closed() {
+                return None;
+            }
+            match halt {
+                Halt::Closed => return None,
+                Halt::End(reason) => return Some(reason),
+                Halt::Lost => {}
+            }
+            if since.is_some_and(|since| since.elapsed() >= LASTED) {
+                attempt = 0;
+            }
+            if since.is_some() || lost.is_none() {
+                lost = Some(Instant::now());
+            }
+            if since.is_some() {
+                self.activity(Activity::Connecting);
+            }
+            if attempt == ATTEMPTS {
+                return Some(Reason::Ended.into());
+            }
+            self.generation += 1;
+            self.sockets.interrupt();
+            let pause = (FIRST_PAUSE * (1 << attempt.min(10))).min(LONGEST_PAUSE);
+            attempt += 1;
+            let until = Instant::now() + pause;
+            while Instant::now() < until {
+                if self.sockets.is_closed() {
+                    return None;
+                }
+                std::thread::sleep(pause.min(Duration::from_millis(50)));
+            }
+        }
+    }
+
+    fn connect(&mut self, start: bool) -> Step {
+        let service = if start {
+            self.finder.find_or_start(&self.sockets)?
+        } else {
+            self.finder.running(&self.sockets)?.ok_or(Halt::Lost)?
+        };
+        stream::begin(&service.client, self.generation, self.sender.clone())?;
+        self.client = Some(service.client);
+        if self.opened {
+            self.resume()?;
+            self.load_settings(true)?;
+        } else {
+            self.begin(service.version)?;
+            self.resume()?;
+        }
+        for (option, value) in std::mem::take(&mut self.options) {
+            self.keep_option(option, value)?;
+        }
+        Ok(())
+    }
+
+    fn begin(&mut self, version: String) -> Step {
+        if let Some(session) = self.session.clone() {
+            self.read_session(&session)?;
+        }
+        self.settle()?;
+        if !self.offer.has_models() {
+            return Err(Halt::End(Reason::SignedOut.into()));
+        }
+        self.opened = true;
+        self.emit(Event::Opened(Opened {
+            conversation: self.session.as_deref().map(Into::into),
+            version: Some(version.into()),
+            capabilities: Capabilities {
+                images: Some(IMAGES),
+                prompt_during_answer: true,
+            },
+        }));
+        self.tell_settings(true);
+        Ok(())
+    }
+
+    fn serve(&mut self) -> Step<std::convert::Infallible> {
+        loop {
+            if self.gone {
+                return Err(Halt::Closed);
+            }
+            let due = [self.settings_due, self.texts_due, self.output_due];
+            let commands = self.commands_due.iter().map(|(due, _)| *due);
+            let input = match due.into_iter().flatten().chain(commands).min() {
+                None => self.inputs.recv().map_err(|_| Halt::Closed)?,
+                Some(due) => {
+                    let left = due.saturating_duration_since(Instant::now());
+                    let input = self.inputs.recv_timeout(left);
+                    if due <= Instant::now() {
+                        self.catch_up_due()?;
+                    }
+                    match input {
+                        Ok(input) => input,
+                        Err(RecvTimeoutError::Timeout) => continue,
+                        Err(RecvTimeoutError::Disconnected) => return Err(Halt::Closed),
+                    }
+                }
+            };
+            match input {
+                Input::Action(action) => self.act(action)?,
+                Input::Event(generation, event) if generation == self.generation => {
+                    self.take(&event)?;
+                }
+                Input::Lost(generation) if generation == self.generation => {
+                    return Err(Halt::Lost);
+                }
+                Input::CommandRan(prompt, result) => self.command_ran(prompt, result),
+                Input::Close => return Err(Halt::Closed),
+                Input::Event(..) | Input::Lost(_) => {}
+            }
+        }
+    }
+
+    pub(super) fn client(&self) -> Step<&Client> {
+        self.client.as_ref().ok_or(Halt::Lost)
+    }
+
+    /// Reads something that may be gone by now.
+    pub(super) fn read(&self, path: &str) -> Step<Option<Value>> {
+        match self.client()?.get(path) {
+            Ok(mut value) => Ok(Some(value["data"].take())),
+            Err(HttpError::Status {
+                status: 400 | 404 | 409,
+                ..
+            }) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(super) fn list(&self, path: &str) -> Step<Vec<Value>> {
+        Ok(match self.read(path)? {
+            Some(Value::Array(list)) => list,
+            _ => Vec::new(),
+        })
+    }
+
+    pub(super) fn session_path(session: &str, rest: &str) -> String {
+        format!("/api/session/{}{rest}", escape(session))
+    }
+
+    pub(super) fn at_folder(&self, path: &str) -> String {
+        let folder = escape(&self.folder.to_string_lossy());
+        format!("{path}?location%5Bdirectory%5D={folder}")
+    }
+
+    // Settings.
+
+    fn read_settings(&mut self) -> Step<Offer> {
+        let first = self.client()?.get(&self.at_folder("/api/model"));
+        let mut models = match first {
+            Ok(models) => models,
+            Err(HttpError::Status {
+                status: 404,
+                message,
+            }) => {
+                let error = ChatError::with_detail(Reason::NotStarted, message);
+                return Err(Halt::End(error));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if let Some(place) = str_of(&models["location"], "directory") {
+            self.place = place.to_owned();
+        }
+        let mut models = match models["data"].take() {
+            Value::Array(models) => models,
+            _ => Vec::new(),
+        };
+        // There are hundreds, each with prices and limits.
+        for model in models.iter_mut().filter_map(Value::as_object_mut) {
+            model.retain(|key, _| {
+                ["id", "providerID", "name", "enabled", "variants"].contains(&key.as_str())
+            });
+        }
+        Ok(Offer {
+            models,
+            agents: self.list(&self.at_folder("/api/agent"))?,
+            commands: self.list(&self.at_folder("/api/command"))?,
+            skills: self.list(&self.at_folder("/api/skill"))?,
+            model: self
+                .read(&self.at_folder("/api/model/default"))?
+                .unwrap_or_default(),
+        })
+    }
+
+    /// Reads the settings until they are there. The service answers before it
+    /// has loaded those of a folder that it was not used in.
+    fn settle(&mut self) -> Step {
+        let began = Instant::now();
+        loop {
+            self.offer = self.read_settings()?;
+            let models = self.offer.has_models();
+            let kept = self.options.iter().all(|(kind, value)| {
+                self.offer
+                    .change(&self.used, *kind, value.as_str())
+                    .is_some()
+            });
+            let limit = if models { SETTLE_CHOICE } else { SETTLE };
+            if models && kept || began.elapsed() >= limit {
+                return Ok(());
+            }
+            if self.sockets.is_closed() {
+                return Err(Halt::Closed);
+            }
+            std::thread::sleep(SETTLE_LOOK);
+        }
+    }
+
+    pub(super) fn load_settings(&mut self, always: bool) -> Step {
+        let offer = self.read_settings()?;
+        // One that is loading again says nothing yet.
+        if offer.has_models() && (always || offer != self.offer) {
+            let commands = offer.commands() != self.offer.commands();
+            self.offer = offer;
+            self.tell_settings(commands);
+        }
+        Ok(())
+    }
+
+    pub(super) fn tell_settings(&mut self, commands: bool) {
+        self.emit(Event::Options(self.offer.options(&self.used)));
+        if commands {
+            self.emit(Event::Commands(self.offer.commands()));
+        }
+    }
+
+    // The state of the conversation.
+
+    /// Reads what the conversation is and uses.
+    fn read_session(&mut self, session: &str) -> Step {
+        let info = self
+            .read(&Self::session_path(session, ""))?
+            .ok_or(Halt::End(Reason::NotFound.into()))?;
+        self.revert = str_of(&info["revert"], "messageID").map(str::to_owned);
+        self.used = InUse {
+            agent: str_of(&info, "agent").map(str::to_owned),
+            model: info["model"].clone(),
+        };
+        if let Some(folder) = str_of(&info["location"], "directory") {
+            self.folder = folder.into();
+        }
+        if self.opened {
+            self.tell_title(str_of(&info, "title").unwrap_or_default());
+            self.emit(Event::Directory(self.folder.clone().into()));
+        }
+        self.outcome = match str_of(&info, "outcome") {
+            Some("succeeded") => Outcome::Completed,
+            Some("failed") => Outcome::Failed,
+            Some("interrupted") => Outcome::Stopped,
+            _ => Outcome::None,
+        };
+        Ok(())
+    }
+
+    pub(super) fn tell_title(&mut self, title: &str) {
+        if !title.is_empty() && title != self.title {
+            self.title = title.to_owned();
+            self.emit(Event::Title(title.into()));
+        }
+    }
+
+    /// Reads the state of a conversation that exists, the first time or after
+    /// the connection was lost, and reports what is new.
+    fn resume(&mut self) -> Step {
+        let Some(session) = self.session.clone() else {
+            // Nothing was said yet.
+            self.activity(Activity::Idle(Outcome::None));
+            return Ok(());
+        };
+        let first = !self.loaded;
+        if first {
+            self.activity(Activity::Loading);
+        }
+        let earlier = self.outcome;
+        let revert = self.revert.clone();
+        self.read_session(&session)?;
+        let active = self.active()?;
+        let worked = self.talks.get(&session).is_some_and(|talk| talk.running);
+        let talk = self.talks.entry(session.clone()).or_default();
+        talk.shown = true;
+        for (id, talk) in &mut self.talks {
+            talk.running = active.contains(id);
+        }
+        // Texts whose pieces were missed; the messages say how far they are.
+        self.texts.clear();
+        self.calls.clear();
+        self.inbox.clear();
+        for waiting in self.list(&Self::session_path(&session, "/inbox"))? {
+            if let Some(id) = str_of(&waiting, "id") {
+                self.inbox.insert(id.to_owned(), waiting);
+            }
+        }
+
+        let answered = if first || revert != self.revert {
+            let waited = self.sent.len();
+            self.load(&session)?;
+            self.loaded = true;
+            self.sent.len() < waited
+        } else {
+            self.close_gap(&session)?
+        };
+        self.find_tasks(&session, &active)?;
+        self.compare_requests(None)?;
+        self.drop_lost();
+        self.resend()?;
+
+        if self.is_running(&session) {
+            self.activity(Activity::Working);
+        } else {
+            let outcome = match (first, worked || answered) {
+                (true, _) => Outcome::None,
+                (false, true) => self.outcome,
+                (false, false) => earlier,
+            };
+            self.outcome = outcome;
+            self.activity(Activity::Idle(outcome));
+        }
+        Ok(())
+    }
+
+    pub(super) fn active(&self) -> Step<HashSet<String>> {
+        let active = self.read("/api/session/active")?.unwrap_or_default();
+        let sessions = active.as_object().into_iter().flatten();
+        Ok(sessions.map(|(id, _)| id.clone()).collect())
+    }
+
+    pub(super) fn is_running(&self, session: &str) -> bool {
+        self.talks.get(session).is_some_and(|talk| talk.running)
+    }
+
+    /// One page, oldest message first.
+    fn page(&self, session: &str, cursor: Option<&str>) -> Step<Page> {
+        let mut sizes = PAGE.iter();
+        let mut size = sizes.next().copied().unwrap_or(1);
+        loop {
+            let mut path = Self::session_path(session, &format!("/message?limit={size}"));
+            match cursor {
+                Some(cursor) => path.push_str(&format!("&cursor={}", escape(cursor))),
+                None => path.push_str("&order=desc"),
+            }
+            let mut answer = match (self.client()?.get(&path), sizes.next()) {
+                (Err(HttpError::TooLarge), Some(fewer)) => {
+                    size = *fewer;
+                    continue;
+                }
+                (answer, _) => answer?,
+            };
+            let mut messages = match answer["data"].take() {
+                Value::Array(messages) => messages,
+                _ => return Err(Halt::End(Reason::Protocol.into())),
+            };
+            let older = str_of(&answer["cursor"], "next")
+                .filter(|_| messages.len() >= size)
+                .map(str::to_owned);
+            messages.reverse();
+            return Ok(Page { messages, older });
+        }
+    }
+
+    /// The newest page that the user has not taken back.
+    fn newest(&self, session: &str) -> Step<Page> {
+        let mut page = self.page(session, None)?;
+        let revert = self.revert.as_deref();
+        let Some(revert) = revert.filter(|_| self.session.as_deref() == Some(session)) else {
+            return Ok(page);
+        };
+        for _ in 0..REVERTED {
+            let at = page
+                .messages
+                .iter()
+                .position(|message| message["id"] == revert);
+            page.messages.truncate(at.unwrap_or(0));
+            let Some(older) = page.older.clone().filter(|_| page.messages.is_empty()) else {
+                break;
+            };
+            let next = self.page(session, Some(&older))?;
+            if at.is_some() {
+                return Ok(next);
+            }
+            page = next;
+        }
+        Ok(page)
+    }
+
+    /// Reports the newest page in place of all that was reported.
+    pub(super) fn load(&mut self, session: &str) -> Step {
+        let page = self.newest(session)?;
+        let parent = self.talks.get(session).and_then(|talk| talk.task.clone());
+        if parent.is_none() {
+            self.tasks.clear();
+        }
+        self.outputs.retain(|_, (of, _)| of != session);
+        let talk = self.talks.entry(session.to_owned()).or_default();
+        talk.seen.clear();
+        talk.last.clear();
+        talk.older = page.older.clone();
+        let more = page.older.is_some();
+        let items = self.items(session, &page.messages);
+        self.emit(Event::History {
+            parent,
+            items,
+            more,
+        });
+        self.note_tasks(session, &page.messages);
+        for message in &page.messages {
+            self.accept_known(message);
+        }
+        Ok(())
+    }
+
+    pub(super) fn load_older(&mut self, parent: Option<TaskId>) -> Step {
+        let session = match &parent {
+            Some(task) => Some(task.as_str().to_owned()),
+            None => self.session.clone(),
+        };
+        let talk = session.as_ref().and_then(|id| self.talks.get(id));
+        let cursor = talk.and_then(|talk| talk.older.clone());
+        let page = match (&session, cursor) {
+            (Some(session), Some(cursor)) => self.page(session, Some(&cursor))?,
+            _ => Page {
+                messages: Vec::new(),
+                older: None,
+            },
+        };
+        let mut items = Vec::new();
+        if let Some(session) = &session {
+            let last = self.talks.get(session).map(|talk| talk.last.clone());
+            items = self.items(session, &page.messages);
+            if let Some(talk) = self.talks.get_mut(session) {
+                talk.older = page.older.clone();
+                talk.last = last.unwrap_or_default();
+            }
+        }
+        self.emit(Event::Older {
+            parent,
+            items,
+            more: page.older.is_some(),
+        });
+        if let Some(session) = &session {
+            self.note_tasks(session, &page.messages);
+        }
+        Ok(())
+    }
+
+    /// Reports what happened while the connection was lost, from the first
+    /// message that may have changed. True when a message of the user was among
+    /// it. Too much of it is loaded anew.
+    fn close_gap(&mut self, session: &str) -> Step<bool> {
+        let mut page = self.newest(session)?;
+        let mut messages = std::mem::take(&mut page.messages);
+        for _ in 1..GAP {
+            let seen = |message: &Value| {
+                let seen = self.talks.get(session).map(|talk| &talk.seen);
+                seen.is_some_and(|seen| str_of(message, "id").is_some_and(|id| seen.contains(id)))
+            };
+            // The one before it had ended.
+            if messages.iter().filter(|message| seen(message)).count() > 1 {
+                break;
+            }
+            let Some(older) = page.older.take() else {
+                break;
+            };
+            page = self.page(session, Some(&older))?;
+            page.messages.append(&mut messages);
+            messages = std::mem::take(&mut page.messages);
+        }
+        let seen = self.talks.get(session).map(|talk| &talk.seen);
+        let known = seen.and_then(|seen| {
+            messages
+                .iter()
+                .position(|message| str_of(message, "id").is_some_and(|id| seen.contains(id)))
+        });
+        match known {
+            Some(known) => Ok(self.report(session, &messages[known..])),
+            None if page.older.is_none() && seen.is_none_or(HashSet::is_empty) => {
+                Ok(self.report(session, &messages))
+            }
+            None => {
+                let waited = self.sent.len();
+                self.load(session)?;
+                Ok(self.sent.len() < waited)
+            }
+        }
+    }
+
+    /// Reports messages at the end of the list, or again where they are. True
+    /// when one of them is a message that was sent from here.
+    pub(super) fn report(&mut self, session: &str, messages: &[Value]) -> bool {
+        let mut answered = false;
+        for message in messages {
+            let message = std::slice::from_ref(message);
+            for item in self.items(session, message) {
+                self.show(session, item);
+            }
+            self.note_tasks(session, message);
+            answered |= self.accept_known(&message[0]);
+        }
+        answered
+    }
+
+    pub(super) fn show(&mut self, session: &str, item: Item) {
+        let Some(talk) = self.talks.get(session).filter(|talk| talk.shown) else {
+            return;
+        };
+        let item = match &talk.task {
+            Some(task) => item.of(task.clone()),
+            None => item,
+        };
+        self.emit(Event::Item(item));
+    }
+
+    /// The items of messages, in order. What is unfinished is followed from
+    /// here on, or has ended when nothing runs.
+    fn items(&mut self, session: &str, messages: &[Value]) -> Vec<Item> {
+        let running = self.is_running(session);
+        let mut all = Vec::new();
+        for message in messages {
+            let Some(id) = str_of(message, "id") else {
+                continue;
+            };
+            let talk = self.talks.entry(session.to_owned()).or_default();
+            talk.seen.insert(id.to_owned());
+            let kind = str_of(message, "type").unwrap_or_default();
+            if kind == "idle" {
+                // An answer that failed before it had a message.
+                all.extend(content::failure(&talk.last, &message["error"]));
+                continue;
+            }
+            if ["user", "assistant", "skill"].contains(&kind) {
+                talk.last = id.to_owned();
+            }
+            let task = talk.task.clone();
+            let mut items = content::items(message, &self.folder);
+            if let (Some(typed), Some(item)) = (self.typed.get(id), items.first_mut()) {
+                item.kind = ItemKind::User(typed.clone());
+            }
+            for item in &mut items {
+                if let Some(task) = &task {
+                    item.parent = Some(task.clone());
+                }
+                if item.state != ItemState::Running {
+                    continue;
+                }
+                match &mut item.kind {
+                    _ if !running => {
+                        item.state = match item.kind {
+                            ItemKind::Tool(_) | ItemKind::Question(_) => ItemState::Interrupted,
+                            _ => ItemState::Done,
+                        };
+                    }
+                    // Its pieces are still among the events that wait.
+                    ItemKind::Answer(AnswerText { text, .. })
+                    | ItemKind::Thinking(Thinking { text })
+                        if self.texts.get(&item.id).is_some_and(|text| text.whole) =>
+                    {
+                        *text = Text::default();
+                    }
+                    ItemKind::Answer(_) | ItemKind::Thinking(_) => {
+                        let live = LiveText {
+                            session: session.to_owned(),
+                            message: id.to_owned(),
+                            whole: false,
+                        };
+                        self.texts.entry(item.id.clone()).or_insert(live);
+                    }
+                    ItemKind::Tool(_) | ItemKind::Question(_) => {
+                        let parts = message["content"].as_array().into_iter().flatten();
+                        let part = parts.into_iter().find(|part| {
+                            str_of(part, "id")
+                                .is_some_and(|call| content::call_id(id, call) == item.id)
+                        });
+                        if let Some(part) = part {
+                            self.follow_call(session, item.id.clone(), part.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            all.extend(items);
+        }
+        all
+    }
+
+    // Tasks.
+
+    /// Reports the tasks that messages tell of, and how they ended.
+    fn note_tasks(&mut self, session: &str, messages: &[Value]) {
+        for message in messages {
+            if let Some(result) = content::background_result(message) {
+                self.end_task(&result.task, state_of(&result.state), Some(result.text));
+            }
+            let parts = message["content"].as_array().into_iter().flatten();
+            for part in parts.filter(|part| part["type"] == "tool") {
+                self.note_task(session, part);
+            }
+        }
+    }
+
+    /// Reports the task that a tool call started, if it did.
+    pub(super) fn note_task(&mut self, session: &str, part: &Value) {
+        let Some((id, kind)) = content::task_of(part) else {
+            return;
+        };
+        let input = &part["state"]["input"];
+        let metadata = &part["state"]["metadata"];
+        let mut task = Task::new(
+            id.clone(),
+            kind,
+            str_of(input, "description").unwrap_or_default(),
+        );
+        if let (true, TaskKind::Command(command)) = (task.description.is_empty(), &task.kind) {
+            task.description = command.clone();
+        }
+        task.prompt = str_of(input, "prompt").map(Text::from);
+        let background = metadata["status"] == "running";
+        task.state = match str_of(&part["state"], "status") {
+            Some("completed") if !background => TaskState::Done,
+            Some("error") if metadata["interrupted"] == true => TaskState::Stopped,
+            Some("error") => match str_of(&part["state"]["error"], "type") {
+                Some("aborted") => TaskState::Stopped,
+                _ => TaskState::Failed,
+            },
+            _ => TaskState::Running,
+        };
+        if task.state == TaskState::Done {
+            let texts = part["state"]["content"].as_array().into_iter().flatten();
+            let texts: Vec<&str> = texts.filter_map(|part| str_of(part, "text")).collect();
+            task.result = Some(texts.join("\n").into()).filter(|text: &Text| !text.is_empty());
+        }
+        self.tell_task(session, task);
+    }
+
+    /// Reports a task of a session unless it says nothing new.
+    pub(super) fn tell_task(&mut self, session: &str, mut task: Task) {
+        task.parent = self.talks.get(session).and_then(|talk| talk.task.clone());
+        if task.kind == TaskKind::Subagent {
+            let talk = self.talks.entry(task.id.as_str().to_owned()).or_default();
+            talk.task = Some(task.id.clone());
+        }
+        let known = self.tasks.get(&task.id);
+        if let Some((state, text)) = self.results.get(&task.id) {
+            task.state = *state;
+            if known.is_none_or(|known| known.read == 0) {
+                put_result(&mut task, text);
+            }
+        }
+        if let Some(Known { task: known, .. }) = known {
+            // Known ends stay: a call that began it in the background ended.
+            if known.state.is_settled() && !task.state.is_settled() {
+                task.state = known.state;
+            }
+            if task.description.is_empty() {
+                task.description = known.description.clone();
+            }
+            task.prompt = task.prompt.or_else(|| known.prompt.clone());
+            task.result = task.result.or_else(|| known.result.clone());
+            task.started = task.started.or(known.started);
+            task.ended = task.ended.or(known.ended);
+        }
+        task.can_stop = task.state == TaskState::Running;
+        if known.is_none_or(|known| known.task != task) {
+            let read = known.map_or(0, |known| known.read);
+            self.emit(Event::Task(task.clone()));
+            self.tasks.insert(task.id.clone(), Known { task, read });
+        }
+    }
+
+    pub(super) fn end_task(&mut self, id: &TaskId, state: TaskState, text: Option<Text>) {
+        if state == TaskState::Running {
+            return;
+        }
+        let known = self.results.remove(id).map(|(_, text)| text);
+        let text = text.or(known).unwrap_or_default();
+        self.results.insert(id.clone(), (state, text));
+        let session = self.owner(id);
+        if let Some(known) = self.tasks.get(id) {
+            let task = known.task.clone();
+            self.tell_task(&session, task);
+        }
+    }
+
+    /// The session that a task belongs to.
+    fn owner(&self, id: &TaskId) -> String {
+        let parent = self
+            .tasks
+            .get(id)
+            .and_then(|known| known.task.parent.as_ref());
+        match parent {
+            Some(parent) => parent.as_str().to_owned(),
+            None => self.session.clone().unwrap_or_default(),
+        }
+    }
+
+    /// Compares the tasks with what the service runs, after the messages were
+    /// read.
+    pub(super) fn find_tasks(&mut self, session: &str, active: &HashSet<String>) -> Step {
+        let path = format!(
+            "/api/experimental/job?sessionID={}&descendants=true",
+            escape(session)
+        );
+        let mut jobs = self.list(&path)?;
+        let named: HashSet<String> = jobs
+            .iter()
+            .filter_map(|job| str_of(job, "id").map(str::to_owned))
+            .collect();
+        // Those of a subagent after the subagent.
+        loop {
+            let before = jobs.len();
+            jobs.retain(|job| !self.note_job(job));
+            if jobs.is_empty() || jobs.len() == before {
+                break;
+            }
+        }
+        let calls: HashSet<TaskId> = self
+            .calls
+            .values()
+            .filter_map(|call| content::task_of(&call.part))
+            .map(|(task, _)| task)
+            .collect();
+        for (id, talk) in &mut self.talks {
+            talk.running = active.contains(id);
+        }
+        let lost: Vec<Task> = self
+            .tasks
+            .values()
+            .map(|known| &known.task)
+            .filter(|task| task.state == TaskState::Running)
+            .filter(|task| {
+                let id = task.id.as_str();
+                !calls.contains(&task.id) && !active.contains(id) && !named.contains(id)
+            })
+            .cloned()
+            .collect();
+        for mut task in lost {
+            task.state = TaskState::Lost;
+            let session = self.owner(&task.id);
+            self.tell_task(&session, task);
+        }
+        for task in self.followed.clone() {
+            self.show_task(&task)?;
+        }
+        Ok(())
+    }
+
+    /// Takes what the service says about a task; false when it belongs to a
+    /// session that is not known.
+    pub(super) fn note_job(&mut self, job: &Value) -> bool {
+        let (Some(id), Some(session)) = (str_of(job, "id"), str_of(job, "sessionID")) else {
+            return true;
+        };
+        if !self.talks.contains_key(session) {
+            return false;
+        }
+        let id = TaskId::from(id);
+        let mut task = match (self.tasks.get(&id), str_of(job, "kind")) {
+            (Some(known), _) => known.task.clone(),
+            (None, Some("subagent")) => {
+                let named = str_of(job, "description").or(str_of(job, "title"));
+                Task::new(id.clone(), TaskKind::Subagent, named.unwrap_or_default())
+            }
+            // One that the agent waits for is a tool call and no task.
+            (None, _) => return true,
+        };
+        let state = state_of(str_of(job, "status").unwrap_or_default());
+        let time = |key: &str| {
+            let at = Duration::from_millis(job["time"][key].as_u64()?);
+            std::time::UNIX_EPOCH.checked_add(at)
+        };
+        task.started = time("started").or(task.started);
+        task.ended = time("completed").or(task.ended);
+        task.state = state;
+        if state != TaskState::Running {
+            let text = self.results.get(&id).map(|(_, text)| text.clone());
+            self.results.insert(id, (state, text.unwrap_or_default()));
+        }
+        self.tell_task(session, task);
+        true
+    }
+}
+
+fn state_of(status: &str) -> TaskState {
+    match status {
+        "completed" => TaskState::Done,
+        "cancelled" | "interrupted" | "killed" => TaskState::Stopped,
+        "error" | "failed" | "timeout" => TaskState::Failed,
+        _ => TaskState::Running,
+    }
+}
+
+fn put_result(task: &mut Task, text: &Text) {
+    if text.is_empty() {
+        return;
+    }
+    match task.kind {
+        TaskKind::Subagent => task.result = Some(text.clone()),
+        TaskKind::Command(_) => {
+            // The end of the output, for one whose output was not followed.
+            task.output = text.as_str().into();
+        }
+    }
+}
