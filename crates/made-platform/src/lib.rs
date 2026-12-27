@@ -3314,6 +3314,7 @@ mod file_lock;
 mod file_replace;
 mod local_socket;
 pub mod locale;
+pub mod old_versions;
 mod open_regular;
 pub mod open_url;
 pub mod orphans;

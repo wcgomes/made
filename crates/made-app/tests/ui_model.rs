@@ -20681,8 +20681,11 @@ mod recent_sessions {
         };
         assert_eq!(left("gone"), left("~/repos/made"));
 
-        // The tooltip tells one fact per line.
-        let shown = output_text(&headless.hover_until_text(session_row_id(0), "gone\n"));
+        // The tooltip tells one fact per line. It repeats the title of the row,
+        // whose shortened path can end in the folder's name as well.
+        let shown = output_text(&headless.hover_until(session_row_id(0), |text| {
+            text.lines().filter(|line| *line == "Gone").count() > 1
+        }));
         let full = temp.path().join("gone").display().to_string();
         for fact in ["Gone", "OpenCode", &full, "Folder not found", "main"] {
             assert!(shown.lines().any(|line| line == fact), "{fact}: {shown}");
