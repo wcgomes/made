@@ -30,6 +30,7 @@
 #![forbid(unsafe_code)]
 
 mod change;
+pub mod claude;
 mod connection;
 mod conversation;
 mod error;
@@ -39,6 +40,7 @@ mod item;
 mod items;
 mod options;
 mod output;
+mod process;
 mod prompt;
 mod request;
 mod task;

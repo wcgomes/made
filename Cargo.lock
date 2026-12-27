@@ -2206,6 +2206,15 @@ dependencies = [
 [[package]]
 name = "made-chat"
 version = "0.0.0-dev"
+dependencies = [
+ "base64 0.22.1",
+ "getrandom 0.4.3",
+ "jiff",
+ "made-platform",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
 
 [[package]]
 name = "made-claude-hook"
