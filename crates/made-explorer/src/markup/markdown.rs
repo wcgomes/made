@@ -21,19 +21,13 @@ use super::model::{Align, Block, Document, Footnote, Image, Inline, ParseKey};
 pub(super) fn parse(source: &str, key: ParseKey) -> Document {
     let arena = Arena::new();
     let root = parse_document(&arena, source, &options());
-    let mut converter = Converter {
-        builder: Builder::new(),
-        alignments: Vec::new(),
-        numbers: HashMap::new(),
-        notes: Vec::new(),
-        definitions: HashMap::new(),
-    };
+    let mut converter = Converter::new(Builder::new());
     converter.blocks(root);
     let footnotes = converter.footnotes();
     converter.builder.finish(key, footnotes)
 }
 
-fn options() -> Options<'static> {
+pub(super) fn options<'c>() -> Options<'c> {
     let mut options = Options::default();
     options.extension.strikethrough = true;
     options.extension.table = true;
@@ -43,21 +37,84 @@ fn options() -> Options<'static> {
     options
 }
 
-struct Note {
-    label: String,
-    references: usize,
+pub(super) struct Note {
+    pub(super) label: String,
+    pub(super) references: usize,
 }
 
-struct Converter<'a> {
-    builder: Builder,
+/// How much of what a parse can make out of little text is kept, or was.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Allowance {
+    /// Bytes of link and image targets and titles.
+    pub(super) links: usize,
+    /// Empty cells at the end of table rows.
+    pub(super) cells: usize,
+}
+
+pub(super) struct Converter<'a> {
+    pub(super) builder: Builder,
+    pub(super) allowance: Allowance,
+    /// What was kept since [`Self::take_spent`].
+    spent: Allowance,
     alignments: Vec<TableAlignment>,
     /// Footnote name to its 1-based number, assigned at the first reference.
     numbers: HashMap<String, usize>,
-    notes: Vec<Note>,
+    pub(super) notes: Vec<Note>,
     definitions: HashMap<String, &'a AstNode<'a>>,
 }
 
 impl<'a> Converter<'a> {
+    /// A converter that keeps all of what the parser made: the parser has
+    /// bounds of its own for one text.
+    pub(super) fn new(builder: Builder) -> Self {
+        Self {
+            builder,
+            allowance: Allowance {
+                links: usize::MAX,
+                cells: usize::MAX,
+            },
+            spent: Allowance::default(),
+            alignments: Vec::new(),
+            numbers: HashMap::new(),
+            notes: Vec::new(),
+            definitions: HashMap::new(),
+        }
+    }
+
+    /// Takes the footnotes referenced since the last time, in order of first
+    /// reference. The next ones are numbered from 1 again.
+    pub(super) fn take_notes(&mut self) -> Vec<Note> {
+        self.numbers.clear();
+        std::mem::take(&mut self.notes)
+    }
+
+    /// The content of a footnote and the footnotes referenced in it, which are
+    /// numbered on their own.
+    pub(super) fn footnote(&mut self, node: &'a AstNode<'a>) -> (Vec<Block>, Vec<Note>) {
+        let numbers = std::mem::take(&mut self.numbers);
+        let notes = std::mem::take(&mut self.notes);
+        let saved = self.builder.detach();
+        self.blocks(node);
+        let blocks = self.builder.reattach(saved);
+        self.numbers = numbers;
+        (blocks, std::mem::replace(&mut self.notes, notes))
+    }
+
+    /// Whether a target of `len` bytes is kept.
+    fn allow_link(&mut self, len: usize) -> bool {
+        let Some(left) = self.allowance.links.checked_sub(len) else {
+            return false;
+        };
+        self.allowance.links = left;
+        self.spent.links += len;
+        true
+    }
+
+    /// What was kept since the last time.
+    pub(super) fn take_spent(&mut self) -> Allowance {
+        std::mem::take(&mut self.spent)
+    }
+
     fn blocks(&mut self, parent: &'a AstNode<'a>) {
         for child in parent.children() {
             self.block(child);
@@ -70,7 +127,7 @@ impl<'a> Converter<'a> {
         }
     }
 
-    fn block(&mut self, node: &'a AstNode<'a>) {
+    pub(super) fn block(&mut self, node: &'a AstNode<'a>) {
         let ast = node.data.borrow();
         match &ast.value {
             NodeValue::Document => self.blocks(node),
@@ -122,7 +179,20 @@ impl<'a> Converter<'a> {
             self.flatten_block(node);
             return;
         };
-        for (column, cell) in node.children().enumerate() {
+        // The parser gives a short row the cells it lacks.
+        let filled = node
+            .reverse_children()
+            .take_while(|cell| !header && cell.first_child().is_none())
+            .count();
+        let cells = match self.allowance.cells.checked_sub(filled) {
+            Some(left) => {
+                self.allowance.cells = left;
+                self.spent.cells += filled;
+                usize::MAX
+            }
+            None => node.children().count() - filled,
+        };
+        for (column, cell) in node.children().enumerate().take(cells) {
             let align = match self.alignments.get(column) {
                 Some(TableAlignment::Left) => Some(Align::Left),
                 Some(TableAlignment::Center) => Some(Align::Center),
@@ -168,6 +238,9 @@ impl<'a> Converter<'a> {
             NodeValue::Insert => self.wrap(node, MdNode::Inserted),
             NodeValue::Subscript => self.wrap(node, MdNode::Subscript),
             NodeValue::Superscript => self.wrap(node, MdNode::Superscript),
+            NodeValue::Link(link) if !self.allow_link(link.url.len() + link.title.len()) => {
+                self.inlines(node);
+            }
             NodeValue::Link(link) => self.wrap(
                 node,
                 MdNode::Link {
@@ -178,6 +251,10 @@ impl<'a> Converter<'a> {
             NodeValue::Image(link) => {
                 let mut alt = String::new();
                 collect_text(node, &mut alt, true);
+                if !self.allow_link(link.url.len() + link.title.len()) {
+                    self.builder.md_text(&alt);
+                    return;
+                }
                 self.builder.md_inline(Inline::Image(Image {
                     source: classify(&link.url),
                     alt: alt.trim().to_owned(),

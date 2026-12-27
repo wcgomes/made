@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 
 use html5gum::{DefaultEmitter, HtmlString, Spanned, Token, Tokenizer};
 
-use super::links::{classify, Slugger};
+use super::links::{classify, slug, Slugger};
 use super::model::{
     plain_text, Align, Anchor, Block, Details, Dimension, Image, Inline, List, ListItem, ParseKey,
     SummaryHeading, Table, TableCell, TableRow, MAX_DEPTH,
@@ -303,6 +303,21 @@ pub(super) struct Builder {
     anchors_enabled: bool,
     /// Leaves built so far, which [`Anchor::leaf`] counts.
     leaves: usize,
+    /// Which of the anchors are headings, whose slugs are not made unique, when
+    /// the document is built in parts. A heading then holds the index of its
+    /// anchor in place of a slug.
+    headings: Option<Vec<bool>>,
+}
+
+/// What was built of a document since the last part of it was taken.
+#[derive(Debug)]
+pub(super) struct Built {
+    pub(super) blocks: Vec<Block>,
+    /// Anchors, counted from the start of the part.
+    pub(super) anchors: Vec<Anchor>,
+    /// Which of them are headings.
+    pub(super) headings: Vec<bool>,
+    pub(super) leaves: usize,
 }
 
 impl Builder {
@@ -318,6 +333,15 @@ impl Builder {
             anchors: Vec::new(),
             anchors_enabled: true,
             leaves: 0,
+            headings: None,
+        }
+    }
+
+    /// A builder for a document that is taken in parts, with [`Self::take`].
+    pub(super) fn in_parts() -> Self {
+        Self {
+            headings: Some(Vec::new()),
+            ..Self::new()
         }
     }
 
@@ -333,6 +357,33 @@ impl Builder {
             blocks: root.blocks,
             footnotes,
             anchors: self.anchors,
+        }
+    }
+
+    /// Whether nothing is open, so that what follows is built as it would be at
+    /// the start of a document.
+    pub(super) fn is_at_root(&self) -> bool {
+        self.frames.len() == 1
+            && self.frames[0].inlines.is_empty()
+            && self.overflow.is_empty()
+            && self.skip.is_none()
+            && !self.in_thead
+    }
+
+    /// Ends what is open and takes all that was built since the last time.
+    pub(super) fn take(&mut self) -> Built {
+        self.overflow.clear();
+        self.close_to(1);
+        self.flush_top();
+        Built {
+            blocks: std::mem::take(&mut self.frames[0].blocks),
+            anchors: std::mem::take(&mut self.anchors),
+            headings: self
+                .headings
+                .as_mut()
+                .map(std::mem::take)
+                .unwrap_or_default(),
+            leaves: std::mem::take(&mut self.leaves),
         }
     }
 
@@ -437,6 +488,9 @@ impl Builder {
                 block,
                 leaf: self.leaves,
             });
+            if let Some(headings) = &mut self.headings {
+                headings.push(false);
+            }
         }
     }
 
@@ -448,6 +502,16 @@ impl Builder {
         }
         let mut text = String::new();
         plain_text(content, &mut text);
+        let block = self.root_index();
+        if let Some(headings) = &mut self.headings {
+            headings.push(true);
+            self.anchors.push(Anchor {
+                name: slug(text.trim()),
+                block,
+                leaf: self.leaves,
+            });
+            return (self.anchors.len() - 1).to_string();
+        }
         let anchor = self.slugger.slug(text.trim());
         self.add_anchor(&anchor);
         anchor
