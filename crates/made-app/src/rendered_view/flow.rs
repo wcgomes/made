@@ -16,6 +16,7 @@ use made_explorer::markup::links::LinkTarget;
 use made_explorer::markup::model::{
     Align, Block, Dimension, Document, Image, Inline, List, Table, TableRow as ModelRow,
 };
+use made_explorer::markup::stream::{Local, MarkdownStream, NoteRef, Numbers};
 
 use unicode_segmentation::GraphemeCursor;
 
@@ -325,48 +326,29 @@ impl Flow {
     /// Flattens `document`.
     pub(super) fn build(document: &Document) -> Self {
         let mut builder = Builder::default();
-        for (index, block) in document.blocks.iter().enumerate() {
-            let gap = if index == 0 {
-                0.0
-            } else {
-                match block {
-                    Block::Heading { level: 1 | 2, .. } => 22.0,
-                    Block::Heading { .. } => 16.0,
-                    _ => BLOCK_GAP,
-                }
-            };
-            builder.block(block, &Place::default(), gap);
+        for block in &document.blocks {
+            builder.top(block);
         }
-        builder.notes = true;
         for (index, note) in document.footnotes.iter().enumerate() {
-            let row = builder.flow.rows.len() as u32;
-            builder.flow.notes.insert(note.number, row);
-            builder.markers.push(Marker {
-                left: 0.0,
-                width: FOOTNOTE_INDENT,
-                kind: MarkerKind::Number(note.number as u64),
-            });
-            if index == 0 {
-                builder.flags = flag::FOOTNOTES;
-            }
-            let place = Place {
-                left: FOOTNOTE_INDENT,
-                ..Place::default()
-            };
-            let gap = if index == 0 { 26.0 } else { LIST_BLOCK_GAP };
-            builder.footnote(note, &place, gap);
+            builder.note(index, note.number, note.references, &note.blocks);
         }
         builder.finish()
     }
 
     /// The row a fragment of `document` names.
     pub(super) fn anchor_row(&self, document: &Document, name: &str) -> Option<u32> {
-        let leaf = document.anchor(name)?.leaf;
+        self.leaf_row(document.anchor(name)?.leaf)
+    }
+
+    /// The row of leaf `leaf` of the blocks.
+    pub(super) fn leaf_row(&self, leaf: usize) -> Option<u32> {
+        // A leaf that shows nothing is where the next row is.
+        let last = (self.rows.len() as u32).saturating_sub(1);
         // An anchor after the last leaf names the end of the document.
         self.leaf_rows
             .get(leaf)
             .or(self.leaf_rows.last())
-            .copied()
+            .map(|row| (*row).min(last))
             .or((!self.rows.is_empty()).then_some(0))
     }
 
@@ -639,6 +621,13 @@ struct Builder {
     names: HashMap<Arc<str>, u32>,
     /// The footnotes are being built.
     notes: bool,
+    /// Blocks of the document built, those in others not counted.
+    blocks: usize,
+    /// The numbers of the footnotes in what is built, when it is a part of a
+    /// document that grows: a hash of all of a code block is not made then.
+    local: Option<Local>,
+    /// The footnote references built, in order.
+    references: Vec<(usize, usize)>,
 }
 
 impl Builder {
@@ -649,13 +638,44 @@ impl Builder {
         self.flow.code_hashes = self.flow.codes.iter().map(|code| code.hash).collect();
         let prints = self.flow.rows.iter().map(|row| self.flow.print(row));
         self.flow.prints = prints.collect();
-        // A leaf that shows nothing is where the next row is.
-        let last = (self.flow.rows.len() as u32).saturating_sub(1);
-        for row in &mut self.flow.leaf_rows {
-            *row = (*row).min(last);
-        }
         self.flow.shrink();
         self.flow
+    }
+
+    /// The next block of the document.
+    fn top(&mut self, block: &Block) {
+        let gap = if self.blocks == 0 {
+            0.0
+        } else {
+            match block {
+                Block::Heading { level: 1 | 2, .. } => 22.0,
+                Block::Heading { .. } => 16.0,
+                _ => BLOCK_GAP,
+            }
+        };
+        self.blocks += 1;
+        self.block(block, &Place::default(), gap);
+    }
+
+    /// Footnote `number`, at `index` among them.
+    fn note(&mut self, index: usize, number: usize, references: usize, blocks: &[Block]) {
+        self.notes = true;
+        let row = self.flow.rows.len() as u32;
+        self.flow.notes.insert(number, row);
+        self.markers.push(Marker {
+            left: 0.0,
+            width: FOOTNOTE_INDENT,
+            kind: MarkerKind::Number(number as u64),
+        });
+        if index == 0 {
+            self.flags = flag::FOOTNOTES;
+        }
+        let place = Place {
+            left: FOOTNOTE_INDENT,
+            ..Place::default()
+        };
+        let gap = if index == 0 { 26.0 } else { LIST_BLOCK_GAP };
+        self.footnote((number, references), blocks, &place, gap);
     }
 
     /// The main row that shows what is being built.
@@ -872,16 +892,22 @@ impl Builder {
         }
     }
 
-    fn footnote(&mut self, note: &made_explorer::markup::model::Footnote, place: &Place, gap: f32) {
+    fn footnote(
+        &mut self,
+        (number, references): (usize, usize),
+        blocks: &[Block],
+        place: &Place,
+        gap: f32,
+    ) {
         self.gap = gap;
-        let backs: Vec<(usize, usize)> = (1..=note.references)
-            .map(|occurrence| (note.number, occurrence))
+        let backs: Vec<(usize, usize)> = (1..=references)
+            .map(|occurrence| (number, occurrence))
             .collect();
-        let (last, rest) = match note.blocks.split_last() {
+        let (last, rest) = match blocks.split_last() {
             Some((Block::Paragraph { align, content }, rest)) => {
                 (Some((*align, content.as_slice())), rest)
             }
-            _ => (None, note.blocks.as_slice()),
+            _ => (None, blocks),
         };
         for (index, block) in rest.iter().enumerate() {
             self.block(block, place, if index == 0 { 0.0 } else { LIST_BLOCK_GAP });
@@ -915,7 +941,11 @@ impl Builder {
         }
         let end_line = self.flow.code_lines.len() as u32;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (language, text).hash(&mut hasher);
+        if self.local.is_some() {
+            language.hash(&mut hasher);
+        } else {
+            (language, text).hash(&mut hasher);
+        }
         let hash = hasher.finish();
         let owner = self.owner();
         let copy_target = if text.is_empty() {
@@ -1428,14 +1458,19 @@ impl Builder {
                 }
                 Inline::Image(image) => self.image(run, image, format),
                 Inline::FootnoteRef { number, occurrence } => {
+                    let (number, occurrence) = match &self.local {
+                        Some(local) => local.global(*number, *occurrence),
+                        None => (*number, *occurrence),
+                    };
                     let index = self.target(
-                        Action::Footnote(*number),
+                        Action::Footnote(number),
                         HitKind::Footnote,
                         format!("#fn-{number}").into(),
                         format!("Footnote {number}").into(),
                         run.place.details,
                     );
-                    self.flow.references.insert((*number, *occurrence), index);
+                    self.flow.references.insert((number, occurrence), index);
+                    self.references.push((number, occurrence));
                     let next = Format {
                         style: format.style.with(Style::SUP).with(Style::LINK),
                         target: index,
@@ -1506,6 +1541,186 @@ impl Builder {
         run.width += 120.0;
         if self.flow.slots.len() as u32 - run.slot >= IMAGES_PER_ROW as u32 {
             self.flush_images(run);
+        }
+    }
+}
+
+// ── Growing ─────────────────────────────────────────────────────────────────
+
+/// How much of a flow there is at some point of building it, and what is
+/// pending there.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Point {
+    pub(super) rows: usize,
+    pub(super) tables: usize,
+    pub(super) codes: usize,
+    pub(super) details: usize,
+    pub(super) targets: usize,
+    text: usize,
+    spans: usize,
+    cell_rows: usize,
+    cells: usize,
+    table_rows: usize,
+    code_lines: usize,
+    slots: usize,
+    images: usize,
+    images_withheld: bool,
+    quotes: usize,
+    flow_markers: usize,
+    leaf_rows: usize,
+    references: usize,
+    gap: f32,
+    markers: Vec<Marker>,
+    quote_starts: u8,
+    flags: u8,
+    blocks: usize,
+}
+
+/// The flow of a text that grows at its end: that of its finished parts stays
+/// as it is.
+#[derive(Default)]
+pub(super) struct Growing {
+    builder: Builder,
+    /// Where each part starts, and the footnotes.
+    marks: Vec<Point>,
+    numbers: Numbers,
+    /// What `numbers` went through: the parts and then the footnotes.
+    entered: Vec<Arc<[NoteRef]>>,
+}
+
+impl Growing {
+    pub(super) const fn flow(&self) -> &Flow {
+        &self.builder.flow
+    }
+
+    /// Where part `part` starts.
+    pub(super) fn mark(&self, part: usize) -> Point {
+        self.marks.get(part).cloned().unwrap_or_default()
+    }
+
+    /// Builds the parts of `stream` from `from` on again. The footnotes are
+    /// always built again, as they come last.
+    pub(super) fn update(&mut self, stream: &MarkdownStream, from: usize) {
+        let from = from.min(self.marks.len().saturating_sub(1));
+        for refs in self.entered.drain(from..).rev() {
+            self.numbers.leave(&refs);
+        }
+        let mark = self.mark(from);
+        self.builder.truncate(&mark);
+        self.marks.truncate(from);
+        for part in &stream.parts()[from..] {
+            self.marks.push(self.builder.mark());
+            self.builder.local = Some(self.numbers.enter(&part.refs));
+            self.entered.push(Arc::clone(&part.refs));
+            for block in &part.blocks {
+                self.builder.top(block);
+            }
+        }
+        self.marks.push(self.builder.mark());
+        // A footnote is numbered when what is before it is, and says how often
+        // it is referenced, by later ones too.
+        let mut notes = Vec::new();
+        let found = |numbers: &Numbers, index: usize| {
+            let key = numbers.key(index + 1)?;
+            stream.note(key)
+        };
+        while let Some(note) = found(&self.numbers, notes.len()) {
+            let local = self.numbers.enter(&note.refs);
+            self.entered.push(Arc::clone(&note.refs));
+            notes.push((note, local));
+        }
+        for (index, (note, local)) in notes.into_iter().enumerate() {
+            self.builder.local = Some(local);
+            let references = self.numbers.references(index + 1);
+            self.builder
+                .note(index, index + 1, references, &note.blocks);
+        }
+        self.builder.notes = false;
+        self.builder.name_new(mark.details, mark.rows);
+    }
+}
+
+impl Builder {
+    fn mark(&self) -> Point {
+        let flow = &self.flow;
+        Point {
+            rows: flow.rows.len(),
+            tables: flow.tables.len(),
+            codes: flow.codes.len(),
+            details: flow.details.len(),
+            targets: flow.targets.len(),
+            text: flow.text.len(),
+            spans: flow.spans.len(),
+            cell_rows: flow.cell_rows.len(),
+            cells: flow.cells.len(),
+            table_rows: flow.table_rows.len(),
+            code_lines: flow.code_lines.len(),
+            slots: flow.slots.len(),
+            images: flow.images.len(),
+            images_withheld: flow.images_withheld,
+            quotes: flow.quotes.len(),
+            flow_markers: flow.markers.len(),
+            leaf_rows: flow.leaf_rows.len(),
+            references: self.references.len(),
+            gap: self.gap,
+            markers: self.markers.clone(),
+            quote_starts: self.quote_starts,
+            flags: self.flags,
+            blocks: self.blocks,
+        }
+    }
+
+    /// Goes back to `mark`.
+    fn truncate(&mut self, mark: &Point) {
+        let flow = &mut self.flow;
+        for details in flow.details.drain(mark.details..).rev() {
+            flow.names.remove(&details.name);
+            let (label, before) = details.name;
+            if before == 0 {
+                self.names.remove(&label);
+            } else {
+                self.names.insert(label, before);
+            }
+        }
+        for image in flow.images.drain(mark.images..) {
+            self.images.remove(image.key());
+        }
+        for reference in self.references.drain(mark.references..) {
+            flow.references.remove(&reference);
+        }
+        flow.notes.clear();
+        flow.text.truncate(mark.text);
+        flow.spans.truncate(mark.spans);
+        flow.rows.truncate(mark.rows);
+        flow.prints.truncate(mark.rows);
+        flow.cell_rows.truncate(mark.cell_rows);
+        flow.cells.truncate(mark.cells);
+        flow.table_rows.truncate(mark.table_rows);
+        flow.tables.truncate(mark.tables);
+        flow.codes.truncate(mark.codes);
+        flow.code_lines.truncate(mark.code_lines);
+        flow.slots.truncate(mark.slots);
+        flow.images_withheld = mark.images_withheld;
+        flow.quotes.truncate(mark.quotes);
+        flow.markers.truncate(mark.flow_markers);
+        flow.targets.truncate(mark.targets);
+        flow.leaf_rows.truncate(mark.leaf_rows);
+        self.gap = mark.gap;
+        self.markers.clone_from(&mark.markers);
+        self.quote_starts = mark.quote_starts;
+        self.flags = mark.flags;
+        self.blocks = mark.blocks;
+    }
+
+    /// Lets the `details` and the rows from these on be found again.
+    fn name_new(&mut self, details: usize, rows: usize) {
+        for index in details..self.flow.details.len() {
+            let name = self.flow.details[index].name.clone();
+            self.flow.names.insert(name, index as u32);
+        }
+        for index in rows..self.flow.rows.len() {
+            let print = self.flow.print(&self.flow.rows[index]);
+            self.flow.prints.push(print);
         }
     }
 }
@@ -1756,5 +1971,59 @@ mod tests {
             assert!(flow.span_text(start, end).len() <= TEXT_ROW_BYTES);
         }
         assert_eq!(flow.text.len(), 1 + 8 * TEXT_ROW_BYTES);
+    }
+
+    /// All of `flow` that is not a hash of all of a code block.
+    fn shown(flow: &Flow) -> String {
+        let sorted = |mut entries: Vec<String>| {
+            entries.sort();
+            entries
+        };
+        let mut codes = flow.codes.clone();
+        for code in &mut codes {
+            code.hash = 0;
+        }
+        let mut targets = flow.targets.clone();
+        for target in &mut targets {
+            if target.kind == HitKind::CopyCode {
+                target.raw = "".into();
+            }
+        }
+        let last = flow.rows.len().saturating_sub(1) as u32;
+        let leaves: Vec<u32> = flow.leaf_rows.iter().map(|row| (*row).min(last)).collect();
+        format!(
+            "{:?}",
+            (
+                (&flow.text, &flow.spans, &flow.rows, &flow.cell_rows),
+                (&flow.cells, &flow.table_rows, &flow.tables, codes),
+                (&flow.code_lines, &flow.slots, &flow.images, targets),
+                (&flow.details, &flow.quotes, &flow.markers, leaves),
+                (&flow.prints, flow.images_withheld),
+                sorted(flow.notes.iter().map(|e| format!("{e:?}")).collect()),
+                sorted(flow.references.iter().map(|e| format!("{e:?}")).collect()),
+                sorted(flow.names.iter().map(|e| format!("{e:?}")).collect()),
+            )
+        )
+    }
+
+    #[test]
+    fn a_flow_that_grows_is_that_of_the_whole_text() {
+        let text = "# Title\n\nOne[^a] [late] ![i](a.png)\n\n> - x\n> - ![i](b.png)\n\n\
+            <details><summary>S</summary>\n\n[^b] in\n\n</details>\n\n\
+            <details><summary>S</summary>\n\nsecond\n\n</details>\n\n\
+            | a | b |\n|---|---|\n| ![i](a.png) | [^a] |\n| x |\n\n[^a]: Note[^b]\n\n    ```rs\n    x\n    ```\n\n\
+            ```rust\nlet x = 1;\n\nlet y = 2;\n```\n\n>\n\nend[^b]\n\n[^b]: Two\n\n[late]: /url\n\n\
+            - \n- [ ] t\n\n---\n\nx[^a]\n";
+        for size in [1, 2, 5, 17] {
+            let mut stream = MarkdownStream::new();
+            let mut growing = Growing::default();
+            let chars: Vec<char> = text.chars().collect();
+            for piece in chars.chunks(size) {
+                stream.push(&piece.iter().collect::<String>());
+                let change = stream.update().expect("a change");
+                growing.update(&stream, change.from);
+                assert_eq!(shown(growing.flow()), shown(&flow(stream.text())));
+            }
+        }
     }
 }

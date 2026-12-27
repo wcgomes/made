@@ -386,7 +386,11 @@ impl Slugger {
 
     /// Returns the unique anchor for the next heading with text `text`.
     pub fn slug(&mut self, text: &str) -> String {
-        let base = slug(text);
+        self.unique(slug(text))
+    }
+
+    /// Returns the unique anchor for the next heading, whose slug is `base`.
+    pub(super) fn unique(&mut self, base: String) -> String {
         let mut candidate = base.clone();
         if self.used.contains(&candidate) {
             let counter = self.next_suffix.entry(base.clone()).or_insert(0);
