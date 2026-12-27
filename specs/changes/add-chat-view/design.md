@@ -1,0 +1,84 @@
+# Design: add-chat-view
+
+## Connections
+
+| Agent | Connection | Conversation history | Notes |
+|---|---|---|---|
+| OpenCode | HTTP and server-sent events of the user's shared service, on loopback, with the password from the service's own file | `GET /api/session/{id}/message` | No process per tab. The service starts as OpenCode's own interface starts it. Events are lost while disconnected, so every reconnect reads the state again |
+| Claude Code | Child process: `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --permission-prompt-tool stdio`, with `--session-id` or `--resume` | The session's own transcript file: a resume does not replay it | Permissions and `AskUserQuestion` arrive as `can_use_tool`; the answer to a question goes in `updatedInput.answers` |
+| Codex | App-server protocol: the shared server's socket when it runs, else a child `codex app-server` | `thread/resume` | The shared server keeps a thread for about a minute after its interface closes, and a second process is refused meanwhile. Connecting to that server avoids the refusal |
+| Grok Build | Child process: `grok agent stdio` (ACP 1) | `session/load` | Questions, plan approval, background tasks and the queue are `x.ai` extensions |
+| Antigravity | Child process: `agy acp` (ACP 1) | `session/load` | Sends a question as a form only to a client that declares `elicitation.form`; otherwise it asks in text |
+
+## Choices of a request
+
+| Agent | Sent with the request | Refusing |
+|---|---|---|
+| Claude Code | No list; `permission_suggestions` with rules to add (and the settings file they go to), folders to add, and a mode to change to | `behavior: deny` with a message; the answer goes on |
+| Codex | `availableDecisions`, for example accept, accept and add a rule, cancel | The chat sends `decline`, after which the answer goes on: 0.180.0 accepts it although it lists only `cancel`, which stops the answer |
+| OpenCode | What `always` would save; `once` was tested | The reply takes a message |
+| Grok Build | allow always, allow once, reject once, reject always | reject once |
+| Antigravity | allow once, reject once | reject once |
+
+## Evidence
+
+2026-12-27, macOS, Claude Code 2.1.358, Codex 0.180.0, OpenCode 2.6.7, Grok 1.0.116, Antigravity 1.6.4, one disposable conversation each, deleted afterwards. Codex ran with its own process on both sides, not with the shared server.
+
+| | There and back | Approval | Question |
+|---|---|---|---|
+| Claude Code | yes | yes | yes |
+| Codex | yes | yes | not provoked |
+| OpenCode | yes | yes | yes |
+| Grok Build | yes | yes, with its default permission mode | yes, `{outcome, answers}` |
+| Antigravity | yes | yes | yes, as a form |
+
+Also seen: closing Claude Code with a background command running took over 8 seconds until it was forced; OpenCode recorded a model change when its interface opened the conversation.
+
+## Measurements
+
+Prototype on an Apple M4 Pro, release build, 2,000 messages, 20 KB of Markdown arriving over 10 seconds, against Made's own terminal pane in the same window; medians of four runs. Not measured: Windows, Linux, slower computers, the complete app.
+
+| | CPU of one core | Worst frame |
+|---|---|---|
+| Idle | 0.01%, no frames | none |
+| Terminal | 12.9% | 6.3 ms |
+| Chat, unfinished end only | 14.2% | 2.9 ms |
+| Chat, whole answer again | 18.8% | 18.9 ms |
+| Chat, unfinished end, 30 frames per second | 10.7% | 6.1 ms |
+
+`RenderedView` cannot be used as it is: it waits 150 ms after the last change, which a steady answer never grants, parses the whole document on each change, and owns its scroll area. Its parser, highlighter, row layout and painting can be separated and shared.
+
+## Switching
+
+1. Refuse or wait while the agent works (CV-03). List what would be lost: background commands and subagents, and text in the message field of the terminal, which Made cannot read.
+2. End the current side: the interface as closing its tab does; a connection by its own closing request, then the process tree after a short limit.
+3. Open the other side with the conversation's identifier. The stored history shows at once while it opens.
+4. When opening fails, keep the conversation shown, give the reason, and offer both modes. Never start a new conversation in its place.
+
+A tab whose conversation has no identifier yet, because nothing was sent, opens the other mode on a new conversation.
+
+## Security considerations
+
+The chat can approve commands, so what it shows and what it answers must be the same request: every answer names the agent's request identifier, a request that ends elsewhere disappears, and the controls ignore a press that began before they were visible. Agent text is untrusted: it is drawn with the safe subset of the rendered view, never as live HTML in Made's window. A page an agent wrote runs only in the tab's browser, which has no access to Made. The password of OpenCode's service and the messages of all connections stay out of logs.
+
+## Facts found in task 0.1
+
+- **Codex, shared server (0.180.0, 2026-12-27):** when the server runs, a conversation it has loaded can be used only through it. A process of its own gets `already has an active writer`, also right after the chat left. Chat, interface (`resume <id> --remote unix://`) and chat again through the server worked at once and kept the content. When no server ran, a process of its own worked on both sides. The connection therefore looks for the server at every opening and uses its own process only when there is none.
+- **Codex, list:** `thread/start` accepts `threadSource: "user"`, which Made's list already reads as a conversation of the user.
+- **Codex, questions:** they do not arrive as a request. They are an `agentMessage` with `delivery: "async"` and `questions: [{title, options}]`, sent while the answer goes on, and are answered with ordinary text through `turn/steer` on the active turn. Tested in planning mode, where the agent uses them, and in the default mode when asked to. `item/tool/requestUserInput` stays supported for the form the protocol still describes.
+- **Claude Code, stored history:** the transcript has `entrypoint: "sdk-cli"`, which Made's list leaves out, the permission mode of each user message, and `subagents/agent-<id>.jsonl` with its `.meta.json` in a folder named after the session.
+- **Claude Code, end:** with a background command running, closing its input took more than 8 seconds, so its process group is ended after a short wait.
+- **Grok Build and Antigravity, stored history:** Grok's `summary.json` had no `session_kind` for `agent stdio`, so Made's list does not leave it out. Antigravity's store and Made's reader of it have no such mark.
+- **OpenCode, environment:** its commands run in the shared service and carry the environment in which that service was started, foreign variables of another agent included. Only `OPENCODE_SESSION_ID` names the conversation, and the process ancestry ends at the service.
+- **Sessions:** all disposable sessions were deleted by identifier.
+
+| | Claude Code | Codex | OpenCode | Grok Build | Antigravity |
+|---|---|---|---|---|---|
+| Image as data | yes | yes | yes | yes | yes |
+| Conversation variable in a command, equal to the identifier | `CLAUDE_CODE_SESSION_ID` | `CODEX_THREAD_ID`, `CODEX_SESSION_ID` | `OPENCODE_SESSION_ID` | `GROK_SESSION_ID` (value not compared) | `ANTIGRAVITY_CONVERSATION_ID` |
+| Subagent | `task_*` and messages with `parent_tool_use_id` | `subAgentActivity`, own thread | `subagent` tool, own session | `subagent_spawned`, `subagent_progress`, own session | ordinary tool call only |
+| Background command | `task_started`, `background_tasks_changed` | command item without its end | not observed as such; `/api/shell` lists shells | `task_backgrounded`, `background_tasks` | not observed; the probe ended at the approval |
+| Stop, and going on after it | `interrupt`, 7 s run stopped at once | `turn/interrupt` | `POST …/interrupt` | `session/cancel` | `session/cancel` |
+| Commands and skills | initialize: 77 commands | `skills/list` in the schema, not called | `/api/command`, `/api/skill` | 51 commands | 20 commands |
+
+Not settled, and decided where it is built: how the permission mode of a terminal is learned for OpenCode, Grok Build and Antigravity (CV-03 says so and asks when it is not known), plan approval of each agent, and background work of Antigravity.
