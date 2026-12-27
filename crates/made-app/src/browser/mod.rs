@@ -1182,7 +1182,8 @@ mod tests {
     }
 
     fn until<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        // Chrome took more than 15 s to start on a busy CI runner.
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             if let Some(value) = check() {
                 return value;
