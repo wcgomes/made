@@ -1,10 +1,10 @@
 <!--
-Third-party notice for the syntax grammars and the highlight theme compiled
-into Made. Not loaded at runtime; the grammars ship inside the binary through
-the `two-face` crate, so highlighting works offline and needs no C library.
+Third-party notice for the syntax grammars compiled into Made.
+Not loaded at runtime; the grammars ship inside the binary through the
+`two-face` crate, so highlighting works offline and needs no C library.
 -->
 
-# Bundled syntax grammars and highlight theme
+# Bundled syntax grammars
 
 Made highlights files with the `syntect` engine (pure-Rust `fancy-regex`
 backend) and the grammars of the `two-face` crate (`0.5.2+bat-0.26.1`, licensed
@@ -13,7 +13,8 @@ backend) and the grammars of the `two-face` crate (`0.5.2+bat-0.26.1`, licensed
 grammars that `syntect` itself bundles. The set covers, among others, CSS, SCSS,
 Sass, LESS, TOML, Dockerfile, TypeScript, TSX (also used for JSX), INI, Kotlin,
 Swift, Dart, Vue, Svelte, Terraform/HCL, Nix, Zig, GraphQL, Protocol Buffers,
-CMake and Elixir. The theme is Nord (the `Nord-sublime` port by Koen Lageveen).
+CMake and Elixir. The colors are Made's own (`src/code_theme.rs`); no theme of
+`two-face` is used.
 
 Every license below is a permissive license (MIT, Apache-2.0, BSD-2-Clause,
 BSD-3-Clause) that is compatible with the MIT license of this repository. The
@@ -21,8 +22,9 @@ grammars from sublimehq `Packages` (CSS, JavaScript, Shell, Rust and others) car
 distributed by `syntect` under the same MIT terms as the rest of that project.
 
 The text below is generated from the acknowledgements embedded in `two-face`
-(`two_face::acknowledgement::listing()`), one entry per upstream license file.
-Regenerate it when the `two-face` dependency is updated.
+(`two_face::acknowledgement::listing()`), one entry per upstream license
+file, without the entries of its themes. Regenerate it when the `two-face`
+dependency is updated.
 
 PowerShell is licensed MIT upstream but is omitted by `two-face` for the
 `fancy-regex` backend, so `.ps1` files stay plain text.
@@ -3847,34 +3849,3 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
-
----
-
-## Theme: themes/Nord-sublime/LICENSE
-
-License type: Mit
-
-```text
-The MIT License (MIT)
-
-Copyright (c) 2016 Koen Lageveen
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-```
-

@@ -39,6 +39,7 @@
 //! Results carry the root generation they were started with. Apply loads and
 //! events through the model APIs so older work is rejected after a root switch.
 
+mod code_theme;
 pub mod document;
 pub mod file_ops;
 pub mod highlight;
