@@ -72,7 +72,11 @@ fn cli(report: &Path) {
     let mut lines: Vec<_> = std::env::args().skip(1).collect();
     lines.push("--- env".to_owned());
     let mut variables: Vec<_> = std::env::vars()
-        .filter(|(name, _)| name.starts_with("AGENT_") || name == "CI" || name == "NODE_OPTIONS")
+        .filter(|(name, _)| {
+            // Runners have others that start with `AGENT_`.
+            let tool = ["AGENT_BROWSER_", "AGENT_DESKTOP_"];
+            tool.iter().any(|it| name.starts_with(it)) || name == "CI" || name == "NODE_OPTIONS"
+        })
         .map(|(name, value)| format!("{name}={value}"))
         .collect();
     variables.sort();
