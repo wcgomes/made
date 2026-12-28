@@ -1449,7 +1449,8 @@ fn a_connection_that_failed_ends_before_the_terminal_starts() {
     it.toggle(id);
     while LIVE.load(Ordering::SeqCst) > 0 {
         it.app.render();
-        assert_eq!(it.runs(), 0);
+        // It may have ended while this frame was drawn.
+        assert!(it.runs() == 0 || LIVE.load(Ordering::SeqCst) == 0);
     }
     it.wait(|it| it.shows_terminal(id));
 }
