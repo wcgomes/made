@@ -19,6 +19,11 @@ pub struct Change {
     pub queue: bool,
     /// Identifier, title, directory, version or capabilities.
     pub about: bool,
+    /// How much of the model's context is in use.
+    pub context: bool,
+    /// Taking back, restoring or branching: what can be chosen or restored,
+    /// what a preview says, or what became of it.
+    pub rewind: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +86,8 @@ impl Change {
         self.commands |= later.commands;
         self.queue |= later.queue;
         self.about |= later.about;
+        self.context |= later.context;
+        self.rewind |= later.rewind;
     }
 }
 

@@ -5,10 +5,11 @@ use std::fmt;
 
 use crate::items::Items;
 use crate::{
-    Action, Activity, AgentOption, Answer, Capabilities, Change, ChatError, Command, Connection,
-    ConversationId, Event, FilePath, Item, ItemId, ListChange, ListWhat, OptionKind, Outcome,
-    Prompt, PromptId, Queued, QueuedState, Reason, Request, RequestId, Task, TaskId, TaskState,
-    Text, Ticket, ValueId,
+    Action, Activity, AgentOption, Answer, Branch, Capabilities, Change, ChatError, Command,
+    Connection, ContextUse, ConversationId, Event, FilePath, FileRule, Function, Item, ItemId,
+    ListChange, ListWhat, OptionKind, Outcome, OwnCommand, Part, PointId, Points, Preview, Prompt,
+    PromptId, Queued, QueuedState, Reason, Request, RequestId, Rewound, Scope, Task, TaskId,
+    TaskState, Text, Ticket, Typed, ValueId,
 };
 
 /// Everything known about one conversation, kept by the tab as long as it
@@ -40,6 +41,31 @@ pub struct Conversation {
     commands: Vec<Command>,
     queue: Vec<Queued>,
     prompts: u64,
+    context: Option<ContextUse>,
+    points: Asked<Points>,
+    preview: Option<(PointId, Asked<Preview>)>,
+    restorable: bool,
+    /// What the agent was asked to do to the conversation and has not
+    /// answered.
+    changing: Option<(Function, Scope)>,
+    rewound: Option<Rewound>,
+    branched: Option<Result<Branch, ChatError>>,
+}
+
+/// Something that the view asked the agent for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Asked<T> {
+    #[default]
+    Not,
+    Waiting,
+    Here(T),
+    Refused(ChatError),
+}
+
+impl<T> From<Result<T, ChatError>> for Asked<T> {
+    fn from(answer: Result<T, ChatError>) -> Self {
+        answer.map_or_else(Self::Refused, Self::Here)
+    }
 }
 
 /// Whether there is more before the first item of a list.
@@ -101,6 +127,13 @@ impl Conversation {
             commands: Vec::new(),
             queue: Vec::new(),
             prompts: 0,
+            context: None,
+            points: Asked::Not,
+            preview: None,
+            restorable: false,
+            changing: None,
+            rewound: None,
+            branched: None,
         }
     }
 
@@ -193,6 +226,54 @@ impl Conversation {
     pub fn queue(&self) -> &[Queued] {
         &self.queue
     }
+
+    /// How much of the model's context is in use, when the agent tells.
+    pub fn context(&self) -> Option<ContextUse> {
+        self.context
+    }
+
+    /// The agent's own commands that Made carries out with a function of the
+    /// agent, those that work now, for the list of `/` beside
+    /// [`Conversation::commands`].
+    pub fn own_commands(&self) -> impl Iterator<Item = &'static OwnCommand> + '_ {
+        let restorable = self.restorable;
+        self.capabilities
+            .own
+            .commands
+            .iter()
+            .filter(move |own| own.function != Function::Restore || restorable)
+    }
+
+    /// What a text asks for. The view looks before it makes a message of it;
+    /// [`Conversation::dispatch`] refuses one that is none.
+    pub fn typed(&self, text: &str) -> Typed {
+        self.capabilities.own.recognize(text, &self.commands)
+    }
+
+    /// The answer to [`Conversation::list_points`], until the next message.
+    pub fn points(&self) -> &Asked<Points> {
+        &self.points
+    }
+
+    /// The answer to the last [`Conversation::preview`].
+    pub fn preview_of(&self, point: &PointId) -> &Asked<Preview> {
+        match &self.preview {
+            Some((known, preview)) if known == point => preview,
+            _ => &Asked::Not,
+        }
+    }
+
+    /// Messages were taken back and [`Conversation::restore`] brings them
+    /// back.
+    pub fn can_restore(&self) -> bool {
+        self.restorable
+    }
+
+    /// What the agent is doing to the conversation. No message goes to it
+    /// meanwhile.
+    pub fn changing(&self) -> Option<Function> {
+        self.changing.map(|(function, _)| function)
+    }
 }
 
 /// What the user does. Each method that returns an action has made sure that
@@ -232,8 +313,39 @@ impl Conversation {
                     more: true,
                 }))
             }
+            Action::ListPoints => Some(Box::new(|error| Event::Points(Err(error)))),
+            Action::Preview { point } => {
+                let point = point.clone();
+                Some(Box::new(move |error| Event::Preview {
+                    point,
+                    preview: Err(error),
+                }))
+            }
+            Action::TakeBack { scope, .. } => {
+                let scope = *scope;
+                Some(Box::new(move |error| {
+                    Event::Rewound(Rewound::refused(Function::TakeBack, scope, error))
+                }))
+            }
+            Action::Restore => {
+                let scope = self.restored_scope();
+                Some(Box::new(move |error| {
+                    Event::Rewound(Rewound::refused(Function::Restore, scope, error))
+                }))
+            }
+            Action::Branch { .. } => Some(Box::new(|error| Event::Branched(Err(error)))),
             Action::Stop | Action::StopTask(_) | Action::Follow { .. } => None,
         };
+        if let Action::Prompt { id, prompt } = &action {
+            // The last gate before the model: a command of the agent's own
+            // interface is not a message.
+            if prompt.command.is_none() && self.typed(&prompt.text) != Typed::Message {
+                return self.apply(Event::PromptRefused {
+                    prompt: *id,
+                    error: Reason::NotAMessage.into(),
+                });
+            }
+        }
         match (connection.send(action), refused) {
             (Err(error), Some(refused)) => self.apply(refused(error)),
             _ => Change::default(),
@@ -351,6 +463,92 @@ impl Conversation {
         })
     }
 
+    /// Asks which messages can be taken back or branched at. It changes
+    /// nothing.
+    pub fn list_points(&mut self) -> Option<Action> {
+        let own = &self.capabilities.own;
+        let has_points = own.take_back.is_some_and(|back| back.chosen)
+            || own.branch.is_some_and(|branch| branch.before_message);
+        if !has_points || !self.is_idle() {
+            return None;
+        }
+        self.points = Asked::Waiting;
+        self.preview = None;
+        Some(Action::ListPoints)
+    }
+
+    /// Asks what taking back to one of the points would do. It changes
+    /// nothing.
+    pub fn preview(&mut self, point: &PointId) -> Option<Action> {
+        if !self.is_idle() || !self.allows(point, None) {
+            return None;
+        }
+        self.preview = Some((point.clone(), Asked::Waiting));
+        Some(Action::Preview {
+            point: point.clone(),
+        })
+    }
+
+    /// Takes back the messages from one of the points on, after the user
+    /// confirmed it. The answer is in [`Conversation::take_rewound`].
+    pub fn take_back(&mut self, point: &PointId, scope: Scope) -> Option<Action> {
+        if !self.is_idle() || !self.allows(point, Some(scope)) {
+            return None;
+        }
+        Some(self.begin_take_back(Some(point.clone()), scope))
+    }
+
+    /// Takes back the last message, where the agent's command does that at
+    /// once.
+    pub fn take_back_last(&mut self) -> Option<Action> {
+        let back = self.capabilities.own.take_back?;
+        if back.chosen || !self.is_idle() {
+            return None;
+        }
+        Some(self.begin_take_back(None, scope_of(back.files)))
+    }
+
+    /// Brings back everything that was taken back.
+    pub fn restore(&mut self) -> Option<Action> {
+        if !self.restorable || !self.is_idle() {
+            return None;
+        }
+        self.changing = Some((Function::Restore, self.restored_scope()));
+        self.rewound = None;
+        Some(Action::Restore)
+    }
+
+    /// Makes a copy of the conversation, whole or up to before one of the
+    /// points. The answer is in [`Conversation::take_branched`].
+    pub fn branch(&mut self, before: Option<&PointId>, name: Option<Text>) -> Option<Action> {
+        self.capabilities.own.branch?;
+        let known = before.is_none_or(|point| {
+            matches!(&self.points, Asked::Here(points)
+                if points.points.iter().any(|known| known.id == *point && known.can_branch))
+        });
+        if !known || !self.is_idle() {
+            return None;
+        }
+        self.changing = Some((Function::Branch, Scope::Conversation));
+        self.branched = None;
+        Some(Action::Branch {
+            before: before.cloned(),
+            name,
+        })
+    }
+
+    /// What became of the last [`Conversation::take_back`] or
+    /// [`Conversation::restore`], once. The conversation is already what the
+    /// agent holds.
+    pub fn take_rewound(&mut self) -> Option<Rewound> {
+        self.rewound.take()
+    }
+
+    /// The new conversation, or why there is none, once.
+    pub fn take_branched(&mut self) -> Option<Result<Branch, ChatError>> {
+        self.branched.take()
+    }
+
     /// Prepares for another connection to the same conversation. What is on
     /// screen stays until the connection reports the history. Requests of the
     /// earlier connection are gone.
@@ -450,6 +648,7 @@ impl Conversation {
                     .retain(|queued| queued.id != id || queued.state != QueuedState::Sending);
                 if self.queue.len() != before {
                     self.activity = Activity::Working;
+                    self.forget_points();
                     change.queue = true;
                     change.status = true;
                 }
@@ -475,6 +674,38 @@ impl Conversation {
                 }
             }
             Event::Commands(commands) => change.commands = replace(&mut self.commands, commands),
+            Event::Context(context) => change.context = replace(&mut self.context, context),
+            Event::Points(points) => {
+                if self.points == Asked::Waiting {
+                    self.points = points.into();
+                    change.rewind = true;
+                }
+            }
+            Event::Preview { point, preview } => {
+                if let Some((known, waiting)) = &mut self.preview {
+                    if *known == point {
+                        *waiting = preview.into();
+                        change.rewind = true;
+                    }
+                }
+            }
+            Event::Restorable(restorable) => {
+                change.rewind = replace(&mut self.restorable, restorable);
+            }
+            Event::Rewound(rewound) => {
+                self.changing = None;
+                self.forget_points();
+                change.queue = !rewound.is_complete() && self.hold_queue();
+                self.rewound = Some(rewound);
+                change.rewind = true;
+                change.status = true;
+            }
+            Event::Branched(branched) => {
+                self.changing = None;
+                self.branched = Some(branched);
+                change.rewind = true;
+                change.status = true;
+            }
         }
         change
     }
@@ -495,7 +726,12 @@ impl Conversation {
                     ..Change::default()
                 }
             }
-            Activity::Connecting | Activity::Loading | Activity::Working => Change::default(),
+            Activity::Working => {
+                // The agent may have begun by itself.
+                self.forget_points();
+                Change::default()
+            }
+            Activity::Connecting | Activity::Loading => Change::default(),
         };
         change.status |= replace(&mut self.activity, activity);
         change
@@ -531,7 +767,20 @@ impl Conversation {
             }
         }
         queue |= self.hold_queue();
+        let rewind = self.changing.is_some() || self.restorable;
+        self.restorable = false;
+        self.forget_points();
+        match self.changing.take() {
+            Some((Function::Branch, _)) => self.branched = Some(Err(Reason::Ended.into())),
+            // The connection was lost before the agent said what it did.
+            Some((function, scope)) => {
+                let error = Reason::Ended.into();
+                self.rewound = Some(Rewound::failed(function, scope, Part::Unknown, error));
+            }
+            None => {}
+        }
         Change {
+            rewind,
             items,
             requests,
             status: requests,
@@ -619,7 +868,40 @@ impl Conversation {
     }
 
     fn is_idle(&self) -> bool {
-        matches!(self.activity, Activity::Idle(_)) && !self.is_sending()
+        matches!(self.activity, Activity::Idle(_)) && !self.is_sending() && self.changing.is_none()
+    }
+
+    fn begin_take_back(&mut self, point: Option<PointId>, scope: Scope) -> Action {
+        self.changing = Some((Function::TakeBack, scope));
+        self.rewound = None;
+        Action::TakeBack { point, scope }
+    }
+
+    /// Whether the point can be taken back in this scope, or in any.
+    fn allows(&self, point: &PointId, scope: Option<Scope>) -> bool {
+        let Asked::Here(points) = &self.points else {
+            return false;
+        };
+        points
+            .points
+            .iter()
+            .find(|known| known.id == *point)
+            .is_some_and(|known| match scope {
+                Some(scope) => known.scopes.contains(&scope),
+                None => !known.scopes.is_empty(),
+            })
+    }
+
+    fn restored_scope(&self) -> Scope {
+        self.capabilities
+            .own
+            .take_back
+            .map_or(Scope::Conversation, |back| scope_of(back.files))
+    }
+
+    fn forget_points(&mut self) {
+        self.points = Asked::Not;
+        self.preview = None;
     }
 
     fn begin(&mut self, id: PromptId) -> Option<Action> {
@@ -663,6 +945,14 @@ impl fmt::Debug for Conversation {
             .field("tasks", &self.tasks.len())
             .field("queue", &self.queue.len())
             .finish_non_exhaustive()
+    }
+}
+
+/// What an agent takes back that does not let the user choose.
+fn scope_of(files: FileRule) -> Scope {
+    match files {
+        FileRule::Stay => Scope::Conversation,
+        FileRule::Chosen(_) | FileRule::Always(_) => Scope::Both,
     }
 }
 

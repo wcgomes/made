@@ -46,6 +46,7 @@ mod output;
 mod process;
 mod prompt;
 mod request;
+mod rewind;
 mod task;
 mod text;
 pub mod wire;
@@ -53,9 +54,9 @@ pub mod wire;
 pub use acp::{antigravity, grok};
 pub use change::{Change, ItemChange, ListChange, ListWhat, What};
 pub use connection::{Action, Connection, Open, Outlet, Wake, Waker};
-pub use conversation::{AnswerError, Conversation, Older};
+pub use conversation::{AnswerError, Asked, Conversation, Older};
 pub use error::{ChatError, Reason};
-pub use event::{Activity, Capabilities, Event, ImageLimits, Opened, Outcome};
+pub use event::{Activity, Capabilities, ContextUse, Event, ImageLimits, Opened, Outcome};
 pub use item::{
     AnswerText, Diff, FileChange, FileChangeKind, Image, ImageSource, Item, ItemKind, ItemState,
     Notice, NoticeKind, Plan, PlanStep, QuestionRecord, StepState, Thinking, Tool, ToolUse,
@@ -69,8 +70,12 @@ pub use request::{
     Access, Answer, Choice, Cover, Effect, Incomplete, Lasts, Permission, PlanApproval, Question,
     QuestionOption, Questions, Reply, Request, RequestKind, Subject, Ticket, Written,
 };
+pub use rewind::{
+    Branch, BranchOf, Branching, EscapeTwice, FileRule, Function, NotCovered, OwnCommand,
+    OwnFunctions, Part, Point, Points, Preview, Restored, Rewound, Scope, TakingBack, Typed,
+};
 pub use task::{Task, TaskKind, TaskState};
 pub use text::{
-    ChoiceId, CommandId, ConversationId, FilePath, ItemId, OptionId, QuestionId, RequestId, TaskId,
-    Text, ValueId,
+    ChoiceId, CommandId, ConversationId, FilePath, ItemId, OptionId, PointId, QuestionId,
+    RequestId, TaskId, Text, ValueId,
 };

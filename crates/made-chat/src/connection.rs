@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::{
-    Answer, ChatError, ConversationId, Event, OptionKind, Prompt, PromptId, RequestId, TaskId,
-    ValueId,
+    Answer, BranchOf, ChatError, ConversationId, Event, OptionKind, PointId, Prompt, PromptId,
+    RequestId, Scope, TaskId, Text, ValueId,
 };
 
 /// The connection to one conversation of one agent.
@@ -68,6 +68,25 @@ pub enum Action {
         task: TaskId,
         open: bool,
     },
+    /// Asks which messages can be taken back or branched at.
+    ListPoints,
+    /// Asks what taking back to a point would do.
+    Preview {
+        point: PointId,
+    },
+    /// Takes back this message and all later ones, or only what they did to
+    /// files. Without a point it is the last message.
+    TakeBack {
+        point: Option<PointId>,
+        scope: Scope,
+    },
+    /// Restores all that was taken back.
+    Restore,
+    /// Copies the conversation, whole or up to before a message.
+    Branch {
+        before: Option<PointId>,
+        name: Option<Text>,
+    },
 }
 
 /// What a connection starts from. The caller has checked `conversation` as it
@@ -86,6 +105,8 @@ pub struct Open {
     pub environment: Vec<(OsString, OsString)>,
     /// `None` begins a new conversation.
     pub conversation: Option<ConversationId>,
+    /// `conversation` is a branch of this one, as [`crate::Branch::of`] said.
+    pub branch: Option<BranchOf>,
     /// The values in use before a switch of modes, to be kept. What is missing
     /// stays as the user configured the agent.
     pub options: Vec<(OptionKind, ValueId)>,
@@ -97,6 +118,7 @@ impl fmt::Debug for Open {
             .field("arguments", &self.arguments.len())
             .field("environment", &self.environment.len())
             .field("conversation", &self.conversation)
+            .field("branch", &self.branch)
             .field("options", &self.options)
             .finish_non_exhaustive()
     }

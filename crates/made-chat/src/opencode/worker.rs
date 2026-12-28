@@ -12,13 +12,15 @@ use super::actions::Sent;
 use super::content::{self, str_of};
 use super::events::{LiveCall, LiveText, Waiting};
 use super::http::{escape, Client, HttpError, Sockets};
+use super::rewind::{own, Rewinding};
 use super::service::Finder;
 use super::settings::{InUse, Offer};
 use super::{stream, Instruction, Pending};
 use crate::{
-    Action, Activity, AnswerText, Capabilities, ChatError, Event, ImageLimits, Item, ItemId,
-    ItemKind, ItemState, Open, Opened, OptionKind, Outcome, Outlet, PromptId, Reason, RequestId,
-    Task, TaskId, TaskKind, TaskState, Text, Thinking, UserMessage, ValueId,
+    Action, Activity, AnswerText, Capabilities, ChatError, ContextUse, Event, FilePath,
+    ImageLimits, Item, ItemId, ItemKind, ItemState, Open, Opened, OptionKind, Outcome, Outlet,
+    PromptId, Reason, RequestId, Task, TaskId, TaskKind, TaskState, Text, Thinking, UserMessage,
+    ValueId,
 };
 
 /// Messages of a page. A page that is too large is asked for again with fewer.
@@ -125,10 +127,10 @@ pub(super) struct Known {
     pub(super) read: u64,
 }
 
-struct Page {
+pub(super) struct Page {
     /// Oldest first.
-    messages: Vec<Value>,
-    older: Option<String>,
+    pub(super) messages: Vec<Value>,
+    pub(super) older: Option<String>,
 }
 
 pub(super) struct Worker {
@@ -140,7 +142,7 @@ pub(super) struct Worker {
     finder: Finder,
     pub(super) client: Option<Client>,
     generation: u64,
-    opened: bool,
+    pub(super) opened: bool,
     /// The conversation's history was reported.
     pub(super) loaded: bool,
     /// The owner no longer takes events.
@@ -153,6 +155,14 @@ pub(super) struct Worker {
     title: String,
     /// The user took the conversation back to before this message.
     pub(super) revert: Option<String>,
+    /// The files that were changed back with it.
+    pub(super) reverted_files: Vec<FilePath>,
+    /// What was taken back or restored from here, until its event comes too.
+    pub(super) echoes: Vec<Option<String>>,
+    pub(super) rewinding: Option<Rewinding>,
+    /// The model and the tokens of the last answer.
+    pub(super) usage: Option<(Value, Value)>,
+    pub(super) context: Option<ContextUse>,
     options: Vec<(OptionKind, ValueId)>,
     instruction: Option<Instruction>,
     pub(super) offer: Offer,
@@ -209,6 +219,11 @@ impl Worker {
             place: String::new(),
             title: String::new(),
             revert: None,
+            reverted_files: Vec::new(),
+            echoes: Vec::new(),
+            rewinding: None,
+            usage: None,
+            context: None,
             options: open.options,
             instruction,
             offer: Offer::default(),
@@ -350,8 +365,12 @@ impl Worker {
             capabilities: Capabilities {
                 images: Some(IMAGES),
                 prompt_during_answer: true,
+                own: own(),
             },
         }));
+        if self.revert.is_some() {
+            self.emit(Event::Restorable(true));
+        }
         self.tell_settings(true);
         Ok(())
     }
@@ -450,7 +469,7 @@ impl Worker {
         // There are hundreds, each with prices and limits.
         for model in models.iter_mut().filter_map(Value::as_object_mut) {
             model.retain(|key, _| {
-                ["id", "providerID", "name", "enabled", "variants"].contains(&key.as_str())
+                ["id", "providerID", "name", "enabled", "variants", "limit"].contains(&key.as_str())
             });
         }
         Ok(Offer {
@@ -505,6 +524,7 @@ impl Worker {
 
     pub(super) fn tell_settings(&mut self, commands: bool) {
         self.emit(Event::Options(self.offer.options(&self.used)));
+        self.tell_context();
         if commands {
             self.emit(Event::Commands(self.offer.commands()));
         }
@@ -513,11 +533,11 @@ impl Worker {
     // The state of the conversation.
 
     /// Reads what the conversation is and uses.
-    fn read_session(&mut self, session: &str) -> Step {
+    pub(super) fn read_session(&mut self, session: &str) -> Step {
         let info = self
             .read(&Self::session_path(session, ""))?
             .ok_or(Halt::End(Reason::NotFound.into()))?;
-        self.revert = str_of(&info["revert"], "messageID").map(str::to_owned);
+        self.set_revert(&info["revert"]);
         self.used = InUse {
             agent: str_of(&info, "agent").map(str::to_owned),
             model: info["model"].clone(),
@@ -559,6 +579,7 @@ impl Worker {
         }
         let earlier = self.outcome;
         let revert = self.revert.clone();
+        self.echoes.clear();
         self.read_session(&session)?;
         let active = self.active()?;
         let worked = self.talks.get(&session).is_some_and(|talk| talk.running);
@@ -577,7 +598,7 @@ impl Worker {
             }
         }
 
-        let answered = if first || revert != self.revert {
+        let answered = if first || self.rewinding.is_some() || revert != self.revert {
             let waited = self.sent.len();
             self.load(&session)?;
             self.loaded = true;
@@ -601,6 +622,7 @@ impl Worker {
             self.outcome = outcome;
             self.activity(Activity::Idle(outcome));
         }
+        self.settle_rewinding();
         Ok(())
     }
 
@@ -615,7 +637,7 @@ impl Worker {
     }
 
     /// One page, oldest message first.
-    fn page(&self, session: &str, cursor: Option<&str>) -> Step<Page> {
+    pub(super) fn page(&self, session: &str, cursor: Option<&str>) -> Step<Page> {
         let mut sizes = PAGE.iter();
         let mut size = sizes.next().copied().unwrap_or(1);
         loop {
@@ -644,7 +666,7 @@ impl Worker {
     }
 
     /// The newest page that the user has not taken back.
-    fn newest(&self, session: &str) -> Step<Page> {
+    pub(super) fn newest(&self, session: &str) -> Step<Page> {
         let mut page = self.page(session, None)?;
         let revert = self.revert.as_deref();
         let Some(revert) = revert.filter(|_| self.session.as_deref() == Some(session)) else {
@@ -691,6 +713,9 @@ impl Worker {
         for message in &page.messages {
             self.accept_known(message);
         }
+        if self.session.as_deref() == Some(session) {
+            self.find_usage(&page.messages);
+        }
         Ok(())
     }
 
@@ -733,6 +758,7 @@ impl Worker {
     /// it. Too much of it is loaded anew.
     fn close_gap(&mut self, session: &str) -> Step<bool> {
         let mut page = self.newest(session)?;
+        self.find_usage(&page.messages);
         let mut messages = std::mem::take(&mut page.messages);
         for _ in 1..GAP {
             let seen = |message: &Value| {
@@ -1042,6 +1068,11 @@ impl Worker {
             .iter()
             .filter_map(|job| str_of(job, "id").map(str::to_owned))
             .collect();
+        // One that ended belongs to a message, which may have been taken back.
+        jobs.retain(|job| {
+            let known = str_of(job, "id").is_some_and(|id| self.tasks.contains_key(&id.into()));
+            known || state_of(str_of(job, "status").unwrap_or_default()) == TaskState::Running
+        });
         // Those of a subagent after the subagent.
         loop {
             let before = jobs.len();

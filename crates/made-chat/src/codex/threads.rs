@@ -14,6 +14,7 @@ use crate::{
 
 /// How many answers one page of a stored conversation has.
 const PAGE: u32 = 20;
+const MS: fn(u64) -> Duration = Duration::from_millis;
 
 pub(super) struct Agent {
     /// A subagent that goes on after its end is another task. Its model has
@@ -42,9 +43,9 @@ pub(super) struct Pages {
     cursor: Option<String>,
 }
 
-fn time(value: &Value, key: &str) -> Option<SystemTime> {
+pub(super) fn time(value: &Value, key: &str, unit: fn(u64) -> Duration) -> Option<SystemTime> {
     let time = value.get(key)?.as_u64()?;
-    SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(time))
+    SystemTime::UNIX_EPOCH.checked_add(unit(time))
 }
 
 /// Stored conversations.
@@ -97,6 +98,9 @@ impl Session {
         let kind = notice(NoticeKind::Warning, text);
         let items = place.map(|place| place.item(&id, kind, ItemState::Done));
         self.show_page(thread, older, items.into_iter().collect(), None);
+        if thread == self.thread && !older {
+            self.read_done(Err(()));
+        }
         self.after_page(thread);
     }
 
@@ -109,6 +113,10 @@ impl Session {
             return;
         };
         let is_main = thread == self.thread;
+        if is_main && older && self.rewind.reads {
+            // It belongs to what is being replaced.
+            return;
+        }
         let mut items = Vec::new();
         let mut open = None;
         let mut told = Vec::new();
@@ -143,7 +151,7 @@ impl Session {
                     item.state = ItemState::Interrupted;
                     let process = string(value, "processId");
                     if let (Some(process), "commandExecution") = (process, kind) {
-                        self.note_command(thread, &item, process, time(value, "startedAtMs"));
+                        self.note_command(thread, &item, process, time(value, "startedAtMs", MS));
                     }
                 }
                 items.push(item);
@@ -170,6 +178,10 @@ impl Session {
             let raw = string(&asked, "id").unwrap_or_default();
             let request = requests::message(thread, raw, &asked);
             self.show_request(format!("question-{raw}").into(), request);
+        }
+        if is_main && !older {
+            let latest = list(&answer, "data").first();
+            self.read_done(Ok(latest.and_then(|turn| string(turn, "id"))));
         }
         self.after_page(thread);
     }
@@ -270,7 +282,7 @@ impl Session {
         }
     }
 
-    fn tell_agent(&mut self, thread: &str) {
+    pub(super) fn tell_agent(&mut self, thread: &str) {
         if let Some(agent) = self.agents.get_mut(thread) {
             agent.task.can_stop = agent.turn.is_some() && agent.task.state == TaskState::Running;
             let mut task = agent.task.clone();
@@ -411,7 +423,7 @@ impl Session {
                 if !is_new {
                     let mut agent = self.new_agent(parent, &thread, &news.name, false);
                     agent.task.state = TaskState::Lost;
-                    agent.task.started = time(value, "startedAtMs");
+                    agent.task.started = time(value, "startedAtMs", MS);
                     self.agents.insert(thread.clone(), agent);
                     found.push(thread.clone());
                 }
@@ -420,8 +432,8 @@ impl Session {
                     agent.task.prompt = news.prompt.map(Text::from).or(agent.task.prompt.take());
                     if let Some(state) = news.state {
                         agent.task.state = state;
-                        agent.task.ended =
-                            time(value, "completedAtMs").or_else(|| time(value, "startedAtMs"));
+                        agent.task.ended = time(value, "completedAtMs", MS)
+                            .or_else(|| time(value, "startedAtMs", MS));
                     }
                     agent.task.result = news.report.map(Text::from).or(agent.task.result.take());
                 }

@@ -36,6 +36,8 @@ pub enum Reason {
     Refused,
     /// The request had ended when the answer arrived.
     Withdrawn,
+    /// It is a command of the agent's own interface, and nothing was sent.
+    NotAMessage,
 }
 
 impl ChatError {
@@ -77,6 +79,9 @@ impl fmt::Display for ChatError {
             Reason::Protocol => "the agent's answer was not understood",
             Reason::Refused => "the agent refused",
             Reason::Withdrawn => "the request had already ended",
+            Reason::NotAMessage => {
+                "this is a command of the agent's own interface; nothing was sent"
+            }
         })
     }
 }

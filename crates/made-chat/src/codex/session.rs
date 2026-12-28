@@ -4,8 +4,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::mpsc::Receiver;
-use std::time::{Duration, SystemTime};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{json, Map, Value};
 
@@ -14,6 +14,7 @@ use super::content::{
 };
 use super::link::Link;
 use super::requests::{self, Asked, Call};
+use super::rewind::{own, Look, Rewind};
 use super::settings::{Catalog, Settings};
 use super::threads::{Agent, Background, Facts, Pages};
 use super::{greeting, is_supported, version_in, NEEDED};
@@ -72,6 +73,7 @@ pub(super) fn run(
         stopping: false,
         told: false,
         notices: HashSet::new(),
+        rewind: Rewind::default(),
         count: 0,
     };
     match greeted {
@@ -80,14 +82,19 @@ pub(super) fn run(
     }
     let mut reads = true;
     while !matches!(session.phase, Phase::Over) {
-        match inbox.recv() {
+        let input = match session.branch_due() {
+            None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            Some(due) => inbox.recv_timeout(due.saturating_duration_since(Instant::now())),
+        };
+        match input {
+            Err(RecvTimeoutError::Timeout) => session.branch_is_free(),
             Ok(Input::Message(message)) => session.message(message),
             Ok(Input::Action(action)) => session.action(action),
             Ok(Input::Ended) => {
                 reads = false;
                 session.ended();
             }
-            Ok(Input::Close) | Err(_) => session.close(),
+            Ok(Input::Close) | Err(RecvTimeoutError::Disconnected) => session.close(),
         }
     }
     drop(session);
@@ -131,6 +138,16 @@ pub(super) enum Ours {
         limit: u32,
     },
     Terminals(String),
+    /// Stored answers with the messages that can be taken back.
+    Turns {
+        look: Look,
+        cursor: Option<Value>,
+        limit: u32,
+    },
+    Revert,
+    Fork(Option<Text>),
+    /// The new conversation, whose name was set.
+    Named(String),
     /// A background command of this conversation was asked to end.
     Stopped(String),
     /// What a subagent of a conversation that is open elsewhere does now.
@@ -213,6 +230,7 @@ pub(super) struct Session {
     told: bool,
     /// Notices that do not belong to an answer.
     notices: HashSet<String>,
+    pub rewind: Rewind,
     count: u64,
 }
 
@@ -416,6 +434,7 @@ impl Session {
             capabilities: Capabilities {
                 images: Some(IMAGES),
                 prompt_during_answer: true,
+                own: own(thread),
             },
         }));
         if let Some(name) = string(thread, "name").filter(|name| !name.is_empty()) {
@@ -550,6 +569,11 @@ impl Session {
                     older,
                     limit,
                 } => self.page_too_large(&thread, older, limit),
+                Ours::Turns {
+                    look,
+                    cursor,
+                    limit,
+                } => self.turns_too_large(look, cursor, limit),
                 Ours::Initialize | Ours::Account | Ours::Thread => {
                     self.fail(Reason::Protocol.into());
                 }
@@ -647,6 +671,10 @@ impl Session {
                 self.terminals(&thread, list(&answer, "data"));
             }
             (Ours::Stopped(thread), _) => self.ask_terminals(&thread),
+            (Ours::Turns { look, cursor, .. }, answer) => self.turns(look, cursor, answer),
+            (Ours::Revert, answer) => self.revert_answered(answer),
+            (Ours::Fork(name), answer) => self.forked(name, answer),
+            (Ours::Named(thread), _) => self.let_go(&thread),
             (Ours::Agent(thread), Ok(answer)) => self.agent_read(&thread, &answer),
             (Ours::Join(thread), Ok(answer)) => self.agent_joined(&thread, &answer),
             _ => {}
@@ -670,6 +698,9 @@ impl Session {
         let Some(thread) = thread else {
             return self.general(method, params);
         };
+        if method == "thread/closed" && self.is_branch(thread) {
+            return self.branch_is_free();
+        }
         if thread != self.thread && !self.agents.contains_key(thread) {
             return;
         }
@@ -763,7 +794,8 @@ impl Session {
                 let facts = Facts::of(settings, None, "effort");
                 self.agent_told(thread, facts);
             }
-            "thread/reverted" if is_main => self.ask_page(&self.thread.clone(), false),
+            "thread/reverted" if is_main => self.reverted(),
+            "thread/tokenUsage/updated" if is_main => self.usage(params),
             "thread/closed" | "thread/deleted" | "thread/archived" if is_main => {
                 self.fail(Reason::Ended.into());
             }
@@ -811,6 +843,10 @@ impl Session {
         if self.stopping {
             self.interrupt();
         }
+    }
+
+    pub(super) fn is_named(&self) -> bool {
+        self.is_named
     }
 
     /// Reports the identifier once the conversation can be opened with it.

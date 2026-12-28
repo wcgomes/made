@@ -232,7 +232,7 @@ pub(super) fn trouble(agent: &str, error: &ChatError) -> Trouble {
             Some("Reconnect"),
             true,
         ),
-        Reason::Ended | Reason::Refused | Reason::Withdrawn => (
+        Reason::Ended | Reason::Refused | Reason::Withdrawn | Reason::NotAMessage => (
             format!("{agent} has stopped"),
             "The conversation is kept.".to_owned(),
             Some("Reconnect"),

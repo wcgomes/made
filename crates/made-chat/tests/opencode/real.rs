@@ -76,6 +76,7 @@ fn open(program: &Path, folder: &Path, conversation: Option<&str>) -> User {
         folder: folder.into(),
         environment: Vec::new(),
         conversation: conversation.map(Into::into),
+        branch: None,
         options: vec![(OptionKind::Model, model.as_str().into())],
     };
     let mut user = User::from(open, tempfile::tempdir().unwrap());

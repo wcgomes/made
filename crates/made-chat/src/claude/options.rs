@@ -182,17 +182,16 @@ fn effort_name(effort: &str) -> String {
     }
 }
 
-/// Commands that work only in the program's own interface or that it uses
-/// itself. More of the first kind come with the first answer.
-const HIDDEN: [&str; 7] = [
+/// Commands that the program uses itself.
+const HIDDEN: [&str; 3] = [
     "__remote-workflow",
     "workflow-launch-exec",
     "auto-mode-setup",
-    "doctor",
-    "color",
-    "focus",
-    "reload-plugins",
 ];
+
+/// Commands that work only in the program's own interface. More come with the
+/// first answer.
+pub(super) const TERMINAL: [&str; 4] = ["doctor", "color", "focus", "reload-plugins"];
 
 /// The commands and skills as last reported.
 #[derive(Default)]
@@ -224,7 +223,9 @@ impl Catalog {
             .iter()
             .filter_map(|command| {
                 let name = string(command, "name").filter(|name| !name.is_empty())?;
-                if HIDDEN.contains(&name) || self.terminal.iter().any(|known| known == name) {
+                let is_terminal =
+                    TERMINAL.contains(&name) || self.terminal.iter().any(|known| known == name);
+                if HIDDEN.contains(&name) || is_terminal {
                     return None;
                 }
                 let is_skill =

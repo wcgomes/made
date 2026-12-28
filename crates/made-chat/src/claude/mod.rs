@@ -23,7 +23,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc::Sender;
 
-use crate::{ChatError, Connection, Event, Open, OptionKind, Outlet, Reason, Waker};
+use crate::{ChatError, Connection, Event, Open, OptionKind, Outlet, Reason, Text, Waker};
 
 /// The oldest version whose messages the connection was made for.
 pub const NEEDED: &str = "2.1.358";
@@ -58,28 +58,61 @@ pub fn open(
     events: Sender<Event>,
     waker: Waker,
 ) -> Result<Box<dyn Connection>, ChatError> {
-    let resumed = open.conversation.as_ref().map(|id| id.as_str().to_owned());
-    if resumed
-        .as_deref()
-        .is_some_and(|id| !transcript::is_plain(id))
+    let named = open.conversation.as_ref().map(|id| id.as_str());
+    let original = open.branch.as_ref().map(|of| of.conversation.as_str());
+    let until = open.branch.as_ref().and_then(|of| of.until.as_deref());
+    if [named, original, until]
+        .iter()
+        .flatten()
+        .any(|id| !transcript::is_plain(id))
     {
         return Err(Reason::NotFound.into());
     }
-    let is_resumed = resumed.is_some();
-    let id = match resumed {
-        Some(id) => id,
-        None => new_id()?,
+    let resumed = named.is_some();
+    let id = named.map_or_else(new_id, |id| Ok(id.to_owned()))?;
+    let data = transcript::data_directory(&open.environment);
+    // The program makes the copy with the first message; then it is there.
+    let is_there = data
+        .as_deref()
+        .is_some_and(|data| transcript::Files::find(data, &open.folder, &id).is_some());
+    let branch = open.branch.clone().filter(|_| resumed && !is_there);
+    let cut = branch.as_ref().and_then(|of| of.until.clone());
+    let cut = cut.map(Text::into_string);
+    let which = if resumed {
+        session::which(&id, branch.as_ref(), cut.as_deref())
+    } else {
+        vec!["--session-id".to_owned(), id.clone()]
     };
-    let option = |kind| {
-        open.options
-            .iter()
-            .find(|(known, _)| *known == kind)
-            .map(|(_, value)| value.as_str())
-            // A value never reads as another argument.
-            .filter(|value| !value.is_empty() && !value.starts_with('-'))
+    let mut command = command(&open, &which);
+    let start = session::Start {
+        id,
+        resumed,
+        branch,
+        cut,
+        data,
+        open,
     };
-    let mode = option(OptionKind::Permission).or_else(|| option(OptionKind::Mode));
+    let outlet = Outlet::new(events, waker);
+    crate::process::connect(&mut command, move |process, inbox| {
+        session::run(start, outlet, process, inbox);
+    })
+}
 
+/// The setting that `open` asks for. A value never reads as another argument.
+fn option(open: &Open, kind: OptionKind) -> Option<&str> {
+    open.options
+        .iter()
+        .find(|(known, _)| *known == kind)
+        .map(|(_, value)| value.as_str())
+        .filter(|value| !value.is_empty() && !value.starts_with('-'))
+}
+
+fn mode(open: &Open) -> Option<&str> {
+    option(open, OptionKind::Permission).or_else(|| option(open, OptionKind::Mode))
+}
+
+/// The program for the conversation that `which` names.
+fn command(open: &Open, which: &[String]) -> Command {
     let mut command = Command::new(&open.program);
     command
         .args(["-p", "--verbose", "--include-partial-messages"])
@@ -87,16 +120,11 @@ pub fn open(
         .args(["--output-format", "stream-json"])
         .args(["--permission-prompt-tool", "stdio"])
         .args(&open.arguments)
-        .arg(if is_resumed {
-            "--resume"
-        } else {
-            "--session-id"
-        })
-        .arg(&id);
+        .args(which);
     for (name, value) in [
-        ("--model", option(OptionKind::Model)),
-        ("--effort", option(OptionKind::Effort)),
-        ("--permission-mode", mode),
+        ("--model", option(open, OptionKind::Model)),
+        ("--effort", option(open, OptionKind::Effort)),
+        ("--permission-mode", mode(open)),
     ] {
         if let Some(value) = value {
             command.args([name, value]);
@@ -106,20 +134,10 @@ pub fn open(
         .current_dir(&open.folder)
         .env("CLAUDE_CODE_FORWARD_SUBAGENT_TEXT", "1")
         .env("CLAUDE_CODE_STARTUP_FAILURE_RESULTS", "1")
+        // It notes how files were before each message, as in its interface.
+        .env("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING", "true")
         .envs(open.environment.iter().map(|(name, value)| (name, value)));
-
-    let start = session::Start {
-        id,
-        resumed: is_resumed,
-        data: transcript::data_directory(&open.environment),
-        model: option(OptionKind::Model).map(str::to_owned),
-        bypass: mode == Some(options::BYPASS),
-        folder: open.folder,
-    };
-    let outlet = Outlet::new(events, waker);
-    crate::process::connect(&mut command, move |process, inbox| {
-        session::run(start, outlet, process, inbox);
-    })
+    command
 }
 
 /// A random identifier in the form that Claude Code takes, a UUID of version 4.

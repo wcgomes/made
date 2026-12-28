@@ -5,6 +5,7 @@
 //! - `session`: the engine, which follows the conversation
 //! - `threads`: subagents, background commands and stored conversations
 //! - `actions`: what the user does
+//! - `rewind`: taking back messages, branches and the context in use
 //! - `requests`: permissions, questions and plans, with the answers
 //! - `content`: Codex's items as the conversation's
 //! - `settings`: model, effort, modes, commands and skills
@@ -21,6 +22,7 @@ mod actions;
 mod content;
 mod link;
 mod requests;
+mod rewind;
 pub mod server;
 mod session;
 mod settings;

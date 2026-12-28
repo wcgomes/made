@@ -92,6 +92,7 @@ pub fn open_in(home: &Path, port: u16) -> Open {
             ("CODEX_HOME".into(), home.join("codex").into()),
         ],
         conversation: None,
+        branch: None,
         options: Vec::new(),
     }
 }

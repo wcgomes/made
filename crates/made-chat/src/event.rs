@@ -1,8 +1,9 @@
 //! What a connection reports.
 
 use crate::{
-    AgentOption, ChatError, Command, ConversationId, FilePath, Item, ItemId, ItemState, OptionKind,
-    PromptId, Request, RequestId, Task, TaskId, Text,
+    AgentOption, Branch, ChatError, Command, ConversationId, FilePath, Item, ItemId, ItemState,
+    OptionKind, OwnFunctions, PointId, Points, Preview, PromptId, Request, RequestId, Rewound,
+    Task, TaskId, Text,
 };
 
 /// A connection reports everything as one of these, in the order in which it
@@ -40,6 +41,13 @@ use crate::{
 /// - **Unknown content:** an item of kind `Unknown`, or a request of kind
 ///   `Unknown`, never silence. Messages that carry nothing for the user, such
 ///   as token counts, are left out.
+/// - **Taking back and branching:** listing and a preview change nothing. The
+///   connection acts only while the agent does not work, and otherwise reports
+///   that nothing changed. When the conversation changed, or may have, it is
+///   read again from the agent: [`Event::RequestEnded`] for the requests that
+///   went with it, then the main [`Event::History`] and the tasks that still
+///   run, and after them exactly one [`Event::Rewound`]. When it cannot be read
+///   again, the history says so in a notice or the connection ends.
 /// - **The end:** `Activity::Ended` is the last event.
 #[derive(Debug, Clone)]
 pub enum Event {
@@ -104,6 +112,23 @@ pub enum Event {
         error: ChatError,
     },
     Commands(Vec<Command>),
+    /// `None` when the agent does not tell, such as after messages were taken
+    /// back.
+    Context(Option<ContextUse>),
+    /// The answer to `Action::ListPoints`.
+    Points(Result<Points, ChatError>),
+    /// The answer to `Action::Preview`.
+    Preview {
+        point: PointId,
+        preview: Result<Preview, ChatError>,
+    },
+    /// Whether `Action::Restore` has something to restore. Also for messages
+    /// that were taken back in the terminal.
+    Restorable(bool),
+    /// The answer to `Action::TakeBack` and `Action::Restore`.
+    Rewound(Rewound),
+    /// The answer to `Action::Branch`.
+    Branched(Result<Branch, ChatError>),
 }
 
 impl Event {
@@ -121,6 +146,10 @@ impl Event {
                 | Self::Options(_)
                 | Self::OptionRefused { .. }
                 | Self::Commands(_)
+                | Self::Context(_)
+                | Self::Points(_)
+                | Self::Preview { .. }
+                | Self::Restorable(_)
         )
     }
 }
@@ -142,6 +171,14 @@ pub struct Capabilities {
     pub images: Option<ImageLimits>,
     /// The agent accepts a message during an answer.
     pub prompt_during_answer: bool,
+    pub own: OwnFunctions,
+}
+
+/// Tokens of the model's context, as the agent counts them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextUse {
+    pub used: u64,
+    pub total: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

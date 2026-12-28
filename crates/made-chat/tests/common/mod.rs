@@ -72,6 +72,7 @@ pub fn open() -> Open {
         folder: "workspace".into(),
         environment: Vec::new(),
         conversation: None,
+        branch: None,
         options: Vec::new(),
     }
 }

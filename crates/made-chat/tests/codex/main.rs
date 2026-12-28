@@ -4,6 +4,7 @@
 mod peer;
 #[cfg(unix)]
 mod real;
+mod rewind;
 #[cfg(unix)]
 mod shared;
 

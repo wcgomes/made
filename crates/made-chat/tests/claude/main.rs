@@ -1,6 +1,8 @@
 //! The connection to Claude Code, against a program that says what the test
 //! wants. No content here comes from a real conversation.
 
+mod rewind;
+
 use std::cell::Cell;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -28,6 +30,9 @@ struct Chat {
     start: Value,
     settings: Value,
     lines: Cell<u32>,
+    listener: TcpListener,
+    /// The last question about the context in use.
+    context: Option<Value>,
 }
 
 fn open_with(home: &Path, change: impl FnOnce(&mut Open)) -> (Open, TcpListener) {
@@ -42,6 +47,7 @@ fn open_with(home: &Path, change: impl FnOnce(&mut Open)) -> (Open, TcpListener)
             ("CLAUDE_CONFIG_DIR".into(), home.join("claude").into()),
         ],
         conversation: None,
+        branch: None,
         options: Vec::new(),
     };
     std::fs::create_dir_all(&open.folder).unwrap();
@@ -73,9 +79,20 @@ impl Chat {
             start: Value::Null,
             settings: json!({}),
             lines: Cell::new(0),
+            listener,
+            context: None,
         };
         chat.start = chat.hear();
         chat
+    }
+
+    /// The program was started once more, in the place of the one before.
+    fn again(&mut self) {
+        let (says, _) = self.listener.accept().unwrap();
+        says.set_read_timeout(Some(LIMIT)).unwrap();
+        self.hears = BufReader::new(says.try_clone().unwrap());
+        self.says = says;
+        self.start = self.hear();
     }
 
     /// A new conversation, open and idle.
@@ -161,12 +178,19 @@ impl Chat {
         writeln!(self.says, "!{order}").unwrap();
     }
 
-    /// The next message that the program received.
+    /// The next message that the program received. The question about the
+    /// context follows every answer and is kept aside.
     fn hear(&mut self) -> Value {
-        let mut line = String::new();
-        self.hears.read_line(&mut line).unwrap();
-        assert!(!line.is_empty(), "the program ended");
-        serde_json::from_str(&line).unwrap()
+        loop {
+            let mut line = String::new();
+            self.hears.read_line(&mut line).unwrap();
+            assert!(!line.is_empty(), "the program ended");
+            let message: Value = serde_json::from_str(&line).unwrap();
+            if message["request"]["subtype"] != "get_context_usage" {
+                return message;
+            }
+            self.context = Some(message);
+        }
     }
 
     fn system(&mut self, subtype: &str, more: Value) {

@@ -146,6 +146,7 @@ fn a_message_during_an_answer_needs_an_agent_that_accepts_it() {
         capabilities: Capabilities {
             images: None,
             prompt_during_answer: true,
+            own: made_chat::OwnFunctions::default(),
         },
     }));
     assert_eq!(chat.conversation.id(), Some(&"conversation-1".into()));

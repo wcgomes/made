@@ -48,11 +48,26 @@ impl Worker {
             Action::StopTask(task) => self.stop_task(&task),
             Action::LoadOlder { parent } => self.load_older(parent),
             Action::Follow { task, open } => self.follow(task, open),
+            Action::ListPoints => self.list_points(),
+            // It says which files only once it has done it.
+            Action::Preview { point } => {
+                let preview = Err(Reason::Refused.into());
+                self.emit(Event::Preview { point, preview });
+                Ok(())
+            }
+            Action::TakeBack { .. } => self.take_back(),
+            Action::Restore => self.restore(),
+            Action::Branch { before, .. } => self.branch(before),
         }
     }
 
     /// Asks the service for something in the conversation.
-    fn post(&self, method: &str, rest: &str, body: Option<&Value>) -> Result<Value, HttpError> {
+    pub(super) fn post(
+        &self,
+        method: &str,
+        rest: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, HttpError> {
         let (Some(client), Some(session)) = (&self.client, &self.session) else {
             return Err(HttpError::Lost);
         };

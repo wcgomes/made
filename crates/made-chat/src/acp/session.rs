@@ -18,11 +18,12 @@ use crate::items::Items;
 use crate::process::{Input, Process};
 use crate::wire::Message;
 use crate::{
-    Action, Activity, Answer, AnswerText, Capabilities, ChatError, Command, Effect, Event,
-    FilePath, ImageLimits, ImageSource, Item, ItemId, ItemKind, ItemState, Mention, Notice,
-    NoticeKind, Opened, OptionKind, Outcome, Outlet, Output, Plan, PlanStep, Prompt, PromptId,
-    QuestionRecord, Reason, Request, RequestId, RequestKind, StepState, Task, TaskId, TaskKind,
-    TaskState, Text, Thinking, ToolUse, Unknown, UserMessage, ValueId,
+    Action, Activity, Answer, AnswerText, Capabilities, ChatError, Command, ContextUse, Effect,
+    Event, FilePath, Function, ImageLimits, ImageSource, Item, ItemId, ItemKind, ItemState,
+    Mention, Notice, NoticeKind, Opened, OptionKind, Outcome, Outlet, Output, OwnFunctions, Plan,
+    PlanStep, PointId, Prompt, PromptId, QuestionRecord, Reason, Request, RequestId, RequestKind,
+    Rewound, Scope, StepState, Task, TaskId, TaskKind, TaskState, Text, Thinking, ToolUse, Unknown,
+    UserMessage, ValueId,
 };
 
 /// How often the output of a background command is read while it is open.
@@ -35,6 +36,8 @@ const OUTPUT_PIECE: u64 = 256 * 1024;
 const SIGNED_OUT: i64 = -32000;
 
 const TOO_LARGE: &str = "The result is too large to show.";
+
+mod rewind;
 
 /// What a session begins with.
 pub(super) struct Start {
@@ -78,6 +81,13 @@ pub(super) fn run(
         own: None,
         working: false,
         finished: HashSet::new(),
+        offers: OwnFunctions::default(),
+        closes_branch: false,
+        rewind: rewind::Rewind::default(),
+        used: None,
+        size: None,
+        sizes: Vec::new(),
+        context: None,
     };
     let hello = json!({
         "protocolVersion": 1,
@@ -132,6 +142,15 @@ enum Ours {
         option: OptionKind,
         value: String,
     },
+    /// The messages that can be taken back; the one to take back, if any.
+    Points(Option<PointId>),
+    /// Taking back the message with this number.
+    Rewind(u64),
+    /// The conversation once more, after messages were taken back.
+    Read,
+    Fork,
+    /// Letting go of the branch, which the agent opened too.
+    Closed(String),
     /// The effect shows elsewhere.
     Other,
 }
@@ -175,7 +194,8 @@ struct Session {
     id: String,
     version: String,
 
-    /// The history while it is collected, before the conversation is open.
+    /// The history while it is collected, before the conversation is open or
+    /// after messages were taken back.
     replay: Option<Items>,
     /// Requests that came before the conversation was open.
     early: Vec<Value>,
@@ -205,6 +225,19 @@ struct Session {
     working: bool,
     /// Answers that have ended, by the agent's identifiers.
     finished: HashSet<String>,
+
+    /// What the agent offers beside the conversation.
+    offers: OwnFunctions,
+    /// A branch is open in this process too, until it is closed.
+    closes_branch: bool,
+    rewind: rewind::Rewind,
+    /// Tokens in the context, and how many it takes: as told with them, or
+    /// per model.
+    used: Option<u64>,
+    size: Option<u64>,
+    sizes: Vec<(String, u64)>,
+    /// As last reported.
+    context: Option<ContextUse>,
 }
 
 impl Session {
@@ -404,6 +437,8 @@ impl Session {
                     return self.fail(self.too_old(&version).into());
                 }
                 self.version = version;
+                self.offers = self.agent.own(hello);
+                self.closes_branch = self.agent.closes_branch(hello);
                 self.open_session();
             }
             (Ours::Hello, Err(error)) => {
@@ -438,6 +473,12 @@ impl Session {
                 let error = ChatError::with_detail(Reason::Refused, words(error));
                 self.emit(Event::OptionRefused { option, error });
             }
+            (Ours::Points(wanted), answer) => self.pointed(wanted, answer),
+            (Ours::Rewind(number), answer) => self.rewound(number, answer),
+            (Ours::Read, answer) => self.read_done(answer),
+            (Ours::Fork, answer) => self.forked(answer),
+            // Without it the branch is there too.
+            (Ours::Closed(branch), _) => self.branched(&branch),
             (Ours::Other, _) => {}
         }
     }
@@ -462,10 +503,11 @@ impl Session {
         if self.id.is_empty() {
             return self.fail(Reason::Protocol.into());
         }
-        let Some(replay) = self.replay.take() else {
+        let Some(mut replay) = self.replay.take() else {
             return;
         };
         self.phase = Phase::Open;
+        self.sizes = self.agent.sizes(opened);
         let mode = self.mode.take();
         self.settings.begin(&*self.agent, opened, mode.as_deref());
         self.emit(Event::Opened(Opened {
@@ -474,9 +516,15 @@ impl Session {
             capabilities: Capabilities {
                 images: Some(self.agent.images()),
                 prompt_during_answer: false,
+                own: self.offers.clone(),
             },
         }));
-        self.tell_history(replay);
+        let is_stored = self.start.conversation.is_some();
+        if is_stored {
+            self.emit(Event::Activity(Activity::Loading));
+        }
+        self.close_replay(&mut replay, &[]);
+        self.tell_history(&replay, is_stored);
         self.emit(Event::Directory(self.start.folder.clone().into()));
         let title = self.agent.title(opened).map(Text::from);
         if let Some(title) = title.or(self.title.take()) {
@@ -491,24 +539,39 @@ impl Session {
                 self.set_option(option, &value);
             }
         }
+        self.answer_early();
+        self.emit(Event::Activity(Activity::Idle(Outcome::None)));
+    }
+
+    /// Turns to the requests that came while the history was collected.
+    fn answer_early(&mut self) {
         for message in std::mem::take(&mut self.early) {
             let params = message.get("params").unwrap_or(&Value::Null);
             if let (Some(id), Some(method)) = (message.get("id"), string(&message, "method")) {
                 self.request(id, method, params, &message);
             }
         }
-        self.emit(Event::Activity(Activity::Idle(Outcome::None)));
     }
 
-    /// Reports what was collected. Nothing of an earlier run goes on.
-    fn tell_history(&mut self, mut replay: Items) {
-        self.texts.clear();
+    /// Ends what was collected, except for the tasks that are `running`.
+    /// Nothing else of what is stored goes on.
+    fn close_replay(&mut self, replay: &mut Items, running: &[TaskId]) {
+        let runs = |task: &TaskId| running.contains(task);
+        self.texts
+            .retain(|parent, _| parent.as_ref().is_some_and(runs));
         self.messages.clear();
         self.plans.clear();
         for call in self.calls.values_mut() {
-            *call = None;
+            call.take_if(|call| !call.parent.as_ref().is_some_and(runs));
         }
+        replay.close(None, true, runs);
+        replay.close(None, false, runs);
         for known in &mut self.tasks {
+            if runs(&known.task.id) {
+                continue;
+            }
+            replay.close(Some(&known.task.id), true, runs);
+            replay.close(Some(&known.task.id), false, runs);
             // The list of models came after the history.
             let model = known.task.model.take();
             known.task.model = model.map(|model| self.settings.model_name(model.as_str()));
@@ -517,18 +580,16 @@ impl Session {
                 known.task.can_stop = false;
             }
         }
+    }
+
+    /// Reports what was collected.
+    fn tell_history(&mut self, replay: &Items, is_stored: bool) {
         let tasks: Vec<_> = self.tasks.iter().map(|known| known.task.clone()).collect();
-        replay.close(None, true, |_| false);
-        for task in &tasks {
-            replay.close(Some(&task.id), true, |_| false);
-        }
-        replay.interrupt_all();
         let items = |parent: Option<&TaskId>| -> Vec<Item> {
             let list = replay.list(parent);
             list.map_or_else(Vec::new, |list| list.items.iter().cloned().collect())
         };
-        if self.start.conversation.is_some() {
-            self.emit(Event::Activity(Activity::Loading));
+        if is_stored {
             self.emit(Event::History {
                 parent: None,
                 items: items(None),
@@ -571,6 +632,9 @@ impl Session {
             return;
         };
         let is_live = self.replay.is_none();
+        if parent.is_none() {
+            self.count(params);
+        }
         let kind = string(update, "sessionUpdate").unwrap_or_default();
         if parent.is_none() && is_live && !self.working {
             // The agent went on by itself, for example after a background
@@ -718,6 +782,9 @@ impl Session {
             }
         }
         let number = self.agent.message_number(update);
+        if parent.is_none() {
+            self.rewind.saw(number);
+        }
         let is_same = self
             .messages
             .get(parent)
@@ -879,7 +946,7 @@ impl Session {
     /// An answer ended. The one to a message of the user ends with the
     /// response to it instead.
     fn turn_ended(&mut self, turn: String, stopped: bool, error: Option<Text>) {
-        self.finished.insert(turn);
+        let is_new = self.finished.insert(turn);
         let is_live = self.replay.is_none();
         if is_live && (self.own.is_some() || !self.working) {
             return;
@@ -896,6 +963,8 @@ impl Session {
             self.idle(outcome);
         } else {
             self.finish_text(&None);
+            // One that began before the conversation was read again.
+            self.working &= !is_new;
         }
     }
 
@@ -960,6 +1029,8 @@ impl Session {
     fn tell_options(&mut self) {
         let options = self.settings.list();
         self.emit(Event::Options(options));
+        // Each model has its own size.
+        self.tell_context();
     }
 }
 
@@ -1277,6 +1348,16 @@ impl Session {
                 more: false,
             }),
             Action::Follow { task, open } => self.follow(task, open),
+            Action::ListPoints => self.list_points(),
+            Action::Preview { point } => self.preview(point),
+            Action::TakeBack { point, scope } => self.take_back(point, scope),
+            // No agent of this protocol restores.
+            Action::Restore => self.emit(Event::Rewound(Rewound::refused(
+                Function::Restore,
+                Scope::Conversation,
+                Reason::Refused.into(),
+            ))),
+            Action::Branch { .. } => self.branch(),
         }
     }
 
