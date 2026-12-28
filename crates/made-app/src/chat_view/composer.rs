@@ -555,7 +555,7 @@ impl Composer {
                         ui.allocate_exact_size(egui::Vec2::splat(THUMB), Sense::hover());
                     let radius = CornerRadius::same(10);
                     ui.painter().rect_filled(rect, radius, kit::CODE);
-                    match cx.images.look(ui.ctx(), &image.source) {
+                    match cx.image(&image.source, false) {
                         Look::Shown(texture, size) => {
                             // The middle of it, in a square.
                             let share = size / size.min_elem();
@@ -865,6 +865,9 @@ impl Composer {
                     self.pick(ui, field, row, cx);
                     return;
                 }
+            } else {
+                // It completes, and has nothing to: no tab goes into the text.
+                key(Key::Tab);
             }
         }
         // Enter that ends a composition is the input method's.

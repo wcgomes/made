@@ -2070,6 +2070,7 @@ impl Workbench {
             options.args.extend(kept.iter().cloned());
             options
         });
+        self.modes.note_switch_arguments(kept.len());
         let Some(options) = options else {
             let detail = format!(
                 "{} is not available on PATH",

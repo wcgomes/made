@@ -2,7 +2,7 @@
 //! choices of the chat beside it (CV-02, CV-11).
 
 use made_app::folder_trust::{Reach, TrustedFolder};
-use made_app::preferences::{PreferenceStore, PREFERENCES_FILE};
+use made_app::preferences::{PreferenceStore, CONVERSATIONS_FILE, PREFERENCES_FILE};
 use made_app::tab_mode::TabMode;
 
 #[test]
@@ -119,17 +119,23 @@ fn the_latest_conversations_of_the_chat_are_kept_beside_the_choices() {
     let kept = [(Claude, "b".to_owned()), (Claude, "a".to_owned())];
     assert_eq!(store.chat_conversations(), kept);
 
-    // At its longest the list leaves room for the rest of the file.
+    let choices = std::fs::read_to_string(data.join(PREFERENCES_FILE)).unwrap();
+    assert!(
+        !choices.contains("Claude"),
+        "Made writes by itself elsewhere"
+    );
+
+    // The file has room for the longest list.
     let ids: Vec<_> = (0..1000).map(|at| format!("{at:0>128}")).collect();
     let mut document: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(data.join(PREFERENCES_FILE)).unwrap()).unwrap();
+        serde_json::from_slice(&std::fs::read(data.join(CONVERSATIONS_FILE)).unwrap()).unwrap();
     let mut entries: Vec<_> = ids
         .iter()
         .map(|id| serde_json::json!(["Claude", id]))
         .collect();
     entries.insert(0, serde_json::json!(["Unknown", 3]));
     document["chat_conversations"] = entries.into();
-    std::fs::write(data.join(PREFERENCES_FILE), document.to_string()).unwrap();
+    std::fs::write(data.join(CONVERSATIONS_FILE), document.to_string()).unwrap();
     store.add_chat_conversation(&kept[0]).unwrap();
     let chats = store.chat_conversations();
     assert_eq!((chats.len(), &chats[0].1), (1000, &ids[1]));

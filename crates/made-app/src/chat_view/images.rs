@@ -6,13 +6,15 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use eframe::egui::{self, ColorImage, Id, TextureHandle, TextureId, TextureOptions, Vec2};
 use made_chat::{Image, ImageSource};
 use made_explorer::media::MEDIA_SIZE_LIMIT;
+
+use super::files::FileLook;
 
 /// Decoded pixels of all chats of a window.
 pub(super) const MOST_DECODED: usize = 64 * 1024 * 1024;
@@ -39,7 +41,7 @@ enum Key {
 }
 
 enum State {
-    Waiting(Receiver<Option<Decoded>>),
+    Waiting(Receiver<Loaded>),
     /// Decoded; the pixels may have left again.
     Known {
         size: Vec2,
@@ -56,8 +58,21 @@ struct Decoded {
     moves: bool,
 }
 
+/// What came of an image, and what its file was before it was read.
+struct Loaded {
+    file: FileLook,
+    image: Option<Decoded>,
+}
+
 struct Entry {
     state: State,
+    /// The file that `state` is of.
+    file: FileLook,
+    /// What the file was found to be last. The image is read again once when
+    /// that is something else.
+    found: FileLook,
+    /// It is read again, while the one from before stays.
+    next: Option<Receiver<Loaded>>,
     bytes: Option<Arc<[u8]>>,
     /// When it was looked at last, by [`Images::looks`].
     looked: u64,
@@ -134,6 +149,50 @@ fn read(path: &PathBuf) -> Option<Vec<u8>> {
         .read_to_end(&mut bytes)
         .ok()?;
     (bytes.len() as u64 <= MEDIA_SIZE_LIMIT).then_some(bytes)
+}
+
+impl Entry {
+    const fn new(state: State, bytes: Option<Arc<[u8]>>, looked: u64) -> Self {
+        Self {
+            state,
+            file: FileLook::Waiting,
+            found: FileLook::Waiting,
+            next: None,
+            bytes,
+            looked,
+        }
+    }
+
+    /// Takes what was read, with its pixels.
+    fn take(
+        &mut self,
+        ctx: &egui::Context,
+        shelf: &Shelf,
+        owner: u64,
+        key: Key,
+        loaded: Loaded,
+    ) -> Look {
+        self.file = loaded.file;
+        let Some(Decoded { image, moves }) = loaded.image else {
+            self.state = State::Missing;
+            return Look::Missing;
+        };
+        let size = Vec2::new(image.size[0] as f32, image.size[1] as f32);
+        let bytes = image.size[0] * image.size[1] * 4;
+        let texture = ctx.load_texture("made-chat-image", image, TextureOptions::LINEAR);
+        let id = texture.id();
+        let mut held = shelf.lock();
+        make_room(&mut held, bytes);
+        held.push(Held {
+            owner,
+            key,
+            texture,
+            bytes,
+            used: ctx.cumulative_frame_nr(),
+        });
+        self.state = State::Known { size, moves };
+        Look::Shown(id, size)
+    }
 }
 
 impl Images {
@@ -218,12 +277,37 @@ impl Images {
         }
     }
 
+    /// Reads an image again whose file is now `found`.
+    pub(super) fn follow(&mut self, path: &Path, found: FileLook) {
+        let large = Key::File(path.to_path_buf());
+        let running = self.running();
+        for key in [Key::Small(Box::new(large.clone())), large] {
+            let Some(entry) = self.entries.get_mut(&key) else {
+                continue;
+            };
+            let settled = matches!(entry.state, State::Known { .. } | State::Missing);
+            if !settled || entry.next.is_some() || entry.found == found {
+                continue;
+            }
+            if entry.file != found {
+                if running >= AT_ONCE {
+                    continue;
+                }
+                entry.next = load(&key, None);
+            }
+            entry.found = found;
+        }
+    }
+
+    fn running(&self) -> usize {
+        let entries = self.entries.values();
+        entries
+            .filter(|entry| matches!(entry.state, State::Waiting(_)) || entry.next.is_some())
+            .count()
+    }
+
     fn look_at(&mut self, ctx: &egui::Context, source: &ImageSource, key: Key) -> Look {
-        let running = self
-            .entries
-            .values()
-            .filter(|entry| matches!(entry.state, State::Waiting(_)))
-            .count();
+        let running = self.running();
         let shelf = self.shelf.get_or_insert_with(|| Shelf::of(ctx)).clone();
         self.looks += 1;
         let looked = self.looks;
@@ -247,12 +331,7 @@ impl Images {
                 });
             }
             let state = start(&key, bytes.clone());
-            let entry = Entry {
-                state,
-                bytes,
-                looked,
-            };
-            self.entries.insert(key, entry);
+            self.entries.insert(key, Entry::new(state, bytes, looked));
             return Look::Waiting;
         }
         let Some(entry) = self.entries.get_mut(&key) else {
@@ -260,6 +339,18 @@ impl Images {
         };
         entry.looked = looked;
         let frame = ctx.cumulative_frame_nr();
+        if let Some(next) = &entry.next {
+            match next.try_recv() {
+                Ok(loaded) => {
+                    let mine = |held: &Held| held.owner == self.owner && held.key == key;
+                    shelf.lock().retain(|held| !mine(held));
+                    entry.next = None;
+                    return entry.take(ctx, &shelf, self.owner, key, loaded);
+                }
+                Err(TryRecvError::Disconnected) => entry.next = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
         match &entry.state {
             State::Asked => Look::Waiting,
             State::Missing => Look::Missing,
@@ -280,25 +371,8 @@ impl Images {
                 Look::Waiting
             }
             State::Waiting(result) => match result.try_recv() {
-                Ok(Some(Decoded { image, moves })) => {
-                    let size = Vec2::new(image.size[0] as f32, image.size[1] as f32);
-                    let bytes = image.size[0] * image.size[1] * 4;
-                    let texture =
-                        ctx.load_texture("made-chat-image", image, TextureOptions::LINEAR);
-                    let id = texture.id();
-                    let mut held = shelf.lock();
-                    make_room(&mut held, bytes);
-                    held.push(Held {
-                        owner: self.owner,
-                        key,
-                        texture,
-                        bytes,
-                        used: frame,
-                    });
-                    entry.state = State::Known { size, moves };
-                    Look::Shown(id, size)
-                }
-                Ok(None) | Err(TryRecvError::Disconnected) => {
+                Ok(loaded) => entry.take(ctx, &shelf, self.owner, key, loaded),
+                Err(TryRecvError::Disconnected) => {
                     entry.state = State::Missing;
                     Look::Missing
                 }
@@ -321,11 +395,7 @@ impl Images {
 
     /// The user asked for an image on another server.
     pub(super) fn ask(&mut self, address: &str) {
-        let entry = Entry {
-            state: State::Asked,
-            bytes: None,
-            looked: self.looks,
-        };
+        let entry = Entry::new(State::Asked, None, self.looks);
         self.entries.insert(Key::Remote(address.to_owned()), entry);
     }
 
@@ -337,11 +407,7 @@ impl Images {
             None => State::Missing,
         };
         self.looks += 1;
-        let entry = Entry {
-            state,
-            bytes,
-            looked: self.looks,
-        };
+        let entry = Entry::new(state, bytes, self.looks);
         self.entries.insert(key, entry);
         self.limit_remote();
     }
@@ -378,6 +444,11 @@ fn make_room(held: &mut Vec<Held>, bytes: usize) {
 }
 
 fn start(key: &Key, bytes: Option<Arc<[u8]>>) -> State {
+    load(key, bytes).map_or(State::Missing, State::Waiting)
+}
+
+/// Reads and decodes on a thread of its own.
+fn load(key: &Key, bytes: Option<Arc<[u8]>>) -> Option<Receiver<Loaded>> {
     let (key, longest) = match key {
         Key::Small(large) => (&**large, LONGEST_SMALL),
         _ => (key, LONGEST),
@@ -391,6 +462,7 @@ fn start(key: &Key, bytes: Option<Arc<[u8]>>) -> State {
     let spawned = std::thread::Builder::new()
         .name("made-chat-image".to_owned())
         .spawn(move || {
+            let file = path.as_deref().map_or(FileLook::Waiting, FileLook::of);
             let bytes = match (bytes, path) {
                 (Some(bytes), _) => Some(bytes.to_vec()),
                 (None, Some(path)) => read(&path),
@@ -402,13 +474,10 @@ fn start(key: &Key, bytes: Option<Arc<[u8]>>) -> State {
                 Some(Decoded { image, moves })
             });
             // The chat may be gone already.
-            let _ = sender.send(image);
+            let _ = sender.send(Loaded { file, image });
             wake.wake();
         });
-    match spawned {
-        Ok(_) => State::Waiting(result),
-        Err(_) => State::Missing,
-    }
+    spawned.is_ok().then_some(result)
 }
 
 /// Whether the bytes of a GIF or a WebP hold more than one picture.

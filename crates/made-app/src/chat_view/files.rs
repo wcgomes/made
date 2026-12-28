@@ -7,13 +7,13 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use eframe::egui;
 use made_chat::{FileChangeKind, Image, ImageSource, Item, ItemId, ItemKind, ItemState};
 use made_explorer::media::{classify, MediaKind};
 
-use super::item::target;
+use super::item::{leads_to, target};
 use crate::browser::{page_kind, PageKind};
 use crate::rendered_images::{data_address_bytes, Named};
 use crate::rendered_view::document::Document;
@@ -34,9 +34,10 @@ pub(super) enum Thing {
 /// The images that a text shows.
 pub(super) fn images_of(document: &Document, folder: &Path) -> Vec<Image> {
     let images = document.images().map(|(image, alt)| {
-        let source = match image.named() {
+        let source = match image {
             Named::Web(address) => ImageSource::Remote(address.into()),
             Named::File(Some(file)) => ImageSource::File(target(file, folder).into()),
+            Named::Drive(path) => ImageSource::File(PathBuf::from(path).into()),
             Named::File(None) => ImageSource::Missing,
             Named::Data(address) => {
                 data_address_bytes(address).map_or(ImageSource::Missing, |bytes| {
@@ -56,8 +57,10 @@ pub(super) fn images_of(document: &Document, folder: &Path) -> Vec<Image> {
 /// The files for the browser that the links of a text lead to, each once.
 pub(super) fn files_of(document: &Document, folder: &Path) -> Vec<(PathBuf, PageKind)> {
     let mut files: Vec<(PathBuf, PageKind)> = Vec::new();
-    for file in document.files() {
-        let path = target(file, folder);
+    for link in document.links() {
+        let Some((path, _)) = leads_to(link, folder) else {
+            continue;
+        };
         if let Some(kind) = page_kind(&path) {
             if !files.iter().any(|(known, _)| *known == path) {
                 files.push((path, kind));
@@ -153,8 +156,18 @@ impl Watch {
 pub(super) enum FileLook {
     Waiting,
     Gone,
-    /// Its size.
-    Here(u64),
+    /// Its size, and when it was written.
+    Here(u64, Option<SystemTime>),
+}
+
+impl FileLook {
+    /// Looks at the disk, so never on the thread of the window.
+    pub(super) fn of(path: &Path) -> Self {
+        match std::fs::metadata(path) {
+            Ok(known) if known.is_file() => Self::Here(known.len(), known.modified().ok()),
+            _ => Self::Gone,
+        }
+    }
 }
 
 /// The files that were looked for.
@@ -220,10 +233,7 @@ impl Files {
             .spawn(move || {
                 let mut changed = false;
                 let looks = wanted.into_iter().map(|(path, before)| {
-                    let look = match std::fs::metadata(&path) {
-                        Ok(known) if known.is_file() => FileLook::Here(known.len()),
-                        _ => FileLook::Gone,
-                    };
+                    let look = FileLook::of(&path);
                     changed |= look != before;
                     (path, look)
                 });

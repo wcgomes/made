@@ -67,6 +67,8 @@ pub(crate) struct Modes {
     /// Model, effort and permission mode that the chat had, for the program in
     /// the terminal.
     carried: Vec<(OptionKind, ValueId)>,
+    /// How many arguments the terminal was started with for that.
+    switch_arguments: usize,
     /// When the program in the terminal started.
     launched_at: Option<Instant>,
     /// It started after a switch and may still fail to open the conversation.
@@ -257,11 +259,15 @@ impl Chat {
         }
     }
 
-    fn waiting_messages(&self) -> usize {
-        let queue = self.conversation.queue().iter();
-        queue
-            .filter(|queued| !matches!(queued.state(), QueuedState::Sending))
-            .count()
+    /// The messages that were not sent, and those that the agent did not take
+    /// yet.
+    fn waiting_messages(&self) -> (usize, usize) {
+        let queue = self.conversation.queue();
+        let sending = queue
+            .iter()
+            .filter(|queued| matches!(queued.state(), QueuedState::Sending))
+            .count();
+        (queue.len() - sending, sending)
     }
 
     fn has_failed(&self) -> bool {
@@ -292,6 +298,7 @@ impl Modes {
             ask: None,
             failure: None,
             carried: Vec::new(),
+            switch_arguments: 0,
             launched_at: None,
             opening: false,
             kept_name: None,
@@ -312,6 +319,16 @@ impl Modes {
     /// The program in the terminal has started, and nothing was sent to it.
     pub(crate) fn note_launch(&mut self) {
         self.launched_at = Some(Instant::now());
+    }
+
+    pub(super) fn note_switch_arguments(&mut self, count: usize) {
+        self.switch_arguments = count;
+    }
+
+    /// The program starts again as the user configured it.
+    pub(crate) fn take_switch_arguments(&mut self) -> usize {
+        self.carried.clear();
+        std::mem::take(&mut self.switch_arguments)
     }
 
     /// The agent left the tab to a shell.
@@ -1001,6 +1018,24 @@ impl Workbench {
         sent.is_some_and(|sent| self.modes.launched_at.is_none_or(|start| sent >= start))
     }
 
+    /// Whether the program in the terminal took any key since it started.
+    fn has_input(&self) -> bool {
+        let taken = self.terminal.as_ref().and_then(TerminalPane::input_at);
+        taken.is_some_and(|taken| self.modes.launched_at.is_none_or(|start| taken >= start))
+    }
+
+    /// [`Self::switched_conversation`], but a new one for what the program in
+    /// the terminal named and stored nothing of. Reads files.
+    fn conversation_to_open(&self) -> Result<Option<String>, String> {
+        let session = self.switched_conversation()?;
+        let recorded = self.chat_entry().and_then(|(_, _, decl)| decl.recorded);
+        let (TabMode::Terminal, Some(recorded)) = (self.modes.mode, recorded) else {
+            return Ok(session);
+        };
+        let folder = self.chat_folder();
+        Ok(session.filter(|id| (recorded.length)(&folder, id).is_some()))
+    }
+
     fn terminal_conversation(&self, program: SessionProgram) -> Result<Option<String>, String> {
         let label = self.agent_label();
         if self
@@ -1089,7 +1124,15 @@ impl Workbench {
                         sanitize_display(name, 80)
                     ));
                 }
-                match chat.waiting_messages() {
+                let (waiting, sending) = chat.waiting_messages();
+                match sending {
+                    0 => {}
+                    1 => lines.push("1 message may not have reached the agent.".to_owned()),
+                    count => {
+                        lines.push(format!("{count} messages may not have reached the agent."))
+                    }
+                }
+                match waiting {
                     0 => {}
                     1 => lines.push("1 waiting message is not sent.".to_owned()),
                     count => lines.push(format!("{count} waiting messages are not sent.")),
@@ -1115,17 +1158,25 @@ impl Workbench {
                 if self.terminal.as_ref().is_none_or(|it| !it.is_running()) {
                     return lines;
                 }
-                let Ok(Some(id)) = self.switched_conversation() else {
+                let Ok(session) = self.conversation_to_open() else {
                     return lines;
                 };
-                let others = crate::ui::other_active_sessions(self, program, &id);
+                let others = session
+                    .as_ref()
+                    .map_or(0, |id| crate::ui::other_active_sessions(self, program, id));
                 if own && others > 0 {
                     lines.push(match others {
                         1 => "Another session in this terminal ends.".to_owned(),
                         count => format!("{count} other sessions in this terminal end."),
                     });
                 }
-                if decl.permission == PermissionScope::Process && decl.recorded.is_none() {
+                // The program records the mode with a stored conversation. One
+                // that took no key is in the mode in which it started.
+                let known = match &session {
+                    Some(_) => decl.recorded.is_some(),
+                    None => !self.has_input(),
+                };
+                if decl.permission == PermissionScope::Process && !known {
                     lines.push(format!(
                         "Made cannot see the permission mode that {label} has in the terminal. \
                          In the chat it begins in the one you configured, which may ask for \
@@ -1171,7 +1222,7 @@ impl Workbench {
         let to = self.modes.mode.other();
         self.modes.ask = None;
         // It may have changed while a question was open.
-        let session = match self.switched_conversation() {
+        let session = match self.conversation_to_open() {
             Ok(session) => session,
             Err(reason) => return self.set_notice(reason),
         };
@@ -1181,8 +1232,18 @@ impl Workbench {
             }
         }
         self.keep_name();
-        // Nothing was changed in a terminal that took no input.
-        let carry = session.is_none() || self.modes.failure.is_some();
+        // Nothing was changed in a terminal that took no key.
+        let failed = self.modes.failure.is_some();
+        let carry = failed || !self.has_input();
+        if self.modes.mode == TabMode::Terminal && !failed {
+            // What the terminal was not started with was not in use there.
+            let options = self
+                .chat_entry()
+                .map_or(&[][..], |(_, _, decl)| decl.options);
+            self.modes.carried.retain(|(kind, _)| {
+                *kind != OptionKind::Permission || options.iter().any(|(known, _)| known == kind)
+            });
+        }
         self.modes.failure = None;
         self.modes.opening = false;
         self.modes.serial += 1;
@@ -1299,14 +1360,14 @@ impl Workbench {
     fn step_modes(&mut self, ctx: &egui::Context, now: Instant) {
         match &self.modes.step {
             Some(Step::WhenIdle { agreed }) => {
-                if self.agent_works() {
+                if self.agent_works() || self.modes.ask.is_some() {
                     return;
                 }
                 let costs = self.switch_costs();
                 let agreed = costs.iter().all(|line| agreed.contains(line));
                 self.modes.step = None;
-                if self.switched_conversation().is_err() {
-                    return;
+                if let Err(reason) = self.switched_conversation() {
+                    return self.set_notice(reason);
                 }
                 if agreed {
                     self.switch(true);
@@ -1314,8 +1375,16 @@ impl Workbench {
                     self.modes.ask = Some(Ask::Losses { lines: costs });
                 }
             }
-            Some(Step::Ending { ended, .. }) => {
-                if ended.as_ref().is_none_or(Ended::is_over) {
+            Some(Step::Ending { ended, session, .. }) => {
+                // An earlier process of the conversation may still be ending.
+                let key = self
+                    .chat_entry()
+                    .zip(session.clone())
+                    .map(|((_, program, _), id)| (program, id));
+                let ends = key.is_some_and(|key| {
+                    self.modes.shared.check(&self.pane_id, &key) == Claim::Ending
+                });
+                if !ends && ended.as_ref().is_none_or(Ended::is_over) {
                     self.start_other_side(now);
                 }
             }
@@ -1358,20 +1427,19 @@ impl Workbench {
         self.modes.mode = self.modes.mode.other();
         match self.modes.mode {
             TabMode::Chat => {
-                // The chat of a conversation that the terminal only showed
-                // takes over only what the program recorded at its end.
-                let keep = if carry {
-                    std::mem::take(&mut self.modes.carried)
-                } else {
+                // After a terminal that the user worked in, only what the
+                // program recorded at its end is known.
+                let mut keep = std::mem::take(&mut self.modes.carried);
+                if !carry {
+                    keep.clear();
+                }
+                if !keep.iter().any(|(kind, _)| *kind == OptionKind::Permission) {
                     let ended_in = permission
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .take();
-                    ended_in
-                        .map(|mode| (OptionKind::Permission, mode))
-                        .into_iter()
-                        .collect()
-                };
+                    keep.extend(ended_in.map(|mode| (OptionKind::Permission, mode)));
+                }
                 self.modes.step = Some(Step::Arriving { since: now });
                 self.begin_chat(session, keep);
             }
@@ -1662,7 +1730,19 @@ impl Workbench {
         let ask = self.modes.ask.take();
         match reply {
             Reply::Toggle => self.request_switch(),
-            Reply::StopAndSwitch | Reply::Switch => self.switch(true),
+            Reply::StopAndSwitch | Reply::Switch => {
+                let agreed = match ask {
+                    Some(Ask::Working { lines } | Ask::Losses { lines }) => lines,
+                    _ => Vec::new(),
+                };
+                // More may have begun while the question was open.
+                let lines = self.switch_costs();
+                if lines.iter().all(|line| agreed.contains(line)) {
+                    self.switch(true);
+                } else {
+                    self.modes.ask = Some(Ask::Losses { lines });
+                }
+            }
             Reply::SwitchWhenDone => {
                 let agreed = match ask {
                     Some(Ask::Working { lines }) => lines,
@@ -1672,7 +1752,12 @@ impl Workbench {
                 self.wake.wake();
             }
             Reply::CancelWaiting => self.modes.step = None,
-            Reply::Stay | Reply::KeepOpen => {}
+            Reply::Stay => {
+                if matches!(self.modes.step, Some(Step::WhenIdle { .. })) {
+                    self.modes.step = None;
+                }
+            }
+            Reply::KeepOpen => {}
             Reply::NotNow => {
                 if let Some(chat) = self.modes.chat.as_mut() {
                     chat.declined = true;

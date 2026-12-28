@@ -39,6 +39,8 @@ struct Confirm {
     point: PointId,
     /// When everything that is told about it was first in sight.
     since: Option<f64>,
+    /// What is lost for good was in sight, where it has to be scrolled to.
+    warned: bool,
 }
 
 struct Open {
@@ -267,21 +269,25 @@ impl Rewind {
         // It cannot be closed while it is the way back.
         let closes = restore.is_none();
         let width = ui.available_width();
-        let mut right = button
+        let close_room = if closes { 32.0 } else { 0.0 };
+        let taken = button
             .as_ref()
             .map_or(0.0, |(button, _)| button.width(ui) + 8.0);
-        if closes {
-            right += 32.0;
-        }
+        // It goes below the words where there is little room beside them.
+        let below = taken > 0.0 && width - taken - close_room < 300.0;
+        let right = close_room + if below { 0.0 } else { taken };
         let notice = Notice {
             icon: told.icon,
             tone: told.tone,
             title: &told.title,
             text: &told.text,
         };
-        let size = egui::vec2(width, notice.height(ui, width, right));
-        let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
-        Notice::paint_ground(ui, rect, told.tone);
+        let words = notice.height(ui, width, right);
+        let more = if below { Button::HEIGHT + 12.0 } else { 0.0 };
+        let size = egui::vec2(width, words + more);
+        let (whole, response) = ui.allocate_exact_size(size, Sense::hover());
+        Notice::paint_ground(ui, whole, told.tone);
+        let rect = whole.with_max_y(whole.top() + words);
         notice.paint(ui, rect, right);
         let spoken = format!("{}. {}", told.title, told.text);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &spoken));
@@ -295,6 +301,10 @@ impl Rewind {
             at.x -= 34.0;
         }
         if let Some((button, intent)) = button {
+            if below {
+                let left = rect.left() + Notice::INDENT + button.width(ui);
+                at = egui::pos2(left, rect.bottom() + Button::HEIGHT / 2.0);
+            }
             if button.before(ui, at, base.with("told-act"), cx).1 {
                 again = intent == ChatIntent::Restore;
                 if !again {
@@ -640,6 +650,7 @@ impl Open {
         self.confirm = Some(Confirm {
             point: point.id.clone(),
             since: None,
+            warned: false,
         });
         ui.ctx().request_repaint();
         false
@@ -845,7 +856,8 @@ impl Confirm {
         let files = files_told(back.files, preview, &point.scopes, choice);
         let mut answer = Answer::None;
         question(ui, "Go back to before this message?", |ui| {
-            let buttons = Button::HEIGHT + 12.0;
+            let rows = self.rows(ui, point, &files);
+            let buttons = rows as f32 * (Button::HEIGHT + ui.spacing().item_spacing.y) + 12.0;
             let room = (most - 16.0 - 30.0 - buttons - 20.0).max(48.0);
             egui::ScrollArea::vertical()
                 .id_salt(id.with("facts"))
@@ -858,7 +870,13 @@ impl Confirm {
         answer
     }
 
-    fn show_facts(&self, ui: &mut Ui, chosen: &Chosen<'_>, files: &Option<Files<'_>>, cx: &Cx<'_>) {
+    fn show_facts(
+        &mut self,
+        ui: &mut Ui,
+        chosen: &Chosen<'_>,
+        files: &Option<Files<'_>>,
+        cx: &Cx<'_>,
+    ) {
         let Chosen {
             point,
             after,
@@ -917,7 +935,12 @@ impl Confirm {
             if rule.loses_later_changes {
                 let words =
                     "What you or others changed in these files since then is lost for good.";
-                fact(ui, LineIcon::Warning, theme::WARNING, words);
+                let place = fact(ui, LineIcon::Warning, theme::WARNING, words);
+                let sight = ui.clip_rect().expand(0.5);
+                self.warned |= sight.y_range().contains(place.top())
+                    && sight.y_range().contains(place.bottom());
+            } else {
+                self.warned = true;
             }
             if !rule.not_covered.is_empty() {
                 let words = format!("Not put back: {}.", not_covered(rule.not_covered));
@@ -946,6 +969,25 @@ impl Confirm {
         fact(ui, LineIcon::Undo, theme::TEXT_SECONDARY, words);
     }
 
+    /// The rows that the buttons take.
+    fn rows(&self, ui: &Ui, point: &Point, files: &Option<Files<'_>>) -> usize {
+        let scopes = open_scopes(point, files);
+        let names = scopes
+            .iter()
+            .map(|scope| scope_name(*scope, scopes.len(), point));
+        let (width, gap) = (ui.available_width(), ui.spacing().item_spacing.x);
+        let (mut rows, mut at) = (1, 0.0);
+        for name in names.chain(["Back"]) {
+            let wide = Button::new(name, Kind::Soft).width(ui);
+            if at > 0.0 && at + wide > width {
+                rows += 1;
+                at = 0.0;
+            }
+            at += wide + gap;
+        }
+        rows
+    }
+
     fn show_buttons(
         &mut self,
         ui: &mut Ui,
@@ -954,29 +996,18 @@ impl Confirm {
         files: &Option<Files<'_>>,
         cx: &mut Cx<'_>,
     ) -> Answer {
-        let can = files.as_ref().is_some_and(|files| files.can);
-        let scopes: Vec<Scope> = point
-            .scopes
-            .iter()
-            .copied()
-            .filter(|scope| can || files.is_none() || *scope == Scope::Conversation)
-            .collect();
+        let scopes = open_scopes(point, files);
         let loses = files.as_ref().and_then(|files| files.rule);
         let loses = loses.is_some_and(|rule| rule.loses_later_changes);
         // What will happen has to be known and in sight for a moment.
-        if files.is_some() && self.since.is_none() {
+        if files.is_some() && (self.warned || !loses) && self.since.is_none() {
             self.since = Some(cx.now);
         }
         let open = self.since.is_some_and(|since| seen(ui, since, cx.now));
         let mut answer = Answer::None;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for scope in &scopes {
-                let label = match scope {
-                    _ if scopes.len() == 1 && point.scopes.len() == 1 => "Take back",
-                    Scope::Both => "Conversation and files",
-                    Scope::Conversation => "Only the conversation",
-                    Scope::Files => "Only the files",
-                };
+                let label = scope_name(*scope, scopes.len(), point);
                 let kind = if *scope != Scope::Conversation && loses {
                     Kind::Danger
                 } else {
@@ -1000,6 +1031,24 @@ impl Confirm {
             }
         });
         answer
+    }
+}
+
+/// What the user can choose from there, as far as it is known.
+fn open_scopes(point: &Point, files: &Option<Files<'_>>) -> Vec<Scope> {
+    let can = files.as_ref().is_none_or(|files| files.can);
+    let scopes = point.scopes.iter().copied();
+    scopes
+        .filter(|scope| can || *scope == Scope::Conversation)
+        .collect()
+}
+
+fn scope_name(scope: Scope, count: usize, point: &Point) -> &'static str {
+    match scope {
+        _ if count == 1 && point.scopes.len() == 1 => "Take back",
+        Scope::Both => "Conversation and files",
+        Scope::Conversation => "Only the conversation",
+        Scope::Files => "Only the files",
     }
 }
 
@@ -1108,7 +1157,7 @@ fn not_covered(kinds: &[NotCovered]) -> String {
 }
 
 /// A sentence with its mark.
-fn fact(ui: &mut Ui, icon: LineIcon, tone: Color32, words: &str) {
+fn fact(ui: &mut Ui, icon: LineIcon, tone: Color32, words: &str) -> Rect {
     let width = ui.available_width();
     let galley = ui
         .painter()
@@ -1121,6 +1170,7 @@ fn fact(ui: &mut Ui, icon: LineIcon, tone: Color32, words: &str) {
     paint_line_icon(ui.painter(), at, 16.0, icon, tone);
     ui.painter()
         .galley(rect.min + egui::vec2(26.0, 0.0), galley, tone);
+    rect
 }
 
 /// The files that would change, all of them, in a box that scrolls.

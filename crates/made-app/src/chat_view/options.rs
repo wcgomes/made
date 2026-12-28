@@ -270,7 +270,15 @@ impl Options {
                         }
                         let run = response.clicked() || kit::pressed(ui, &response, cx);
                         let cancel = Button::new("Cancel", Kind::Ghost);
-                        if cancel.show(ui, id.with("cancel"), cx) {
+                        let cancel_id = id.with("cancel");
+                        let cancelled = cancel.show(ui, cancel_id, cx);
+                        // The row that asked is gone, and the keyboard with it.
+                        ui.memory_mut(|memory| {
+                            if memory.focused().is_none() {
+                                memory.request_focus(cancel_id);
+                            }
+                        });
+                        if cancelled {
                             done = true;
                             ui.close();
                         } else if run && open {

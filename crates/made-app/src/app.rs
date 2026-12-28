@@ -3707,6 +3707,11 @@ impl WorktreeDelete {
     }
 }
 
+/// Whether the process of a closed chat still has the session.
+fn chat_ends(modes: &TabModes, key: &SessionKey) -> bool {
+    modes.check("", &(key.program, key.id.clone())) == Claim::Ending
+}
+
 /// Deleting a session from the Open workspace screen. A deletion that runs
 /// outlives the screen.
 #[derive(Default)]
@@ -3731,6 +3736,8 @@ pub(crate) struct SessionDelete {
     /// The answer of the server that ends the session's tab, before the
     /// deletion starts.
     ending: Option<Receiver<crate::remote_session::CloseReport>>,
+    /// The deletion starts when the process of the session's chat is gone.
+    chat_ends: bool,
 }
 
 impl SessionDelete {
@@ -5290,6 +5297,11 @@ impl AppModel {
                 self.session_delete.running = Some((host, key));
                 Ok(())
             }
+            None if host == HostId::Local && chat_ends(&self.modes, &key) => {
+                self.session_delete.chat_ends = true;
+                self.session_delete.running = Some((host, key));
+                Ok(())
+            }
             None => self.start_session_delete(host, key, DeletionStart::TabClosed),
         }
     }
@@ -5358,6 +5370,24 @@ impl AppModel {
             *host != screen.model.selected_host() || screen.sessions.index_of(key).is_none()
         }) {
             state.confirming = None;
+        }
+        if state.chat_ends {
+            let running = state.running.clone();
+            if running
+                .as_ref()
+                .is_some_and(|(_, key)| chat_ends(&self.modes, key))
+            {
+                return;
+            }
+            state.chat_ends = false;
+            state.running = None;
+            if let Some((host, key)) = running {
+                let start = DeletionStart::TabClosed;
+                if self.start_session_delete(host, key.clone(), start).is_err() {
+                    self.finish_session_delete(host, &key, SessionDeletion::StoppedOnly);
+                }
+            }
+            return;
         }
         if let Some(ending) = &state.ending {
             let report = match ending.try_recv() {

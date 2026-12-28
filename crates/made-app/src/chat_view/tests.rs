@@ -22,6 +22,7 @@ mod artifacts;
 mod asked;
 mod costs;
 mod models;
+mod narrow;
 mod pictures;
 mod reading;
 mod references;

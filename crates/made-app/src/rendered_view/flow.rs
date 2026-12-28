@@ -12,7 +12,7 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
 
-use made_explorer::markup::links::LinkTarget;
+use made_explorer::markup::links::{drive_path, LinkTarget};
 use made_explorer::markup::model::{
     Align, Block, Dimension, Document, Image, Inline, List, Table, TableRow as ModelRow,
 };
@@ -228,6 +228,9 @@ pub(super) struct Slot {
     pub(super) image: u32,
     /// Identifies its source as written.
     print: u64,
+    /// The path that its source names, when it begins with a drive letter. No
+    /// document loads one; the owner of a document may.
+    pub(super) drive: Option<Box<str>>,
     pub(super) alt: String,
     pub(super) width: Option<Dimension>,
     pub(super) height: Option<Dimension>,
@@ -1532,6 +1535,7 @@ impl Builder {
         self.flow.slots.push(Slot {
             image: source,
             print: print.finish(),
+            drive: drive_path(&image.source.raw).map(|drive| drive.path.into()),
             alt: sanitize_display(&image.alt, 200),
             width: image.width,
             height: image.height,

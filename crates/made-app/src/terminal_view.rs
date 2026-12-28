@@ -249,6 +249,8 @@ pub struct TerminalPane {
     input_submitted: bool,
     /// When that last happened; stays for every reader.
     input_submitted_at: Option<Instant>,
+    /// When the program last took any input of the user.
+    input_at: Option<Instant>,
     pending_input: PendingInput,
     input_notice: Option<String>,
     /// Whether keys refused while input is closed leave a notice. A silent
@@ -396,6 +398,7 @@ impl TerminalPane {
             protocol_seq: 0,
             input_submitted: false,
             input_submitted_at: None,
+            input_at: None,
             pending_input: PendingInput::default(),
             input_notice: None,
             input_notices: true,
@@ -477,6 +480,7 @@ impl TerminalPane {
             protocol_seq: 0,
             input_submitted: false,
             input_submitted_at: None,
+            input_at: None,
             pending_input: PendingInput::default(),
             input_notice: None,
             input_notices: true,
@@ -694,6 +698,11 @@ impl TerminalPane {
     }
 
     /// When user input containing a line break was last written.
+    /// When the program last took any input of the user.
+    pub(crate) fn input_at(&self) -> Option<Instant> {
+        self.input_at
+    }
+
     pub fn input_submitted_at(&self) -> Option<Instant> {
         self.input_submitted_at
     }
@@ -1142,6 +1151,9 @@ impl TerminalPane {
             return false;
         }
         let written = self.write_raw(bytes, log);
+        if written && !matches!(bytes, b"\x1b[I" | b"\x1b[O") {
+            self.input_at = Some(Instant::now());
+        }
         if written && bytes.iter().any(|byte| matches!(byte, b'\r' | b'\n')) {
             self.input_submitted = true;
             self.input_submitted_at = Some(Instant::now());
@@ -1610,6 +1622,12 @@ impl TerminalPane {
     /// The folder the next [`Self::relaunch`] starts in.
     pub(crate) fn set_launch_folder(&mut self, folder: PathBuf) {
         self.options.cwd = folder;
+    }
+
+    /// The next launch goes without the last `count` arguments of this one.
+    pub(crate) fn drop_last_arguments(&mut self, count: usize) {
+        let kept = self.options.args.len().saturating_sub(count);
+        self.options.args.truncate(kept);
     }
 
     /// Relaunch the shell with the same options after it exited.

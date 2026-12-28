@@ -329,7 +329,7 @@ impl ChatView {
         let shown = egui::ScrollArea::vertical()
             .id_salt(base.with("dock"))
             .auto_shrink([false, false])
-            .stick_to_bottom(true)
+            .stick_to_bottom(!asked)
             .max_height(place.height())
             .show(&mut below, |ui| {
                 let column = Rect::from_min_size(
@@ -363,7 +363,8 @@ impl ChatView {
                     let rest = self.dock - self.requests.content_height();
                     let share = (most - rest).clamp(52.0, (rect.height() * 0.4).clamp(52.0, 380.0));
                     let whole = (most - rest).max(52.0);
-                    self.requests.show(ui, share, whole, tight, &mut cx);
+                    let tall = rect.height();
+                    self.requests.show(ui, share, whole, tall, tight, &mut cx);
                     let ended = match conversation.activity() {
                         Activity::Ended(error) => Some(error),
                         _ => None,
@@ -407,6 +408,7 @@ impl ChatView {
             ui.ctx()
                 .request_discard("the message field changed its height");
         }
+        self.requests.settle(ui.ctx());
 
         let mut wish = None;
         if let Some(panel) = panel {
@@ -588,7 +590,14 @@ impl ChatView {
             };
             thread.scroll(Scroll::Page(pages));
         }
-        if self.composer.is_composing() || Requests::holds_escape(conversation) {
+        if self.composer.is_composing() {
+            return;
+        }
+        if self.requests.is_refusing(conversation) && key(Key::Escape) {
+            self.requests.step_back(ui.input(|input| input.time));
+            return;
+        }
+        if Requests::holds_escape(conversation) {
             return;
         }
         if !key(Key::Escape) {

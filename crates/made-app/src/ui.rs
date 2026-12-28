@@ -7992,6 +7992,8 @@ impl Workbench {
                 terminal.set_launch_folder(folder);
             }
             let label = self.terminal_target.program_label();
+            // Those of a switch hold for the launch that followed it only.
+            terminal.drop_last_arguments(self.modes.take_switch_arguments());
             match terminal.relaunch(&self.platform, self.diag.log_mut()) {
                 Ok(()) => {
                     self.modes.note_launch();

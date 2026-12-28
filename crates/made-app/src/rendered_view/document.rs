@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, EventFilter, Id, Key, Modifiers, Pos2, Rangef, Rect, Sense, Ui};
-use made_explorer::markup::links::{FileRef, TargetKind};
+use made_explorer::markup::links::LinkTarget;
 use made_explorer::markup::stream::{Change, MarkdownStream};
 
 use super::coloring::Coloring;
@@ -41,7 +41,7 @@ use super::{
     PARSER_POOL,
 };
 use crate::metrics::ACTIVE_REPAINT_INTERVAL;
-use crate::rendered_images::ImageSource;
+use crate::rendered_images::Named;
 use crate::theme;
 
 /// The most text parsed in the frame itself, by [`MarkdownStream::weight`]: for
@@ -339,22 +339,22 @@ impl Document {
 
     /// The images that the text names, in order, with what it calls them. None
     /// of them is loaded or shown here.
-    pub(crate) fn images(&self) -> impl Iterator<Item = (&ImageSource, &str)> {
+    pub(crate) fn images(&self) -> impl Iterator<Item = (Named<'_>, &str)> {
         let flow = self.rows.flow();
         flow.slots.iter().filter_map(|slot| {
-            let source = flow.images.get(slot.image as usize)?;
-            Some((source.as_ref(), slot.alt.as_str()))
+            let source = match &slot.drive {
+                Some(path) => Named::Drive(path),
+                None => flow.images.get(slot.image as usize)?.named(),
+            };
+            Some((source, slot.alt.as_str()))
         })
     }
 
-    /// The files that its links lead to, in order.
-    pub(crate) fn files(&self) -> impl Iterator<Item = &FileRef> {
+    /// Its links, in order.
+    pub(crate) fn links(&self) -> impl Iterator<Item = &LinkTarget> {
         let targets = self.rows.flow().targets.iter();
         targets.filter_map(|target| match &target.action {
-            Action::Link(link) => match &link.kind {
-                TargetKind::File(file) => Some(file),
-                _ => None,
-            },
+            Action::Link(link) => Some(link),
             _ => None,
         })
     }

@@ -1109,7 +1109,13 @@ fn the_main_states() {
         if only.as_ref().is_some_and(|only| !name.contains(only)) {
             continue;
         }
-        for size in [egui::vec2(1280.0, 800.0), egui::vec2(720.0, 480.0)] {
+        // The last is what a tab beside the explorer has in the smallest window.
+        let sizes = [(1280.0, 800.0), (720.0, 480.0), (420.0, 442.0)];
+        for size in sizes.map(egui::Vec2::from) {
+            // Its card is above the screen there.
+            if name == "subagent" && size.x < 700.0 {
+                continue;
+            }
             let Ok(state) = state() else {
                 eprintln!("no graphics adapter");
                 return;

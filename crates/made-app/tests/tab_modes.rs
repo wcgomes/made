@@ -27,7 +27,7 @@ use made_app::integrations::{
     Integration, IntegrationList, LaunchCtx, Mark, OnUnusable, PermissionScope, Presentation,
     PresentationCtx, Rank, RecordedPermission, TabInit, TabState, WhileOutranked,
 };
-use made_app::preferences::{PreferenceStore, PREFERENCES_FILE};
+use made_app::preferences::{PreferenceStore, CONVERSATIONS_FILE, PREFERENCES_FILE};
 use made_app::session_map::SessionActivity;
 use made_app::tab_mode::{TabMode, TabModes};
 use made_app::tui::ResumeSession;
@@ -1078,7 +1078,7 @@ fn only_what_the_list_needs_is_kept_of_a_conversation_begun_in_the_chat() {
     it.greet(Some("conversation-4"));
     it.talk(terminal, "SECRET", "conversation-4");
     assert_eq!(store.chat_conversations(), kept);
-    let text = fs::read_to_string(it.home.join("preferences").join(PREFERENCES_FILE)).unwrap();
+    let text = fs::read_to_string(it.home.join("preferences").join(CONVERSATIONS_FILE)).unwrap();
     assert!(!text.contains("SECRET"));
 }
 
@@ -1130,6 +1130,12 @@ fn a_working_agent_asks_with_three_answers_and_can_finish_first() {
 
     it.toggle(id);
     it.answer(id, Reply::SwitchWhenDone);
+    it.toggle(id);
+    it.answer(id, Reply::Stay);
+    assert!(it.tab(id).tab_card().is_none(), "nothing waits any more");
+
+    it.toggle(id);
+    it.answer(id, Reply::SwitchWhenDone);
     it.app.settle();
     assert_eq!(it.tab(id).mode(), TabMode::Chat, "the answer goes on");
     assert_eq!(it.offers(id), [Reply::CancelWaiting]);
@@ -1178,8 +1184,15 @@ fn background_work_and_waiting_messages_are_named_before_they_are_lost() {
     it.app.settle();
     assert_eq!(LIVE.load(Ordering::SeqCst), 1);
 
+    // What begins while the question is open is told before it is lost.
     it.toggle(id);
+    let mut later = Task::new("task-2", TaskKind::Command("npm test".into()), "tests");
+    later.can_stop = true;
+    it.agent.say(Event::Task(later));
+    it.app.render();
     it.answer(id, Reply::StopAndSwitch);
+    assert!(it.text(id).contains("npm test"));
+    it.answer(id, Reply::Switch);
     it.wait(|it| it.shows_terminal(id));
     let taken = it.agent.taken();
     assert!(taken.contains(&Action::StopTask("task-1".into())));
@@ -1401,6 +1414,104 @@ fn the_new_side_waits_for_the_end_of_the_old_one() {
     }
     it.wait(|it| it.shows_terminal(id));
     assert!(began.elapsed() >= Duration::from_millis(400));
+}
+
+#[test]
+fn a_connection_that_failed_ends_before_the_terminal_starts() {
+    if isolated("a_connection_that_failed_ends_before_the_terminal_starts") {
+        return;
+    }
+    let mut it = Fixture::new(TabModes::always(TabMode::Chat));
+    let folder = it.folder("project");
+    let id = it.chat(&OWN, &folder);
+    it.mode_is("ask");
+    it.talk(id, "hello", "conversation-1");
+    CLOSE_TAKES.store(400, Ordering::SeqCst);
+    it.agent
+        .say(Event::Activity(Activity::Ended(Reason::Ended.into())));
+    it.app.render();
+    it.toggle(id);
+    while LIVE.load(Ordering::SeqCst) > 0 {
+        it.app.render();
+        assert_eq!(it.runs(), 0);
+    }
+    it.wait(|it| it.shows_terminal(id));
+}
+
+#[test]
+fn a_terminal_in_which_nothing_was_said_opens_a_new_conversation() {
+    if isolated("a_terminal_in_which_nothing_was_said_opens_a_new_conversation") {
+        return;
+    }
+    let mut it = Fixture::new(TabModes::always(TabMode::Terminal));
+    let folder = it.folder("project");
+    let id = it.terminal(&LATE, &folder);
+    it.submit(id);
+    report(Some("empty"));
+    it.app.render();
+    it.toggle(id);
+    it.answer(id, Reply::Trust);
+    // A key can have changed the mode, and nothing recorded it.
+    assert!(it.text(id).contains("may ask for less"));
+    it.answer(id, Reply::Switch);
+    it.wait_opened(1);
+    let opened = &it.agent.opened()[0];
+    assert!(opened.conversation.is_none() && opened.options.is_empty());
+}
+
+#[test]
+fn a_terminal_that_was_only_looked_at_gives_back_what_the_chat_had() {
+    if isolated("a_terminal_that_was_only_looked_at_gives_back_what_the_chat_had") {
+        return;
+    }
+    let mut it = Fixture::new(TabModes::always(TabMode::Chat));
+    let folder = it.folder("project");
+    let id = it.chat(&RECORDS, &folder);
+    it.mode_is("plan");
+    it.talk(id, "hello", "conversation-1");
+    it.toggle(id);
+    it.wait(|it| it.shows_terminal(id));
+    report(Some("conversation-1"));
+    it.toggle(id);
+    it.wait_opened(2);
+    let had = [
+        (OptionKind::Model, "large".into()),
+        (OptionKind::Permission, "plan".into()),
+    ];
+    assert_eq!(it.agent.opened()[1].options, had);
+
+    // The user may have chosen another model in the terminal.
+    it.greet(Some("conversation-1"));
+    it.mode_is("plan");
+    it.app.render();
+    it.toggle(id);
+    it.wait(|it| it.shows_terminal(id));
+    it.submit(id);
+    it.toggle(id);
+    it.wait_opened(3);
+    let ended_in = [(OptionKind::Permission, "ask".into())];
+    assert_eq!(it.agent.opened()[2].options, ended_in);
+}
+
+#[test]
+fn a_session_is_deleted_only_when_the_process_of_its_chat_is_gone() {
+    if isolated("a_session_is_deleted_only_when_the_process_of_its_chat_is_gone") {
+        return;
+    }
+    let mut it = Fixture::new(TabModes::always(TabMode::Chat));
+    let folder = it.folder("project");
+    let id = it.chat(&OWN, &folder);
+    it.talk(id, "hello", "conversation-1");
+    it.list(&folder, &[(SessionProgram::Claude, "conversation-1")], &[]);
+    CLOSE_TAKES.store(400, Ordering::SeqCst);
+    assert!(it.app.model.screen_ask_delete_session(0));
+    it.app.model.screen_answer_delete_session(true);
+    let rows = |it: &Fixture| it.app.model.screen_sessions().unwrap().len();
+    while LIVE.load(Ordering::SeqCst) > 0 {
+        assert_eq!(rows(&it), 1);
+        it.app.render();
+    }
+    it.wait(|it| rows(it) == 0);
 }
 
 // ---- What the user does in the chat ----
@@ -1941,8 +2052,9 @@ fn a_branch_opens_as_a_chat_in_a_tab_of_its_own_and_keeps_its_origin() {
         it.app.model.close_workspace(id);
     }
     drop(it);
-    let kept = fs::read_to_string(home.join("preferences").join(PREFERENCES_FILE)).unwrap();
+    let kept = fs::read_to_string(home.join("preferences").join(CONVERSATIONS_FILE)).unwrap();
     assert!(kept.contains("entry-7") && !kept.contains("hello"));
+    assert!(!kept.contains("Other way"), "the user wrote it");
     let mut it = Fixture::with(
         TabModes::stored(store()),
         (1200.0, 800.0),
@@ -1957,7 +2069,7 @@ fn a_branch_opens_as_a_chat_in_a_tab_of_its_own_and_keeps_its_origin() {
     it.opened_tab();
     it.wait_opened(1);
     let opened = it.agent.opened().pop().unwrap();
-    assert_eq!(opened.branch, Some(of));
+    assert_eq!(opened.branch, Some(BranchOf { name: None, ..of }));
 }
 
 // ---- CV-17 ----

@@ -1,7 +1,7 @@
 //! Persistent user preferences (REL-10, CV-02, CV-11, CV-14).
 //!
 //! They are whether automatic update checks run, the mode in which agent tabs
-//! open, and the folders that the user trusts in the chat. Beside them stand
+//! open, and the folders that the user trusts in the chat. A second file has
 //! the identifiers of conversations begun in the chat, and of the originals of
 //! branches made there. They live in private, user-writable app data beside
 //! the SSH server registry, never in the install directory, so installing or
@@ -26,6 +26,9 @@ use crate::tab_mode::TabMode;
 pub const PREFERENCES_FILE: &str = "preferences.json";
 /// Room for more than a thousand trusted folders.
 const MAX_PREFERENCES_BYTES: usize = 256 * 1024;
+/// The identifiers of conversations. Made writes them by itself, so they stay
+/// apart from what the user chose.
+pub const CONVERSATIONS_FILE: &str = "chat-conversations.json";
 
 const SCHEMA: &str = "schema";
 const AUTOMATIC_CHECKS: &str = "automatic_update_checks";
@@ -43,7 +46,6 @@ struct StoredBranch {
     branch: Conversation,
     original: String,
     until: Option<String>,
-    name: Option<String>,
 }
 
 /// The loaded update preference.
@@ -89,7 +91,7 @@ impl PreferenceStore {
             automatic_checks: true,
             diagnostic: diagnostic.map(str::to_owned),
         };
-        match self.read() {
+        match self.read(PREFERENCES_FILE) {
             Ok(None) => on(None),
             Ok(Some(document)) => match document.get(AUTOMATIC_CHECKS) {
                 None => on(None),
@@ -105,7 +107,7 @@ impl PreferenceStore {
 
     /// Store the automatic-check choice.
     pub fn set_automatic_checks(&self, enabled: bool) -> Result<(), String> {
-        self.change(|document| {
+        self.change(PREFERENCES_FILE, |document| {
             document.insert(AUTOMATIC_CHECKS.to_owned(), Value::Bool(enabled));
         })
         .map_err(|()| "the update preference could not be saved".to_owned())
@@ -114,13 +116,13 @@ impl PreferenceStore {
     /// The mode in which agent tabs open; `None` when the user has not chosen
     /// one, or the choice cannot be read.
     pub fn tab_mode(&self) -> Option<TabMode> {
-        let document = self.read().ok()??;
+        let document = self.read(PREFERENCES_FILE).ok()??;
         TabMode::from_name(document.get(TAB_MODE)?.as_str()?)
     }
 
     /// Store the mode in which agent tabs open.
     pub fn set_tab_mode(&self, mode: TabMode) -> Result<(), String> {
-        self.change(|document| {
+        self.change(PREFERENCES_FILE, |document| {
             document.insert(TAB_MODE.to_owned(), Value::from(mode.name()));
         })
         .map_err(|()| "the chosen mode could not be saved".to_owned())
@@ -129,7 +131,7 @@ impl PreferenceStore {
     /// The folders that the user trusts in the chat. An entry that cannot be
     /// read is left out, so that its folder is asked about again.
     pub fn trusted_folders(&self) -> Vec<TrustedFolder> {
-        let Ok(Some(document)) = self.read() else {
+        let Ok(Some(document)) = self.read(PREFERENCES_FILE) else {
             return Vec::new();
         };
         let Some(entries) = document.get(TRUSTED).and_then(Value::as_array) else {
@@ -150,7 +152,7 @@ impl PreferenceStore {
         const FAILED: &str = "the trusted folder could not be saved";
         let path = folder.path.to_str().ok_or_else(|| FAILED.to_owned())?;
         let entry = serde_json::json!({ "path": path, "covers": folder.reach.name() });
-        self.change(|document| {
+        self.change(PREFERENCES_FILE, |document| {
             let entries = document
                 .entry(TRUSTED)
                 .or_insert_with(|| Value::Array(Vec::new()));
@@ -169,7 +171,7 @@ impl PreferenceStore {
     /// The conversations begun in the chat that the session list has to be
     /// told about. An entry that cannot be read is left out.
     pub fn chat_conversations(&self) -> Vec<Conversation> {
-        let Ok(Some(document)) = self.read() else {
+        let Ok(Some(document)) = self.read(CONVERSATIONS_FILE) else {
             return Vec::new();
         };
         let entries = document.get(CHATS).and_then(Value::as_array);
@@ -187,7 +189,7 @@ impl PreferenceStore {
         kept.push(conversation.clone());
         kept.drain(..kept.len().saturating_sub(MAX_CHATS));
         let kept = serde_json::to_value(kept).map_err(|_| FAILED.to_owned())?;
-        self.change(|document| {
+        self.change(CONVERSATIONS_FILE, |document| {
             document.insert(CHATS.to_owned(), kept);
         })
         .map_err(|()| FAILED.to_owned())
@@ -201,7 +203,8 @@ impl PreferenceStore {
                 let of = BranchOf {
                     conversation: stored.original.into(),
                     until: stored.until.map(Into::into),
-                    name: stored.name.map(Into::into),
+                    // The user wrote it: it is not stored.
+                    name: None,
                 };
                 (stored.branch, of)
             })
@@ -209,7 +212,7 @@ impl PreferenceStore {
     }
 
     fn stored_branches(&self) -> Vec<StoredBranch> {
-        let Ok(Some(document)) = self.read() else {
+        let Ok(Some(document)) = self.read(CONVERSATIONS_FILE) else {
             return Vec::new();
         };
         let entries = document.get(BRANCHES).and_then(Value::as_array);
@@ -232,11 +235,10 @@ impl PreferenceStore {
             branch: branch.clone(),
             original: of.conversation.as_str().to_owned(),
             until: of.until.as_ref().map(|until| until.to_string()),
-            name: of.name.as_ref().map(|name| name.to_string()),
         });
         kept.drain(..kept.len().saturating_sub(MAX_BRANCHES));
         let kept = serde_json::to_value(kept).map_err(|_| FAILED.to_owned())?;
-        self.change(|document| {
+        self.change(CONVERSATIONS_FILE, |document| {
             document.insert(BRANCHES.to_owned(), kept);
         })
         .map_err(|()| FAILED.to_owned())
@@ -244,15 +246,12 @@ impl PreferenceStore {
 
     /// The stored document, `None` when there is no file, or why it cannot be
     /// used.
-    fn read(&self) -> Result<Option<Map<String, Value>>, &'static str> {
-        let bytes = made_platform::read_private_metadata(
-            &self.directory,
-            PREFERENCES_FILE,
-            MAX_PREFERENCES_BYTES,
-        )
-        .map_err(|_| {
-            "the stored update preference cannot be read safely; automatic checks are on"
-        })?;
+    fn read(&self, file: &str) -> Result<Option<Map<String, Value>>, &'static str> {
+        let bytes =
+            made_platform::read_private_metadata(&self.directory, file, MAX_PREFERENCES_BYTES)
+                .map_err(|_| {
+                    "the stored update preference cannot be read safely; automatic checks are on"
+                })?;
         let Some(bytes) = bytes else {
             return Ok(None);
         };
@@ -266,14 +265,14 @@ impl PreferenceStore {
 
     /// Changes the stored document and keeps the rest of it. One that cannot
     /// be read is replaced.
-    fn change(&self, edit: impl FnOnce(&mut Map<String, Value>)) -> Result<(), ()> {
-        let mut document = self.read().ok().flatten().unwrap_or_default();
+    fn change(&self, file: &str, edit: impl FnOnce(&mut Map<String, Value>)) -> Result<(), ()> {
+        let mut document = self.read(file).ok().flatten().unwrap_or_default();
         document.insert(SCHEMA.to_owned(), Value::from(1));
         edit(&mut document);
         let bytes = serde_json::to_vec_pretty(&document).map_err(|_| ())?;
         made_platform::write_private_metadata_atomic(
             &self.directory,
-            PREFERENCES_FILE,
+            file,
             &bytes,
             MAX_PREFERENCES_BYTES,
         )

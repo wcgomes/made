@@ -190,6 +190,40 @@ fn classify_kind(raw: &str) -> TargetKind {
     classify_path(cleaned)
 }
 
+/// A path that begins with a drive letter, such as `C:/work/a.md`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrivePath {
+    /// Percent-decoded, without query and fragment.
+    pub path: String,
+    /// Percent-decoded fragment, if any.
+    pub fragment: Option<String>,
+}
+
+/// The absolute path that `raw` names on a machine with drive letters. For
+/// [`classify`] it is a scheme, as no document may lead out of its root: this
+/// is for an owner whose texts may.
+#[must_use]
+pub fn drive_path(raw: &str) -> Option<DrivePath> {
+    let cleaned = cleaned(raw);
+    let bytes = cleaned.as_bytes();
+    if !bytes.first()?.is_ascii_alphabetic()
+        || bytes.get(1) != Some(&b':')
+        || !matches!(bytes.get(2), Some(b'/' | b'\\'))
+    {
+        return None;
+    }
+    let (path, fragment) = match cleaned.split_once('#') {
+        Some((path, fragment)) => (path, Some(percent_decode_lossy(fragment))),
+        None => (cleaned.as_str(), None),
+    };
+    let path = path.split_once('?').map_or(path, |(path, _query)| path);
+    let path = percent_decode(path).filter(|path| !path.chars().any(char::is_control))?;
+    Some(DrivePath {
+        path,
+        fragment: fragment.filter(|fragment| !fragment.is_empty()),
+    })
+}
+
 /// Returns the lowercase scheme when `target` starts with one. A single
 /// letter is a drive letter and counts as a scheme, so `C:\x` is refused.
 fn scheme_of(target: &str) -> Option<String> {

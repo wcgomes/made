@@ -20,7 +20,7 @@ use made_chat::{
 };
 
 use super::changes;
-use super::escape::{one_line, path, reveal, Shown};
+use super::escape::{one_line, reveal, whole_path, Shown};
 use super::item::{paint_block, scroll_by_keyboard, Cx, Doc};
 use super::kit::{self, Button, Kind};
 use super::text_block::{Colors, Style, TextBlock};
@@ -37,6 +37,8 @@ const BOX: egui::Vec2 = egui::vec2(13.0, 11.0);
 const MORE: f32 = 19.0;
 /// A path or a folder that is longer stands in the box, complete.
 const BESIDE: usize = 48;
+/// So much of the box has to be in sight at least.
+const FIRST: f32 = 30.0;
 
 /// Keeps a press or a key from deciding something that was not on screen when
 /// it began.
@@ -63,7 +65,7 @@ impl Gate {
         }
         let left = self.since + SEEN - now;
         self.open = left <= 0.0;
-        if !self.open && active {
+        if !self.open && active && left.is_finite() {
             let left = Duration::from_secs_f64(left.max(0.0) + 0.005);
             ui.ctx().request_repaint_after(left);
         }
@@ -75,9 +77,16 @@ impl Gate {
         self.open = false;
     }
 
-    /// Whether the user activated the control.
+    /// What is asked for was not in sight yet, for however long that takes.
+    fn wait(&mut self) {
+        self.since = f64::INFINITY;
+        self.open = false;
+    }
+
+    /// Whether the user activated the control, which has to be in sight.
     fn lets(&self, ui: &Ui, response: &Response) -> bool {
-        if !self.open {
+        let sight = ui.clip_rect().y_range();
+        if !self.open || !sight.contains(response.rect.center().y) {
             return false;
         }
         let pressed = response.clicked_by(PointerButton::Primary)
@@ -156,6 +165,49 @@ struct Current {
     shown: f32,
     /// How many lines are below the visible ones.
     more: usize,
+    seen: Seen,
+    /// How many texts of the content say what it is about, such as the path,
+    /// and their height. They get room before anything else.
+    lead: usize,
+    first: f32,
+    /// The most that these may take.
+    most: f32,
+    /// There is little room for it.
+    tight: bool,
+}
+
+/// Which parts were in sight. Where there is little room, the user may have to
+/// scroll from what is asked for to the controls.
+#[derive(Default)]
+struct Seen {
+    top: bool,
+    title: bool,
+    content: bool,
+}
+
+impl Seen {
+    fn all(&self) -> bool {
+        self.top && self.title && self.content
+    }
+
+    /// Takes in what shows of the head and of the box.
+    fn look(&mut self, ui: &Ui, head: Rect, content: Option<Rect>, first: f32) {
+        let clip = ui.clip_rect().y_range();
+        let shows = |y: f32| y >= clip.min - 0.5 && y <= clip.max + 0.5;
+        self.top |= shows(head.top());
+        self.title |= shows(head.bottom());
+        self.content |= content.is_none_or(|content| {
+            shows(content.top()) && shows((content.top() + BOX.y + first).min(content.bottom()))
+        });
+    }
+}
+
+/// What decides where the card stands in its place.
+#[derive(Default, PartialEq)]
+struct Stand {
+    ticket: Option<Ticket>,
+    height: f32,
+    room: f32,
 }
 
 #[derive(Default)]
@@ -163,6 +215,9 @@ pub(super) struct Requests {
     gate: Gate,
     current: Option<Current>,
     shown: f32,
+    stand: Stand,
+    /// Where it stands when this frame is shown.
+    next: Stand,
 }
 
 impl Requests {
@@ -177,6 +232,29 @@ impl Requests {
         })
     }
 
+    /// Whether the user is at the second step of refusing the open request.
+    pub(super) fn is_refusing(&self, conversation: &Conversation) -> bool {
+        let first = conversation.requests().first().map(Request::ticket);
+        self.current
+            .as_ref()
+            .is_some_and(|open| open.refusing && first == Some(open.ticket))
+    }
+
+    /// The frame ends. One that is done again did not scroll.
+    pub(super) fn settle(&mut self, ctx: &egui::Context) {
+        if !ctx.will_discard() {
+            self.stand = std::mem::take(&mut self.next);
+        }
+    }
+
+    /// Goes back from there to the choices.
+    pub(super) fn step_back(&mut self, now: f64) {
+        if let Some(open) = &mut self.current {
+            open.refusing = false;
+        }
+        self.gate.again(now);
+    }
+
     /// The height that the content of the request had, which may be less.
     pub(super) fn content_height(&self) -> f32 {
         self.shown
@@ -184,12 +262,13 @@ impl Requests {
 
     /// Draws the first request into `ui`, with its content at most `most`
     /// high, or `whole` when the user wants to see all of it. `tight` saves
-    /// room where there is little.
+    /// room where there is little: the view is `tall`.
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
         most: f32,
         whole: f32,
+        tall: f32,
         tight: bool,
         cx: &mut Cx<'_>,
     ) {
@@ -198,6 +277,7 @@ impl Requests {
         let Some(request) = requests.first() else {
             self.current = None;
             self.gate.ticket = None;
+            self.next = Stand::default();
             return;
         };
         let ticket = request.ticket();
@@ -212,6 +292,8 @@ impl Requests {
         let Some(current) = &mut self.current else {
             return;
         };
+        current.tight = tight;
+        current.most = tall * 0.4;
         let most = if current.whole { whole } else { most };
         let base = Id::unique(("made-chat-request", cx.serial, ticket));
         let ground = ui.painter().add(Shape::Noop);
@@ -219,7 +301,24 @@ impl Requests {
         let top = ui.cursor().min;
         let width = ui.available_width();
         ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
-        show_head(ui, request, requests.len(), current, tight, cx);
+        let head = show_head(ui, request, requests.len(), current, tight, cx);
+        let below = ui.cursor().top();
+        let content = (current.shown > 0.0).then(|| {
+            let height = current.shown + 2.0 * BOX.y;
+            Rect::from_min_size(egui::pos2(head.left(), below), egui::vec2(1.0, height))
+        });
+        if !current.seen.all() {
+            // The box has its height after it was drawn once.
+            if current.content.is_none() || content.is_some() {
+                current.seen.look(ui, head, content, current.first);
+            }
+            if current.seen.all() {
+                self.gate.again(cx.now);
+                ui.ctx().request_repaint();
+            } else {
+                self.gate.wait();
+            }
+        }
         let gate = &self.gate;
         let was = (current.refusing, current.step);
         let mut told = None;
@@ -292,6 +391,25 @@ impl Requests {
             ui.ctx().request_repaint();
         }
         self.shown = current.shown;
+        // What is asked for comes before the message field when both have no
+        // room at once.
+        let stand = Stand {
+            ticket: Some(ticket),
+            height: if current.refusing {
+                self.stand.height
+            } else {
+                card.height().round()
+            },
+            room: ui.clip_rect().height().round(),
+        };
+        let moved = stand != self.stand;
+        self.next = stand;
+        if moved {
+            let top = card.with_max_y(card.top() + 1.0);
+            let still = egui::style::ScrollAnimation::none();
+            ui.scroll_to_rect_animation(top, Some(egui::Align::TOP), still);
+            ui.ctx().request_repaint();
+        }
         ui.add_space(10.0);
     }
 }
@@ -304,7 +422,7 @@ fn show_head(
     current: &Current,
     tight: bool,
     cx: &Cx<'_>,
-) {
+) -> Rect {
     const TILE: f32 = 34.0;
     let (above, below) = if tight { (8.0, 8.0) } else { (14.0, 12.0) };
     let head = &current.head;
@@ -320,8 +438,15 @@ fn show_head(
         room,
     );
     let task = request.task.as_ref().map(|id| cx.conversation.task(id));
-    let more = !head.pieces.is_empty() || task.is_some();
-    let words = title.size().y + if more { 19.0 } else { 0.0 };
+    let who = task.map(|task| task.map_or("a subagent".to_owned(), words::task_title));
+    // A path that has no room in the line stands below it, complete.
+    let apart = Apart::of(ui, &head.pieces, who.as_deref(), room);
+    let line = head.pieces.len() > usize::from(apart.is_some()) || who.is_some();
+    let words = title.size().y
+        + if line { 19.0 } else { 0.0 }
+        + apart
+            .as_ref()
+            .map_or(0.0, |apart| apart.galley.size().y + 3.0);
     let height = words.max(TILE);
     let size = egui::vec2(width, above + height + below);
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
@@ -342,8 +467,7 @@ fn show_head(
     let small = || kit::font(12.5);
     let quiet = theme::TEXT_TERTIARY;
     let mut name = head.title.clone();
-    if let Some(task) = task {
-        let who = task.map_or("a subagent".to_owned(), words::task_title);
+    if let Some(who) = who {
         let color = kit::color_of(&who);
         line.x = kit::text(ui, line, "Asked by", small(), quiet, end - line.x) + 8.0;
         let mark = egui::pos2(line.x + 7.0, line.y);
@@ -352,7 +476,25 @@ fn show_head(
         line.x = kit::text(ui, line, &who, kit::bold(12.5), color, end - line.x) + 6.0;
         name.push_str(&format!(" Asked by the subagent {who}"));
     }
-    for piece in &head.pieces {
+    let apart_at = apart.as_ref().map(|apart| apart.index);
+    if let Some(Apart { galley, icon, .. }) = apart {
+        let top = rect.top() + above + (height - words) / 2.0 + words - galley.size().y;
+        let mut place = egui::pos2(at.x, top);
+        if let Some(path) = icon {
+            kit::file_icon(ui, place + egui::vec2(7.5, 8.0), 15.0, &path);
+            place.x += 21.0;
+        }
+        ui.painter().galley(place, galley, theme::TEXT_SECONDARY);
+    }
+    for (index, piece) in head.pieces.iter().enumerate() {
+        if apart_at == Some(index) {
+            let (Piece::File(words) | Piece::Code(words) | Piece::Words(words, _)) = piece else {
+                continue;
+            };
+            name.push(' ');
+            name.push_str(words);
+            continue;
+        }
         let room = end - line.x;
         match piece {
             Piece::Words(words, color) => {
@@ -371,7 +513,7 @@ fn show_head(
                 kit::file_icon(ui, mark, 15.0, path);
                 line.x += 21.0;
                 let color = theme::TEXT_SECONDARY;
-                let room = room - 21.0 - 60.0;
+                let room = room - 21.0;
                 line.x = kit::text(ui, line, path, kit::mono(12.5), color, room) + 7.0;
                 name.push(' ');
                 name.push_str(path);
@@ -380,6 +522,56 @@ fn show_head(
         }
     }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &name));
+    rect
+}
+
+/// The path or the folder of the head, when the line has no room for it.
+struct Apart {
+    index: usize,
+    galley: std::sync::Arc<egui::Galley>,
+    /// The path whose icon stands before it.
+    icon: Option<String>,
+}
+
+impl Apart {
+    fn of(ui: &Ui, pieces: &[Piece], who: Option<&str>, room: f32) -> Option<Self> {
+        let wide = |words: &str, font| {
+            let color = theme::TEXT_SECONDARY;
+            ui.painter()
+                .layout_no_wrap(words.to_owned(), font, color)
+                .size()
+                .x
+        };
+        let mut whole = who.map_or(0.0, |who| {
+            wide("Asked by", kit::font(12.5)) + 8.0 + 21.0 + wide(who, kit::bold(12.5)) + 6.0
+        });
+        let mut found = None;
+        for (index, piece) in pieces.iter().enumerate() {
+            whole += match piece {
+                Piece::Words(words, _) => wide(words, kit::font(12.5)) + 6.0,
+                Piece::Code(words) => {
+                    found = Some((index, words, kit::mono(12.0), false));
+                    wide(words, kit::mono(12.0)) + 6.0
+                }
+                Piece::File(path) => {
+                    found = Some((index, path, kit::mono(12.5), true));
+                    21.0 + wide(path, kit::mono(12.5)) + 7.0
+                }
+                Piece::Counts(..) => 60.0,
+            };
+        }
+        let (index, words, font, is_file) = found.filter(|_| whole > room)?;
+        let icon = is_file.then(|| words.clone());
+        let width = room - if is_file { 21.0 } else { 0.0 };
+        let color = theme::TEXT_SECONDARY;
+        let mut job = egui::text::LayoutJob::simple(words.clone(), font, color, width);
+        job.wrap.break_anywhere = true;
+        Some(Self {
+            index,
+            galley: ui.painter().layout_job(job),
+            icon,
+        })
+    }
 }
 
 /// Lines added and removed, from `left` on. Returns where they end.
@@ -466,7 +658,10 @@ type Coloring = (usize, Receiver<Colors>);
 
 /// The top of the card for a permission, and everything that is asked for,
 /// complete. What the top says completely is not said again.
-fn permission(asked: &Permission, cx: &Cx<'_>) -> (Head, Vec<TextBlock>, Vec<Coloring>) {
+///
+/// The last number is how many of the texts say what it is about.
+fn permission(asked: &Permission, cx: &Cx<'_>) -> (Head, Vec<TextBlock>, Vec<Coloring>, usize) {
+    let mut lead = None;
     let mut texts = Vec::new();
     let mut colors = Vec::new();
     let mut pieces = Vec::new();
@@ -487,13 +682,15 @@ fn permission(asked: &Permission, cx: &Cx<'_>) -> (Head, Vec<TextBlock>, Vec<Col
                     pieces.push(Piece::Words(words.to_owned(), theme::WARNING));
                 }
                 texts.push(block);
+                lead.get_or_insert(texts.len());
                 if let Some(at) = directory.as_ref().filter(|at| at.as_path() != cx.folder) {
-                    let at = path(at, cx.folder);
-                    if one && at.chars().count() <= BESIDE {
+                    let at = reveal(&whole_path(at, cx.folder));
+                    if one && at.marks.is_empty() && at.text.chars().count() <= BESIDE {
                         pieces.push(Piece::Words("in".to_owned(), theme::TEXT_TERTIARY));
-                        pieces.push(Piece::Code(at));
+                        pieces.push(Piece::Code(at.text));
                     } else {
-                        texts.push(headline(&format!("In {at}")));
+                        texts.push(headline("In"));
+                        texts.push(revealed(at));
                     }
                 }
             }
@@ -501,25 +698,29 @@ fn permission(asked: &Permission, cx: &Cx<'_>) -> (Head, Vec<TextBlock>, Vec<Col
                 (icon, tone) = (LineIcon::Pen, theme::SUCCESS);
                 let alone = one && changes.len() == 1;
                 for change in changes {
-                    let name = path(&change.path, cx.folder);
-                    let shown = reveal(&name);
+                    let shown = reveal(&whole_path(&change.path, cx.folder));
                     let moved = matches!(change.kind, FileChangeKind::Moved { .. });
-                    if alone && !moved && shown.marks.is_empty() && name.chars().count() <= BESIDE {
-                        pieces.push(Piece::File(name));
+                    let short = shown.text.chars().count() <= BESIDE;
+                    if alone && !moved && shown.marks.is_empty() && short {
+                        pieces.push(Piece::File(shown.text));
+                        lead.get_or_insert(0);
                         if let Some((added, removed)) = changes::counts(&change.diff) {
                             pieces.push(Piece::Counts(added, removed));
                         }
                     } else {
                         let verb = match &change.kind {
-                            FileChangeKind::Added => "New file".to_owned(),
-                            FileChangeKind::Modified => "Edit".to_owned(),
-                            FileChangeKind::Deleted => "Delete".to_owned(),
+                            FileChangeKind::Added => "New file",
+                            FileChangeKind::Modified => "Edit",
+                            FileChangeKind::Deleted => "Delete",
                             FileChangeKind::Moved { from } => {
-                                format!("Move from {}", path(from, cx.folder))
+                                texts.push(headline("Move from"));
+                                texts.push(revealed(reveal(&whole_path(from, cx.folder))));
+                                "To"
                             }
                         };
-                        texts.push(headline(&verb));
+                        texts.push(headline(verb));
                         texts.push(revealed(shown));
+                        lead.get_or_insert(texts.len());
                     }
                     change_texts(change, &mut texts, &mut colors);
                 }
@@ -558,6 +759,7 @@ fn permission(asked: &Permission, cx: &Cx<'_>) -> (Head, Vec<TextBlock>, Vec<Col
             }
         }
     }
+    let lead = lead.unwrap_or(1);
     if !one {
         (icon, tone) = (LineIcon::Shield, theme::WARNING);
     }
@@ -567,7 +769,7 @@ fn permission(asked: &Permission, cx: &Cx<'_>) -> (Head, Vec<TextBlock>, Vec<Col
         title,
         pieces,
     };
-    (head, texts, colors)
+    (head, texts, colors, lead)
 }
 
 fn change_texts(change: &FileChange, texts: &mut Vec<TextBlock>, colors: &mut Vec<Coloring>) {
@@ -582,6 +784,35 @@ fn change_texts(change: &FileChange, texts: &mut Vec<TextBlock>, colors: &mut Ve
         }
         None => {}
     }
+}
+
+/// A plan with parts that a page of it would leave out, all of it as text:
+/// what is approved has to be in sight.
+fn as_written(plan: &str) -> Option<Shown> {
+    const UNSEEN: [&str; 9] = [
+        "<!",
+        "<?",
+        "<script",
+        "<style",
+        "<template",
+        "<title",
+        "<iframe",
+        "<noscript",
+        "<details",
+    ];
+    let plan = plan.replace("\r\n", "\n");
+    let shown = reveal(&plan);
+    // The two that emoji are written with change no words.
+    let emoji = |mark: &std::ops::Range<usize>| {
+        matches!(&shown.text[mark.clone()], "\\u{FE0F}" | "\\u{200D}")
+    };
+    let lower = plan.to_lowercase();
+    // A definition that nothing uses is a comment for who knows the trick.
+    let defined = |line: &str| line.trim_start().starts_with('[') && line.contains("]:");
+    let unseen = UNSEEN.iter().any(|part| lower.contains(part))
+        || (lower.contains('<') && lower.contains(" hidden"))
+        || plan.lines().any(defined);
+    (unseen || !shown.marks.iter().all(emoji)).then_some(shown)
 }
 
 /// The steps of a plan: the numbered lines outside of its code.
@@ -645,6 +876,7 @@ impl Current {
         let mut words = None;
         let mut replies = Vec::new();
         let mut colors = Vec::new();
+        let mut lead = 0;
         let plain = |icon, tone, title: &str| Head {
             icon,
             tone,
@@ -654,7 +886,8 @@ impl Current {
         let (head, content) = match &request.kind {
             RequestKind::Permission(asked) => {
                 words = asked.reason.as_ref();
-                let (head, texts, found) = permission(asked, cx);
+                let (head, texts, found, first) = permission(asked, cx);
+                lead = first;
                 colors = found;
                 (head, Some(Content::Texts(texts)))
             }
@@ -666,8 +899,16 @@ impl Current {
                     count => format!("Plan \u{b7} {count} steps"),
                 };
                 head.pieces.push(Piece::Words(what, theme::TEXT_TERTIARY));
-                let doc = (!text.is_empty()).then(|| Content::Plan(Box::new(Doc::of(text))));
-                (head, doc)
+                let content = if text.is_empty() {
+                    None
+                } else if let Some(written) = as_written(text) {
+                    let words = "Parts of this plan would not show, so it is as it was written:";
+                    let note = TextBlock::of(Style::small(theme::WARNING), words);
+                    Some(Content::Texts(vec![note, revealed(written)]))
+                } else {
+                    Some(Content::Plan(Box::new(Doc::of(text))))
+                };
+                (head, content)
             }
             RequestKind::Questions(questions) => {
                 words = questions.text.as_ref();
@@ -703,6 +944,11 @@ impl Current {
             height: 0.0,
             shown: 0.0,
             more: 0,
+            seen: Seen::default(),
+            lead,
+            first: 0.0,
+            most: 0.0,
+            tight: false,
         }
     }
 
@@ -733,10 +979,17 @@ impl Current {
                     Err(error) => error == TryRecvError::Empty,
                 });
             self.height = -4.0;
-            for text in texts.iter_mut() {
+            self.first = 0.0;
+            for (index, text) in texts.iter_mut().enumerate() {
                 self.height += text.lay_out(ui, width) + 4.0;
+                if index + 1 == self.lead {
+                    self.first = self.height;
+                }
             }
         }
+        self.first = self.first.clamp(FIRST, self.most.max(FIRST));
+        let rest = if self.height > self.first { MORE } else { 0.0 };
+        let most = most.max(self.first + rest);
         if self.height > 0.0 || matches!(content, Content::Plan(_)) {
             // The line that tells of the rest keeps its room at the end.
             let long = self.height > most;
@@ -838,7 +1091,8 @@ impl Current {
         let indent = label.size().x + 8.0;
         let width = ui.available_width() - indent;
         let whole = words.lay_out(ui, width);
-        let most = 5.0 * words.row_height();
+        let rows = if self.tight { 2.0 } else { 5.0 };
+        let most = rows * words.row_height();
         let size = egui::vec2(ui.available_width(), whole.min(most));
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         let middle = rect.top() + words.row_height() / 2.0;
@@ -1508,4 +1762,30 @@ fn edit(ui: &mut Ui, id: Id, text: &mut String, hint: &str, secret: bool, size: 
     );
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, hint));
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_of_the_head_and_the_start_of_the_box_have_to_be_in_sight() {
+        let mut seen = Seen::default();
+        egui::__run_test_ui(|ui| {
+            ui.set_clip_rect(Rect::from_min_max(
+                egui::pos2(0.0, 100.0),
+                egui::pos2(300.0, 200.0),
+            ));
+            let rect =
+                |top, bottom| Rect::from_min_max(egui::pos2(0.0, top), egui::pos2(300.0, bottom));
+            // Only the end of the box shows, as with the controls below it.
+            seen.look(ui, rect(-60.0, 0.0), Some(rect(0.0, 150.0)), FIRST);
+            assert!(!seen.all() && !seen.content);
+            // The end of the head, then its top: a tall one takes two looks.
+            seen.look(ui, rect(50.0, 170.0), Some(rect(170.0, 400.0)), FIRST);
+            assert!(!seen.all());
+            seen.look(ui, rect(110.0, 230.0), Some(rect(150.0, 400.0)), FIRST);
+            assert!(seen.top && seen.title && seen.content);
+        });
+    }
 }

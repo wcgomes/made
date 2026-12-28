@@ -157,11 +157,16 @@ pub(super) fn readable(text: &str) -> String {
 
 /// A path as shown: from `folder` on when it is inside.
 pub(super) fn path(path: &Path, folder: &Path) -> String {
+    sanitize_text(&whole_path(path, folder))
+}
+
+/// [`path`] with its hidden characters, for [`reveal`].
+pub(super) fn whole_path(path: &Path, folder: &Path) -> String {
     let inside = path
         .strip_prefix(folder)
         .ok()
         .filter(|rest| !rest.as_os_str().is_empty());
-    sanitize_text(&inside.unwrap_or(path).to_string_lossy())
+    inside.unwrap_or(path).to_string_lossy().into_owned()
 }
 
 #[cfg(test)]

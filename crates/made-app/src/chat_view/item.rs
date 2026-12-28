@@ -18,7 +18,9 @@ use made_chat::{
     Conversation, Diff, FileChangeKind, Image, ImageSource, Item, ItemKind, ItemState, NoticeKind,
     Output, QuestionRecord, StepState, TaskId, TaskKind, TaskState, ToolUse, Written,
 };
-use made_explorer::markup::links::{FileRef, PathBase};
+use made_explorer::markup::links::{
+    classify, drive_path, FileRef, LinkTarget, PathBase, TargetKind,
+};
 
 use super::changes::{self, Changed};
 use super::escape::{one_line, path, plain, readable, reveal, Shown};
@@ -134,6 +136,22 @@ pub(super) enum Target {
 pub(super) struct Stop(pub(super) Id);
 
 impl Cx<'_> {
+    /// The image, or few pixels of it for a place among many. One of a file is
+    /// read again when that changed.
+    pub(super) fn image(&mut self, source: &ImageSource, small: bool) -> Look {
+        if let ImageSource::File(path) = source {
+            let found = self.files.look(path, self.now);
+            if found != FileLook::Waiting {
+                self.images.follow(path, found);
+            }
+        }
+        if small {
+            self.images.look_small(self.ctx, source)
+        } else {
+            self.images.look(self.ctx, source)
+        }
+    }
+
     fn may_feed(&mut self) -> bool {
         self.unfed |= !self.feed;
         self.fed |= self.feed;
@@ -994,18 +1012,12 @@ impl Body {
                         (known, source) => known == source,
                     };
                     if let Some(at) = images.iter().position(full) {
-                        let look = cx.images.look(cx.ctx, &images[at].source);
+                        let look = cx.image(&images[at].source, false);
                         // Its place is another one when it is here.
                         if look == Look::Waiting {
                             return None;
                         }
-                        let (placed, _) = place_images(
-                            cx.ctx,
-                            images,
-                            self.width - part.indent,
-                            false,
-                            cx.images,
-                        );
+                        let (placed, _) = place_images(images, self.width - part.indent, false, cx);
                         let place = placed[at].1.y_range();
                         return Some(Rangef::new(part.top + place.min, part.top + place.max));
                     }
@@ -1187,6 +1199,28 @@ pub(super) fn target(file: &FileRef, folder: &Path) -> PathBuf {
         at.pop();
     }
     at.join(&file.path)
+}
+
+/// The file that a link of an answer leads to, and the line in it.
+pub(super) fn leads_to(link: &LinkTarget, folder: &Path) -> Option<(PathBuf, Option<u32>)> {
+    let (mut path, fragment) = match &link.kind {
+        TargetKind::File(file) => (target(file, folder), file.fragment.clone()),
+        TargetKind::Other { scheme } => match drive_path(&link.raw) {
+            Some(drive) => (PathBuf::from(drive.path), drive.fragment),
+            // `main.rs:42` reads like a scheme.
+            None => {
+                let rest = link.raw.trim().get(scheme.len() + 1..)?;
+                let numbers = rest.split(':').all(|part| part.parse::<u32>().is_ok());
+                if !scheme.contains('.') || !numbers {
+                    return None;
+                }
+                (folder.join(link.raw.trim()), None)
+            }
+        },
+        _ => return None,
+    };
+    let line = line_of(&mut path, fragment.as_deref());
+    Some((path, line))
 }
 
 /// The line that `src/main.rs:42` or `#L42` names, taken off the path.
@@ -1659,9 +1693,7 @@ impl Part {
             Content::Lines { block, .. } => {
                 lines_height(ui, block, width, (cx.screen * 0.6).clamp(120.0, 420.0))
             }
-            Content::Images { images, right } => {
-                place_images(ui.ctx(), images, width, *right, cx.images).1
-            }
+            Content::Images { images, right } => place_images(images, width, *right, cx).1,
             Content::Label(..) | Content::Ending(..) => 20.0,
             Content::Page { .. } => CARD_LINE,
             Content::CopyAnswer => COPY,
@@ -1744,7 +1776,7 @@ impl Part {
                 follow,
             } => paint_lines(ui, block, rect, id, name, *follow, cx),
             Content::Images { images, right } => {
-                let (placed, _) = place_images(ui.ctx(), images, rect.width(), *right, cx.images);
+                let (placed, _) = place_images(images, rect.width(), *right, cx);
                 for (index, (image, (look, place))) in images.iter().zip(&placed).enumerate() {
                     let at = place.translate(rect.min.to_vec2());
                     paint_image(ui, image, *look, at, *right, id.with(index), cx);
@@ -1865,17 +1897,11 @@ fn paint_words(ui: &Ui, rect: Rect, words: &str, font: FontId, color: Color32) {
 type PlacedImages = Vec<(Look, Rect)>;
 
 /// Places images beside and below each other, and tells how tall that is.
-fn place_images(
-    ctx: &egui::Context,
-    images: &[Image],
-    width: f32,
-    sent: bool,
-    known: &mut Images,
-) -> (PlacedImages, f32) {
+fn place_images(images: &[Image], width: f32, sent: bool, cx: &mut Cx<'_>) -> (PlacedImages, f32) {
     let gap = if sent { 8.0 } else { 16.0 };
     let looks: Vec<Look> = images
         .iter()
-        .map(|image| known.look(ctx, &image.source))
+        .map(|image| cx.image(&image.source, false))
         .collect();
     let shown = looks
         .iter()
@@ -2122,7 +2148,7 @@ pub(super) fn small_button(ui: &Ui, center: Pos2, words: &str, id: Id, cx: &mut 
 pub(super) fn page_words(kind: PageKind, look: FileLook) -> String {
     let words = words::page(kind);
     match look {
-        FileLook::Here(size) if kind != PageKind::Page => {
+        FileLook::Here(size, _) if kind != PageKind::Page => {
             format!("{words} \u{b7} {}", words::size(size))
         }
         _ => words.to_owned(),
@@ -2641,15 +2667,15 @@ fn take_output(output: DocumentOutput, top: f32, cx: &mut Cx<'_>) {
         let range = Rangef::new(reveal.range.min + top, reveal.range.max + top);
         cx.reveal = Some((range, reveal.to_top));
     }
+    let raw = output.raw.filter(|_| output.link.is_some());
+    if let Some((path, line)) = raw.and_then(|raw| leads_to(&classify(&raw), cx.folder)) {
+        cx.intents.push(ChatIntent::OpenFile { path, line });
+        return;
+    }
     match output.link {
         Some(LinkActivation::Web(address)) => cx.intents.push(ChatIntent::OpenLink(address)),
-        Some(LinkActivation::File(file)) => {
-            let mut path = target(&file, cx.folder);
-            let line = line_of(&mut path, file.fragment.as_deref());
-            cx.intents.push(ChatIntent::OpenFile { path, line });
-        }
         Some(LinkActivation::Notice(words)) => cx.note = Some(words),
-        None => {}
+        Some(LinkActivation::File(_)) | None => {}
     }
 }
 

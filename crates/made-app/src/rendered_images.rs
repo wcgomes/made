@@ -159,6 +159,8 @@ impl ImageSource {
 pub(crate) enum Named<'a> {
     /// `None` for a name that is no text.
     File(Option<&'a FileRef>),
+    /// A path that begins with a drive letter.
+    Drive(&'a str),
     Web(&'a str),
     Data(&'a str),
 }

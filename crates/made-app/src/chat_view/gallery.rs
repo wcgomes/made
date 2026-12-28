@@ -588,7 +588,7 @@ fn show_image(ui: &mut Ui, image: &Image, rect: Rect, id: Id, cx: &mut Cx<'_>) -
     let place = rect.with_max_y(rect.top() + THUMB);
     let radius = CornerRadius::same(12);
     let name = image_name(image).unwrap_or_else(|| "Image".to_owned());
-    let mut look = cx.images.look_small(ui.ctx(), &image.source);
+    let mut look = cx.image(&image.source, true);
     let gone = match &image.source {
         ImageSource::File(path) => cx.files.look(path, cx.now) == FileLook::Gone,
         _ => false,
