@@ -1133,6 +1133,10 @@ impl Composer {
         if !self.can_send(cx.conversation) {
             return;
         }
+        // What comes of it shows where the list is.
+        if self.list.is_some() {
+            self.closed = self.list.take();
+        }
         match cx.conversation.typed(&self.written()) {
             Typed::Own { function, name } => {
                 if may_change(cx.conversation) {

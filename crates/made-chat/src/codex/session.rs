@@ -822,6 +822,9 @@ impl Session {
     }
 
     fn notice_once(&mut self, kind: NoticeKind, text: &str) {
+        if is_about_our_hooks(text) {
+            return;
+        }
         if !text.is_empty() && self.notices.insert(text.to_owned()) {
             let id = format!("notice-{}", self.number());
             self.put(Item::new(id, notice(kind, text), ItemState::Done));
@@ -1244,4 +1247,12 @@ fn server_call(tool: &Tool) -> Option<(String, String, Value)> {
         called.to_owned(),
         arguments.unwrap_or_else(|| json!({})),
     ))
+}
+
+/// Codex gives the hooks of Made's own package less time than they ask for.
+/// They work all the same, and the user can do nothing about it.
+fn is_about_our_hooks(warning: &str) -> bool {
+    warning.starts_with("clamping ")
+        && warning.contains(" hook timeout ")
+        && warning.contains("made-codex")
 }

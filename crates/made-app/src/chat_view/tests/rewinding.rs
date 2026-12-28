@@ -470,7 +470,13 @@ fn a_command_of_the_terminal_offers_the_terminal() {
         only_there: vec!["rewind".into(), "undo".into()],
         ..OwnFunctions::default()
     });
-    run(&mut bench, "/rewind");
+    bench.write("/rewind");
+    bench.frames(2);
+    let words = |bench: &Bench| bench.has("No command");
+    assert!(words(&bench), "the list is open");
+    bench.key(Key::Enter);
+    bench.frames(2);
+    assert!(!words(&bench), "it would cover the note");
     assert!(bench.taken().is_empty(), "nothing reaches the model");
     assert!(bench.has("/rewind works only in the terminal"));
     assert_eq!(bench.view.draft().0, "/rewind", "the text stays");

@@ -2163,8 +2163,15 @@ fn paint_page(ui: &mut Ui, path: &Path, kind: PageKind, rect: Rect, id: Id, cx: 
     ui.painter().rect_filled(rect, radius, kit::PANEL);
     kit::file_icon(ui, icon, 28.0, &name);
     let mut right = egui::pos2(rect.right() - 13.0, rect.center().y);
+    // Beside the browser there is little room, and the name comes first.
+    let narrow = rect.width() < 480.0;
     if cx.browser {
-        let button = Button::new("Open beside chat", Kind::Soft).icon(LineIcon::Globe);
+        let words = "Open beside chat";
+        let short = if narrow { "Open" } else { words };
+        let button = Button {
+            name: words,
+            ..Button::new(short, Kind::Soft).icon(LineIcon::Globe)
+        };
         let (end, pressed) = button.before(ui, right, id.with("page"), cx);
         right.x = end - 4.0;
         if pressed {
@@ -2174,7 +2181,12 @@ fn paint_page(ui: &mut Ui, path: &Path, kind: PageKind, rect: Rect, id: Id, cx: 
     }
     let mut end = right.x;
     if kind == PageKind::Page {
-        let source = Button::new("Open source", Kind::Ghost);
+        let words = "Open source";
+        let short = if narrow { "Source" } else { words };
+        let source = Button {
+            name: words,
+            ..Button::new(short, Kind::Ghost)
+        };
         let (begins, pressed) = source.before(ui, right, id.with("source"), cx);
         end = begins;
         if pressed {

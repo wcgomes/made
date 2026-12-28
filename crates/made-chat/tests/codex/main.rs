@@ -1578,6 +1578,26 @@ fn closing_ends_the_program_and_what_it_started() {
 }
 
 #[test]
+fn a_warning_shows_unless_it_is_about_the_hooks_of_made() {
+    let mut chat = Chat::new();
+    let ours = "clamping SessionEnd hook timeout to 3s in /h/plugins/made-codex/hooks.json";
+    let other = "clamping SessionEnd hook timeout to 3s in /h/plugins/other/hooks.json";
+    chat.say("warning", json!({ "message": ours }));
+    chat.say("warning", json!({ "message": other }));
+    chat.ask("hello");
+    let shown: Vec<_> = chat
+        .conversation
+        .items(None)
+        .iter()
+        .filter_map(|item| match &item.kind {
+            ItemKind::Notice(notice) => Some(notice.text.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shown, [other]);
+}
+
+#[test]
 fn no_content_reaches_debug_or_errors() {
     const MARK: &str = "MARKER-7f3a";
     let mut chat = Chat::new();
