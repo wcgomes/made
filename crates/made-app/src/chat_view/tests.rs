@@ -450,6 +450,19 @@ impl Bench {
         self.agent.taken()
     }
 
+    /// The same while the keyboard is in the field, whose cursor blinks.
+    #[track_caller]
+    fn assert_idle_beside_the_cursor(&mut self) {
+        let field = self.view.field_id();
+        let held = self.holds(field);
+        self.ctx.memory_mut(|memory| memory.surrender_focus(field));
+        self.assert_idle();
+        if held {
+            self.ctx.memory_mut(|memory| memory.request_focus(field));
+            self.frames(2);
+        }
+    }
+
     /// Whether the view leaves the window alone.
     #[track_caller]
     fn assert_idle(&mut self) {

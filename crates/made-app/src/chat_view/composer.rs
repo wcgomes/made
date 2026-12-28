@@ -226,9 +226,7 @@ impl Composer {
     ) {
         self.form = given.form;
         for message in std::mem::take(&mut self.returned) {
-            let command = message.command.as_ref();
-            let command = command.map(|command| command_name(cx.conversation, command));
-            self.put_back(command, &message.text, &message.mentions, &message.images);
+            self.put_back(ui, field, &message, cx.conversation);
         }
         self.insert(ui, field, cx.folder);
         self.check_images(ui, field, cx.conversation);
@@ -339,9 +337,13 @@ impl Composer {
                 }
             }
             if control(LineIcon::Pen, "Edit", "edit", cx) {
-                let command = prompt.command.as_ref();
-                let command = command.map(|command| command_name(cx.conversation, command));
-                self.put_back(command, &prompt.text, &prompt.mentions, &prompt.images);
+                self.returned.push(UserMessage {
+                    text: prompt.text.clone(),
+                    command: prompt.command.clone(),
+                    mentions: prompt.mentions.clone(),
+                    images: prompt.images.clone(),
+                });
+                ui.ctx().request_repaint();
                 cx.intents.push(ChatIntent::RemoveQueued(queued.id()));
             }
         }
@@ -385,21 +387,30 @@ impl Composer {
 
     /// Puts a message that is not in the conversation back into the field,
     /// before what is there.
-    fn put_back(
-        &mut self,
-        command: Option<String>,
-        text: &str,
-        mentions: &[Mention],
-        images: &[Image],
-    ) {
-        let (read, whole) = self.images.read(text, images, self.form);
+    fn put_back(&mut self, ui: &Ui, field: Id, message: &UserMessage, conversation: &Conversation) {
+        let text = message.text.as_str();
+        let (read, whole) = self.images.read(text, &message.images, self.form);
+        let command = message.command.as_ref();
+        let command = command.map(|command| command_name(conversation, command));
         let mut all = with_command(command, &read);
-        if !self.text.trim().is_empty() {
+        if self.text.trim().is_empty() {
+            self.text = all;
+            self.set_cursor(ui, field, self.text.len());
+        } else {
             all.push('\n');
-            all.push_str(&self.text);
+            let more = all.chars().count();
+            self.text.insert_str(0, &all);
+            // Who is writing goes on in the same place.
+            if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), field) {
+                if let Some(mut cursor) = state.cursor.char_range() {
+                    cursor.primary.index.0 += more;
+                    cursor.secondary.index.0 += more;
+                    state.cursor.set_char_range(Some(cursor));
+                    egui::TextEdit::store_state(ui.ctx(), field, state);
+                }
+            }
         }
-        self.text = all;
-        for mention in mentions {
+        for mention in &message.mentions {
             if let Some(token) = text.get(mention.at.clone()) {
                 self.named.push(Named {
                     token: token.to_owned(),

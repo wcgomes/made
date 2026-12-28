@@ -11,7 +11,7 @@ use egui_kittest::wgpu::{create_render_state, default_wgpu_setup, WgpuTestRender
 use egui_kittest::Harness;
 use made_chat::{
     Choice, Cover, Effect, Lasts, OptionKind, OptionValue, Permission, PlanApproval, Question,
-    QuestionOption, Questions, Reason, Request, RequestKind, Subject, Task, TaskKind, Text,
+    QuestionOption, Questions, Reason, Request, RequestKind, Scope, Subject, Task, TaskKind, Text,
     Written,
 };
 
@@ -646,6 +646,35 @@ fn scene(name: &str, bench: &mut Bench) {
             bench.key_with(Key::Enter, Modifiers::SHIFT);
             bench.write("The second one is cut off.");
         }
+        "references" => {
+            bench.enter();
+            bench.write("Compare ");
+            for name in ["before.png", "after.png"] {
+                let mut image = picture(300, 200);
+                image.name = Some(name.into());
+                bench.view.attach_image(image);
+                bench.frames(3);
+                bench.write(if name == "before.png" {
+                    "with "
+                } else {
+                    "and say what moved. The title in "
+                });
+            }
+            bench.settle();
+            let chip = bench.at("Image #2").center();
+            bench.frame(vec![egui::Event::PointerMoved(chip)]);
+            bench.frames(2);
+        }
+        "context" => {
+            bench.wait(1.0);
+            bench.say(Event::Context(Some(made_chat::ContextUse {
+                used: 148_000,
+                total: 200_000,
+            })));
+            bench.frames(2);
+            bench.press("74% of the context");
+        }
+        name if name.starts_with("back-") => taking_back(name, bench),
         "options" => {
             bench.wait(1.0);
             bench.press("Permissions: Ask first");
@@ -714,6 +743,68 @@ fn scene(name: &str, bench: &mut Bench) {
     }
 }
 
+/// The states of taking back and of branching.
+fn taking_back(name: &str, bench: &mut Bench) {
+    let own = match name {
+        "back-done" | "back-losing" | "back-branch" => rewinding::opencode(),
+        "back-stay" | "back-escape" => rewinding::codex(),
+        "back-only-there" => made_chat::OwnFunctions {
+            only_there: vec!["rewind".into()],
+            ..made_chat::OwnFunctions::default()
+        },
+        _ => rewinding::claude(),
+    };
+    rewinding::give(bench, own);
+    bench.enter();
+    let only: &[Scope] = &[Scope::Files];
+    let list = rewinding::points([only, rewinding::ALL, rewinding::ALL]);
+    match name {
+        "back-commands" => bench.write("/"),
+        "back-escape" => bench.key(Key::Escape),
+        "back-only-there" => rewinding::run(bench, "/rewind"),
+        "back-list" => {
+            rewinding::run(bench, "/rewind");
+            bench.say(list);
+        }
+        "back-branch" => {
+            rewinding::run(bench, "/fork");
+            bench.say(list);
+        }
+        "back-stay" => {
+            bench.key(Key::Escape);
+            bench.key(Key::Escape);
+            bench.say(rewinding::points([&[Scope::Conversation]; 3]));
+            bench.frames(3);
+            bench.key(Key::Enter);
+        }
+        "back-confirm" => {
+            rewinding::run(bench, "/rewind");
+            bench.say(list);
+            bench.frames(3);
+            bench.key(Key::ArrowUp);
+            bench.key(Key::Enter);
+            let files = ["/work/project/src/parser.rs", "/work/project/src/view.rs"];
+            bench.say(rewinding::preview("p2", &files));
+        }
+        "back-told" => {
+            let rewound = made_chat::Rewound {
+                skipped: 1,
+                ..rewinding::rewound(made_chat::Function::TakeBack, "Fix the last block")
+            };
+            bench.view.rewound(rewound, &bench.chat);
+        }
+        _ => {
+            bench.say(Event::Restorable(true));
+            let rewound = rewinding::rewound(made_chat::Function::TakeBack, "Rename the module");
+            bench.view.rewound(rewound, &bench.chat);
+            if name == "back-losing" {
+                bench.frames(3);
+                bench.press("Bring back");
+            }
+        }
+    }
+}
+
 pub(super) fn tasks() -> Vec<Event> {
     let now = SystemTime::now();
     let ago = |seconds| now.checked_sub(Duration::from_secs(seconds));
@@ -743,7 +834,19 @@ pub(super) fn tasks() -> Vec<Event> {
     ]
 }
 
-const SCENES: [&str; 42] = [
+const SCENES: [&str; 54] = [
+    "references",
+    "context",
+    "back-commands",
+    "back-escape",
+    "back-only-there",
+    "back-list",
+    "back-branch",
+    "back-stay",
+    "back-confirm",
+    "back-told",
+    "back-done",
+    "back-losing",
     "whole",
     "agents",
     "agents-shown",

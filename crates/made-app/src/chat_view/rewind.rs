@@ -47,6 +47,11 @@ struct Open {
     /// `None` for the last row.
     row: Option<usize>,
     confirm: Option<Confirm>,
+    /// It is only the question before something that can lose changes for
+    /// good, which the agent would do at once.
+    losing: bool,
+    /// Since when that is in sight.
+    since: Option<f64>,
     /// Brings the row into view, once it is drawn.
     scroll: bool,
     /// It has the keyboard.
@@ -90,10 +95,10 @@ impl Rewind {
                 if own.take_back.is_some_and(|back| back.chosen) {
                     self.list(Function::TakeBack, cx.intents);
                 } else {
-                    cx.intents.push(ChatIntent::TakeBackLast);
+                    self.act(Function::TakeBack, cx);
                 }
             }
-            Wants::Own(Function::Restore, _) => cx.intents.push(ChatIntent::Restore),
+            Wants::Own(Function::Restore, _) => self.act(Function::Restore, cx),
             Wants::Own(Function::Branch, name) => {
                 let chosen = own.branch.is_some_and(|branch| branch.before_message);
                 if chosen && name.is_none() && !cx.conversation.items(None).is_empty() {
@@ -118,16 +123,29 @@ impl Rewind {
         }
     }
 
+    /// Does what the agent does at once, or asks first when it can lose what
+    /// was changed by hand since messages were taken back.
+    fn act(&mut self, function: Function, cx: &mut Cx<'_>) {
+        let back = cx.conversation.capabilities().own.take_back;
+        let loses = match back.map(|back| back.files) {
+            Some(FileRule::Always(rule) | FileRule::Chosen(rule)) => rule.loses_changes_meanwhile,
+            _ => false,
+        };
+        self.told = None;
+        if loses && cx.conversation.can_restore() {
+            self.open = Some(Open {
+                losing: true,
+                ..Open::new(function)
+            });
+        } else {
+            cx.intents.push(at_once(function));
+        }
+    }
+
     fn list(&mut self, function: Function, intents: &mut Vec<ChatIntent>) {
         intents.push(ChatIntent::ListPoints);
         self.told = None;
-        self.open = Some(Open {
-            function,
-            row: None,
-            confirm: None,
-            scroll: true,
-            held: false,
-        });
+        self.open = Some(Open::new(function));
     }
 
     /// Escape with nothing else to do. Twice opens the list of messages, where
@@ -239,7 +257,7 @@ impl Rewind {
         let button = if told.terminal {
             Some((terminal, ChatIntent::UseTerminal))
         } else {
-            restore.map(|_| (back, ChatIntent::Restore))
+            restore.map(|_| (back, at_once(Function::Restore)))
         };
         // It cannot be closed while it is the way back.
         let closes = restore.is_none();
@@ -264,6 +282,7 @@ impl Rewind {
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &spoken));
         let mut at = egui::pos2(rect.right() - 10.0, rect.center().y);
         let mut close = false;
+        let mut again = false;
         if closes {
             let place = Rect::from_center_size(at - egui::vec2(14.0, 0.0), egui::Vec2::splat(28.0));
             let id = base.with("told-close");
@@ -272,13 +291,20 @@ impl Rewind {
         }
         if let Some((button, intent)) = button {
             if button.before(ui, at, base.with("told-act"), cx).1 {
-                cx.intents.push(intent);
+                again = intent == ChatIntent::Restore;
+                if !again {
+                    cx.intents.push(intent);
+                }
                 close = true;
             }
         }
         ui.add_space(10.0);
         if close {
             self.told = None;
+        }
+        if again {
+            self.act(Function::Restore, cx);
+            ui.ctx().request_repaint();
         }
     }
 
@@ -327,7 +353,26 @@ impl Rewind {
     }
 }
 
+fn at_once(function: Function) -> ChatIntent {
+    match function {
+        Function::Restore => ChatIntent::Restore,
+        _ => ChatIntent::TakeBackLast,
+    }
+}
+
 impl Open {
+    fn new(function: Function) -> Self {
+        Self {
+            function,
+            row: None,
+            confirm: None,
+            losing: false,
+            since: None,
+            scroll: true,
+            held: false,
+        }
+    }
+
     /// The keyboard is on the whole, and Tab goes to the buttons in it.
     fn hold_keyboard(&mut self, ui: &Ui, id: Id, cx: &Cx<'_>) {
         if !cx.active {
@@ -338,7 +383,8 @@ impl Open {
         response.widget_info(|| {
             let name = match self.function {
                 Function::Branch => "Branch the conversation",
-                _ => "Go back to a message",
+                Function::Restore => "Bring the messages back",
+                Function::TakeBack => "Go back to a message",
             };
             egui::WidgetInfo::labeled(egui::Role::Dialog, true, name)
         });
@@ -347,7 +393,7 @@ impl Open {
             ui.memory_mut(|memory| memory.request_focus(id));
         }
         let filter = EventFilter {
-            tab: self.confirm.is_none(),
+            tab: self.confirm.is_none() && !self.losing,
             horizontal_arrows: true,
             vertical_arrows: true,
             escape: true,
@@ -357,6 +403,9 @@ impl Open {
 
     /// Returns whether it is done.
     fn show(&mut self, ui: &mut Ui, id: Id, most: f32, cx: &mut Cx<'_>) -> bool {
+        if self.losing {
+            return self.show_losing(ui, id, cx);
+        }
         let points = match cx.conversation.points() {
             Asked::Here(points) => points,
             Asked::Refused(error) => {
@@ -384,7 +433,12 @@ impl Open {
                 return false;
             };
             let after = rows.len() - at - 1;
-            return match confirm.show(ui, id, rows[at], after, most, cx) {
+            let chosen = Chosen {
+                point: rows[at],
+                after,
+                stays: why_it_stays(&rows, at),
+            };
+            return match confirm.show(ui, id, &chosen, most, cx) {
                 Answer::None => false,
                 Answer::Back => {
                     self.confirm = None;
@@ -397,6 +451,47 @@ impl Open {
             };
         }
         self.show_list(ui, id, &rows, points.more, most, cx)
+    }
+
+    /// Asks before changes made by hand are lost. Returns whether it is done.
+    fn show_losing(&mut self, ui: &mut Ui, id: Id, cx: &mut Cx<'_>) -> bool {
+        if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+            return true;
+        }
+        let restores = self.function == Function::Restore;
+        let (title, label, files) = if restores {
+            (
+                "Bring the messages back?",
+                "Bring back",
+                "The files that these messages changed go back with them.",
+            )
+        } else {
+            (
+                "Take back one more message?",
+                "Take back",
+                "The files that the message changed go back too.",
+            )
+        };
+        let mut done = false;
+        question(ui, title, |ui| {
+            fact(ui, LineIcon::Pen, theme::TEXT_PRIMARY, files);
+            let words = "What was changed by hand in such a file since messages were taken back \
+                         is lost for good.";
+            fact(ui, LineIcon::Warning, theme::WARNING, words);
+            let since = *self.since.get_or_insert(cx.now);
+            let open = seen(ui, since, cx.now);
+            ui.horizontal(|ui| {
+                let mut button = Button::new(label, Kind::Danger);
+                button.waits = !open;
+                if button.show(ui, id.with("losing"), cx) && open {
+                    cx.intents.push(at_once(self.function));
+                    done = true;
+                }
+                let cancel = Button::new("Cancel", Kind::Ghost);
+                done |= cancel.show(ui, id.with("cancel"), cx);
+            });
+        });
+        done
     }
 
     fn show_words(
@@ -507,7 +602,9 @@ impl Open {
                         continue;
                     }
                     let id = id.with(("row", index));
-                    if show_row(ui, rect, id, rows.get(index).copied(), index == row, now) {
+                    let point = rows.get(index).copied();
+                    let stays = (!branch).then(|| why_it_stays(rows, index)).flatten();
+                    if show_row(ui, rect, id, point, stays, index == row, now) {
                         chosen = Some(index);
                     }
                 }
@@ -550,6 +647,7 @@ fn show_row(
     rect: Rect,
     id: Id,
     point: Option<&Point>,
+    stays: Option<&str>,
     marked: bool,
     now: SystemTime,
 ) -> bool {
@@ -583,6 +681,8 @@ fn show_row(
     let open = point.is_none_or(|point| point.can_branch || !point.scopes.is_empty());
     if !open {
         details = "This message cannot be taken back".to_owned();
+    } else if let Some(stays) = stays {
+        details = format!("Only files go back: {stays}");
     }
     let center = rect.center().y;
     let left = rect.left() + 10.0;
@@ -622,6 +722,55 @@ fn show_row(
     open && response.clicked()
 }
 
+/// Why the conversation cannot go back to before the message `index` although
+/// its files can.
+fn why_it_stays(rows: &[&Point], index: usize) -> Option<&'static str> {
+    let stays = |index: usize| {
+        rows.get(index)
+            .is_some_and(|point| !point.scopes.is_empty() && !point.scopes.iter().any(goes_back))
+    };
+    let first = index == 0 && !stays(1);
+    stays(index).then_some(if first {
+        "nothing comes before the first message"
+    } else {
+        "the conversation was compacted after it"
+    })
+}
+
+fn goes_back(scope: &Scope) -> bool {
+    *scope != Scope::Files
+}
+
+/// Whether what is in sight `since` then was there long enough to be read.
+fn seen(ui: &Ui, since: f64, now: f64) -> bool {
+    let left = since + SEEN - now;
+    if left > 0.0 {
+        let left = Duration::from_secs_f64(left + 0.005);
+        ui.ctx().request_repaint_after(left);
+    }
+    left <= 0.0
+}
+
+/// The place of a question with its title.
+fn question(ui: &mut Ui, title: &str, content: impl FnOnce(&mut Ui)) {
+    egui::Frame::new()
+        .inner_margin(Margin {
+            left: 10,
+            right: 10,
+            top: 8,
+            bottom: 8,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
+            let title = egui::RichText::new(title)
+                .font(kit::bold(15.0))
+                .color(theme::TEXT_PRIMARY);
+            ui.add(egui::Label::new(title).selectable(false));
+            content(ui);
+        });
+}
+
 fn ago_words(seconds: u64) -> String {
     match seconds {
         0..60 => "Just now".to_owned(),
@@ -656,14 +805,22 @@ struct Files<'a> {
     rule: Option<Restored>,
 }
 
+/// The message that the question is about.
+struct Chosen<'a> {
+    point: &'a Point,
+    /// How many came later.
+    after: usize,
+    /// Why the conversation cannot go back there.
+    stays: Option<&'static str>,
+}
+
 impl Confirm {
-    /// Says what will happen, and asks. `after` messages came later.
+    /// Says what will happen, and asks.
     fn show(
         &mut self,
         ui: &mut Ui,
         id: Id,
-        point: &Point,
-        after: usize,
+        chosen: &Chosen<'_>,
         most: f32,
         cx: &mut Cx<'_>,
     ) -> Answer {
@@ -673,6 +830,7 @@ impl Confirm {
         let Some(back) = cx.conversation.capabilities().own.take_back else {
             return Answer::Back;
         };
+        let point = chosen.point;
         let empty = Asked::Not;
         let preview = match back.files {
             FileRule::Stay => &empty,
@@ -681,41 +839,26 @@ impl Confirm {
         let choice = point.scopes.len() > 1;
         let files = files_told(back.files, preview, &point.scopes, choice);
         let mut answer = Answer::None;
-        egui::Frame::new()
-            .inner_margin(Margin {
-                left: 10,
-                right: 10,
-                top: 8,
-                bottom: 8,
-            })
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
-                let title = egui::RichText::new("Go back to before this message?")
-                    .font(kit::bold(15.0))
-                    .color(theme::TEXT_PRIMARY);
-                ui.add(egui::Label::new(title).selectable(false));
-                let buttons = Button::HEIGHT + 12.0;
-                let room = (most - 16.0 - 30.0 - buttons - 20.0).max(48.0);
-                egui::ScrollArea::vertical()
-                    .id_salt(id.with("facts"))
-                    .auto_shrink([false, true])
-                    .min_scrolled_height(room)
-                    .max_height(room)
-                    .show(ui, |ui| self.show_facts(ui, point, after, &files, cx));
-                answer = self.show_buttons(ui, id, point, &files, cx);
-            });
+        question(ui, "Go back to before this message?", |ui| {
+            let buttons = Button::HEIGHT + 12.0;
+            let room = (most - 16.0 - 30.0 - buttons - 20.0).max(48.0);
+            egui::ScrollArea::vertical()
+                .id_salt(id.with("facts"))
+                .auto_shrink([false, true])
+                .min_scrolled_height(room)
+                .max_height(room)
+                .show(ui, |ui| self.show_facts(ui, chosen, &files, cx));
+            answer = self.show_buttons(ui, id, point, &files, cx);
+        });
         answer
     }
 
-    fn show_facts(
-        &self,
-        ui: &mut Ui,
-        point: &Point,
-        after: usize,
-        files: &Option<Files<'_>>,
-        cx: &Cx<'_>,
-    ) {
+    fn show_facts(&self, ui: &mut Ui, chosen: &Chosen<'_>, files: &Option<Files<'_>>, cx: &Cx<'_>) {
+        let Chosen {
+            point,
+            after,
+            stays,
+        } = *chosen;
         ui.spacing_mut().item_spacing.y = 9.0;
         egui::Frame::new()
             .fill(kit::CODE)
@@ -734,7 +877,10 @@ impl Confirm {
                 job.wrap.max_rows = 2;
                 ui.add(egui::Label::new(job).selectable(false));
             });
-        if point.scopes.iter().any(|scope| *scope != Scope::Files) {
+        if let Some(stays) = stays {
+            let words = format!("The conversation stays as it is: {stays}.");
+            fact(ui, LineIcon::Place, theme::TEXT_SECONDARY, &words);
+        } else {
             let words = match after {
                 0 => "The message and its answer leave the conversation.".to_owned(),
                 1 => "The message leaves the conversation, with the one after it and their \
@@ -781,6 +927,9 @@ impl Confirm {
             let words = "Commands that run in the background end.";
             fact(ui, LineIcon::Prompt, theme::WARNING, words);
         }
+        if stays.is_some() {
+            return;
+        }
         let words = match back {
             Some(back) if back.restorable => "It can be brought back until the next message.",
             Some(back) if back.returns_unsent => {
@@ -813,14 +962,7 @@ impl Confirm {
         if files.is_some() && self.since.is_none() {
             self.since = Some(cx.now);
         }
-        let left = self
-            .since
-            .map_or(f64::INFINITY, |since| since + SEEN - cx.now);
-        let open = left <= 0.0;
-        if left.is_finite() && !open {
-            let left = Duration::from_secs_f64(left + 0.005);
-            ui.ctx().request_repaint_after(left);
-        }
+        let open = self.since.is_some_and(|since| seen(ui, since, cx.now));
         let mut answer = Answer::None;
         ui.horizontal(|ui| {
             for scope in &scopes {
@@ -949,7 +1091,8 @@ fn not_covered(kinds: &[NotCovered]) -> String {
             NotCovered::Subagents => "what subagents changed",
             NotCovered::Links => "links",
             NotCovered::LargeFiles => "new files over 2 MB",
-            NotCovered::OutsideGit => "files outside of a Git project",
+            NotCovered::OutsideGit => "files outside of this folder or of a Git project",
+            NotCovered::Ignored => "files that Git ignores",
         })
         .collect();
     match words.split_last() {
@@ -1112,10 +1255,11 @@ mod tests {
             NotCovered::LargeFiles,
             NotCovered::Subagents,
         ];
-        assert_eq!(not_covered(&all[..1]), "files outside of a Git project");
+        let outside = "files outside of this folder or of a Git project";
+        assert_eq!(not_covered(&all[..1]), outside);
         assert_eq!(
             not_covered(&all),
-            "files outside of a Git project, new files over 2 MB and what subagents changed"
+            format!("{outside}, new files over 2 MB and what subagents changed")
         );
     }
 }
