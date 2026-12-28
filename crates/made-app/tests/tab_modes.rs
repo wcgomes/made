@@ -381,6 +381,14 @@ impl Fixture {
         ]));
     }
 
+    fn effort_is(&self, effort: &str) {
+        self.agent.say(Event::Options(vec![AgentOption::new(
+            OptionKind::Effort,
+            Some(effort.into()),
+            vec![OptionValue::new(effort, effort)],
+        )]));
+    }
+
     /// The user sends `text`, and the agent takes it and answers.
     fn talk(&mut self, id: WorkspaceId, text: &str, conversation: &str) {
         self.begin_answer(id, text, conversation);
@@ -1465,6 +1473,34 @@ fn a_terminal_in_which_nothing_was_said_opens_a_new_conversation() {
     it.wait_opened(1);
     let opened = &it.agent.opened()[0];
     assert!(opened.conversation.is_none() && opened.options.is_empty());
+}
+
+#[test]
+fn an_effort_that_the_terminal_does_not_take_is_told() {
+    if isolated("an_effort_that_the_terminal_does_not_take_is_told") {
+        return;
+    }
+    let mut it = Fixture::new(TabModes::always(TabMode::Chat));
+    let folder = it.folder("project");
+    let id = it.chat(&OWN, &folder);
+    it.effort_is("high");
+    it.talk(id, "hello", "conversation-1");
+    it.toggle(id);
+    assert!(it.text(id).contains("The effort of"));
+}
+
+#[test]
+fn an_effort_that_a_service_keeps_asks_nothing() {
+    if isolated("an_effort_that_a_service_keeps_asks_nothing") {
+        return;
+    }
+    let mut it = Fixture::new(TabModes::always(TabMode::Chat));
+    let folder = it.folder("project");
+    let id = it.chat(&SERVICE, &folder);
+    it.effort_is("high");
+    it.talk(id, "hello", "conversation-1");
+    it.toggle(id);
+    it.wait(|it| it.shows_terminal(id));
 }
 
 #[test]

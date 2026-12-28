@@ -1151,7 +1151,8 @@ impl Workbench {
                     *kind == OptionKind::Effort
                         && decl.options.iter().all(|(known, _)| known != kind)
                 };
-                if chat.options_in_use().iter().any(is_lost) {
+                // A shared service keeps it with the conversation.
+                if own && chat.options_in_use().iter().any(is_lost) {
                     lines.push(format!("The effort of {label} may be another one there."));
                 }
                 // What never opened had no permission mode to keep.
