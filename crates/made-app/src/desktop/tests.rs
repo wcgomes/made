@@ -657,7 +657,14 @@ fn live_desktop_editor_is_written_and_closed() {
     std::fs::write(&file, "before").unwrap();
     let file = file.to_str().unwrap();
     // It fails, and touches nothing, when the editor already runs.
-    let opened = live.json("one", &["launch", editor, "--no-attach", "--arg", file]);
+    // Notepad ends without a window in the empty home of this test.
+    let own: Vec<String> = ["USERPROFILE", "APPDATA"]
+        .iter()
+        .filter_map(|name| Some(format!("{name}={}", std::env::var(name).ok()?)))
+        .collect();
+    let mut launch = vec!["launch", editor, "--no-attach", "--arg", file];
+    launch.extend(own.iter().flat_map(|variable| ["--env", variable.as_str()]));
+    let opened = live.json("one", &launch);
     let process = &opened["data"]["pid"];
     // The program that starts can hand the document to another process.
     let window = || {
