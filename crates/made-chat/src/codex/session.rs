@@ -527,7 +527,7 @@ impl Session {
                 // Something a library printed.
                 Err(_) => return,
             },
-            Message::TooLong { start, .. } => return self.too_long(&start),
+            Message::TooLong { start, end } => return self.too_long(&start, &end),
         };
         if message.get("method").is_none() {
             return self.response(message);
@@ -540,8 +540,9 @@ impl Session {
     }
 
     /// Of a message over the limit only the ends are known. The method, the
-    /// number and the identifiers are at the start.
-    fn too_long(&mut self, start: &[u8]) {
+    /// number and the identifiers are at the start; only an error has its
+    /// number at the end.
+    fn too_long(&mut self, start: &[u8], end: &[u8]) {
         let field = |name: &str| -> Option<Value> {
             let name = format!("\"{name}\":").into_bytes();
             let at = start.windows(name.len()).position(|part| part == name)?;
@@ -557,10 +558,26 @@ impl Session {
             .take(64)
             .any(|part| part == b"\"method\":\"");
         if !has_method {
-            let Some(what) = field("id")
-                .and_then(|id| id.as_u64())
-                .and_then(|id| self.ours.remove(&id))
-            else {
+            let place = |name: &[u8]| start.windows(name.len()).position(|part| part == name);
+            let result = place(b"\"result\":");
+            let is_error = place(b"\"error\":")
+                .is_some_and(|error| result.is_none_or(|result| error < result));
+            let last = || {
+                let at = end.windows(5).rposition(|part| part == b"\"id\":")?;
+                let digits = end[at + 5..]
+                    .iter()
+                    .take_while(|byte| byte.is_ascii_digit());
+                String::from_utf8(digits.copied().collect())
+                    .ok()?
+                    .parse()
+                    .ok()
+            };
+            let number = if start.starts_with(b"{\"error\":") {
+                last()
+            } else {
+                field("id").and_then(|id| id.as_u64())
+            };
+            let Some(what) = number.and_then(|id| self.ours.remove(&id)) else {
                 return;
             };
             return match what {
@@ -577,7 +594,23 @@ impl Session {
                 Ours::Initialize | Ours::Account | Ours::Thread => {
                     self.fail(Reason::Protocol.into());
                 }
-                _ => {}
+                // Without these the choices are shorter, or a list is older.
+                Ours::Models
+                | Ours::Skills
+                | Ours::Terminals(_)
+                | Ours::Agent(_)
+                | Ours::Join(_)
+                | Ours::Other => {}
+                // Somebody waits. That it was done is known, but not what
+                // came of it.
+                what => {
+                    let answer = if is_error {
+                        Err(json!({ "message": "The error is over 8 MB." }))
+                    } else {
+                        Ok(Value::Null)
+                    };
+                    self.answered_by(what, answer);
+                }
             };
         }
         let method = word("method").unwrap_or_default();
@@ -633,6 +666,10 @@ impl Session {
                 .map(Value::take)
                 .unwrap_or_default()),
         };
+        self.answered_by(what, answer);
+    }
+
+    fn answered_by(&mut self, what: Ours, answer: Result<Value, Value>) {
         match (what, answer) {
             (Ours::Initialize, answer) => self.greeted(answer),
             (Ours::Account, answer) => self.account(&answer.unwrap_or_default()),
@@ -997,10 +1034,11 @@ impl Session {
                 // It arrives complete, and its end is the user's answer.
                 if !self.questions.contains_key(&item.id) {
                     item.state = ItemState::Running;
-                    self.questions.insert(item.id.clone(), item.clone());
+                    let id = item.id.clone();
+                    self.questions.insert(id.clone(), item.clone());
                     self.put(item);
                     let asked = requests::message(thread, raw, value);
-                    self.show_request(format!("question-{raw}").into(), asked);
+                    self.show_request(question_id(&id), asked);
                 }
                 return;
             }
@@ -1078,9 +1116,15 @@ impl Session {
         };
         let replies = replies(&record.questions, text);
         self.question_ends(&item, replies);
-        self.request_ended(&format!("question-{raw}").into());
+        self.request_ended(&question_id(&item));
         true
     }
+}
+
+/// The request of a question in a message, by its item. The conversations of
+/// subagents number theirs alike.
+pub(super) fn question_id(item: &ItemId) -> RequestId {
+    format!("question-{}", item.as_str()).into()
 }
 
 fn with_text(params: &Value, text: &str) -> Value {

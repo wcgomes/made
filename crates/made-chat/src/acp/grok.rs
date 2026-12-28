@@ -121,6 +121,9 @@ fn about<'a>(value: &'a Value, key: &str) -> &'a Value {
     meta.get(key).unwrap_or(&Value::Null)
 }
 
+/// The names under which its tools take a file or folder.
+const PATHS: [&str; 4] = ["file_path", "target_file", "path", "target_directory"];
+
 fn name(call: &Value) -> &str {
     string(about(call, "x.ai/tool"), "name")
         .or_else(|| string(call, "title"))
@@ -154,11 +157,7 @@ impl Agent for Grok {
     fn role(&self, call: &Value) -> Role {
         let input = call.get("rawInput").unwrap_or(&Value::Null);
         let given = |key: &str| string(input, key);
-        let path = || {
-            ["file_path", "target_file", "path", "target_directory"]
-                .iter()
-                .find_map(|key| given(key))
-        };
+        let path = || PATHS.iter().find_map(|key| given(key));
         let description = given("description").map(Text::from);
         let tool = |what, told| Role::Tool {
             what,
@@ -231,6 +230,19 @@ impl Agent for Grok {
                 },
                 role => role,
             },
+        }
+    }
+
+    fn lacks_file(&self, call: &Value) -> bool {
+        let input = call.get("rawInput").unwrap_or(&Value::Null);
+        let has = |key: &&str| string(input, key).is_some();
+        let has_path = PATHS
+            .iter()
+            .any(|key| string(input, key).is_some_and(|path| !path.is_empty()));
+        match name(call) {
+            "search_replace" => !has_path || !["old_string", "new_string"].iter().all(has),
+            "read_file" | "list_dir" => !has_path,
+            _ => false,
         }
     }
 

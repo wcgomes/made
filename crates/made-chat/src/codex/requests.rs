@@ -7,7 +7,7 @@ use serde_json::{json, Map, Value};
 
 use super::content::{list, pretty, questions, string};
 use crate::{
-    Access, Answer, Choice, ChoiceId, Cover, Effect, FileChange, FilePath, Incomplete, Lasts,
+    Access, Answer, Choice, ChoiceId, Cover, Diff, Effect, FileChange, FilePath, Incomplete, Lasts,
     Permission, PlanApproval, Question, QuestionOption, Questions, Reply, Request, RequestKind,
     Subject, Text, Written,
 };
@@ -107,7 +107,9 @@ pub(super) fn read(
         }
         "item/fileChange/requestApproval" => {
             let changes = string(params, "itemId").map(changes).unwrap_or_default();
-            let incomplete = changes.is_empty().then_some(Incomplete::Missing);
+            let is_known = |change: &FileChange| change.diff != Diff::Unknown;
+            let is_whole = !changes.is_empty() && changes.iter().all(is_known);
+            let incomplete = (!is_whole).then_some(Incomplete::Missing);
             let mut subjects = vec![Subject::Changes(changes)];
             if let Some(root) = string(params, "grantRoot") {
                 subjects.push(Subject::Files {
@@ -232,8 +234,8 @@ pub(super) fn plan(
         form: Form::Plan,
     };
     let kind = RequestKind::Plan(PlanApproval {
+        incomplete: text.trim().is_empty().then_some(Incomplete::Missing),
         text,
-        incomplete: None,
         choices: vec![implement, stay],
     });
     (asked, kind)
@@ -320,8 +322,15 @@ fn quoted(word: &str) -> String {
 fn command(params: &Value) -> (Vec<Subject>, Option<Incomplete>) {
     let mut subjects = Vec::new();
     let directory = string(params, "cwd").map(FilePath::from);
-    if let Some(command) = string(params, "command").filter(|command| !command.is_empty()) {
-        subjects.push(if string(params, "kind") == Some("writeStdin") {
+    let is_input = string(params, "kind") == Some("writeStdin");
+    let sent = params.get("command").filter(|command| !command.is_null());
+    let command = sent
+        .and_then(Value::as_str)
+        // What is written to a running command may be an empty line.
+        .filter(|command| !command.is_empty() && (is_input || !command.trim().is_empty()));
+    let mut lacks = sent.is_some() && command.is_none();
+    if let Some(command) = command {
+        subjects.push(if is_input {
             Subject::Other {
                 label: "Input for a running command",
                 content: command.into(),
@@ -338,13 +347,14 @@ fn command(params: &Value) -> (Vec<Subject>, Option<Incomplete>) {
         .filter(|network| network.is_object())
     {
         let host = string(network, "host").unwrap_or_default();
+        lacks |= host.trim().is_empty();
         let address = match string(network, "protocol") {
             Some(protocol) => format!("{protocol}://{host}"),
             None => host.to_owned(),
         };
         subjects.push(Subject::Address(address.into()));
     }
-    let incomplete = subjects.is_empty().then_some(Incomplete::Missing);
+    let incomplete = (lacks || subjects.is_empty()).then_some(Incomplete::Missing);
     if let Some(more) = params.get("additionalPermissions") {
         permissions(more, &mut subjects);
     }
@@ -494,7 +504,9 @@ fn server(
             input: input.map(pretty).unwrap_or_default(),
         }],
         reason: Some(words.into()),
-        incomplete: input.is_none().then_some(Incomplete::Missing),
+        // The words name the tool where nothing else does.
+        incomplete: (input.is_none() || title.is_none() && words.trim().is_empty())
+            .then_some(Incomplete::Missing),
         choices,
     };
     let asked = asked(Form::ServerTool(kept));

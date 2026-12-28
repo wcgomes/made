@@ -58,6 +58,10 @@ trait Agent: Send {
     /// What a tool call does, from all that is known about it.
     fn role(&self, call: &Value) -> Role;
 
+    /// Whether the input of a tool that works with files lacks the file or
+    /// what changes in it. An empty text that is there is content.
+    fn lacks_file(&self, call: &Value) -> bool;
+
     /// What a call put out, where the protocol's own fields do not say it.
     fn output(&self, call: &Value) -> Output {
         Output::from_content(call)

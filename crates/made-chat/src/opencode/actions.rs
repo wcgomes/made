@@ -77,10 +77,6 @@ impl Worker {
     // Messages.
 
     fn prompt(&mut self, id: PromptId, prompt: Prompt) -> Step {
-        if let Err(error) = self.begin_session()? {
-            self.emit(Event::PromptRefused { prompt: id, error });
-            return Ok(());
-        }
         let mut files = Vec::new();
         for mention in &prompt.mentions {
             let path = mention.path.as_path();
@@ -95,22 +91,21 @@ impl Worker {
             files.push(file);
         }
         for image in &prompt.images {
-            let uri = match &image.source {
-                ImageSource::Data { media_type, bytes } => {
-                    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-                    format!("data:{};base64,{data}", media_type.as_str())
-                }
-                ImageSource::File(path) => match url::Url::from_file_path(path.as_path()) {
-                    Ok(uri) => uri.into(),
-                    Err(()) => continue,
-                },
-                ImageSource::Remote(_) | ImageSource::Missing => continue,
+            let Some(uri) = address(&image.source) else {
+                // Without it the message says something else.
+                let error = Reason::Refused.into();
+                self.emit(Event::PromptRefused { prompt: id, error });
+                return Ok(());
             };
             let mut file = json!({ "uri": uri });
             if let Some(name) = &image.name {
                 file["name"] = name.as_str().into();
             }
             files.push(file);
+        }
+        if let Err(error) = self.begin_session()? {
+            self.emit(Event::PromptRefused { prompt: id, error });
+            return Ok(());
         }
 
         let mut body = json!({ "text": prompt.text.as_str(), "delivery": "steer" });
@@ -301,8 +296,10 @@ impl Worker {
     }
 
     /// A message of the user appeared. When it is not one that was sent from
-    /// here, it is what the oldest command has become.
-    pub(super) fn found_message(&mut self, id: &str) {
+    /// here, it is what the oldest command has become that it can be of.
+    /// Others come from other windows. A command puts the words after it into
+    /// its message; of one without any, nothing tells it apart.
+    pub(super) fn found_message(&mut self, id: &str, text: &str) {
         if self
             .sent
             .iter()
@@ -310,9 +307,18 @@ impl Worker {
         {
             return;
         }
-        let command =
-            |sent: &&mut Sent| sent.message.is_none() && matches!(sent.how, How::Command(_));
-        if let Some(sent) = self.sent.iter_mut().find(command) {
+        let fits = |sent: &Sent, has_words: bool| match &sent.how {
+            How::Command(typed) if sent.message.is_none() => {
+                let mut words = typed.text.split_whitespace().peekable();
+                words.peek().is_some() == has_words
+                    && words.all(|word| text.contains(word.trim_matches(['"', '\''])))
+            }
+            _ => false,
+        };
+        let command = [true, false]
+            .into_iter()
+            .find_map(|has_words| self.sent.iter().position(|sent| fits(sent, has_words)));
+        if let Some(sent) = command.and_then(|index| self.sent.get_mut(index)) {
             sent.message = Some(id.to_owned());
             if let How::Command(typed) = &sent.how {
                 self.typed.insert(id.to_owned(), typed.clone());
@@ -552,6 +558,23 @@ fn offers(request: &Request, answer: &Answer) -> bool {
             .iter()
             .any(|offered| offered.id == *choice && offered.effect != Effect::Allow),
         _ => false,
+    }
+}
+
+/// Where the service finds an image. `None` for one that is not there.
+fn address(image: &ImageSource) -> Option<String> {
+    match image {
+        ImageSource::Data { media_type, bytes } => {
+            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+            Some(format!("data:{};base64,{data}", media_type.as_str()))
+        }
+        ImageSource::File(path) => {
+            made_platform::open_regular_nonblocking(path).ok()?;
+            url::Url::from_file_path(path.as_path())
+                .ok()
+                .map(Into::into)
+        }
+        ImageSource::Remote(_) | ImageSource::Missing => None,
     }
 }
 

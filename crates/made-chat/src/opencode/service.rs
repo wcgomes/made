@@ -118,6 +118,12 @@ impl Finder {
         let (Some(url), Some(pid)) = (recorded["url"].as_str(), recorded["pid"].as_u64()) else {
             return Ok(Found::Silent);
         };
+        // The address of a service that ended may be another program's by now,
+        // which is not to get the password.
+        let is_running = |pid: u32| made_platform::process_parent(pid).is_some();
+        if !u32::try_from(pid).is_ok_and(is_running) {
+            return Ok(Found::Silent);
+        }
         let password = recorded["password"].as_str().unwrap_or_default();
         let endpoint = Endpoint::new(url, password).ok_or_else(|| {
             let detail = "OpenCode's service is not at an address of this computer.";

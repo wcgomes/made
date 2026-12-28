@@ -26,12 +26,14 @@ pub enum Peer {
 
 impl Peer {
     pub fn say(&mut self, message: &Value) {
+        self.say_as_written(&message.to_string());
+    }
+
+    pub fn say_as_written(&mut self, message: &str) {
         match self {
             Self::Program { says, .. } => writeln!(says, "{message}").unwrap(),
             #[cfg(unix)]
-            Self::Server(socket) => socket
-                .send(tungstenite::Message::text(message.to_string()))
-                .unwrap(),
+            Self::Server(socket) => socket.send(tungstenite::Message::text(message)).unwrap(),
         }
     }
 

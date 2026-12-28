@@ -382,6 +382,7 @@ impl Session {
         self.current.clear();
         self.followed.clear();
         self.waiting.clear();
+        self.sending.clear();
         self.commands.clear();
         self.running = false;
         self.stopping = false;
@@ -429,6 +430,10 @@ impl Session {
 
     /// Notes what the program may no longer have once `message` is stored.
     pub(super) fn expect_cut(&mut self, message: &str) {
+        let is_noted = |it: &Unproven| self.waiting.contains(&it.message);
+        if self.unproven.as_ref().is_some_and(is_noted) {
+            return;
+        }
         let Some(cut) = self.cut.clone() else {
             return;
         };
@@ -462,7 +467,7 @@ impl Session {
         false
     }
 
-    fn stored_prompts(&mut self, until: Option<&str>) -> Vec<ItemId> {
+    pub(super) fn stored_prompts(&mut self, until: Option<&str>) -> Vec<ItemId> {
         self.settle_branch();
         let files = self.files();
         let found = files.and_then(|files| files.prompts(until, POINTS));

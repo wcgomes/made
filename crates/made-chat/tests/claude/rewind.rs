@@ -340,6 +340,38 @@ fn a_program_that_goes_on_with_the_messages_is_found_out() {
 }
 
 #[test]
+fn a_message_that_is_stored_at_once_is_not_one_that_was_taken_back() {
+    let mut long = store();
+    // Reading it takes longer than storing the message.
+    for index in 0..20_000 {
+        let filler = json!({ "type": "progress", "data": index });
+        long.add(&format!("p{index}"), filler);
+    }
+    let mut chat = long.open();
+    chat.list();
+    chat.take_back("u2", Scope::Conversation);
+    chat.restart();
+    chat.greet(json!({}));
+    assert!(chat.rewound().is_complete());
+    chat.settings();
+
+    let folder = chat.home.path().join("claude/projects/project");
+    let mut file = std::fs::File::options()
+        .append(true)
+        .open(folder.join(RESUMED).with_extension("jsonl"))
+        .unwrap();
+    let (_, sent) = chat.send("Another");
+    let line = json!({ "type": "user", "uuid": sent["uuid"], "parentUuid": "a1",
+        "message": { "role": "user", "content": "Another" } });
+    writeln!(file, "{line}").unwrap();
+    chat.fate(&sent, "started");
+    chat.begin();
+    chat.finish(json!({ "user_message_uuids": [sent["uuid"]] }));
+    chat.idle(Outcome::Completed);
+    assert_eq!(chat.texts().len(), 3);
+}
+
+#[test]
 fn files_go_back_first_and_then_the_conversation() {
     let mut chat = open();
     chat.take_back("u2", Scope::Both);

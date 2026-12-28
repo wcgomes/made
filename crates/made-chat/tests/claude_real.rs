@@ -722,3 +722,37 @@ fn messages_are_taken_back_to_a_compaction_and_no_further() {
     assert_eq!(read(&file), "two");
     chat.connection.close(Duration::from_secs(5));
 }
+
+#[test]
+#[ignore = "uses the installed Claude Code and its sign-in"]
+fn a_message_that_a_stop_gives_up_comes_back() {
+    let (folder, _temp) = folder();
+    let mut chat = Chat::open(&folder, None);
+    chat.idle(Outcome::None);
+    let _cleanup = Cleanup(chat.conversation.id().unwrap().as_str().to_owned());
+    chat.ask("Run with Bash exactly: sleep 20 && echo done. Reply ok.");
+    let runs = |item: &Item| {
+        item.state == ItemState::Running
+            && matches!(&item.kind, ItemKind::Tool(tool) if matches!(tool.what, ToolUse::Command { .. }))
+    };
+    chat.until(|chat| chat.items(None).back().is_some_and(runs));
+    let id = chat.conversation.enqueue(Prompt {
+        text: "Reply only: kiwi.".into(),
+        ..Prompt::default()
+    });
+    let action = chat.conversation.prompt_now(id).unwrap();
+    chat.act(action);
+    chat.act(Action::Stop);
+    // It is in the conversation or with the user again, and never neither.
+    let failed = |chat: &Conversation| {
+        let mut queue = chat.queue().iter();
+        queue.any(|it| matches!(it.state(), made_chat::QueuedState::Refused(_)))
+    };
+    chat.until(|chat| {
+        matches!(chat.activity(), Activity::Idle(_)) && (chat.queue().is_empty() || failed(chat))
+    });
+    let shown = chat.story().iter().any(|line| line.contains("kiwi"));
+    println!("# shown {shown}, returned {}", failed(&chat.conversation));
+    assert_ne!(shown, failed(&chat.conversation));
+    chat.connection.close(Duration::from_secs(5));
+}

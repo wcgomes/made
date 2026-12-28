@@ -66,6 +66,12 @@ pub fn open(
 
 struct Antigravity;
 
+fn name(call: &Value) -> &str {
+    string(call, "name")
+        .or_else(|| string(call, "title"))
+        .unwrap_or("Unknown tool")
+}
+
 impl Agent for Antigravity {
     fn needed(&self) -> &'static str {
         NEEDED
@@ -94,9 +100,7 @@ impl Agent for Antigravity {
     fn role(&self, call: &Value) -> Role {
         let input = call.get("rawInput").unwrap_or(&Value::Null);
         let given = |key: &str| string(input, key);
-        let name = string(call, "name")
-            .or_else(|| string(call, "title"))
-            .unwrap_or("Unknown tool");
+        let name = name(call);
         let description = given("toolSummary").map(Text::from);
         let (what, told): (_, &[&str]) = match name {
             "run_command" => (
@@ -133,6 +137,18 @@ impl Agent for Antigravity {
             description,
             told,
         }
+    }
+
+    fn lacks_file(&self, call: &Value) -> bool {
+        let input = call.get("rawInput").unwrap_or(&Value::Null);
+        let texts: &[&str] = match name(call) {
+            "read_file" => &[],
+            "write_file" => &["Content"],
+            "edit_file" => &["Target", "Replacement"],
+            _ => return false,
+        };
+        string(input, "Path").is_none_or(str::is_empty)
+            || texts.iter().any(|key| string(input, key).is_none())
     }
 
     /// Of a command the program tells the time and the exit code in words

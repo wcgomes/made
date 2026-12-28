@@ -226,6 +226,29 @@ fn choice(agent: &dyn Agent, option: &Value) -> Option<Choice> {
     Some(choice)
 }
 
+/// Whether the input did not say what the tool does. An agent's role has an
+/// empty text then.
+fn lacks_text(what: &ToolUse) -> bool {
+    match what {
+        ToolUse::Command { command: text, .. }
+        | ToolUse::Fetch(text)
+        | ToolUse::WebSearch(text)
+        | ToolUse::Search { pattern: text, .. } => text.trim().is_empty(),
+        _ => false,
+    }
+}
+
+/// Whether a change came without its file or its new text. Without an earlier
+/// text the file is new.
+fn lacks_change(call: &Value) -> bool {
+    list(call, "content")
+        .iter()
+        .filter(|part| string(part, "type") == Some("diff"))
+        .any(|part| {
+            string(part, "path").is_none_or(str::is_empty) || string(part, "newText").is_none()
+        })
+}
+
 /// Everything that is asked for.
 fn subjects(agent: &dyn Agent, call: &Value) -> (Vec<Subject>, Option<Incomplete>) {
     let name = string(call, "name")
@@ -240,9 +263,15 @@ fn subjects(agent: &dyn Agent, call: &Value) -> (Vec<Subject>, Option<Incomplete
     let is_empty = match given {
         Value::Null => true,
         Value::Object(fields) => fields.is_empty(),
+        Value::Array(parts) => parts.is_empty(),
+        Value::String(text) => text.trim().is_empty(),
         _ => false,
     };
-    let (first, told) = match agent.role(call) {
+    let role = agent.role(call);
+    let lacks = lacks_change(call)
+        || matches!(&role, Role::Tool { what, .. } if lacks_text(what))
+        || changes.is_empty() && agent.lacks_file(call);
+    let (first, told) = match role {
         Role::Tool { what, told, .. } => match what {
             ToolUse::Command { command, directory } => {
                 (Subject::Command { command, directory }, told)
@@ -258,7 +287,7 @@ fn subjects(agent: &dyn Agent, call: &Value) -> (Vec<Subject>, Option<Incomplete
         _ => (whole(), &[][..]),
     };
     let is_whole = matches!(first, Subject::Tool { .. });
-    let incomplete = (is_whole && is_empty).then_some(Incomplete::Missing);
+    let incomplete = (lacks || is_whole && is_empty).then_some(Incomplete::Missing);
     let mut subjects = vec![first];
     if is_whole {
         if let Some(title) = string(call, "title").filter(|title| *title != name) {

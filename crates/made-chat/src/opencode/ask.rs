@@ -6,8 +6,8 @@ use serde_json::{json, Value};
 
 use super::content::{self, path, pretty, str_of};
 use crate::{
-    Access, Answer, Choice, Cover, Effect, Incomplete, Lasts, Permission, Question, QuestionOption,
-    Questions, RequestKind, Subject, Text, Written,
+    Access, Answer, Choice, Cover, Diff, Effect, Incomplete, Lasts, Permission, Question,
+    QuestionOption, Questions, RequestKind, Subject, Text, Written,
 };
 
 const ONCE: &str = "once";
@@ -35,12 +35,23 @@ pub(super) enum Call<'a> {
 pub(super) fn permission(asked: &Value, call: &Call, folder: &Path) -> RequestKind {
     let action = str_of(asked, "action").unwrap_or_default();
     let resources: Vec<&str> = strings(&asked["resources"]);
+    // What the request itself has to name, for the actions that show it.
+    let sent = asked["resources"].as_array().map_or(0, Vec::len);
+    let is_named =
+        !resources.is_empty() && resources.iter().all(|resource| !resource.trim().is_empty());
     let metadata = &asked["metadata"];
     let (known, mut incomplete) = match call {
         Call::Known(call) => (Some(*call), None),
         Call::None => (None, None),
         Call::Unreadable(why) => (None, Some(*why)),
     };
+    let is_shown = matches!(
+        action,
+        "edit" | "read" | "glob" | "grep" | "websearch" | "webfetch" | "external_directory"
+    );
+    if resources.len() < sent || is_shown && !is_named {
+        incomplete = incomplete.or(Some(Incomplete::Missing));
+    }
     let input = known.map_or(&Value::Null, |call| &call["state"]["input"]);
     let name = known.and_then(|call| str_of(call, "name"));
     // A program of the agent that calls other tools: what those get is not
@@ -49,11 +60,22 @@ pub(super) fn permission(asked: &Value, call: &Call, folder: &Path) -> RequestKi
     let command = (name == Some("shell"))
         .then(|| content::tool_use("shell", input, folder))
         .and_then(|used| match used {
-            crate::ToolUse::Command { command, directory } if !command.is_empty() => {
+            crate::ToolUse::Command { command, directory } if !command.trim().is_empty() => {
                 Some(Subject::Command { command, directory })
             }
             _ => None,
         });
+
+    // What it is called with is shown, except where the request itself says
+    // what it is about.
+    let is_blank = match input {
+        // As a text it has not arrived completely.
+        Value::Null | Value::String(_) => true,
+        _ => nested && str_of(input, "code").is_none_or(|code| code.trim().is_empty()),
+    };
+    if known.is_some() && is_blank && (nested || !is_shown || action == "external_directory") {
+        incomplete = incomplete.or(Some(Incomplete::Missing));
+    }
 
     let mut subjects = Vec::new();
     let mut shown = false;
@@ -74,6 +96,12 @@ pub(super) fn permission(asked: &Value, call: &Call, folder: &Path) -> RequestKi
         },
         "edit" => {
             let changes = content::changes(&metadata["files"], folder);
+            let sent = metadata["files"].as_array().map_or(0, Vec::len);
+            let is_whole =
+                changes.len() == sent && changes.iter().all(|change| change.diff != Diff::Unknown);
+            if !is_whole {
+                incomplete = incomplete.or(Some(Incomplete::Missing));
+            }
             if resources.iter().any(|named| {
                 let named = path(folder, named);
                 !changes.iter().any(|change| change.path == named)
@@ -97,7 +125,12 @@ pub(super) fn permission(asked: &Value, call: &Call, folder: &Path) -> RequestKi
             subjects.push(others("Folder outside the project"));
             match (command, known) {
                 (Some(command), _) => subjects.push(command),
-                (None, Some(call)) if !nested => subjects.push(tool(call)),
+                (None, Some(call)) if !nested => {
+                    if name == Some("shell") {
+                        incomplete = incomplete.or(Some(Incomplete::Missing));
+                    }
+                    subjects.push(tool(call));
+                }
                 _ => {}
             }
         }

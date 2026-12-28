@@ -64,6 +64,7 @@ pub(super) fn run(
         version: String::new(),
         replay: Some(Items::default()),
         early: Vec::new(),
+        early_too_long: Vec::new(),
         title: None,
         mode: None,
         settings: Settings::default(),
@@ -199,6 +200,8 @@ struct Session {
     replay: Option<Items>,
     /// Requests that came before the conversation was open.
     early: Vec<Value>,
+    /// Those over the limit, as their ends.
+    early_too_long: Vec<(Vec<u8>, Vec<u8>)>,
     title: Option<Text>,
     /// The last mode that the history changed to.
     mode: Option<String>,
@@ -402,6 +405,16 @@ impl Session {
         };
         let id = first("id").or_else(|| last("id"));
         match (method.as_deref(), id) {
+            (Some(method), Some(id)) if self.replay.is_some() => {
+                // Of one of the agent's own the content is missing that says
+                // whether it is known.
+                if method.starts_with('_') || self.is_known(method, &Value::Null) {
+                    self.early_too_long.push((start.to_vec(), end.to_vec()));
+                } else {
+                    // See `request`.
+                    self.process.write(&requests::message(&id, None));
+                }
+            }
             (Some("session/request_permission"), Some(id)) => {
                 let options = last("options").unwrap_or_default();
                 let name = text("title");
@@ -550,6 +563,9 @@ impl Session {
             if let (Some(id), Some(method)) = (message.get("id"), string(&message, "method")) {
                 self.request(id, method, params, &message);
             }
+        }
+        for (start, end) in std::mem::take(&mut self.early_too_long) {
+            self.too_long(&start, &end);
         }
     }
 
@@ -1178,11 +1194,8 @@ impl Session {
 /// What the agent asks.
 impl Session {
     fn request(&mut self, id: &Value, method: &str, params: &Value, message: &Value) {
-        let own = self.agent.request(method, params);
-        let is_known =
-            own.is_some() || matches!(method, "session/request_permission" | "elicitation/create");
         if self.replay.is_some() {
-            if is_known {
+            if self.is_known(method, params) {
                 self.early.push(message.clone());
             } else {
                 // The agent may wait for it before it opens anything.
@@ -1190,6 +1203,7 @@ impl Session {
             }
             return;
         }
+        let own = self.agent.request(method, params);
         let asks = self.agent.asks(params).or(string(params, "sessionId"));
         let parent = self.parent(asks).unwrap_or_default();
         let mut call = string(params, "toolCallId").map(str::to_owned);
@@ -1209,6 +1223,12 @@ impl Session {
             _ => requests::unknown(method),
         };
         self.wait(id.clone(), parent, call, form, kind);
+    }
+
+    /// Whether it is a request that the user can answer.
+    fn is_known(&self, method: &str, params: &Value) -> bool {
+        matches!(method, "session/request_permission" | "elicitation/create")
+            || self.agent.request(method, params).is_some()
     }
 
     /// Shows a request to the user.

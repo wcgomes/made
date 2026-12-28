@@ -678,6 +678,112 @@ fn what_is_missing_or_unknown_is_never_approved() {
     assert_eq!(offered(&chat), ["refuse"]);
 }
 
+/// Whether the user can allow the request, after `item` was told.
+fn may_allow(item: Option<Value>, method: &str, params: Value) -> bool {
+    let mut chat = Chat::new();
+    chat.ask("Work");
+    if let Some(item) = item {
+        chat.item("started", item);
+    }
+    chat.request(json!(1), method, params);
+    chat.until(|chat| chat.needs_attention());
+    let allows = offered(&chat).contains(&"allow".to_owned());
+    let missing = (!allows).then_some(Incomplete::Missing);
+    assert_eq!(chat.permission().incomplete, missing);
+    allows
+}
+
+#[test]
+fn a_change_without_its_content_cannot_be_allowed() {
+    let update = json!({ "type": "update", "move_path": null });
+    let moved = json!({ "type": "update", "move_path": "/work/b" });
+    let whole = json!({ "path": "/work/x", "kind": { "type": "add" }, "diff": "a" });
+    for (changes, allowed) in [
+        (
+            json!([{ "path": "/work/a", "kind": { "type": "add" } }]),
+            false,
+        ),
+        (
+            json!([{ "path": "/work/a", "kind": { "type": "delete" } }]),
+            false,
+        ),
+        (json!([{ "path": "/work/a", "kind": update }]), false),
+        (
+            json!([{ "path": "/work/a", "kind": update, "diff": null }]),
+            false,
+        ),
+        (
+            json!([{ "path": "/work/a", "kind": update, "diff": "" }]),
+            false,
+        ),
+        (json!([{ "path": "/work/a", "kind": moved }]), false),
+        (
+            json!([whole, { "kind": { "type": "add" }, "diff": "b" }]),
+            false,
+        ),
+        (json!([whole, { "path": "/work/a", "kind": update }]), false),
+        // A file without content is one too.
+        (
+            json!([{ "path": "/work/a", "kind": { "type": "add" }, "diff": "" }]),
+            true,
+        ),
+        (
+            json!([{ "path": "/work/a", "kind": { "type": "delete" }, "diff": "" }]),
+            true,
+        ),
+        (
+            json!([{ "path": "/work/a", "kind": update, "diff": "@@ -1 +1 @@\n-x\n+y\n" }]),
+            true,
+        ),
+        (
+            json!([{ "path": "/work/a", "kind": moved, "diff": "\n\nMoved to: /work/b" }]),
+            true,
+        ),
+    ] {
+        let told = changes.to_string();
+        let item =
+            json!({ "type": "fileChange", "id": "f1", "status": "inProgress", "changes": changes });
+        let method = "item/fileChange/requestApproval";
+        let allows = may_allow(Some(item), method, json!({ "itemId": "f1" }));
+        assert_eq!(allows, allowed, "{told}");
+    }
+}
+
+#[test]
+fn a_command_or_tool_without_its_content_cannot_be_allowed() {
+    let command = "item/commandExecution/requestApproval";
+    let server = "mcpServer/elicitation/request";
+    let network = |host: Value| json!({ "itemId": "c1", "networkApprovalContext": { "host": host, "protocol": "https" } });
+    let tool = |words: &str| {
+        json!({
+            "mode": "form", "serverName": "files", "message": words,
+            "_meta": { "codex_approval_kind": "mcp_tool_call", "tool_params": {} },
+        })
+    };
+    for (method, params, allowed) in [
+        (command, json!({ "itemId": "c1" }), false),
+        (command, json!({ "itemId": "c1", "command": " " }), false),
+        (
+            command,
+            with(network("a.example".into()), json!({ "command": "" })),
+            false,
+        ),
+        (command, network(Value::Null), false),
+        (server, tool(""), false),
+        (command, json!({ "itemId": "c1", "command": "make" }), true),
+        (
+            command,
+            json!({ "itemId": "c1", "command": "\n", "kind": "writeStdin" }),
+            true,
+        ),
+        (command, network("a.example".into()), true),
+        (server, tool("Allow files to run wipe?"), true),
+    ] {
+        let told = params.to_string();
+        assert_eq!(may_allow(None, method, params), allowed, "{told}");
+    }
+}
+
 #[test]
 fn changes_permissions_and_tools_of_servers_are_asked_for() {
     let mut chat = Chat::new();
@@ -863,6 +969,102 @@ fn a_question_in_a_message_is_answered_while_the_answer_goes_on() {
     chat.sync();
     assert!(chat.conversation.requests().is_empty());
     assert_eq!(chat.shown("q4").state, ItemState::Done);
+}
+
+#[test]
+fn questions_of_subagents_with_the_same_name_are_apart() {
+    let mut chat = Chat::new();
+    chat.ask("Delegate");
+    let asks = json!({
+        "type": "agentMessage", "id": "q1", "text": "Which?\n- JSON\n- SQLite",
+        "phase": "final_answer", "delivery": "async",
+        "questions": [{ "title": "Which?", "options": ["JSON", "SQLite"] }],
+    });
+    for thread in ["agent-1", "agent-2"] {
+        chat.item(
+            "started",
+            json!({ "type": "subAgentActivity", "id": format!("s-{thread}"), "kind": "started",
+                    "agentThreadId": thread, "agentPath": format!("/root/{thread}"),
+                    "model": "small-1", "reasoningEffort": "low"  }),
+        );
+        for (method, more) in [
+            (
+                "turn/started",
+                json!({ "turn": { "id": "x1", "items": [], "status": "inProgress" } }),
+            ),
+            ("item/completed", json!({ "item": asks })),
+        ] {
+            let params = with(json!({ "threadId": thread, "turnId": "x1" }), more);
+            chat.peer
+                .say(&json!({ "method": method, "params": params }));
+        }
+    }
+    chat.until(|chat| chat.requests().len() == 2);
+    let tickets: Vec<_> = chat.conversation.requests().to_vec();
+    assert_ne!(tickets[0].id, tickets[1].id);
+    assert_eq!(tickets[1].task, Some("agent-2".into()));
+
+    // The second one is answered first, and only that one ends.
+    let answer = |word: &str| Answer::Replies(vec![reply("0", None, Some(word))]);
+    let action = chat.conversation.answer(tickets[1].ticket(), answer("Two"));
+    chat.act(action.unwrap());
+    let sent = chat.expect("turn/steer");
+    assert_eq!(sent["params"]["threadId"], "agent-2");
+    // Both answers would have the same name, so this one waits.
+    let action = chat.conversation.answer(tickets[0].ticket(), answer("One"));
+    chat.act(action.unwrap());
+    chat.until(|chat| chat.requests().len() == 1);
+    chat.answer(&sent, json!({ "turnId": "x1" }));
+    chat.sync();
+    assert_eq!(question(&chat, "agent-2:q1").replies.len(), 1);
+    assert_eq!(chat.shown("agent-1:q1").state, ItemState::Running);
+    let ticket = chat.conversation.requests()[0].ticket();
+    let action = chat.conversation.answer(ticket, answer("One"));
+    chat.act(action.unwrap());
+    let sent = chat.expect("turn/steer");
+    assert_eq!(sent["params"]["threadId"], "agent-1");
+    chat.answer(&sent, json!({ "turnId": "x1" }));
+    chat.until(|chat| chat.requests().is_empty());
+    chat.sync();
+    assert_eq!(question(&chat, "agent-1:q1").replies.len(), 1);
+}
+
+#[test]
+fn an_answer_over_the_limit_leaves_no_message_on_its_way() {
+    let long = || "x".repeat(made_chat::wire::MAX_MESSAGE);
+    let mut chat = Chat::new();
+    chat.send(text_prompt("Hello"));
+    let asked = chat.expect("turn/start");
+    chat.answer(
+        &asked,
+        json!({ "turn": { "id": "turn-1", "items": [], "z": long() } }),
+    );
+    // Codex has it, so it is not given back.
+    chat.until(|chat| chat.queue().is_empty());
+    assert_eq!(*chat.conversation.activity(), Activity::Working);
+    chat.say("turn/started", json!({ "turn": { "id": "turn-1" } }));
+    chat.finish("completed");
+    chat.idle(Outcome::Completed);
+
+    // An error has its number at the end.
+    for at_end in [true, false] {
+        chat.send(text_prompt("Again"));
+        let asked = chat.expect("turn/start");
+        let error = json!({ "code": -32600, "message": long() });
+        let id = &asked["id"];
+        chat.peer.say_as_written(&if at_end {
+            format!(r#"{{"error":{error},"id":{id}}}"#)
+        } else {
+            format!(r#"{{"id":{id},"error":{error}}}"#)
+        });
+        chat.until(|chat| !chat.is_working());
+        assert!(matches!(
+            chat.conversation.queue()[0].state(),
+            QueuedState::Refused(error) if *error.reason() == Reason::Refused
+        ));
+        let id = chat.conversation.queue()[0].id();
+        chat.conversation.remove_queued(id);
+    }
 }
 
 #[test]

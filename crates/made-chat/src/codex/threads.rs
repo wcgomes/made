@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 use super::content::{self, agent_name, error_text, failure, list, notice, replies, string, REPLY};
 use super::requests;
-use super::session::{Ours, Phase, Session};
+use super::session::{question_id, Ours, Phase, Session};
 use crate::{
     Event, Item, ItemKind, ItemState, NoticeKind, Task, TaskId, TaskKind, TaskState, Text, ToolUse,
 };
@@ -177,7 +177,7 @@ impl Session {
         if let Some(asked) = open {
             let raw = string(&asked, "id").unwrap_or_default();
             let request = requests::message(thread, raw, &asked);
-            self.show_request(format!("question-{raw}").into(), request);
+            self.show_request(question_id(&place.id(raw)), request);
         }
         if is_main && !older {
             let latest = list(&answer, "data").first();

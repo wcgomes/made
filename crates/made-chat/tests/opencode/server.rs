@@ -46,12 +46,15 @@ pub struct State {
     pub inbox: Vec<Value>,
     pub jobs: Vec<Value>,
     pub version: String,
+    pub pid: u32,
     streams: Vec<TcpStream>,
     /// No stream is given until this is over.
     pub refuse_streams: usize,
     pub streams_begun: usize,
     /// Addresses whose next request gets no answer.
     pub hang_up: Vec<String>,
+    /// Requests of any kind, with or without the password.
+    pub connections: usize,
 }
 
 #[derive(Clone)]
@@ -75,6 +78,7 @@ impl Server {
             }),
             models: vec![model("big/one", &["low", "high"]), model("small", &[])],
             version: "2.6.7".into(),
+            pid: std::process::id(),
             ..State::default()
         };
         let server = Self {
@@ -96,6 +100,7 @@ impl Server {
     }
 
     fn serve(&self, mut stream: TcpStream) -> Option<()> {
+        self.state().connections += 1;
         let mut input = BufReader::new(stream.try_clone().ok()?);
         let mut first = String::new();
         input.read_line(&mut first).ok()?;
@@ -219,7 +224,7 @@ impl Server {
             };
         }
         match path {
-            "/api/info" => (200, json!({ "pid": 4, "version": state.version })),
+            "/api/info" => (200, json!({ "pid": state.pid, "version": state.version })),
             "/api/session" => {
                 state.session["agent"] = asked.body["agent"].clone();
                 data(json!({ "id": SESSION }))
@@ -346,7 +351,8 @@ pub fn service_file(url: &str, version: &str) -> (tempfile::TempDir, PathBuf) {
     let folder = tempfile::tempdir().unwrap();
     let file = folder.path().join("opencode").join("service.json");
     std::fs::create_dir(file.parent().unwrap()).unwrap();
-    let recorded = json!({ "url": url, "pid": 4, "password": PASSWORD, "version": version });
+    let pid = std::process::id();
+    let recorded = json!({ "url": url, "pid": pid, "password": PASSWORD, "version": version });
     std::fs::write(&file, recorded.to_string()).unwrap();
     #[cfg(unix)]
     {

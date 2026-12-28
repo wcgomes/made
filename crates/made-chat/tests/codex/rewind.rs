@@ -298,6 +298,28 @@ fn after_an_error_codex_says_what_it_has() {
 }
 
 #[test]
+fn an_answer_over_the_limit_leaves_no_change_open() {
+    let long = "x".repeat(made_chat::wire::MAX_MESSAGE);
+    let mut chat = open();
+    chat.take_back(turns(3));
+    let asked = chat.expect("thread/revert");
+    chat.answer(&asked, json!({ "thread": { "id": THREAD, "z": long } }));
+    // What Codex has now says what it did.
+    let page = chat.expect("thread/turns/list");
+    chat.answer(&page, turns(1));
+    assert_eq!(chat.rewound().conversation, Part::Changed);
+    assert_eq!(chat.users().len(), 2);
+
+    let mut chat = open();
+    let action = chat.conversation.branch(None, None).unwrap();
+    chat.act(action);
+    let asked = chat.expect("thread/fork");
+    chat.answer(&asked, json!({ "thread": { "id": "copy-1", "z": long } }));
+    assert_eq!(*chat.branched().unwrap_err().reason(), Reason::Protocol);
+    chat.ask("Next");
+}
+
+#[test]
 fn a_loss_during_the_change_is_told_as_unknown() {
     let mut chat = open();
     chat.take_back(turns(3));

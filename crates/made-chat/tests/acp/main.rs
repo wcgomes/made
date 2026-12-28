@@ -714,6 +714,51 @@ fn a_request_from_before_waits_until_the_conversation_is_open() {
 // --- Answers ---------------------------------------------------------------
 
 #[test]
+fn a_request_over_the_limit_from_before_waits_too() {
+    for agent in BOTH {
+        let (mut chat, asked) = Chat::loading(agent);
+        let long = "x".repeat(wire::MAX_MESSAGE);
+        let mut call = command(agent, "c1", "make");
+        call["rawInput"]["z"] = long.as_str().into();
+        // The choices come last.
+        let options = permissions(agent);
+        let line = format!(
+            r#"{{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{{"sessionId":"{ID}","toolCall":{call},"options":{options}}}}}"#
+        );
+        writeln!(chat.says, "{line}").unwrap();
+        chat.opened(&asked);
+        let [request] = chat.conversation.requests() else {
+            panic!("the request is not shown")
+        };
+        let RequestKind::Permission(permission) = &request.kind else {
+            panic!()
+        };
+        assert_eq!(permission.incomplete, Some(Incomplete::TooLarge));
+        let refuse = request.choices().next().unwrap().id.clone();
+        let reply = chat.choose(refuse.as_str(), None);
+        assert_eq!(reply["outcome"]["optionId"], refuse.as_str());
+    }
+}
+
+#[test]
+fn an_unknown_request_over_the_limit_does_not_hold_up_the_opening() {
+    let (mut chat, asked) = Chat::loading(Grok);
+    let long = "x".repeat(wire::MAX_MESSAGE);
+    let request = |id: u64, method: &str| {
+        let params = json!({ "sessionId": ID, "z": long });
+        let params = params.to_string();
+        format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{params}}}"#)
+    };
+    writeln!(chat.says, "{}", request(1, "_x.ai/ask_user_question")).unwrap();
+    writeln!(chat.says, "{}", request(2, "fs/write_text_file")).unwrap();
+    let answer = chat.hear();
+    assert_eq!(answer["id"], 2);
+    assert_eq!(answer["error"]["code"], -32601);
+    chat.opened(&asked);
+    assert_eq!(chat.conversation.requests().len(), 1);
+}
+
+#[test]
 fn an_answer_arrives_in_pieces_and_ends_once() {
     for agent in BOTH {
         let mut chat = Chat::new(agent);
@@ -1277,6 +1322,210 @@ fn what_is_not_understood_can_only_be_refused() {
                 RequestKind::Unknown { name, .. } if name.as_str() == "Go"));
             assert_eq!(chat.choose("refuse", None), json!({ "action": "decline" }));
         }
+    }
+}
+
+/// Whether the user can allow the call.
+fn may_allow(agent: Agent, name: &str, call: Value) -> bool {
+    let mut chat = Chat::new(agent);
+    chat.ask("Work");
+    let named = match agent {
+        Grok => json!({ "_meta": { "x.ai/tool": { "name": name } } }),
+        Antigravity => json!({ "name": name }),
+    };
+    let call = with(json!({ "toolCallId": "c1", "title": "Do it" }), call);
+    chat.permission(with(call, named));
+    let request = &chat.conversation.requests()[0];
+    let RequestKind::Permission(asked) = &request.kind else {
+        panic!()
+    };
+    let allows = request
+        .choices()
+        .any(|choice| choice.effect == Effect::Allow);
+    assert_eq!(asked.incomplete, (!allows).then_some(Incomplete::Missing));
+    allows
+}
+
+#[test]
+fn a_call_that_does_not_say_what_it_does_cannot_be_allowed() {
+    let input = |input: Value| json!({ "rawInput": input });
+    let diff =
+        |diff: Value| json!({ "rawInput": { "variant": "x" }, "kind": "edit", "content": [diff] });
+    for (agent, name, call) in [
+        (Grok, "run_terminal_command", json!({})),
+        (Grok, "run_terminal_command", input(json!({}))),
+        (
+            Grok,
+            "run_terminal_command",
+            input(json!({ "variant": "Bash", "command": " " })),
+        ),
+        (
+            Grok,
+            "run_terminal_command",
+            input(json!({ "variant": "Bash", "script": "rm" })),
+        ),
+        (Grok, "web_fetch", json!({})),
+        (
+            Grok,
+            "web_fetch",
+            input(json!({ "variant": "WebFetch", "url": "" })),
+        ),
+        (Grok, "web_search", input(json!({ "variant": "WebSearch" }))),
+        (
+            Grok,
+            "grep",
+            input(json!({ "variant": "Grep", "path": "/a" })),
+        ),
+        (Grok, "read_file", input(json!({ "variant": "ReadFile" }))),
+        (Grok, "list_dir", input(json!({ "variant": "ListDir" }))),
+        (Grok, "search_replace", json!({})),
+        (
+            Grok,
+            "search_replace",
+            input(json!({ "file_path": "/a", "old_string": "x" })),
+        ),
+        (
+            Grok,
+            "search_replace",
+            input(json!({ "file_path": "/a", "new_string": "x" })),
+        ),
+        (
+            Grok,
+            "search_replace",
+            input(json!({ "old_string": "x", "new_string": "y" })),
+        ),
+        (
+            Grok,
+            "search_replace",
+            diff(json!({ "type": "diff", "path": "/a", "oldText": "x" })),
+        ),
+        (
+            Grok,
+            "search_replace",
+            diff(json!({ "type": "diff", "oldText": "x", "newText": "y" })),
+        ),
+        (Grok, "strange", input(json!(""))),
+        (Antigravity, "run_command", json!({})),
+        (
+            Antigravity,
+            "run_command",
+            input(json!({ "toolSummary": "Build" })),
+        ),
+        (
+            Antigravity,
+            "run_command",
+            input(json!({ "CommandLine": "", "Cwd": "/a" })),
+        ),
+        (
+            Antigravity,
+            "read_file",
+            input(json!({ "toolSummary": "Read" })),
+        ),
+        (
+            Antigravity,
+            "write_file",
+            input(json!({ "Path": "/a", "Overwrite": true })),
+        ),
+        (Antigravity, "write_file", input(json!({ "Content": "x" }))),
+        (
+            Antigravity,
+            "edit_file",
+            input(json!({ "Path": "/a", "Target": "x" })),
+        ),
+        (
+            Antigravity,
+            "edit_file",
+            input(json!({ "Path": "/a", "Replacement": "x" })),
+        ),
+        (
+            Antigravity,
+            "write_file",
+            diff(json!({ "type": "diff", "path": "/a" })),
+        ),
+    ] {
+        assert!(!may_allow(agent, name, call.clone()), "{name} {call}");
+    }
+}
+
+#[test]
+fn an_empty_text_that_is_there_can_be_allowed() {
+    let input = |input: Value| json!({ "rawInput": input });
+    let diff = |diff: Value| json!({ "kind": "edit", "content": [diff] });
+    for (agent, name, call) in [
+        (
+            Grok,
+            "run_terminal_command",
+            input(json!({ "variant": "Bash", "command": "make" })),
+        ),
+        (
+            Grok,
+            "web_fetch",
+            input(json!({ "variant": "WebFetch", "url": "https://a.example" })),
+        ),
+        (
+            Grok,
+            "web_search",
+            input(json!({ "variant": "WebSearch", "query": "x" })),
+        ),
+        (
+            Grok,
+            "grep",
+            input(json!({ "variant": "Grep", "pattern": "x" })),
+        ),
+        (
+            Grok,
+            "read_file",
+            input(json!({ "variant": "ReadFile", "target_file": "/a" })),
+        ),
+        (
+            Grok,
+            "list_dir",
+            input(json!({ "variant": "ListDir", "target_directory": "/a" })),
+        ),
+        (
+            Grok,
+            "search_replace",
+            input(json!({ "file_path": "/a", "old_string": "x", "new_string": "" })),
+        ),
+        (
+            Grok,
+            "search_replace",
+            input(json!({ "file_path": "/a", "old_string": "", "new_string": "x" })),
+        ),
+        (
+            Grok,
+            "search_replace",
+            diff(json!({ "type": "diff", "path": "/a", "oldText": "x", "newText": "" })),
+        ),
+        (
+            Grok,
+            "search_replace",
+            diff(json!({ "type": "diff", "path": "/a", "newText": "x" })),
+        ),
+        (Grok, "weather", input(json!({ "city": "Here" }))),
+        (
+            Antigravity,
+            "run_command",
+            input(json!({ "CommandLine": "make" })),
+        ),
+        (Antigravity, "read_file", input(json!({ "Path": "/a" }))),
+        (
+            Antigravity,
+            "write_file",
+            input(json!({ "Path": "/a", "Content": "" })),
+        ),
+        (
+            Antigravity,
+            "edit_file",
+            input(json!({ "Path": "/a", "Target": "x", "Replacement": "" })),
+        ),
+        (
+            Antigravity,
+            "write_file",
+            diff(json!({ "type": "diff", "path": "/a", "newText": "" })),
+        ),
+    ] {
+        assert!(may_allow(agent, name, call.clone()), "{name} {call}");
     }
 }
 

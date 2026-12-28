@@ -267,12 +267,29 @@ impl Chat {
         ));
     }
 
-    /// Sends a message and returns what reached the program.
+    /// Sends a message, which the program has not taken yet.
+    fn send(&mut self, text: &str) -> (PromptId, Value) {
+        let id = self.conversation.enqueue(text_prompt(text));
+        let action = self.conversation.prompt_now(id).expect("may be sent");
+        self.act(action);
+        (id, self.hear())
+    }
+
+    /// What becomes of a message, in the words of the program.
+    fn fate(&mut self, sent: &Value, state: &str) {
+        self.say(json!({
+            "type": "command_lifecycle", "command_uuid": sent["uuid"], "state": state,
+        }));
+    }
+
+    /// Sends a message that is taken at once, and returns what reached the
+    /// program.
     fn prompt(&mut self, prompt: Prompt) -> Value {
         let id = self.conversation.enqueue(prompt);
         let action = self.conversation.prompt_now(id).expect("may be sent");
         self.act(action);
         let sent = self.hear();
+        self.fate(&sent, "started");
         self.until(|chat| chat.queue().iter().all(|queued| queued.id() != id));
         sent
     }
@@ -840,6 +857,154 @@ fn stopping_ends_the_answer_and_its_request() {
     assert_eq!(chat.texts().len(), 2, "no error is shown for it");
 }
 
+impl Chat {
+    fn stop(&mut self) -> Value {
+        let stop = self.conversation.stop().unwrap();
+        self.act(stop);
+        self.hear()
+    }
+
+    /// The state of a message that is not in the conversation.
+    fn queued(&self, id: PromptId) -> &QueuedState {
+        let mut queue = self.conversation.queue().iter();
+        queue.find(|it| it.id() == id).expect("not lost").state()
+    }
+}
+
+fn is_refused(state: &QueuedState, reason: &Reason) -> bool {
+    matches!(state, QueuedState::Refused(error) if error.reason() == reason)
+}
+
+#[test]
+fn stopping_gives_back_what_the_program_has_not_taken() {
+    // The answer to the interrupt names the messages, and so does what is
+    // told of each of them, one before the other.
+    for named_first in [true, false] {
+        let mut chat = Chat::new();
+        let first = chat.ask("One");
+        chat.begin();
+        chat.until(|chat| *chat.activity() == Activity::Working);
+        let joined = chat.ask("Two");
+        let (id, sent) = chat.send("Three");
+        chat.fate(&sent, "queued");
+        let asked = chat.stop();
+        let named = json!({ "still_queued": [], "cancelled": [sent["uuid"]] });
+        if named_first {
+            chat.respond(&asked, named);
+            chat.fate(&sent, "cancelled");
+        } else {
+            chat.fate(&sent, "cancelled");
+            chat.respond(&asked, named);
+        }
+        // Those in the answer end with it, and are not to be sent again.
+        chat.fate(&first, "cancelled");
+        chat.fate(&joined, "cancelled");
+        chat.finish(json!({
+            "is_error": true, "subtype": "error_during_execution",
+            "terminal_reason": "aborted_streaming", "user_message_uuids": [first["uuid"]],
+        }));
+        chat.idle(Outcome::Stopped);
+        assert_eq!(chat.texts(), ["user: One", "user: Two"]);
+        assert!(is_refused(chat.queued(id), &Reason::Refused));
+        assert_eq!(chat.conversation.queue().len(), 1);
+        let refused = |event: &&Event| matches!(event, Event::PromptRefused { .. });
+        assert_eq!(chat.seen.iter().filter(refused).count(), 1);
+        // It goes out again only when the user says so, and shows once.
+        assert_eq!(chat.conversation.next_prompt(), None);
+        let again = chat.conversation.prompt_now(id).unwrap();
+        chat.act(again);
+        let sent = chat.hear();
+        chat.fate(&sent, "started");
+        chat.until(|chat| chat.queue().is_empty());
+        assert_eq!(chat.texts(), ["user: One", "user: Two", "user: Three"]);
+    }
+}
+
+#[test]
+fn stopping_before_an_answer_began_gives_the_message_back() {
+    let mut chat = Chat::new();
+    let (id, sent) = chat.send("One");
+    chat.fate(&sent, "queued");
+    let asked = chat.stop();
+    chat.respond(&asked, json!({ "cancelled": [sent["uuid"]] }));
+    chat.fate(&sent, "cancelled");
+    chat.idle(Outcome::Stopped);
+    assert!(is_refused(chat.queued(id), &Reason::Refused));
+    assert!(chat.texts().is_empty());
+}
+
+#[test]
+fn a_message_that_the_program_declines_comes_back() {
+    for state in ["refused", "discarded", "failed"] {
+        let mut chat = Chat::new();
+        let first = chat.ask("One");
+        chat.begin();
+        chat.until(|chat| *chat.activity() == Activity::Working);
+        let (id, sent) = chat.send("Two");
+        chat.fate(&sent, state);
+        chat.finish(json!({ "user_message_uuids": [first["uuid"]] }));
+        chat.until(|chat| matches!(chat.activity(), Activity::Idle(_)));
+        assert!(is_refused(chat.queued(id), &Reason::Refused));
+        assert_eq!(chat.texts(), ["user: One"]);
+    }
+}
+
+#[test]
+fn a_message_waits_until_the_program_takes_it() {
+    let mut chat = Chat::new();
+    let first = chat.ask("One");
+    chat.begin();
+    let (id, sent) = chat.send("Two");
+    chat.fate(&sent, "queued");
+    chat.block("m", json!({ "type": "text", "text": "First" }));
+    chat.finish(json!({ "user_message_uuids": [first["uuid"]], "queued_turn_count": 1 }));
+    // An answer that is not to it.
+    chat.begin();
+    chat.block("n", json!({ "type": "text", "text": "Task" }));
+    chat.until(|chat| chat.items(None).len() == 3);
+    assert_eq!(*chat.queued(id), QueuedState::Sending);
+    chat.fate(&sent, "started");
+    chat.until(|chat| chat.queue().is_empty());
+    assert_eq!(chat.texts()[3], "user: Two");
+}
+
+#[test]
+fn a_program_that_tells_no_fate_takes_what_it_answers() {
+    let mut chat = Chat::new();
+    let (_, first) = chat.send("One");
+    chat.begin();
+    chat.until(|chat| chat.queue().is_empty());
+    let (_, second) = chat.send("Two");
+    chat.finish(json!({ "user_message_uuids": [first["uuid"], second["uuid"]] }));
+    chat.idle(Outcome::Completed);
+    assert_eq!(chat.texts(), ["user: One", "user: Two"]);
+}
+
+#[test]
+fn an_end_gives_back_only_what_the_program_has_not_stored() {
+    let mut store = Store::new();
+    store.user("u1", "One");
+    store.text("a1", "First");
+    let mut chat = store.open();
+    let (stored, sent) = chat.send("Two");
+    let file = chat.home.path().join("claude/projects/project");
+    let mut file = std::fs::File::options()
+        .append(true)
+        .open(file.join(RESUMED).with_extension("jsonl"))
+        .unwrap();
+    let line = json!({ "type": "user", "uuid": sent["uuid"], "parentUuid": "a1",
+        "message": { "role": "user", "content": "Two" } });
+    writeln!(file, "{line}").unwrap();
+    chat.until(|chat| *chat.activity() == Activity::Working);
+    let (lost, _) = chat.send("Three");
+    chat.order("exit 1");
+    chat.over();
+    assert!(is_refused(chat.queued(lost), &Reason::Ended));
+    let mut queue = chat.conversation.queue().iter();
+    assert!(queue.all(|queued| queued.id() != stored));
+    assert_eq!(chat.texts(), ["user: One", "answer: First", "user: Two"]);
+}
+
 #[test]
 fn an_error_has_its_item_once() {
     let mut chat = Chat::new();
@@ -1119,6 +1284,122 @@ fn a_permission_shows_everything_and_offers_what_came_with_it() {
     chat.say(json!({ "type": "new_kind", "content": "wait for it" }));
     chat.until(|chat| chat.items(None).len() == 3);
     assert_eq!(chat.seen.iter().filter(|event| ended(event)).count(), 1);
+}
+
+/// Whether the user can allow what the tool would do.
+fn may_allow(chat: &mut Chat, name: &str, input: Value) -> bool {
+    let more = json!({ "permission_suggestions": suggestions() });
+    chat.permission("ask-1", name, input, more);
+    let request = chat.conversation.requests()[0].clone();
+    let RequestKind::Permission(asked) = &request.kind else {
+        panic!("no permission");
+    };
+    let allows = request
+        .choices()
+        .any(|choice| choice.effect == Effect::Allow);
+    assert_eq!(asked.incomplete, (!allows).then_some(Incomplete::Missing));
+    chat.choose("refuse");
+    allows
+}
+
+#[test]
+fn a_tool_that_does_not_say_what_it_does_cannot_be_allowed() {
+    for (name, input) in [
+        ("Bash", json!({})),
+        ("Bash", json!({ "command": "" })),
+        ("Bash", json!({ "command": " \n" })),
+        ("Bash", json!({ "command": 7 })),
+        ("Monitor", json!({ "command": "", "description": "Watch" })),
+        ("Monitor", json!({ "description": "Watch" })),
+        ("Edit", json!({})),
+        ("Edit", json!({ "file_path": "/a", "old_string": "x" })),
+        ("Edit", json!({ "file_path": "/a", "new_string": "x" })),
+        ("Edit", json!({ "old_string": "x", "new_string": "y" })),
+        ("MultiEdit", json!({ "file_path": "/a" })),
+        (
+            "MultiEdit",
+            json!({ "file_path": "/a", "edits": [{ "old_string": "x" }] }),
+        ),
+        ("Write", json!({ "file_path": "/a" })),
+        ("Write", json!({ "content": "x" })),
+        (
+            "NotebookEdit",
+            json!({ "notebook_path": "/a", "cell_id": "c" }),
+        ),
+        (
+            "NotebookEdit",
+            json!({ "notebook_path": "/a", "edit_mode": "delete" }),
+        ),
+        ("Read", json!({})),
+        ("Grep", json!({ "path": "/a" })),
+        ("WebFetch", json!({ "url": "" })),
+        ("WebFetch", json!({ "prompt": "Read" })),
+        ("WebSearch", json!({})),
+        ("Agent", json!({ "description": "Look" })),
+        ("Skill", json!({})),
+        ("SandboxNetworkAccess", json!({})),
+    ] {
+        let mut chat = Chat::new();
+        chat.ask("Work");
+        chat.begin();
+        assert!(!may_allow(&mut chat, name, input.clone()), "{name} {input}");
+    }
+}
+
+#[test]
+fn an_empty_text_that_is_there_can_be_allowed() {
+    for (name, input) in [
+        ("Bash", json!({ "command": "make" })),
+        ("PowerShell", json!({ "command": "dir" })),
+        (
+            "Monitor",
+            json!({ "command": "tail", "description": "Watch" }),
+        ),
+        (
+            "Edit",
+            json!({ "file_path": "/a", "old_string": "x", "new_string": "" }),
+        ),
+        (
+            "Edit",
+            json!({ "file_path": "/a", "old_string": "", "new_string": "x" }),
+        ),
+        (
+            "MultiEdit",
+            json!({ "file_path": "/a", "edits": [{ "old_string": "x", "new_string": "" }] }),
+        ),
+        ("Write", json!({ "file_path": "/a", "content": "" })),
+        (
+            "NotebookEdit",
+            json!({ "notebook_path": "/a", "cell_id": "c", "new_source": "" }),
+        ),
+        (
+            "NotebookEdit",
+            json!({ "notebook_path": "/a", "edit_mode": "insert", "new_source": "x" }),
+        ),
+        (
+            "NotebookEdit",
+            json!({ "notebook_path": "/a", "edit_mode": "delete", "cell_id": "c" }),
+        ),
+        ("Read", json!({ "file_path": "/a" })),
+        ("LS", json!({ "path": "/a" })),
+        ("Glob", json!({ "pattern": "*" })),
+        ("Grep", json!({ "pattern": "x", "path": "/a" })),
+        (
+            "WebFetch",
+            json!({ "url": "https://example.com", "prompt": "Read" }),
+        ),
+        ("WebSearch", json!({ "query": "x" })),
+        ("Agent", json!({ "description": "Look", "prompt": "Look" })),
+        ("Skill", json!({ "skill": "tidy" })),
+        // A tool of a server may take nothing.
+        ("mcp__clock__now", json!({})),
+        ("EnterPlanMode", json!({})),
+    ] {
+        let mut chat = Chat::new();
+        chat.ask("Work");
+        chat.begin();
+        assert!(may_allow(&mut chat, name, input.clone()), "{name} {input}");
+    }
 }
 
 #[test]

@@ -245,8 +245,14 @@ impl Session {
                     .and_then(|questions| reply_text(questions, &replies));
                 return match text {
                     Some(text) => {
+                        let name = format!("{REPLY}{raw}");
+                        if self.prompts.contains_key(&name) {
+                            // One to another subagent, whose question has the
+                            // same name.
+                            return self.emit(refuse(request, Reason::Refused));
+                        }
                         let purpose = Purpose::Reply(request, replies);
-                        self.tell(format!("{REPLY}{raw}"), thread, purpose, &text, None);
+                        self.tell(name, thread, purpose, &text, None);
                     }
                     None => self.request_ended(&request),
                 };

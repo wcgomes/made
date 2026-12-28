@@ -340,15 +340,18 @@ fn command(value: &Value) -> Tool {
     call
 }
 
-/// The changes of an item, complete as Codex sent them.
+/// The changes of an item, complete as Codex sent them. One without a path or
+/// a diff stays, as unknown, so that nobody allows it unseen.
 pub(super) fn changes(value: &Value) -> Vec<FileChange> {
     list(value, "changes")
         .iter()
-        .filter_map(|change| {
-            let path = string(change, "path")?;
-            let diff = string(change, "diff").unwrap_or_default();
+        .map(|change| {
+            let named = string(change, "path").filter(|path| !path.is_empty());
+            let path = named.unwrap_or_default();
+            let sent = string(change, "diff");
+            let diff = sent.unwrap_or_default();
             let about = change.get("kind").unwrap_or(&Value::Null);
-            Some(match string(about, "type").unwrap_or_default() {
+            let mut read = match string(about, "type").unwrap_or_default() {
                 // The whole file, not a diff.
                 "add" => FileChange {
                     path: path.into(),
@@ -379,10 +382,18 @@ pub(super) fn changes(value: &Value) -> Vec<FileChange> {
                     None => FileChange {
                         path: path.into(),
                         kind: FileChangeKind::Modified,
-                        diff: Diff::Patch(diff.into()),
+                        diff: if diff.is_empty() {
+                            Diff::Unknown
+                        } else {
+                            Diff::Patch(diff.into())
+                        },
                     },
                 },
-            })
+            };
+            if named.is_none() || sent.is_none() {
+                read.diff = Diff::Unknown;
+            }
+            read
         })
         .collect()
 }

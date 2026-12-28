@@ -372,7 +372,8 @@ impl Worker {
             return;
         };
         if self.session.as_deref() == Some(session) && data["item"]["type"] == "user" {
-            self.found_message(id);
+            let text = str_of(&data["item"]["payload"], "text").unwrap_or_default();
+            self.found_message(id, text);
         }
         self.inbox.insert(id.to_owned(), data["item"].clone());
     }

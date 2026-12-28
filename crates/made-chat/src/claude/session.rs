@@ -89,6 +89,8 @@ pub(super) fn run(start: Start, outlet: Outlet, process: Process, inbox: Receive
         current: HashMap::new(),
         followed: HashSet::new(),
         waiting: HashSet::new(),
+        sending: Vec::new(),
+        tells_fate: false,
         working: false,
         running: false,
         stopping: false,
@@ -159,6 +161,8 @@ enum Ours {
         tries: bool,
     },
     Context,
+    /// To stop, and to give up the messages that no answer has begun with.
+    Stop,
     /// The effect shows elsewhere.
     Other,
 }
@@ -181,6 +185,13 @@ struct Known {
     shown: bool,
     /// Bytes of its output that were reported.
     output: usize,
+}
+
+/// A message that was written, and that the program may still give up.
+struct Sent {
+    uuid: String,
+    prompt: PromptId,
+    item: Item,
 }
 
 struct Session {
@@ -227,6 +238,10 @@ struct Session {
 
     /// Messages of the user that no finished answer belongs to yet.
     waiting: HashSet<String>,
+    /// Those of them that are not in any answer yet, oldest first.
+    sending: Vec<Sent>,
+    /// The program says what becomes of each message.
+    tells_fate: bool,
     working: bool,
     /// Between the beginning of an answer and its result.
     running: bool,
@@ -310,6 +325,13 @@ impl Session {
             // It is read beside the messages and may be a little behind.
             std::thread::sleep(Duration::from_millis(50));
             errors = self.process.errors();
+        }
+        if !self.sending.is_empty() {
+            // What it stored it has taken, although it could not say so. The
+            // others go back to the user.
+            for id in self.stored_prompts(None) {
+                self.taken(id.as_str());
+            }
         }
         let errors = errors.trim();
         let reason = if matches!(self.phase, Phase::Open) {
@@ -419,17 +441,24 @@ impl Session {
             "result" => self.result(&message),
             "system" => self.system(&message),
             "command_lifecycle" => {
-                let state = string(&message, "state");
-                if matches!(
-                    state,
-                    Some("completed" | "cancelled" | "failed" | "discarded")
-                ) {
-                    if let Some(id) = string(&message, "command_uuid") {
-                        if self.waiting.remove(id) && self.stopping && state == Some("cancelled") {
+                let id = string(&message, "command_uuid").unwrap_or_default();
+                self.tells_fate |= self.waiting.contains(id);
+                match string(&message, "state").unwrap_or_default() {
+                    "started" => self.taken(id),
+                    "completed" => {
+                        self.taken(id);
+                        self.waiting.remove(id);
+                        self.settle();
+                    }
+                    // One that had started ends with its answer.
+                    state @ ("cancelled" | "failed" | "discarded" | "refused") => {
+                        self.not_taken(id);
+                        if self.waiting.remove(id) && self.stopping && state == "cancelled" {
                             self.outcome = Outcome::Stopped;
                         }
+                        self.settle();
                     }
-                    self.settle();
+                    _ => {}
                 }
             }
             // Counts and signs of life.
@@ -506,7 +535,14 @@ impl Session {
             }
             Some("stream_event" | "control_response" | "system") => {}
             _ if is_result => {
-                self.waiting.clear();
+                while let Some(sent) = self.sending.first().filter(|_| !self.tells_fate) {
+                    let id = sent.uuid.clone();
+                    self.taken(&id);
+                }
+                // Which of the others it was about cannot be read.
+                let sending = &self.sending;
+                self.waiting
+                    .retain(|id| sending.iter().any(|sent| sent.uuid == *id));
                 self.result(&Value::Null);
             }
             _ => self.unknown("Message over 8 MB", &json!({ "content": "cut" })),
@@ -563,6 +599,12 @@ impl Session {
             Ours::Preview(point) => self.previewed(point, error, &body),
             Ours::Files { tries } => self.files_told(tries, error, &body),
             Ours::Context => self.context_told(error, &body),
+            Ours::Stop => {
+                for id in list(&body, "cancelled").iter().filter_map(Value::as_str) {
+                    self.not_taken(id);
+                }
+                self.settle();
+            }
             Ours::Other => {}
         }
     }
@@ -868,6 +910,7 @@ impl Session {
             .filter_map(Value::as_str)
             .chain(string(message, "user_message_uuid"))
         {
+            self.taken(id);
             self.waiting.remove(id);
         }
         let aborted =
@@ -1027,6 +1070,11 @@ impl Session {
     /// Comes at the beginning of each answer.
     fn turn_begins(&mut self, message: &Value) {
         self.running = true;
+        // One that does not say so begins with the message that came first.
+        if let Some(sent) = self.sending.first().filter(|_| !self.tells_fate) {
+            let id = sent.uuid.clone();
+            self.taken(&id);
+        }
         if let Some(id) = string(message, "session_id").filter(|id| *id != self.start.id) {
             self.identity(id);
         }
@@ -1345,7 +1393,7 @@ impl Session {
                 if self.working {
                     self.stopping = true;
                     let request = json!({ "subtype": "interrupt", "cancel_queued": true });
-                    self.ask(request, Ours::Other);
+                    self.ask(request, Ours::Stop);
                 }
             }
             Action::SetOption { option, value } => self.set_option(option, &value),
@@ -1402,23 +1450,52 @@ impl Session {
             // `@` names no file.
             message["client_composed"] = true.into();
         }
+        // Read before the program can store the message.
+        self.expect_cut(&uuid);
         if !self.process.write(&message) {
             return Err(Reason::Ended.into());
         }
-        // From here on the stored conversation goes on from there itself.
-        self.expect_cut(&uuid);
-        self.cut = None;
         let user = ItemKind::User(UserMessage {
             text: prompt.text,
             command: prompt.command,
             mentions: prompt.mentions,
             images: prompt.images,
         });
-        self.put(Item::new(uuid.as_str(), user, ItemState::Done));
+        self.sending.push(Sent {
+            item: Item::new(uuid.as_str(), user, ItemState::Done),
+            uuid: uuid.clone(),
+            prompt: id,
+        });
         self.waiting.insert(uuid);
-        self.emit(Event::PromptAccepted(id));
         self.work();
         Ok(())
+    }
+
+    /// The message is in an answer.
+    fn taken(&mut self, uuid: &str) {
+        if let Some(at) = self.sending.iter().position(|sent| sent.uuid == uuid) {
+            let sent = self.sending.remove(at);
+            // From here on the stored conversation goes on from there itself.
+            self.cut = None;
+            self.put(sent.item);
+            self.emit(Event::PromptAccepted(sent.prompt));
+        }
+    }
+
+    /// The program gave the message up unless it is in an answer, so the user
+    /// gets it back.
+    fn not_taken(&mut self, uuid: &str) {
+        if let Some(at) = self.sending.iter().position(|sent| sent.uuid == uuid) {
+            let sent = self.sending.remove(at);
+            self.waiting.remove(uuid);
+            if !self.running {
+                self.outcome = Outcome::Stopped;
+            }
+            self.emit(Event::PromptRefused {
+                prompt: sent.prompt,
+                error: Reason::Refused.into(),
+            });
+        }
     }
 
     /// The text for the program, and whether it is to be taken as it is.

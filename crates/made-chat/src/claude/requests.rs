@@ -104,7 +104,7 @@ pub(super) fn read(request: &Value, each: bool) -> (Asked, RequestKind) {
                 .get("command")
                 .and_then(|_| string(input, "description"))
                 .map(Text::from),
-            incomplete: None,
+            incomplete: lacks_content(name, input).then_some(Incomplete::Missing),
             choices,
         })
     };
@@ -148,6 +148,44 @@ fn refusal(takes_reason: bool) -> Choice {
     let mut choice = Choice::new(REFUSE, Effect::Refuse, Lasts::Once);
     choice.takes_reason = takes_reason;
     choice
+}
+
+/// Whether the input lacks what the tool is about. A text that is there and
+/// empty is the content of a file, but no command, path or address.
+fn lacks_content(name: &str, input: &Value) -> bool {
+    let blank = |key: &str| string(input, key).is_none_or(|text| text.trim().is_empty());
+    let no_text = |value: &Value, key: &str| string(value, key).is_none();
+    let no_edit = |edit: &Value| no_text(edit, "old_string") || no_text(edit, "new_string");
+    match name {
+        "Bash" | "PowerShell" => blank("command"),
+        // It can also watch something else than a command.
+        "Monitor" if input.get("command").is_none() => {
+            rest(input, &["description", "persistent", "timeout_ms"]).is_none()
+        }
+        "Monitor" => blank("command"),
+        "Edit" => blank("file_path") || no_edit(input),
+        "MultiEdit" => {
+            let edits = list(input, "edits");
+            blank("file_path") || edits.is_empty() || edits.iter().any(no_edit)
+        }
+        "Write" => blank("file_path") || no_text(input, "content"),
+        "NotebookEdit" => {
+            let mode = string(input, "edit_mode");
+            blank("notebook_path")
+                || mode != Some("insert") && blank("cell_id")
+                || mode != Some("delete") && no_text(input, "new_source")
+        }
+        "Read" => blank("file_path"),
+        "LS" => blank("path"),
+        "Glob" | "Grep" => blank("pattern"),
+        "WebFetch" => blank("url"),
+        "WebSearch" => blank("query"),
+        "Agent" | "Task" => blank("prompt"),
+        "Skill" => blank("skill"),
+        "SandboxNetworkAccess" => input.as_object().is_none_or(|fields| fields.is_empty()),
+        // Others may well have an empty input.
+        _ => false,
+    }
 }
 
 /// Everything that is asked for.

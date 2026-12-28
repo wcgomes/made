@@ -571,6 +571,121 @@ fn what_is_not_known_completely_cannot_be_approved() {
     assert_eq!(edit.incomplete, Some(Incomplete::Missing));
 }
 
+/// Whether the user can allow what is asked for.
+fn may_allow(asked: Value, call: Option<(&str, Value)>) -> bool {
+    let server = Server::new();
+    let mut user = working(&server);
+    let mut asked = asked;
+    asked["id"] = "per_1".into();
+    if let Some((name, input)) = call {
+        begin_call(&server, name, input);
+        asked["source"] = json!({ "type": "tool", "messageID": "m2", "id": "c1" });
+    }
+    server.says("permission.asked", asked);
+    let shown = permission(&mut user);
+    let allows = user.conversation.requests()[0]
+        .choices()
+        .any(|choice| choice.effect == Effect::Allow);
+    assert_eq!(shown.incomplete, (!allows).then_some(Incomplete::Missing));
+    allows
+}
+
+fn edit(files: Value) -> Value {
+    json!({ "action": "edit", "resources": ["a.rs"], "metadata": { "files": files } })
+}
+
+#[test]
+fn what_does_not_say_what_it_does_cannot_be_allowed() {
+    let of = |action: &str, resources: Value| json!({ "action": action, "resources": resources });
+    let whole = json!({ "file": "a.rs", "patch": "@@ -1 +1", "status": "modified" });
+    for (asked, call) in [
+        (of("webfetch", json!([])), None),
+        (of("webfetch", json!([""])), None),
+        (of("webfetch", json!([7])), None),
+        (
+            of("webfetch", json!(["https://a.example", { "url": "b" }])),
+            None,
+        ),
+        (json!({ "action": "webfetch" }), None),
+        (of("read", json!([])), None),
+        (of("read", json!([null])), None),
+        (of("glob", json!([])), None),
+        (of("grep", json!([" "])), None),
+        (of("websearch", json!([])), None),
+        (of("edit", json!([])), None),
+        (
+            edit(json!([{ "file": "a.rs", "status": "modified" }])),
+            None,
+        ),
+        (
+            edit(json!([{ "file": "a.rs", "patch": "", "status": "modified" }])),
+            None,
+        ),
+        (edit(json!([whole, { "patch": "@@ -2 +2" }])), None),
+        (edit(json!([whole, { "file": "b.rs" }])), None),
+        (of("external_directory", json!([])), None),
+        (
+            of("external_directory", json!(["/x/*"])),
+            Some(("shell", json!({}))),
+        ),
+        (
+            of("shell", json!(["rm x"])),
+            Some(("shell", json!({ "command": " " }))),
+        ),
+        (
+            of("acme_drop", json!(["*"])),
+            Some(("acme_drop", Value::Null)),
+        ),
+        (
+            of("read", json!(["a.rs"])),
+            Some(("execute", json!({ "code": "" }))),
+        ),
+    ] {
+        let told = format!("{asked} {call:?}");
+        assert!(!may_allow(asked, call), "{told}");
+    }
+}
+
+#[test]
+fn what_says_everything_can_be_allowed() {
+    let of = |action: &str, resources: Value| json!({ "action": action, "resources": resources });
+    for (asked, call) in [
+        (of("webfetch", json!(["https://a.example"])), None),
+        (of("read", json!(["a.rs"])), None),
+        (of("glob", json!(["*"])), None),
+        (of("websearch", json!(["rain"])), None),
+        // A new file without content has only the head of a patch.
+        (
+            edit(json!([{ "file": "a.rs", "patch": "Index: a.rs\n", "status": "added" }])),
+            None,
+        ),
+        (
+            of("external_directory", json!(["/x/*"])),
+            Some(("shell", json!({ "command": "ls /x" }))),
+        ),
+        (
+            of("external_directory", json!(["/x/*"])),
+            Some(("read", json!({ "path": "/x/a" }))),
+        ),
+        (
+            of("shell", json!(["ls"])),
+            Some(("shell", json!({ "command": "ls" }))),
+        ),
+        // A tool of a server may take nothing.
+        (
+            of("clock_now", json!(["*"])),
+            Some(("clock_now", json!({}))),
+        ),
+        (
+            of("read", json!(["a.rs"])),
+            Some(("execute", json!({ "code": "read()" }))),
+        ),
+    ] {
+        let told = format!("{asked} {call:?}");
+        assert!(may_allow(asked, call), "{told}");
+    }
+}
+
 #[test]
 fn an_edit_shows_its_changes_before_it_is_allowed() {
     let server = Server::new();
@@ -815,6 +930,80 @@ fn images_and_files_go_with_the_message() {
     assert_eq!(
         files[1],
         json!({ "uri": "data:image/png;base64,AQID", "name": "shot.png" })
+    );
+}
+
+#[test]
+fn an_image_that_is_not_there_keeps_the_message_back() {
+    let server = Server::new();
+    let mut user = fresh(&server);
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("a b.png");
+    std::fs::write(&file, [1, 2, 3]).unwrap();
+    let with = |source: ImageSource| Prompt {
+        text: "Look".into(),
+        images: vec![Image { source, name: None }],
+        ..Prompt::default()
+    };
+    for source in [
+        ImageSource::Missing,
+        ImageSource::Remote("https://example.com/a.png".into()),
+        ImageSource::File(folder.path().join("gone.png").into()),
+        ImageSource::File(folder.path().to_owned().into()),
+    ] {
+        let id = user.write(with(source));
+        user.until("a refusal", |user| !user.conversation.is_working());
+        let queued = &user.conversation.queue()[0];
+        assert!(matches!(queued.state(),
+            QueuedState::Refused(error) if *error.reason() == Reason::Refused));
+        user.conversation.remove_queued(id);
+    }
+    // Not even an empty conversation was made.
+    assert!(server.state().asked.iter().all(|one| one.method == "GET"));
+
+    user.write(with(ImageSource::File(file.into())));
+    let sent = server.wait_for("POST", &format!("/api/session/{SESSION}/prompt"));
+    let uri = sent.body["files"][0]["uri"].as_str().unwrap();
+    assert!(uri.starts_with("file://") && uri.ends_with("a%20b.png"));
+}
+
+#[test]
+fn a_message_of_another_window_is_not_what_a_command_became() {
+    let server = Server::new();
+    let mut user = fresh(&server);
+    // It takes a while before it makes its message.
+    let path = format!("/api/session/{SESSION}/command");
+    user.write(Prompt {
+        text: "the 'old diff'".into(),
+        command: Some("command:review".into()),
+        ..Prompt::default()
+    });
+    server.wait_for("POST", &path);
+    let appears = |id: &str, text: &str| {
+        let stored = message(id, text);
+        let mut state = server.state();
+        let messages = state.messages.entry(SESSION.into()).or_default();
+        messages.push(stored.clone());
+        drop(state);
+        server.says(
+            "session.inbox.enqueued",
+            json!({ "inboxID": id, "item": { "type": "user", "payload": stored } }),
+        );
+        server.says("session.inbox.delivered", json!({ "inboxID": id }));
+    };
+    server.says("session.execution.started", json!({}));
+    appears("msg_8", "What is the weather?");
+    user.until("the other message", |user| user.lines().len() == 1);
+    assert_eq!(user.lines(), ["user: What is the weather? Done"]);
+    assert_eq!(*user.conversation.queue()[0].state(), QueuedState::Sending);
+    appears("msg_9", "You are a reviewer. the 'old diff'");
+    user.until("the command", |user| user.conversation.queue().is_empty());
+    assert_eq!(
+        user.lines(),
+        [
+            "user: What is the weather? Done",
+            "user: the 'old diff' Done"
+        ]
     );
 }
 
@@ -1677,6 +1866,24 @@ fn only_a_private_file_that_names_this_computer_is_trusted() {
         );
         assert!(server.state().asked.is_empty());
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_password_goes_to_no_address_of_a_service_that_ended() {
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    let ended = child.id();
+    child.wait().unwrap();
+    let server = Server::new();
+    server.state().pid = ended;
+    let (state, file) = service_file(&server.url, "2.6.7");
+    let mut recorded: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    recorded["pid"] = ended.into();
+    std::fs::write(&file, recorded.to_string()).unwrap();
+    let open = open_at(&state, "no-such-program");
+    let error = User::from(open, state).until_ended();
+    assert_eq!(*error.reason(), Reason::NotStarted);
+    assert_eq!(server.state().connections, 0);
 }
 
 #[cfg(unix)]
