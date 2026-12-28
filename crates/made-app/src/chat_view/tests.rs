@@ -86,6 +86,8 @@ struct Bench {
     /// Everything the user wanted, in order.
     intents: Vec<ChatIntent>,
     texts: Vec<Painted>,
+    /// Makes the triangles of each frame, for what it costs.
+    triangles: bool,
     controls: Vec<Control>,
     focus: Option<accesskit::NodeId>,
     /// When the view asked for its next frame.
@@ -123,6 +125,7 @@ impl Bench {
             active: true,
             intents: Vec::new(),
             texts: Vec::new(),
+            triangles: false,
             controls: Vec::new(),
             focus: None,
             delay: Duration::MAX,
@@ -216,6 +219,10 @@ impl Bench {
     fn read(&mut self, mut output: egui::FullOutput) {
         output.textures_delta.clear();
         self.texts = texts(&output);
+        if self.triangles {
+            let shapes = std::mem::take(&mut output.shapes);
+            let _ = self.ctx.tessellate(shapes, output.pixels_per_point);
+        }
         self.delay = output
             .viewport_output
             .values()

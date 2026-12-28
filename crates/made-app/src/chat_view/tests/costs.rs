@@ -147,22 +147,59 @@ fn the_end_glides_into_view_and_arrives() {
     assert_eq!(bench.at("Then 39").top(), there);
 }
 
+/// A conversation in which no two texts are the same, so that no layout is
+/// found in a cache.
+fn varied(count: usize) -> Vec<Item> {
+    let mut items = long(count);
+    for (index, item) in items.iter_mut().enumerate() {
+        if let ItemKind::Answer(answer) = &mut item.kind {
+            let text = answer.text.to_string();
+            let words = text.split(' ').enumerate();
+            let words: Vec<String> = words
+                .map(|(at, word)| match at % 4 {
+                    3 => format!("{word} {}", index * 31 + at),
+                    _ => word.to_owned(),
+                })
+                .collect();
+            answer.text = words.join(" ").into();
+        }
+    }
+    items
+}
+
 /// `cargo test --release -p made-app --lib chat_view::tests::costs -- --ignored --nocapture`
+///
+/// A frame is what the processor does for it: layout, painting into shapes and
+/// their triangles, without the graphics card.
 #[test]
 #[ignore = "measures time; run it in a release build"]
 fn scrolling_through_two_thousand_items_stays_within_a_frame() {
-    let mut bench = Bench::with(long(2000));
+    let mut bench = Bench::with(varied(2000));
     bench.size = egui::vec2(1280.0, 800.0);
+    bench.triangles = true;
     bench.settle();
-    let mut run = |name: &str, step: &mut dyn FnMut(&mut Bench, usize)| {
+    let mut run = |name: &str, moves: bool, step: &mut dyn FnMut(&mut Bench, usize)| {
+        let mut still = 0;
+        let mut fewest = usize::MAX;
+        let mut shown = bench.texts.clone();
         let mut times: Vec<f64> = (0..600)
             .map(|index| {
                 step(&mut bench, index);
                 let start = Instant::now();
                 bench.frame(Vec::new());
-                start.elapsed().as_secs_f64() * 1000.0
+                let time = start.elapsed().as_secs_f64() * 1000.0;
+                let same = |(a, b): (&Painted, &Painted)| a.text == b.text && a.rect == b.rect;
+                if shown.len() == bench.texts.len() && shown.iter().zip(&bench.texts).all(same) {
+                    still += 1;
+                }
+                shown.clone_from(&bench.texts);
+                fewest = fewest.min(shown.len());
+                time
             })
             .collect();
+        assert!(!moves || still < 60, "{name}: {still} frames did not move");
+        // No frame is cheap because it is empty.
+        assert!(fewest > 8, "{name}: a frame with {fewest} texts");
         times.sort_by(f64::total_cmp);
         let at = |share: f64| times[((times.len() - 1) as f64 * share) as usize];
         println!(
@@ -172,38 +209,40 @@ fn scrolling_through_two_thousand_items_stays_within_a_frame() {
             at(0.99),
             at(1.0)
         );
-        at(0.95)
+        (at(0.95), at(1.0))
     };
-    let still = run("at rest", &mut |_, _| {});
-    let up = run("scrolling up, 120 points a frame", &mut |bench, _| {
-        bench.view.thread.scroll(Scroll::By(120.0));
-    });
-    let back = run("scrolling down again", &mut |bench, _| {
+    let mut limits = vec![run("at rest", false, &mut |_, _| {})];
+    limits.push(run(
+        "scrolling up, 120 points a frame",
+        true,
+        &mut |bench, _| {
+            bench.view.thread.scroll(Scroll::By(120.0));
+        },
+    ));
+    limits.push(run("scrolling down again", true, &mut |bench, _| {
         bench.view.thread.scroll(Scroll::By(-120.0));
-    });
-    let pages = run("a page a frame", &mut |bench, _| {
+    }));
+    limits.push(run("a page a frame", false, &mut |bench, _| {
         bench.view.thread.scroll(Scroll::Page(-1.0));
-    });
-    bench.say(Event::Activity(Activity::Working));
-    bench.say(Event::Item(answer("new", "", ItemState::Running)));
-    bench.view.thread.scroll(Scroll::End);
-    bench.settle_text();
-    let mut run_text = Vec::new();
-    for index in 0..600 {
-        bench.say(Event::Append {
-            id: "new".into(),
-            text: format!("word{index} ").into(),
-        });
-        let start = Instant::now();
-        bench.frame(Vec::new());
-        run_text.push(start.elapsed().as_secs_f64() * 1000.0);
-    }
-    run_text.sort_by(f64::total_cmp);
-    println!(
-        "an answer that grows: median {:.2} ms, 95% {:.2} ms",
-        run_text[300], run_text[570]
-    );
-    for time in [still, up, back, pages, run_text[570]] {
-        assert!(time < 8.3, "{time} ms is more than a frame at 120 Hz");
+    }));
+    limits.push(run(
+        "an answer of 20 KB in 10 seconds",
+        false,
+        &mut |bench, index| {
+            if index == 0 {
+                bench.say(Event::Activity(Activity::Working));
+                bench.say(Event::Item(answer("new", "", ItemState::Running)));
+                bench.view.thread.scroll(Scroll::End);
+            }
+            let end = if index % 12 == 11 { "\n\n" } else { " " };
+            let text = format!("**word{index}** and what else comes{end}").into();
+            bench.say(Event::Append {
+                id: "new".into(),
+                text,
+            });
+        },
+    ));
+    for (most, worst) in limits {
+        assert!(most < 8.0 && worst < 16.0, "95% {most} ms, most {worst} ms");
     }
 }

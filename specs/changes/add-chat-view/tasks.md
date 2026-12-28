@@ -51,7 +51,7 @@ One branch, `feat/chat-view`, and one pull request, on which the user tries the 
 ## 3. Drawing (CV-04 to CV-10, CV-13)
 
 - [x] 3.1 Separate parsing, row layout and painting of `RenderedView` from its frame, add appending that parses only the unfinished end, highlight an open code block without starting again, and keep the file preview unchanged. Reference: `chat-proto/REPORT.md` of the prototype, whose numbers are in `design.md`. (path: crates/made-app/src/rendered_view.rs, crates/made-app/src/rendered_view/) (executor: builder, tier: standard, effort: raised for shared code)
-- [ ] 3.2 Chat view: list of items with only the near ones laid out, following the end, tool calls, diffs, images, notices, requests, questions, plans, tasks, message field with lists, attachments, queue, model and effort. (path: crates/made-app/src/chat_view/) (executor: builder, tier: standard)
+- [x] 3.2 Chat view: list of items with only the near ones laid out, following the end, tool calls, diffs, images, notices, requests, questions, plans, tasks, message field with lists, attachments, queue, model and effort. (path: crates/made-app/src/chat_view/) (executor: builder, tier: standard)
 
 ## Checkpoint
 - [ ] verify Answer as it is produced; Reading while it works; Long command; Hidden characters; Incomplete request; Request while typing; Long answer; Idle chat, with the fake connection

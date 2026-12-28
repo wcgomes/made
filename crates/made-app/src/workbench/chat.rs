@@ -41,8 +41,6 @@ use crate::tab_mode::{Claim, Ended, Key, TabMode, TabModes};
 use crate::terminal_view::TerminalPane;
 use crate::tui::{ResumeSession, TerminalTarget};
 
-/// The time between frames for text that arrives.
-const TEXT_PACE: Duration = Duration::from_millis(33);
 /// Events of one frame; the rest comes in the next.
 const MAX_EVENTS: usize = 2_000;
 /// A program that ends with an error this soon after a switch did not open the
@@ -512,7 +510,9 @@ impl Workbench {
         let shown = Arc::clone(&self.terminal_shown);
         let waker = Arc::new(move |why: Wake| match why {
             Wake::Status => wake.wake(),
-            Wake::Content if shown.load(Ordering::Relaxed) => wake.wake_paced(TEXT_PACE),
+            Wake::Content if shown.load(Ordering::Relaxed) => {
+                wake.wake_paced(crate::chat_view::TEXT_INTERVAL)
+            }
             // A hidden tab takes it with its next frame.
             Wake::Content => {}
         });
