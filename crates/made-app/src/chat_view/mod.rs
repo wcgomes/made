@@ -211,7 +211,6 @@ impl ChatView {
         // What is below has the height that it had. When that changes, the
         // frame is done again before anyone sees it.
         let asked = !conversation.requests().is_empty();
-        let tight = rect.height() < TIGHT;
         let width = (rect.width() - 2.0 * SIDE).clamp(80.0, COLUMN).round();
         let left = (rect.center().x - width / 2.0).round();
         // The frame of the field stands a little out, so that its text and
@@ -220,6 +219,7 @@ impl ChatView {
         // Where the column reaches the corner, it begins below it.
         let beside = left + width + out <= rect.right() - CORNER.x;
         let top = if beside { 0.0 } else { CORNER.y };
+        let tight = rect.height() - top < TIGHT;
         let least = if asked && tight { top } else { LEAST + top };
         let most = (rect.height() - least).max(40.0);
         let dock = self.dock.min(most).round();
