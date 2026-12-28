@@ -93,6 +93,9 @@ pub(super) struct Artifact {
     pub(super) task: Option<TaskId>,
 }
 
+/// Where one stands among all, the subagent, the item and what it is.
+type Found<'a> = ((usize, usize), Option<&'a TaskId>, &'a ItemId, &'a Thing);
+
 /// What was found in the items of one list.
 #[derive(Default)]
 struct Scope {
@@ -203,7 +206,7 @@ impl Gallery {
 
     /// Makes the list of all, newest first, each at its latest place.
     fn list_all(&mut self, conversation: &Conversation, now: f64) {
-        let mut found: Vec<((usize, usize), Option<&TaskId>, &ItemId, &Thing)> = Vec::new();
+        let mut found: Vec<Found<'_>> = Vec::new();
         // Where the subagents were started.
         let mut calls: HashMap<&TaskId, usize> = HashMap::new();
         for (index, item) in conversation.items(None).iter().enumerate() {

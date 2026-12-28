@@ -37,10 +37,10 @@ use made_app::workspace::{LaunchPlan, WorkspaceLaunch, WorkspaceSource};
 use made_app::{TerminalTarget, Workbench};
 use made_chat::fake::FakeAgent;
 use made_chat::{
-    Action, Activity, AgentOption, Answer, AnswerText, Capabilities, ChatError, Choice, Connection,
-    Effect, Event, Image, ImageSource, Item, ItemKind, ItemState, Lasts, Open, Opened, OptionKind,
-    OptionValue, Outcome, Permission, Prompt, Reason, Request, RequestKind, Subject, Task,
-    TaskKind, Unknown, Waker,
+    Action, Activity, AgentOption, Answer, AnswerText, Branch, BranchOf, Branching, Capabilities,
+    ChatError, Choice, Connection, Effect, Event, Image, ImageSource, Item, ItemKind, ItemState,
+    Lasts, Open, Opened, OptionKind, OptionValue, Outcome, Permission, Prompt, Reason, Request,
+    RequestKind, Subject, Task, TaskKind, Unknown, UserMessage, Waker,
 };
 use made_remote::sessions::{
     ActiveList, ActiveSession, ActiveStatus, DirectoryState, SessionList, SessionProgram,
@@ -155,7 +155,21 @@ static RECORDS: Scripted = Scripted {
     }),
 };
 
+/// Like the first, but it stores nothing of a branch before its first message.
+static LATE: Scripted = Scripted {
+    descriptor: &DESCRIPTOR,
+    program: SessionProgram::Claude,
+    process: ChatProcess::OfTab,
+    permission: PermissionScope::Process,
+    recorded: Some(RecordedPermission {
+        length: |_, _| None,
+        since: |_, _, _| None,
+        strictest: "ask",
+    }),
+};
+
 const LIST: IntegrationList = &[&OWN, &SERVICE];
+const LATE_LIST: IntegrationList = &[&LATE];
 
 impl Integration for Scripted {
     fn descriptor(&self) -> &'static Descriptor {
@@ -265,6 +279,16 @@ impl Fixture {
     }
 
     fn sized(modes: TabModes, width: f32, height: f32) -> Self {
+        let tuis = AppOptions::new().with_compatible_tuis([&OWN as _, &SERVICE as _]);
+        Self::with(modes, (width, height), tuis, LIST)
+    }
+
+    fn with(
+        modes: TabModes,
+        (width, height): (f32, f32),
+        options: AppOptions,
+        list: IntegrationList,
+    ) -> Self {
         let home = PathBuf::from(std::env::var_os("HOME").unwrap());
         let bin = home.join("bin");
         fs::create_dir_all(&bin).unwrap();
@@ -286,11 +310,8 @@ impl Fixture {
 
         let agent = FakeAgent::silent();
         *AGENT.lock().unwrap() = Some(agent.clone());
-        let model = AppModel::from_launch(
-            WorkspaceLaunch::waiting_for_picker(),
-            AppOptions::new().with_compatible_tuis([&OWN as _, &SERVICE as _]),
-        )
-        .with_integrations(LIST);
+        let model = AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), options)
+            .with_integrations(list);
         let mut app = AppHarness::new(model, width, height);
         app.model.set_tab_modes(modes);
         Self { app, agent, home }
@@ -592,6 +613,22 @@ impl Fixture {
 
 fn report(id: Option<&str>) {
     *REPORTED.lock().unwrap() = id.map(str::to_owned);
+}
+
+/// The texts of a frame.
+fn drawn(output: &egui::FullOutput) -> Vec<String> {
+    fn visit(shape: &egui::Shape, found: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| visit(shape, found)),
+            egui::Shape::Text(text) => found.push(text.galley.job.text.clone()),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    for clipped in &output.shapes {
+        visit(&clipped.shape, &mut found);
+    }
+    found
 }
 
 fn key(key: egui::Key) -> egui::Event {
@@ -1812,6 +1849,156 @@ fn closing_asks_while_the_agent_works_and_does_not_wait_for_its_end() {
     it.app.model.shutdown();
     assert_eq!(LIVE.load(Ordering::SeqCst), 0);
     assert!(began.elapsed() < Duration::from_secs(5));
+}
+
+// ---- CV-16 ----
+
+/// *Branch*, and *The origin of a branch is kept*.
+#[test]
+fn a_branch_opens_as_a_chat_in_a_tab_of_its_own_and_keeps_its_origin() {
+    if isolated("a_branch_opens_as_a_chat_in_a_tab_of_its_own_and_keeps_its_origin") {
+        return;
+    }
+    let options = || AppOptions::new().with_compatible_tuis([&LATE as _]);
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let store = || Some(PreferenceStore::new(home.join("preferences")));
+    let modes = TabModes::stored(store());
+    let mut it = Fixture::with(modes, (1200.0, 800.0), options(), LATE_LIST);
+    it.store().set_tab_mode(TabMode::Terminal).unwrap();
+    it.app.model.set_tab_modes(TabModes::stored(store()));
+    let folder = it.folder("project");
+    let first = it.terminal(&LATE, &folder);
+    it.toggle(first);
+    it.answer(first, Reply::Trust);
+    it.wait_opened(1);
+    it.agent.say(Event::Opened(Opened {
+        conversation: None,
+        version: Some("9.9.9".into()),
+        capabilities: Capabilities {
+            own: made_chat::OwnFunctions {
+                branch: Some(Branching {
+                    before_message: false,
+                }),
+                ..Default::default()
+            },
+            ..Capabilities::default()
+        },
+    }));
+    it.agent.say(Event::Activity(Activity::Idle(Outcome::None)));
+    it.app.render();
+    it.talk(first, "hello", "conversation-1");
+    it.mode_is("ask");
+    it.app.render();
+
+    let branch = ChatIntent::Branch {
+        before: None,
+        name: Some("Other way".into()),
+    };
+    it.act(first, branch);
+    let of = BranchOf {
+        conversation: "conversation-1".into(),
+        until: Some("entry-7".into()),
+        name: Some("Other way".into()),
+    };
+    it.agent.say(Event::Branched(Ok(Branch {
+        conversation: "conversation-2".into(),
+        of: Some(of.clone()),
+        message: Some(UserMessage {
+            text: "hello once more".into(),
+            ..UserMessage::default()
+        }),
+    })));
+    it.wait(|it| it.app.model.workspace_count() == 2);
+    it.wait_opened(2);
+    let second = it.app.model.active_workspace_id().unwrap();
+    assert_ne!(first, second);
+    // A chat, though agents open in the terminal; the first tab stays.
+    assert_eq!(it.tab(second).mode(), TabMode::Chat);
+    assert_eq!(it.tab(first).mode(), TabMode::Chat);
+    let opened = it.agent.opened().pop().unwrap();
+    let named = opened.conversation.as_ref().map(|id| id.as_str());
+    assert_eq!(named, Some("conversation-2"));
+    assert_eq!(opened.branch.as_ref(), Some(&of));
+    assert_eq!(opened.folder, folder);
+    assert!(opened
+        .options
+        .contains(&(OptionKind::Permission, "ask".into())));
+    it.greet(None);
+    let shapes = drawn(&it.app.settle());
+    assert!(
+        shapes.iter().any(|text| text.contains("hello once more")),
+        "{shapes:?}"
+    );
+
+    // The interface could not open it before its first message.
+    let switch = it.tab(second).mode_switch().unwrap();
+    assert!(!switch.enabled);
+    let hint = switch.hint.unwrap();
+    assert!(hint.contains("first message"), "{hint}");
+
+    // Made begins again, and the branch opens from the list.
+    for id in [first, second] {
+        it.app.model.close_workspace(id);
+    }
+    drop(it);
+    let kept = fs::read_to_string(home.join("preferences").join(PREFERENCES_FILE)).unwrap();
+    assert!(kept.contains("entry-7") && !kept.contains("hello"));
+    let mut it = Fixture::with(
+        TabModes::stored(store()),
+        (1200.0, 800.0),
+        options(),
+        LATE_LIST,
+    );
+    it.store().set_tab_mode(TabMode::Chat).unwrap();
+    it.app.model.set_tab_modes(TabModes::stored(store()));
+    let program = SessionProgram::Claude;
+    it.list(&folder, &[(program, "conversation-2")], &[]);
+    it.open("conversation-2");
+    it.opened_tab();
+    it.wait_opened(1);
+    let opened = it.agent.opened().pop().unwrap();
+    assert_eq!(opened.branch, Some(of));
+}
+
+// ---- CV-17 ----
+
+#[test]
+fn the_artifacts_stand_left_of_the_switch_and_a_full_panel_takes_the_corner() {
+    if isolated("the_artifacts_stand_left_of_the_switch_and_a_full_panel_takes_the_corner") {
+        return;
+    }
+    for (width, height) in [(1280.0, 800.0), (720.0, 480.0)] {
+        let mut it = Fixture::sized(TabModes::always(TabMode::Chat), width, height);
+        let folder = it.folder("project");
+        fs::write(folder.join("report.pdf"), "x").unwrap();
+        let id = it.chat(&OWN, &folder);
+        it.begin_answer(id, "[report](report.pdf)", "conversation-1");
+        it.agent
+            .say(Event::Activity(Activity::Idle(Outcome::Completed)));
+        it.app.settle();
+        let pane = it.tab(id).pane_id().to_owned();
+        let artifacts = tab_mode_action_id(&pane, "artifacts");
+        let switch = tab_mode_action_id(&pane, "switch");
+        let rect = it.app.response(artifacts).rect;
+        let beside = it.app.response(switch).rect;
+        assert!(rect.right() <= beside.left() && beside.left() - rect.right() < 8.0);
+        assert_eq!(rect.y_range(), beside.y_range());
+
+        it.app.ctx.memory_mut(|it| it.request_focus(artifacts));
+        it.app.render();
+        it.app.render_events(vec![key(egui::Key::Enter)]);
+        let texts = drawn(&it.app.settle());
+        assert!(
+            texts.iter().any(|text| text == "Pages and files"),
+            "{texts:?}"
+        );
+        let covered = it.app.ctx.read_response(switch).is_none();
+        assert_eq!(covered, height < 500.0);
+        it.app.render_events(vec![key(egui::Key::Escape)]);
+        let texts = drawn(&it.app.settle());
+        assert!(!texts.iter().any(|text| text == "Pages and files"));
+        assert!(it.app.ctx.read_response(switch).is_some());
+    }
 }
 
 // ---- Drawing ----

@@ -546,7 +546,7 @@ impl Thread {
         row.used = self.frame;
         let top = top + above;
         let visible = Rangef::new(-top, cx.screen - top);
-        let extent = body.lay_out(ui, item, self.width - inset, visible, open, last, cx);
+        let extent = body.lay_out(ui, item, (self.width - inset, visible), open, last, cx);
         row.height = above + extent.height;
         row.above = above;
         extent.shift

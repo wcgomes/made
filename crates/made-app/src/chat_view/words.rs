@@ -368,8 +368,10 @@ pub(super) fn trouble(agent: &str, error: &ChatError) -> Trouble {
 /// How large a file is.
 pub(super) fn size(bytes: u64) -> String {
     const KB: u64 = 1024;
+    if bytes < KB {
+        return format!("{bytes} B");
+    }
     match bytes {
-        0..KB => format!("{bytes} B"),
         // More than this would read as 1024 KB.
         ..=1_048_063 => format!("{} KB", (bytes + KB / 2) / KB),
         _ => theme::format_bytes(bytes),
