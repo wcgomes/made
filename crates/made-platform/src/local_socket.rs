@@ -12,6 +12,10 @@ pub struct LocalSocket {
     deadline: Instant,
 }
 
+/// The stream below a [`LocalSocket`]. Where there is none, it only has the
+/// right shape.
+pub type LocalStream = backend::Stream;
+
 impl LocalSocket {
     /// Connects to the socket at `path`.
     ///
@@ -29,6 +33,18 @@ impl LocalSocket {
         };
         backend::set_timeout(&stream, left(deadline)?)?;
         Ok(Self { stream, deadline })
+    }
+
+    /// The connection without its deadline: reads and writes wait as long as
+    /// it takes.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the system's error when the other end is gone.
+    pub fn into_stream(self) -> io::Result<LocalStream> {
+        self.stream.set_read_timeout(None)?;
+        self.stream.set_write_timeout(None)?;
+        Ok(self.stream)
     }
 
     /// Makes the next operation end at the deadline.

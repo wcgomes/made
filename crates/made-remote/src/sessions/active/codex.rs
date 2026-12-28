@@ -1,13 +1,9 @@
 //! Codex: the threads its local server has loaded, asked over the server's
 //! own socket. No server is started: without one nothing listens there.
 use std::collections::{HashMap, HashSet};
-use std::io;
-use std::path::Path;
 
-use made_platform::LocalSocket;
+use made_chat::codex::server::{self, Failure, Server};
 use serde_json::{json, Value};
-use tungstenite::protocol::WebSocketConfig;
-use tungstenite::{client::client_with_config, Error, HandshakeError, Message, WebSocket};
 
 use super::super::sqlite::first_text;
 use super::super::{valid_session_id, ReadContext, SourceFailure};
@@ -15,8 +11,6 @@ use super::{text_of, time_of, ActiveStatus, FoundActive, Wanted, MAX_ACTIVE};
 
 /// Largest message read. A thread's preview can be a long first prompt.
 const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
-/// Most read from the server for one question.
-const MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 
 pub(super) fn read(
     wanted: Wanted,
@@ -75,11 +69,8 @@ pub(super) fn read_status(id: &str, context: &ReadContext) -> Option<ActiveStatu
 }
 
 fn connect(context: &ReadContext) -> Result<Option<Server>, SourceFailure> {
-    let socket = context
-        .data_directory("CODEX_HOME", ".codex")
-        .join("app-server-control")
-        .join("app-server-control.sock");
-    let Some(mut server) = Server::connect(&socket, context)? else {
+    let socket = server::socket(&context.data_directory("CODEX_HOME", ".codex"));
+    let Some(mut server) = Server::connect(&socket, context.deadline, MAX_MESSAGE_BYTES)? else {
         return Ok(None);
     };
     let client = json!({"clientInfo": {"name": "made", "version": env!("CARGO_PKG_VERSION")}});
@@ -147,102 +138,12 @@ fn is_subagent(source: &Value) -> bool {
         .is_some_and(|name| name.to_ascii_lowercase().starts_with("subagent"))
 }
 
-/// A connection to the server.
-struct Server {
-    socket: WebSocket<LocalSocket>,
-    /// The identifier of the last request.
-    request: u64,
-    /// Bytes read so far.
-    taken: usize,
-}
-
-impl Server {
-    /// `None` when no server listens at `path`, or it refuses.
-    fn connect(path: &Path, context: &ReadContext) -> Result<Option<Self>, SourceFailure> {
-        let stream = match LocalSocket::connect(path, context.deadline) {
-            Ok(stream) => stream,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound
-                        | io::ErrorKind::ConnectionRefused
-                        | io::ErrorKind::Unsupported
-                ) =>
-            {
-                return Ok(None)
-            }
-            Err(error) => return Err(failure(&Error::Io(error))),
-        };
-        let config = WebSocketConfig::default()
-            .max_message_size(Some(MAX_MESSAGE_BYTES))
-            .max_frame_size(Some(MAX_MESSAGE_BYTES));
-        match client_with_config("ws://localhost/", stream, Some(config)) {
-            Ok((socket, _)) => Ok(Some(Self {
-                socket,
-                request: 0,
-                taken: 0,
-            })),
-            Err(HandshakeError::Failure(Error::Http(_))) => Ok(None),
-            Err(HandshakeError::Failure(error)) => Err(failure(&error)),
-            Err(HandshakeError::Interrupted(_)) => Err(SourceFailure::TimedOut),
+impl From<Failure> for SourceFailure {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::TimedOut => Self::TimedOut,
+            Failure::UnrecognizedFormat => Self::UnrecognizedFormat,
+            Failure::Unreadable => Self::Unreadable,
         }
-    }
-
-    fn send(&mut self, message: &Value) -> Result<(), SourceFailure> {
-        self.socket
-            .send(Message::text(message.to_string()))
-            .map_err(|error| failure(&error))
-    }
-
-    /// The result of a request; `None` when the server refuses it as one it
-    /// does not take. Any other error says nothing about what runs.
-    fn ask(&mut self, method: &str, params: Value) -> Result<Option<Value>, SourceFailure> {
-        let mut answer = self.answer(method, params)?;
-        if let Some(result) = answer.get_mut("result") {
-            return Ok(Some(result.take()));
-        }
-        match answer.pointer("/error/code").and_then(Value::as_i64) {
-            // Invalid request, unknown method, invalid parameters.
-            Some(-32602..=-32600) => Ok(None),
-            _ => Err(SourceFailure::Unreadable),
-        }
-    }
-
-    /// The result of a request for more about threads known to be loaded;
-    /// `None` when the server gives none, for whatever reason.
-    fn ask_more(&mut self, method: &str, params: Value) -> Result<Option<Value>, SourceFailure> {
-        let mut answer = self.answer(method, params)?;
-        Ok(answer.get_mut("result").map(Value::take))
-    }
-
-    /// The answer to a request. What else the server sends meanwhile is
-    /// dropped.
-    fn answer(&mut self, method: &str, params: Value) -> Result<Value, SourceFailure> {
-        self.request += 1;
-        self.send(&json!({"id": self.request, "method": method, "params": params}))?;
-        loop {
-            let message = self.socket.read().map_err(|error| failure(&error))?;
-            self.taken += message.len();
-            if self.taken > MAX_TOTAL_BYTES {
-                return Err(SourceFailure::Unreadable);
-            }
-            let Message::Text(text) = message else {
-                continue;
-            };
-            let message: Value =
-                serde_json::from_str(&text).map_err(|_| SourceFailure::UnrecognizedFormat)?;
-            // The server numbers its own requests, which have a method.
-            if message.get("id") == Some(&json!(self.request)) && message.get("method").is_none() {
-                return Ok(message);
-            }
-        }
-    }
-}
-
-fn failure(error: &Error) -> SourceFailure {
-    match error {
-        Error::Io(error) if error.kind() == io::ErrorKind::TimedOut => SourceFailure::TimedOut,
-        Error::Protocol(_) | Error::Utf8(_) => SourceFailure::UnrecognizedFormat,
-        _ => SourceFailure::Unreadable,
     }
 }

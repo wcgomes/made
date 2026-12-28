@@ -1,0 +1,699 @@
+//! Stored conversations, subagents, which have conversations of their own,
+//! and commands that go on after an answer.
+
+use std::time::{Duration, SystemTime};
+
+use serde_json::{json, Value};
+
+use super::content::{self, agent_name, error_text, failure, list, notice, replies, string, REPLY};
+use super::requests;
+use super::session::{Ours, Phase, Session};
+use crate::{
+    Event, Item, ItemKind, ItemState, NoticeKind, Task, TaskId, TaskKind, TaskState, Text, ToolUse,
+};
+
+/// How many answers one page of a stored conversation has.
+const PAGE: u32 = 20;
+
+pub(super) struct Agent {
+    /// A subagent that goes on after its end is another task.
+    pub task: Task,
+    /// Its answer in progress.
+    pub turn: Option<String>,
+    pub last: Option<Text>,
+    /// Its messages arrive. Otherwise it is read when it is opened.
+    pub is_live: bool,
+}
+
+/// A command that went on after the answer that started it.
+pub(super) struct Background {
+    thread: String,
+    process: String,
+    /// `None` when it is not among the items on screen.
+    item: Option<Item>,
+    task: Task,
+    /// Codex confirmed that it goes on.
+    is_shown: bool,
+    is_stopping: bool,
+}
+
+pub(super) struct Pages {
+    cursor: Option<String>,
+}
+
+fn time(value: &Value, key: &str) -> Option<SystemTime> {
+    let time = value.get(key)?.as_u64()?;
+    SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(time))
+}
+
+/// Stored conversations.
+impl Session {
+    pub(super) fn ask_page(&mut self, thread: &str, older: bool) {
+        self.request_page(thread, older, PAGE);
+    }
+
+    /// Without a limit it is one answer with its images left out.
+    fn request_page(&mut self, thread: &str, older: bool, limit: u32) {
+        let mut params = json!({
+            "threadId": thread,
+            "limit": limit.max(1),
+            "sortDirection": "desc",
+            "itemsView": "full",
+        });
+        if limit == 0 {
+            params["deferImages"] = true.into();
+        }
+        if older {
+            let cursor = self.pages.get(thread).and_then(|page| page.cursor.clone());
+            let Some(cursor) = cursor else {
+                return self.show_page(thread, older, Vec::new(), None);
+            };
+            params["cursor"] = cursor.into();
+        }
+        let thread = thread.to_owned();
+        self.ask(
+            "thread/turns/list",
+            params,
+            Ours::Page {
+                thread,
+                older,
+                limit,
+            },
+        );
+    }
+
+    pub(super) fn page_too_large(&mut self, thread: &str, older: bool, limit: u32) {
+        if limit > 0 {
+            return self.request_page(thread, older, if limit == 1 { 0 } else { limit / 4 });
+        }
+        let text = "The earlier messages are too large to show.";
+        self.page_missing(thread, older, text);
+    }
+
+    fn page_missing(&mut self, thread: &str, older: bool, text: &str) {
+        let id = format!("page-{}", self.number());
+        let place = self.place(thread);
+        let kind = notice(NoticeKind::Warning, text);
+        let items = place.map(|place| place.item(&id, kind, ItemState::Done));
+        self.show_page(thread, older, items.into_iter().collect(), None);
+        self.after_page(thread);
+    }
+
+    pub(super) fn page(&mut self, thread: &str, older: bool, answer: Result<Value, Value>) {
+        let answer = match answer {
+            Ok(answer) => answer,
+            Err(error) => return self.page_missing(thread, older, &error_text(&error)),
+        };
+        let Some(place) = self.place(thread) else {
+            return;
+        };
+        let is_main = thread == self.thread;
+        let mut items = Vec::new();
+        let mut open = None;
+        let mut told = Vec::new();
+        for turn in list(&answer, "data").iter().rev() {
+            let runs = !older && string(turn, "status") == Some("inProgress");
+            let turn_id = string(turn, "id").unwrap_or_default();
+            if runs {
+                self.goes_on(thread, turn_id);
+            }
+            open = None;
+            for value in list(turn, "items") {
+                let kind = string(value, "type").unwrap_or_default();
+                if matches!(kind, "subAgentActivity" | "collabAgentToolCall") {
+                    told.push(value);
+                }
+                if kind == "userMessage" {
+                    open = None;
+                    if is_reply(value, &place, &mut items) {
+                        continue;
+                    }
+                }
+                let Some(mut item) = content::item(value, &place) else {
+                    continue;
+                };
+                match &item.kind {
+                    ItemKind::Answer(answer) if answer.text.is_empty() => continue,
+                    ItemKind::Thinking(thinking) if thinking.text.is_empty() => continue,
+                    ItemKind::Question(_) if runs => open = Some(value),
+                    _ => {}
+                }
+                if item.state == ItemState::Running && !runs {
+                    item.state = ItemState::Interrupted;
+                    let process = string(value, "processId");
+                    if let (Some(process), "commandExecution") = (process, kind) {
+                        self.note_command(thread, &item, process, time(value, "startedAtMs"));
+                    }
+                }
+                items.push(item);
+            }
+            if let Some(error) = turn.get("error").filter(|error| !error.is_null()) {
+                let id = format!("error-{turn_id}");
+                items.push(place.item(&id, failure(error), ItemState::Done));
+            }
+        }
+        let told: Vec<Value> = told.into_iter().cloned().collect();
+        // One that nothing followed can still be answered.
+        let open = open.filter(|_| is_main).cloned();
+        if let Some(asked) = &open {
+            let id = place.id(string(asked, "id").unwrap_or_default());
+            if let Some(item) = items.iter_mut().find(|item| item.id == id) {
+                item.state = ItemState::Running;
+                self.questions.insert(id, item.clone());
+            }
+        }
+        let cursor = string(&answer, "nextCursor").map(str::to_owned);
+        self.show_page(thread, older, items, cursor);
+        self.stored_agents(thread, &told);
+        if let Some(asked) = open {
+            let raw = string(&asked, "id").unwrap_or_default();
+            let request = requests::message(thread, raw, &asked);
+            self.show_request(format!("question-{raw}").into(), request);
+        }
+        self.after_page(thread);
+    }
+
+    fn show_page(&mut self, thread: &str, older: bool, items: Vec<Item>, cursor: Option<String>) {
+        let parent = self.place(thread).and_then(|place| place.task);
+        let more = cursor.is_some();
+        self.pages.insert(thread.to_owned(), Pages { cursor });
+        self.emit(if older {
+            Event::Older {
+                parent,
+                items,
+                more,
+            }
+        } else {
+            Event::History {
+                parent,
+                items,
+                more,
+            }
+        });
+    }
+
+    /// The first page of the main conversation ends its loading.
+    fn after_page(&mut self, thread: &str) {
+        if thread == self.thread && matches!(self.phase, Phase::Opening(_)) {
+            self.prepare();
+        }
+    }
+
+    /// An answer that was in progress before this connection.
+    fn goes_on(&mut self, thread: &str, turn: &str) {
+        if thread == self.thread {
+            self.turn = Some(turn.to_owned());
+            self.is_active = true;
+        } else {
+            self.agent_begins(thread, turn);
+        }
+    }
+
+    pub(super) fn older(&mut self, parent: Option<&TaskId>) {
+        let thread = match parent {
+            None => Some(self.thread.clone()),
+            Some(task) => self.thread_of(task),
+        };
+        match thread {
+            Some(thread) => self.ask_page(&thread, true),
+            None => self.emit(Event::Older {
+                parent: parent.cloned(),
+                items: Vec::new(),
+                more: false,
+            }),
+        }
+    }
+}
+
+/// Whether the message is the answer to a question of the same page, which
+/// then has it.
+fn is_reply(value: &Value, place: &content::Place, items: &mut [Item]) -> bool {
+    let Some(raw) = string(value, "clientId").and_then(|id| id.strip_prefix(REPLY)) else {
+        return false;
+    };
+    let id = place.id(raw);
+    let Some(ItemKind::Question(record)) = items
+        .iter_mut()
+        .find(|item| item.id == id)
+        .map(|item| &mut item.kind)
+    else {
+        return false;
+    };
+    let text = list(value, "content")
+        .iter()
+        .find_map(|part| string(part, "text"))
+        .unwrap_or_default();
+    record.replies = replies(&record.questions, text);
+    true
+}
+
+/// Subagents.
+impl Session {
+    fn thread_of(&self, task: &TaskId) -> Option<String> {
+        self.agents
+            .iter()
+            .find(|(_, agent)| agent.task.id == *task)
+            .map(|(thread, _)| thread.clone())
+    }
+
+    fn new_agent(&self, parent: &str, thread: &str, name: &str, is_live: bool) -> Agent {
+        let mut task = Task::new(thread, TaskKind::Subagent, name);
+        task.parent = self.place(parent).and_then(|place| place.task);
+        Agent {
+            task,
+            turn: None,
+            last: None,
+            is_live,
+        }
+    }
+
+    fn tell_agent(&mut self, thread: &str) {
+        if let Some(agent) = self.agents.get_mut(thread) {
+            agent.task.can_stop = agent.turn.is_some() && agent.task.state == TaskState::Running;
+            let task = agent.task.clone();
+            self.emit(Event::Task(task));
+        }
+    }
+
+    /// Reads what an item says about subagents.
+    pub(super) fn note_agents(&mut self, parent: &str, value: &Value) {
+        for (thread, news) in news(value) {
+            if thread == self.thread {
+                continue;
+            }
+            let is_known = self.agents.get(&thread).is_some_and(|agent| agent.is_live);
+            if !is_known {
+                if news.state.is_some() {
+                    continue;
+                }
+                let mut agent = self.new_agent(parent, &thread, &news.name, true);
+                agent.task.prompt = news.prompt.map(Text::from);
+                agent.task.started = Some(SystemTime::now());
+                self.agents.insert(thread.clone(), agent);
+                self.tell_agent(&thread);
+            } else if let Some(state) = news.state {
+                self.end_agent(&thread, state, news.report);
+            }
+        }
+    }
+
+    pub(super) fn agent_begins(&mut self, thread: &str, turn: &str) {
+        let Some(agent) = self.agents.get_mut(thread) else {
+            return;
+        };
+        if agent.turn.as_deref() == Some(turn) {
+            return;
+        }
+        agent.turn = Some(turn.to_owned());
+        agent.is_live = true;
+        if agent.task.state.is_settled() {
+            // What ended has ended.
+            agent.task.id = format!("{thread}/{turn}").into();
+            agent.task.started = Some(SystemTime::now());
+            agent.task.ended = None;
+            agent.task.result = None;
+            agent.last = None;
+        }
+        agent.task.state = TaskState::Running;
+        self.tell_agent(thread);
+    }
+
+    pub(super) fn agent_ends(&mut self, thread: &str, status: &str) {
+        let state = match status {
+            "completed" => TaskState::Done,
+            "interrupted" => TaskState::Stopped,
+            _ => TaskState::Failed,
+        };
+        self.end_agent(thread, state, None);
+        if let Some(agent) = self.agents.get_mut(thread) {
+            agent.turn = None;
+        }
+    }
+
+    fn end_agent(&mut self, thread: &str, state: TaskState, report: Option<String>) {
+        let Some(agent) = self.agents.get_mut(thread) else {
+            return;
+        };
+        if agent.task.state.is_settled() {
+            return;
+        }
+        agent.task.state = state;
+        agent.task.ended = Some(SystemTime::now());
+        agent.task.result = report.map(Text::from).or_else(|| agent.last.clone());
+        self.tell_agent(thread);
+        let ended: Vec<_> = self
+            .requests
+            .iter()
+            .filter(|(_, asked)| asked.thread == thread)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ended {
+            self.request_ended(&id);
+        }
+    }
+
+    /// The subagents that a page of the stored conversation names.
+    fn stored_agents(&mut self, parent: &str, told: &[Value]) {
+        let mut found: Vec<String> = Vec::new();
+        for value in told {
+            for (thread, news) in news(value) {
+                let is_new = found.contains(&thread);
+                if thread == self.thread || (self.agents.contains_key(&thread) && !is_new) {
+                    continue;
+                }
+                if !is_new {
+                    let mut agent = self.new_agent(parent, &thread, &news.name, false);
+                    agent.task.state = TaskState::Lost;
+                    agent.task.started = time(value, "startedAtMs");
+                    self.agents.insert(thread.clone(), agent);
+                    found.push(thread.clone());
+                }
+                if let Some(agent) = self.agents.get_mut(&thread) {
+                    agent.task.prompt = news.prompt.map(Text::from).or(agent.task.prompt.take());
+                    if let Some(state) = news.state {
+                        agent.task.state = state;
+                        agent.task.ended =
+                            time(value, "completedAtMs").or_else(|| time(value, "startedAtMs"));
+                    }
+                    agent.task.result = news.report.map(Text::from).or(agent.task.result.take());
+                }
+            }
+        }
+        for thread in found {
+            self.tell_agent(&thread);
+            let is_lost = self
+                .agents
+                .get(&thread)
+                .is_some_and(|agent| agent.task.state == TaskState::Lost);
+            if is_lost && self.link.own().is_none() {
+                // It may still work on the shared server.
+                let params = json!({ "threadId": thread, "includeTurns": false });
+                self.ask("thread/read", params, Ours::Agent(thread));
+            }
+        }
+    }
+
+    pub(super) fn agent_read(&mut self, thread: &str, answer: &Value) {
+        let status = answer
+            .get("thread")
+            .and_then(|thread| thread.get("status"))
+            .and_then(|status| string(status, "type"));
+        if status == Some("active") {
+            let params = json!({ "threadId": thread, "excludeTurns": true });
+            self.ask("thread/resume", params, Ours::Join(thread.to_owned()));
+        }
+    }
+
+    pub(super) fn agent_joined(&mut self, thread: &str, answer: &Value) {
+        let is_active = answer
+            .get("thread")
+            .and_then(|thread| thread.get("status"))
+            .is_some_and(|status| string(status, "type") == Some("active"));
+        if let Some(agent) = self.agents.get_mut(thread).filter(|_| is_active) {
+            agent.is_live = true;
+            agent.task.state = TaskState::Running;
+            self.tell_agent(thread);
+            self.ask_page(thread, false);
+        }
+    }
+
+    pub(super) fn follow(&mut self, task: &TaskId) {
+        let Some(thread) = self.thread_of(task) else {
+            return;
+        };
+        let is_live = self.agents.get(&thread).is_some_and(|agent| agent.is_live);
+        if !is_live && !self.pages.contains_key(&thread) {
+            self.pages.insert(thread.clone(), Pages { cursor: None });
+            self.ask_page(&thread, false);
+        }
+    }
+}
+
+/// What an item says about one subagent.
+struct News {
+    name: String,
+    prompt: Option<String>,
+    /// How it ended; `None` while it works.
+    state: Option<TaskState>,
+    report: Option<String>,
+}
+
+fn news(value: &Value) -> Vec<(String, News)> {
+    let own = |key| string(value, key).map(str::to_owned);
+    if string(value, "type") == Some("subAgentActivity") {
+        let Some(thread) = own("agentThreadId") else {
+            return Vec::new();
+        };
+        let news = News {
+            name: agent_name(string(value, "agentPath").unwrap_or_default()).to_owned(),
+            prompt: None,
+            state: match string(value, "kind") {
+                Some("completed") => Some(TaskState::Done),
+                Some("interrupted") => Some(TaskState::Stopped),
+                _ => None,
+            },
+            report: None,
+        };
+        return vec![(thread, news)];
+    }
+    let states = value.get("agentsStates").unwrap_or(&Value::Null);
+    let spawns = string(value, "tool") == Some("spawnAgent");
+    list(value, "receiverThreadIds")
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|thread| {
+            let about = states.get(thread).unwrap_or(&Value::Null);
+            let news = News {
+                name: "Subagent".to_owned(),
+                prompt: own("prompt").filter(|_| spawns),
+                state: match string(about, "status").unwrap_or_default() {
+                    "completed" => Some(TaskState::Done),
+                    "errored" => Some(TaskState::Failed),
+                    "interrupted" | "shutdown" => Some(TaskState::Stopped),
+                    _ => None,
+                },
+                report: string(about, "message").map(str::to_owned),
+            };
+            (thread.to_owned(), news)
+        })
+        .collect()
+}
+
+/// Background commands.
+impl Session {
+    pub(super) fn ask_terminals(&mut self, thread: &str) {
+        let params = json!({ "threadId": thread, "limit": 100 });
+        self.ask(
+            "thread/backgroundTerminals/list",
+            params,
+            Ours::Terminals(thread.to_owned()),
+        );
+    }
+
+    fn note_command(
+        &mut self,
+        thread: &str,
+        item: &Item,
+        process: &str,
+        started: Option<SystemTime>,
+    ) {
+        let ItemKind::Tool(tool) = &item.kind else {
+            return;
+        };
+        let command = match &tool.what {
+            ToolUse::Command { command, .. } => command.clone(),
+            _ => tool.input.clone().unwrap_or_default(),
+        };
+        let mut task = command_task(item.id.as_str(), command);
+        task.parent = item.parent.clone();
+        task.started = started;
+        let background = Background {
+            thread: thread.to_owned(),
+            process: process.to_owned(),
+            item: Some(item.clone()),
+            task,
+            is_shown: false,
+            is_stopping: false,
+        };
+        self.background
+            .insert(TaskId::from(item.id.as_str()), background);
+    }
+
+    /// The answer of `thread` ended. What it started and did not see the end
+    /// of goes on in the background; after a stop, or without a process to
+    /// name, only what Codex confirms.
+    pub(super) fn commands_go_on(&mut self, thread: &str, completed: bool) {
+        let left: Vec<_> = self
+            .items
+            .values()
+            .filter(|running| running.thread == thread)
+            .filter_map(|running| {
+                let process = running.process.clone()?;
+                Some((running.item.clone(), process, running.started))
+            })
+            .collect();
+        if left.is_empty() {
+            return;
+        }
+        for (item, process, started) in left {
+            self.note_command(thread, &item, &process, started);
+            if completed && !process.is_empty() {
+                self.show_command(&TaskId::from(item.id.as_str()));
+            }
+        }
+        self.ask_terminals(thread);
+    }
+
+    fn show_command(&mut self, id: &TaskId) {
+        let Some(command) = self.background.get_mut(id) else {
+            return;
+        };
+        command.is_shown = true;
+        let task = command.task.clone();
+        let item = command.item.as_mut().map(|item| {
+            if let ItemKind::Tool(tool) = &mut item.kind {
+                tool.task = Some(id.clone());
+            }
+            item.state = ItemState::Running;
+            item.clone()
+        });
+        self.emit(Event::Task(task));
+        if let Some(item) = item {
+            self.put(item);
+        }
+    }
+
+    /// The commands of `thread` that run now.
+    pub(super) fn terminals(&mut self, thread: &str, running: &[Value]) {
+        let Some(place) = self.place(thread) else {
+            return;
+        };
+        let mut listed = Vec::new();
+        for terminal in running {
+            let Some(raw) = string(terminal, "itemId") else {
+                continue;
+            };
+            let item = place.id(raw);
+            let id = TaskId::from(item.as_str());
+            listed.push(id.clone());
+            // The answer still waits for it.
+            if self.items.contains_key(&item) {
+                continue;
+            }
+            if !self.background.contains_key(&id) {
+                let command = string(terminal, "command").unwrap_or_default();
+                let mut task = command_task(id.as_str(), command.into());
+                task.parent = place.task.clone();
+                let background = Background {
+                    thread: thread.to_owned(),
+                    process: string(terminal, "processId").unwrap_or_default().to_owned(),
+                    item: None,
+                    task,
+                    is_shown: false,
+                    is_stopping: false,
+                };
+                self.background.insert(id.clone(), background);
+            }
+            let Some(known) = self.background.get_mut(&id) else {
+                continue;
+            };
+            if let Some(process) = string(terminal, "processId") {
+                known.process = process.to_owned();
+            }
+            if !known.is_shown {
+                self.show_command(&id);
+            }
+        }
+        let gone: Vec<_> = self
+            .background
+            .iter()
+            .filter(|(id, known)| {
+                known.thread == thread
+                    && !listed.contains(id)
+                    && (known.is_stopping || !known.is_shown)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in gone {
+            let Some(mut known) = self.background.remove(&id) else {
+                continue;
+            };
+            if known.is_shown {
+                known.task.state = TaskState::Stopped;
+                known.task.ended = Some(SystemTime::now());
+                known.task.can_stop = false;
+                self.emit(Event::Task(known.task));
+            }
+        }
+    }
+
+    /// Whether the command was a background one, whose end is reported here.
+    pub(super) fn command_ends(&mut self, item: &Item) -> bool {
+        let id = TaskId::from(item.id.as_str());
+        let Some(mut known) = self.background.remove(&id).filter(|known| known.is_shown) else {
+            return false;
+        };
+        let mut item = item.clone();
+        if let ItemKind::Tool(tool) = &mut item.kind {
+            tool.task = Some(id);
+            known.task.output = tool.output.clone();
+        }
+        known.task.state = match item.state {
+            _ if known.is_stopping => TaskState::Stopped,
+            ItemState::Done => TaskState::Done,
+            _ => TaskState::Failed,
+        };
+        known.task.ended = Some(SystemTime::now());
+        known.task.can_stop = false;
+        if known.item.is_some() {
+            self.put(item);
+        }
+        self.emit(Event::Task(known.task));
+        true
+    }
+
+    pub(super) fn output(&mut self, thread: &str, params: &Value) {
+        let (Some(place), Some(raw)) = (self.place(thread), string(params, "itemId")) else {
+            return;
+        };
+        let text = Text::from(string(params, "delta").unwrap_or_default());
+        let item = place.id(raw);
+        let id = TaskId::from(item.as_str());
+        self.emit(if self.background.contains_key(&id) {
+            Event::TaskOutput { id, text }
+        } else {
+            Event::Append { id: item, text }
+        });
+    }
+
+    pub(super) fn stop_task(&mut self, task: &TaskId) {
+        if let Some(command) = self.background.get_mut(task) {
+            command.is_stopping = true;
+            let params = json!({ "threadId": command.thread, "processId": command.process });
+            let thread = command.thread.clone();
+            self.ask(
+                "thread/backgroundTerminals/terminate",
+                params,
+                Ours::Stopped(thread),
+            );
+            return;
+        }
+        let Some(thread) = self.thread_of(task) else {
+            return;
+        };
+        if let Some(turn) = self
+            .agents
+            .get(&thread)
+            .and_then(|agent| agent.turn.clone())
+        {
+            let params = json!({ "threadId": thread, "turnId": turn });
+            self.ask("turn/interrupt", params, Ours::Other);
+        }
+    }
+}
+
+fn command_task(id: &str, command: Text) -> Task {
+    let mut task = Task::new(id, TaskKind::Command(command.clone()), command);
+    task.can_stop = true;
+    task
+}

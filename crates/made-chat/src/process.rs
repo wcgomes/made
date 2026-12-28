@@ -47,11 +47,22 @@ pub(crate) fn connect(
     command: &mut Command,
     engine: impl FnOnce(Process, Receiver<Input>) + Send + 'static,
 ) -> Result<Box<dyn Connection>, ChatError> {
+    let (inputs, inbox) = channel();
+    let (process, connection) = launch(command, inputs)?;
+    start("made-chat", move || engine(process, inbox))?;
+    Ok(connection)
+}
+
+/// Starts `command` for an engine that already runs and takes from the other
+/// end of `inputs`.
+pub(crate) fn launch(
+    command: &mut Command,
+    inputs: Sender<Input>,
+) -> Result<(Process, Box<dyn Connection>), ChatError> {
     let failed = |_| ChatError::from(Reason::NotStarted);
     let (child, pipes) = AgentChild::spawn(command).map_err(failed)?;
     let child = Arc::new(Mutex::new(child));
     let errors = Arc::new(Mutex::new(Vec::new()));
-    let (inputs, inbox) = channel();
     let (lines, to_write) = channel::<Vec<u8>>();
 
     let messages = inputs.clone();
@@ -93,15 +104,15 @@ pub(crate) fn connect(
         lines: Some(lines),
         errors,
     };
-    start("made-chat", move || engine(process, inbox))?;
-    Ok(Box::new(ProcessConnection {
+    let connection = ProcessConnection {
         inputs,
         child,
         closed: false,
-    }))
+    };
+    Ok((process, Box::new(connection)))
 }
 
-fn start(name: &str, run: impl FnOnce() + Send + 'static) -> Result<(), ChatError> {
+pub(crate) fn start(name: &str, run: impl FnOnce() + Send + 'static) -> Result<(), ChatError> {
     thread::Builder::new()
         .name(name.to_owned())
         .spawn(run)
@@ -109,7 +120,7 @@ fn start(name: &str, run: impl FnOnce() + Send + 'static) -> Result<(), ChatErro
         .map_err(|_| Reason::NotStarted.into())
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 

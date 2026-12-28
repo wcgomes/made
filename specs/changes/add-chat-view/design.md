@@ -89,3 +89,10 @@ Not settled, and decided where it is built: how the permission mode of a termina
 - **Grok Build 1.0.116** does not report the permission mode in use, so a switch asks as CV-03 says for an unknown mode. It runs with `--no-leader`, since otherwise the work runs in a process shared with other windows, which closing the tab could not end.
 - **Both** take no message during an answer here; it waits in the queue.
 - **Open:** with the real Grok Build, refusing, an image, reopening after a live session, changing the permission mode, stopping a task and ending background work on close were not run, because the free quota of the account ran out. `cargo test -p made-chat --test acp_real -- --ignored --test-threads=1 grok` runs them (7.2).
+
+## Facts found in task 5.1
+
+- **Codex 0.180.0** sends no request to approve a plan. As its own interface does, Made asks when an answer in planning mode ends, and approving leaves that mode and sends "Implement the plan.".
+- It stores a new conversation even when nothing was sent, so the session list leaves out one without a first message (4.4).
+- A command that needed approval starts with `processId: null`; its process is only in `thread/backgroundTerminals/list`.
+- **Open:** the connection through the shared server ran only against a scripted server; the protocol steps themselves were tried with the real one in 0.1 (7.2).

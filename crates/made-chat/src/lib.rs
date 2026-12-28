@@ -32,6 +32,7 @@
 pub mod acp;
 mod change;
 pub mod claude;
+pub mod codex;
 mod connection;
 mod conversation;
 mod error;
