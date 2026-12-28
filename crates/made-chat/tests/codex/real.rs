@@ -82,6 +82,11 @@ fn program(home: &Path) -> PathBuf {
 
 impl Chat {
     fn open(home: &Path, conversation: Option<ConversationId>) -> Self {
+        Self::open_in(home, conversation, false)
+    }
+
+    /// In a process of its own, or in the shared server where one runs.
+    fn open_in(home: &Path, conversation: Option<ConversationId>, shared: bool) -> Self {
         let folder = home.join("work");
         std::fs::create_dir_all(&folder).unwrap();
         let mut options = vec![
@@ -91,11 +96,21 @@ impl Chat {
         if let Ok(model) = std::env::var("MADE_CODEX_MODEL") {
             options.push((OptionKind::Model, model.as_str().into()));
         }
+        let (program, environment) = if shared {
+            let folders = std::env::var_os("PATH").unwrap();
+            let program = std::env::split_paths(&folders)
+                .map(|folder| folder.join("codex"))
+                .find(|program| program.is_file());
+            (program.expect("codex is installed"), Vec::new())
+        } else {
+            let none = home.join("no-server").into();
+            (program(home), vec![("CODEX_HOME".into(), none)])
+        };
         let open = Open {
-            program: program(home),
+            program,
             arguments: Vec::new(),
             folder,
-            environment: vec![("CODEX_HOME".into(), home.join("no-server").into())],
+            environment,
             conversation,
             branch: None,
             options,
@@ -172,6 +187,35 @@ impl Chat {
                 reason: None,
             });
         }
+    }
+
+    /// Asks and allows everything until the answer is complete.
+    #[track_caller]
+    fn ask_allowing(&mut self, text: &str) {
+        self.ask(text);
+        self.choose("allow");
+        let done = Activity::Idle(Outcome::Completed);
+        assert_eq!(*self.conversation.activity(), done);
+    }
+
+    #[track_caller]
+    fn points(&mut self) -> Vec<Point> {
+        let list = self.conversation.list_points().unwrap();
+        self.act(list);
+        self.until(|chat| *chat.points() != Asked::Waiting);
+        let Asked::Here(points) = self.conversation.points() else {
+            panic!("{:?}", self.conversation.points());
+        };
+        assert!(!points.more);
+        points.points.clone()
+    }
+
+    #[track_caller]
+    fn take_back(&mut self, point: &Point) -> Rewound {
+        let action = self.conversation.take_back(&point.id, Scope::Conversation);
+        self.act(action.unwrap());
+        self.until(|chat| chat.changing().is_none());
+        self.conversation.take_rewound().expect("what became of it")
     }
 
     fn last_answer(&self) -> String {
@@ -392,4 +436,186 @@ fn a_background_command_outlives_the_answer_but_not_the_connection() {
     chat.connection.close(Duration::from_secs(5));
     println!("closed after {:?}", began.elapsed());
     assert!(!sleeps());
+}
+
+/// A Git project with the one file `plum.txt`.
+fn project(home: &Path) -> PathBuf {
+    let folder = home.join("work");
+    std::fs::create_dir_all(&folder).unwrap();
+    let git = Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(&folder)
+        .status();
+    assert!(git.unwrap().success());
+    let file = folder.join("plum.txt");
+    std::fs::write(&file, "one\n").unwrap();
+    file
+}
+
+fn read(file: &Path) -> String {
+    std::fs::read_to_string(file).unwrap().trim().to_owned()
+}
+
+const WORDS: &str = "Without tools: list every fruit that I named in my messages so far, except \
+                     in names of files. Name nothing else.";
+
+fn messages_are_taken_back(shared: bool) {
+    forget_other_agents();
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().canonicalize().unwrap();
+    let file = project(&root);
+    let mut session = Session::default();
+    let mut chat = Chat::open_in(&root, None, shared);
+    chat.idle(Outcome::None);
+    let back = chat.conversation.capabilities().own.take_back.unwrap();
+    assert_eq!(back.files, FileRule::Stay);
+
+    chat.ask("Remember the fruit mango. Reply ok.");
+    chat.until(|chat| chat.id().is_some());
+    let id = chat.conversation.id().unwrap().clone();
+    session.0 = Some(id.as_str().to_owned());
+    chat.idle(Outcome::Completed);
+    chat.ask_allowing(
+        "Remember the fruit lemon. Then replace the text of plum.txt with just the word two by \
+         apply_patch, ask for approval if needed.",
+    );
+    assert_eq!(read(&file), "two");
+    chat.ask_allowing("Remember the fruit papaya. Reply ok.");
+    let context = chat.conversation.context().unwrap();
+    println!("# context: {context:?}");
+    assert!(context.used > 1000 && context.used < context.total && context.total >= 100_000);
+
+    let story = chat.story();
+    let points = chat.points();
+    println!("# points: {points:?}");
+    let named = |name: &str| points.iter().position(|point| point.text.contains(name));
+    assert_eq!(points.len(), 3);
+    assert_eq!((named("mango"), named("lemon")), (Some(0), Some(1)));
+    for point in &points {
+        assert_eq!(point.scopes, [Scope::Conversation]);
+        let item = chat.conversation.item(point.item.as_ref().unwrap());
+        assert!(matches!(&item.unwrap().kind, ItemKind::User(_)) && point.sent.is_some());
+    }
+    let preview = chat.conversation.preview(&points[1].id).unwrap();
+    chat.act(preview);
+    chat.until(|chat| *chat.preview_of(&points[1].id) != Asked::Waiting);
+    assert!(
+        matches!(chat.conversation.preview_of(&points[1].id), Asked::Here(preview)
+        if preview.files == Some(Vec::new()))
+    );
+    assert_eq!(chat.story(), story);
+
+    let rewound = chat.take_back(&points[1]);
+    println!("# {rewound:?}");
+    assert!(rewound.is_complete());
+    assert_eq!(
+        (rewound.conversation, rewound.files),
+        (Part::Changed, Part::NotAsked)
+    );
+    assert!(rewound.message.unwrap().text.contains("lemon"));
+    assert_eq!(read(&file), "two");
+    let shorter = chat.story();
+    assert_eq!(shorter[..], story[..2]);
+
+    // Codex has it at once, and does not know them any more.
+    chat.connection.close(Duration::from_secs(5));
+    let mut chat = Chat::open_in(&root, Some(id.clone()), shared);
+    chat.idle(Outcome::None);
+    assert_eq!(chat.story(), shorter);
+    println!("# context when opened: {:?}", chat.conversation.context());
+    chat.ask_allowing(WORDS);
+    let said = chat.last_answer();
+    println!("# {said}");
+    assert!(said.contains("mango") && !said.contains("lemon") && !said.contains("papaya"));
+    let story = chat.story();
+    chat.connection.close(Duration::from_secs(5));
+    let mut chat = Chat::open_in(&root, Some(id), shared);
+    chat.idle(Outcome::None);
+    assert_eq!(chat.story(), story);
+
+    // All of it, and the conversation goes on.
+    let points = chat.points();
+    assert_eq!(points.len(), 2);
+    let rewound = chat.take_back(&points[0]);
+    println!("# all: {rewound:?}");
+    assert!(rewound.is_complete());
+    assert_eq!(chat.story(), Vec::<String>::new());
+    assert_eq!(chat.points().len(), 0);
+    chat.ask_allowing(WORDS);
+    assert!(!chat.last_answer().contains("mango"));
+    assert_eq!(chat.points().len(), 1);
+    chat.connection.close(Duration::from_secs(5));
+}
+
+#[test]
+#[ignore = "uses the installed Codex and its sign-in"]
+fn messages_are_taken_back_and_files_stay() {
+    messages_are_taken_back(false);
+}
+
+#[test]
+#[ignore = "uses the installed Codex, its shared server and its sign-in"]
+fn messages_are_taken_back_in_the_shared_server() {
+    messages_are_taken_back(true);
+}
+
+fn a_branch_is_a_copy(shared: bool) {
+    forget_other_agents();
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().canonicalize().unwrap();
+    project(&root);
+    let (mut session, mut copied) = (Session::default(), Session::default());
+    let mut chat = Chat::open_in(&root, None, shared);
+    chat.idle(Outcome::None);
+    chat.ask("Remember the fruit mango. Reply ok.");
+    chat.until(|chat| chat.id().is_some());
+    let id = chat.conversation.id().unwrap().clone();
+    session.0 = Some(id.as_str().to_owned());
+    chat.idle(Outcome::Completed);
+    let story = chat.story();
+
+    let began = Instant::now();
+    let action = chat.conversation.branch(None, Some("Made test".into()));
+    chat.act(action.unwrap());
+    chat.until(|chat| chat.changing().is_none());
+    let branch = chat.conversation.take_branched().unwrap().unwrap();
+    println!("# {branch:?} after {:?}", began.elapsed());
+    copied.0 = Some(branch.conversation.as_str().to_owned());
+    assert!(branch.conversation != id && branch.of.is_none());
+    assert!(began.elapsed() < Duration::from_secs(4), "it was let go");
+
+    // At once, while the original is open.
+    let mut copy = Chat::open_in(&root, Some(branch.conversation.clone()), shared);
+    copy.idle(Outcome::None);
+    assert_eq!(copy.story(), story);
+    println!("# title: {:?}", copy.conversation.title());
+    copy.ask_allowing(&format!("Remember the fruit fig. {WORDS}"));
+    assert!(copy.last_answer().contains("mango"));
+    let longer = copy.story();
+    copy.connection.close(Duration::from_secs(5));
+
+    assert_eq!(chat.story(), story);
+    chat.ask_allowing(WORDS);
+    let said = chat.last_answer();
+    assert!(said.contains("mango") && !said.contains("fig"));
+    let story = chat.story();
+    chat.connection.close(Duration::from_secs(5));
+    for (id, story) in [(id, story), (branch.conversation, longer)] {
+        let mut chat = Chat::open_in(&root, Some(id), shared);
+        chat.idle(Outcome::None);
+        assert_eq!(chat.story(), story);
+        chat.connection.close(Duration::from_secs(5));
+    }
+}
+
+#[test]
+#[ignore = "uses the installed Codex and its sign-in"]
+fn a_branch_opens_beside_the_original() {
+    a_branch_is_a_copy(false);
+}
+
+#[test]
+#[ignore = "uses the installed Codex, its shared server and its sign-in"]
+fn a_branch_opens_in_the_shared_server() {
+    a_branch_is_a_copy(true);
 }

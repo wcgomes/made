@@ -38,9 +38,12 @@ pub(super) fn own() -> OwnFunctions {
         take_back: Some(TakingBack {
             chosen: false,
             files: FileRule::Always(Restored {
+                // It keeps the files as they were before the first step only.
                 loses_later_changes: false,
+                loses_changes_meanwhile: true,
                 not_covered: &[
                     NotCovered::OutsideGit,
+                    NotCovered::Ignored,
                     NotCovered::LargeFiles,
                     NotCovered::Subagents,
                 ],
@@ -199,10 +202,10 @@ impl Worker {
             return;
         };
         let rewound = if self.revert == rewinding.target {
-            let changed = match rewinding.function {
+            let changed = self.in_project(match rewinding.function {
                 Function::Restore => rewinding.files,
                 _ => self.reverted_files.clone(),
-            };
+            });
             Rewound {
                 function: rewinding.function,
                 conversation: Part::Changed,
@@ -229,6 +232,23 @@ impl Worker {
             }
         };
         self.emit(Event::Rewound(rewound));
+    }
+
+    /// Files that the service names from the top of the Git project, which can
+    /// be above the folder.
+    fn in_project(&self, files: Vec<FilePath>) -> Vec<FilePath> {
+        if files.is_empty() {
+            return files;
+        }
+        let place = self.at_folder("/api/location");
+        let place = self.client.as_ref().and_then(|it| it.get(&place).ok());
+        match place.as_ref().map(|it| str_of(&it["project"], "directory")) {
+            Some(Some(top)) => files
+                .iter()
+                .map(|file| content::path(top.as_ref(), &file.to_string_lossy()))
+                .collect(),
+            _ => files,
+        }
     }
 
     fn refuse(&mut self, function: Function, error: ChatError) -> Step {

@@ -55,6 +55,7 @@ pub(super) fn own() -> OwnFunctions {
             chosen: true,
             files: FileRule::Chosen(Restored {
                 loses_later_changes: true,
+                loses_changes_meanwhile: false,
                 not_covered: &[
                     NotCovered::Commands,
                     NotCovered::Subagents,
@@ -84,6 +85,7 @@ pub(super) struct Rewinding {
     /// The entry that becomes the last one, until that was tried.
     until: Option<String>,
     files: Part,
+    /// Those that would change, and then those that did.
     changed: Vec<FilePath>,
     skipped: usize,
     /// Why the conversation is as it was.
@@ -155,7 +157,8 @@ impl Session {
                 can_branch: false,
             })
         };
-        let points = prompts.into_iter().filter_map(point).collect();
+        let points = prompts.into_iter().filter_map(point);
+        let points = points.filter(|point| !point.scopes.is_empty()).collect();
         self.emit(Event::Points(Ok(Points { points, more })));
     }
 
@@ -240,15 +243,23 @@ impl Session {
             if is_unsure {
                 rewinding.files = Part::Unknown;
             }
+            rewinding.changed.clear();
             rewinding.error = Some(error);
             return self.tell_rewound(false);
         }
+        let told = files(body);
         if tries {
+            // Only now it says which.
+            rewinding.changed = told;
             let request = files_request(&rewinding.id, false);
             return self.ask(request, Ours::Files { tries: false });
         }
-        rewinding.files = Part::Changed;
-        rewinding.changed = files(body);
+        if !told.is_empty() {
+            rewinding.changed = told;
+        }
+        if !rewinding.changed.is_empty() {
+            rewinding.files = Part::Changed;
+        }
         let number = |key: &str| body.get(key).and_then(Value::as_u64);
         // The first counts those of the second too.
         let skipped = number("skippedLinks").or_else(|| number("skippedForFailedBackup"));

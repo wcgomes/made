@@ -314,14 +314,8 @@ impl Session {
         let errors = errors.trim();
         let reason = if matches!(self.phase, Phase::Open) {
             Reason::Ended
-        } else if errors.contains("unknown option") {
-            too_old("")
-        } else if errors.contains("No conversation found") {
-            Reason::NotFound
-        } else if errors.contains("/login") || errors.contains("Not logged in") {
-            Reason::SignedOut
         } else {
-            Reason::NotStarted
+            not_started(errors)
         };
         let well = status.is_some_and(|status| status.success());
         self.fail(if errors.is_empty() || well {
@@ -329,6 +323,19 @@ impl Session {
         } else {
             ChatError::with_detail(reason, errors)
         });
+    }
+}
+
+/// Why the program did not start, by its own words.
+fn not_started(errors: &str) -> Reason {
+    if errors.contains("unknown option") {
+        too_old("")
+    } else if errors.contains("No conversation found") {
+        Reason::NotFound
+    } else if errors.contains("/login") || errors.contains("Not logged in") {
+        Reason::SignedOut
+    } else {
+        Reason::NotStarted
     }
 }
 
@@ -351,22 +358,29 @@ impl Session {
             Message::TooLong { start, end } => return self.too_long(&start, &end),
         };
         if let Phase::Opening(early) = &mut self.phase {
-            if let Some(reason) = string(&message, "startup_failure_reason") {
-                let reason = match reason {
-                    "resume_target_not_found" => Reason::NotFound,
-                    "session_held_by_background" => Reason::InUse,
-                    "cli_version_too_old" => too_old(""),
-                    "gateway_signin_required" => Reason::SignedOut,
-                    _ => Reason::NotStarted,
-                };
+            let why = string(&message, "startup_failure_reason");
+            // One that names no reason is about an earlier entry that the
+            // program does not have, among others.
+            if why.is_some()
+                || string(&message, "type") == Some("result") && flag(&message, "is_error")
+            {
                 let words: Vec<_> = list(&message, "errors")
                     .iter()
                     .filter_map(Value::as_str)
                     .collect();
+                let words = words.join("\n");
+                let reason = match why {
+                    Some("resume_target_not_found") => Reason::NotFound,
+                    Some("session_held_by_background") => Reason::InUse,
+                    Some("cli_version_too_old") => too_old(""),
+                    Some("gateway_signin_required") => Reason::SignedOut,
+                    Some(_) => Reason::NotStarted,
+                    None => not_started(&words),
+                };
                 return self.fail(if words.is_empty() {
                     reason.into()
                 } else {
-                    ChatError::with_detail(reason, words.join("\n"))
+                    ChatError::with_detail(reason, words)
                 });
             }
             if string(&message, "type") != Some("control_response") {

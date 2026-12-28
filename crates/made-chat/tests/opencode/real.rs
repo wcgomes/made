@@ -356,3 +356,303 @@ fn tasks_commands_and_skills_with_the_real_program() {
     // Only the words of a command are not in the history.
     assert_eq!(again.lines()[1..], before[1..]);
 }
+
+/// A Git project with the one file `plum.txt`.
+fn project(folder: &Path) -> PathBuf {
+    let git = Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(folder)
+        .status();
+    assert!(git.unwrap().success());
+    let file = folder.join("plum.txt");
+    std::fs::write(&file, "one\n").unwrap();
+    file
+}
+
+fn read(file: &Path) -> String {
+    std::fs::read_to_string(file).unwrap().trim().to_owned()
+}
+
+const WORDS: &str = "Without tools: list every fruit that I named in my messages so far, except \
+                     in names of files. Name nothing else.";
+
+/// A message and its whole answer. What it asks for is allowed.
+fn say(user: &mut User, text: &str) {
+    user.say(text);
+    complete(user);
+}
+
+fn complete(user: &mut User) {
+    user.until_within("the message", LONG, |user| {
+        user.conversation.queue().is_empty()
+    });
+    loop {
+        user.until_within("the end", LONG, |user| {
+            user.conversation.needs_attention() || !user.conversation.is_working()
+        });
+        if !user.conversation.needs_attention() {
+            break;
+        }
+        user.choose("once");
+    }
+    assert_eq!(finish(user), Outcome::Completed);
+}
+
+fn first(user: &mut User, program: &Path, text: &str) -> Session {
+    user.say(text);
+    user.until_within("a session", LONG, |user| user.conversation.id().is_some());
+    let session = Session {
+        program: program.into(),
+        id: user.conversation.id().unwrap().as_str().to_owned(),
+    };
+    println!("# session {}", session.id);
+    complete(user);
+    session
+}
+
+fn leave(mut user: User) {
+    let connection = user.connection.take().unwrap();
+    connection.close(Duration::from_secs(5));
+}
+
+fn last_line(user: &User) -> String {
+    user.lines().last().unwrap().to_lowercase()
+}
+
+fn names(rewound: &Rewound) -> Vec<String> {
+    let mut names: Vec<_> = rewound
+        .changed
+        .iter()
+        .map(|path| path.as_path().file_name().unwrap())
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+fn has_redo(user: &User) -> bool {
+    user.conversation
+        .own_commands()
+        .any(|own| own.name == "redo")
+}
+
+#[test]
+#[ignore = "talks to the installed OpenCode and a model"]
+fn messages_and_files_go_back_and_return() {
+    let program = PathBuf::from(std::env::var_os("MADE_OPENCODE").expect("MADE_OPENCODE"));
+    let folder = tempfile::tempdir().unwrap();
+    let folder = folder.path().canonicalize().unwrap();
+    let file = project(&folder);
+    let shell = folder.join("shell.txt");
+    let mut user = open(&program, &folder, None);
+    let session = first(&mut user, &program, "Remember the fruit mango. Reply ok.");
+    say(
+        &mut user,
+        "Remember the fruit lemon. Then replace the text of plum.txt with just the word two, \
+         with your tools for files. Then run with your shell exactly: echo x > shell.txt",
+    );
+    assert_eq!((read(&file).as_str(), read(&shell).as_str()), ("two", "x"));
+    say(&mut user, "Remember the fruit papaya. Reply ok.");
+    let context = user.conversation.context().unwrap();
+    println!("# context: {context:?}");
+    assert!(context.used > 1000 && context.used < context.total && context.total >= 60_000);
+
+    let all = user.lines();
+    let points = user.points();
+    println!("# points: {points:?}");
+    assert_eq!(points.len(), 3);
+    assert!(points[1].text.contains("lemon") && points.iter().all(|point| point.can_branch));
+    assert_eq!(user.lines(), all);
+    assert!(!has_redo(&user));
+
+    let rewound = user.undo();
+    println!("# undo: {rewound:?}");
+    assert!(rewound.is_complete());
+    assert_eq!(
+        (rewound.conversation, rewound.files),
+        (Part::Changed, Part::Unchanged)
+    );
+    assert!(rewound.message.unwrap().text.contains("papaya"));
+    let two = user.lines();
+    assert_eq!(two[..], all[..two.len()]);
+    assert!(two.len() < all.len() && has_redo(&user) && read(&file) == "two");
+
+    // Files go back too, also those of the command. What was changed by hand
+    // while something was taken back already is lost, also for `/redo`.
+    std::fs::write(&file, "lost\n").unwrap();
+    let rewound = user.undo();
+    println!("# undo with files: {rewound:?} {:?}", names(&rewound));
+    assert!(rewound.is_complete());
+    assert_eq!(rewound.files, Part::Changed);
+    assert!(rewound.message.as_ref().unwrap().text.contains("lemon"));
+    assert_eq!(names(&rewound), ["plum.txt", "shell.txt"]);
+    assert_eq!((read(&file).as_str(), shell.exists()), ("one", false));
+    let one = user.lines();
+    assert_eq!(one[..], all[..one.len()]);
+
+    // It is still so when it is opened again.
+    leave(user);
+    let mut user = open(&program, &folder, Some(&session.id));
+    assert_eq!(user.lines(), one);
+    assert!(user.conversation.can_restore() && has_redo(&user));
+    let rewound = user.redo();
+    println!("# redo: {rewound:?} {:?}", names(&rewound));
+    assert!(rewound.is_complete());
+    assert_eq!(rewound.function, Function::Restore);
+    assert!(rewound.message.as_ref().unwrap().text.contains("lemon"));
+    assert_eq!(names(&rewound), ["plum.txt", "shell.txt"]);
+    assert_eq!((read(&file).as_str(), read(&shell).as_str()), ("two", "x"));
+    assert_eq!(user.lines(), all);
+    assert!(!has_redo(&user));
+
+    // A change by hand from before comes back, one from after the first
+    // `/undo` does not.
+    std::fs::write(&file, "by hand\n").unwrap();
+    user.undo();
+    let rewound = user.undo();
+    assert_eq!(names(&rewound), ["plum.txt", "shell.txt"]);
+    assert_eq!(read(&file), "one");
+    std::fs::write(&file, "lost\n").unwrap();
+    user.redo();
+    assert_eq!(read(&file), "by hand");
+
+    // The next message makes it final.
+    user.undo();
+    user.undo();
+    assert_eq!(user.lines(), one);
+    say(&mut user, WORDS);
+    let said = last_line(&user);
+    println!("# {said}");
+    assert!(said.contains("mango") && !said.contains("lemon") && !said.contains("papaya"));
+    assert!(!has_redo(&user) && user.conversation.restore().is_none());
+    assert_eq!(read(&file), "one");
+    let lines = user.lines();
+    assert_eq!(lines[..one.len()], one[..]);
+    leave(user);
+    let mut user = open(&program, &folder, Some(&session.id));
+    assert_eq!(user.lines(), lines);
+    assert_eq!(user.points().len(), 2);
+    assert!(!user.conversation.can_restore());
+    leave(user);
+}
+
+#[test]
+#[ignore = "talks to the installed OpenCode and a model"]
+fn a_branch_begins_whole_or_before_a_message() {
+    let program = PathBuf::from(std::env::var_os("MADE_OPENCODE").expect("MADE_OPENCODE"));
+    let folder = tempfile::tempdir().unwrap();
+    let folder = folder.path().canonicalize().unwrap();
+    project(&folder);
+    let mut user = open(&program, &folder, None);
+    let session = first(&mut user, &program, "Remember the fruit mango. Reply ok.");
+    say(&mut user, "Remember the fruit lemon. Reply ok.");
+    let all = user.lines();
+    let points = user.points();
+    let mut copies = Vec::new();
+    for before in [None, Some(points[1].id.as_str())] {
+        let branch = user.branched(before).unwrap();
+        println!("# branch {before:?}: {branch:?}");
+        let id = branch.conversation.as_str().to_owned();
+        assert!(id != session.id && branch.of.is_none());
+        let copied = Session {
+            program: program.clone(),
+            id: id.clone(),
+        };
+        let mut copy = open(&program, &folder, Some(&id));
+        let begin = copy.lines();
+        assert_eq!(begin[..], all[..begin.len()]);
+        assert_eq!(begin.len() < all.len(), before.is_some());
+        let said = branch.message.map(|message| message.text);
+        assert_eq!(
+            said.is_some_and(|text| text.contains("lemon")),
+            before.is_some()
+        );
+        say(&mut copy, WORDS);
+        let said = last_line(&copy);
+        println!("# {said}");
+        assert_eq!(
+            (said.contains("mango"), said.contains("lemon")),
+            (true, before.is_none())
+        );
+        let lines = copy.lines();
+        leave(copy);
+        let copy = open(&program, &folder, Some(&id));
+        assert_eq!(copy.lines(), lines);
+        leave(copy);
+        copies.push(copied);
+    }
+    user.settle();
+    assert_eq!(user.lines(), all);
+    leave(user);
+    let user = open(&program, &folder, Some(&session.id));
+    assert_eq!(user.lines(), all);
+    leave(user);
+}
+
+/// What the confirmation says is not covered, and a folder inside a project.
+#[test]
+#[ignore = "talks to the installed OpenCode and a model"]
+fn some_files_do_not_go_back() {
+    let program = PathBuf::from(std::env::var_os("MADE_OPENCODE").expect("MADE_OPENCODE"));
+    let top = tempfile::tempdir().unwrap();
+    let top = top.path().canonicalize().unwrap();
+    project(&top);
+    std::fs::write(top.join(".gitignore"), "ignored.txt\n").unwrap();
+    let folder = top.join("deep");
+    std::fs::create_dir(&folder).unwrap();
+    let mut user = open(&program, &folder, None);
+    let _session = first(
+        &mut user,
+        &program,
+        "Run with your shell exactly: head -c 3000000 /dev/zero > large.bin; echo x > small.txt; \
+         echo x > ignored.txt; echo x > ../above.txt",
+    );
+    let exists = |name: &str| folder.join(name).exists();
+    let made = ["large.bin", "small.txt", "ignored.txt", "../above.txt"];
+    assert!(made.iter().all(|name| exists(name)));
+    say(
+        &mut user,
+        "Use your subagent tool once with the general agent and wait for it. Its prompt: create \
+         the file child.txt with the one word fig with your tool for files. Then reply ok.",
+    );
+    // It works in the background.
+    let done = Duration::from_millis(500);
+    for _ in 0..120 {
+        user.settle();
+        if exists("child.txt") && !user.conversation.is_working() {
+            break;
+        }
+        std::thread::sleep(done);
+    }
+    std::thread::sleep(6 * done);
+    user.settle();
+    finish(&mut user);
+    assert!(exists("child.txt"));
+    let mut undone = Vec::new();
+    while !user.lines().is_empty() {
+        let rewound = user.undo();
+        assert!(rewound.is_complete());
+        println!("# undo: {rewound:?} {:?}", names(&rewound));
+        undone.extend(rewound.changed);
+    }
+    for name in made.iter().chain(&["child.txt"]) {
+        println!("# {name} stays: {}", exists(name));
+    }
+    assert_eq!(made.map(exists), [true, false, true, true]);
+    assert!(undone.contains(&folder.join("small.txt").into()));
+    leave(user);
+
+    let plain = tempfile::tempdir().unwrap();
+    let plain = plain.path().canonicalize().unwrap();
+    let mut user = open(&program, &plain, None);
+    let _session = first(
+        &mut user,
+        &program,
+        "Create the file pear.txt with the one word pear, with your tool for files. Reply ok.",
+    );
+    let rewound = user.undo();
+    println!("# undo outside Git: {rewound:?}");
+    assert_eq!(rewound.conversation, Part::Changed);
+    assert!(plain.join("pear.txt").exists() && rewound.files == Part::Unchanged);
+    leave(user);
+}
