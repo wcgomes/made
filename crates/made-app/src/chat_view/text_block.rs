@@ -7,12 +7,13 @@
 use std::ops::Range;
 
 use eframe::egui::{
-    self, text::LayoutJob, Align2, Color32, CornerRadius, FontId, Id, Key, Modifiers, Pos2, Rect,
-    Sense, TextFormat, Ui,
+    self, text::LayoutJob, Align2, Color32, CornerRadius, FontId, Id, Key, Modifiers, Pos2, Rangef,
+    Rect, Sense, TextFormat, Ui,
 };
 
 use super::escape::Shown;
 use crate::diff_view::{marker_color, text_color, CellKind};
+use crate::rendered_view::document::folded;
 use crate::theme;
 
 /// Width of a digit of a line number.
@@ -542,6 +543,27 @@ impl TextBlock {
     pub(super) fn selected(&self) -> Option<&str> {
         let (from, to) = self.selection?;
         (from != to).then(|| &self.text[from.min(to)..from.max(to)])
+    }
+
+    /// Selects the place number `nth` of `words`, which are in small letters
+    /// and one line. Returns where it is from the top, as last laid out, or how
+    /// many places there are.
+    pub(super) fn find(&mut self, words: &str, nth: usize) -> Result<Rangef, usize> {
+        let text = folded(&self.text);
+        let Some((at, _)) = text.match_indices(words).nth(nth) else {
+            return Err(text.matches(words).count());
+        };
+        // Small letters can take more or fewer bytes.
+        let from = text[..at].chars().count();
+        let byte = |count: usize| {
+            let mut letters = self.text.char_indices();
+            letters.nth(count).map_or(self.text.len(), |(at, _)| at)
+        };
+        let (start, end) = (byte(from), byte(from + words.chars().count()));
+        self.selection = Some((start, end));
+        let row = self.rows.partition_point(|row| row.range.start <= start);
+        let top = row.saturating_sub(1) as f32 * self.style.row;
+        Ok(Rangef::new(top, top + self.style.row))
     }
 
     pub(super) fn clear_selection(&mut self) {

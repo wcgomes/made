@@ -123,12 +123,12 @@ fn show_start(ui: &Ui, rect: Rect, branch: Option<&str>, cx: &Cx<'_>) {
 
 /// Draws the line between the conversation and the message field. It keeps
 /// its place while it is empty, so that nothing moves when work begins.
-pub(super) fn show_line(ui: &mut Ui, empty: bool, words: Option<&str>, cx: &Cx<'_>) {
+pub(super) fn show_line(ui: &mut Ui, empty: bool, told: Option<(&str, bool)>, cx: &Cx<'_>) {
     let size = egui::vec2(ui.available_width(), LINE);
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
     let waits = !cx.conversation.requests().is_empty();
     let (words, busy) = match cx.conversation.activity() {
-        _ if words.is_some() => (words.unwrap_or_default(), false),
+        _ if told.is_some() => told.unwrap_or_default(),
         // What is asked for says it.
         Activity::Working if waits => return,
         Activity::Working => ("Working…", true),

@@ -326,8 +326,14 @@ fn start_planned(
     modes: TabModes,
     prepared_at: Instant,
 ) -> Workbench {
+    let is_branch = resume
+        .as_ref()
+        .is_some_and(|resume| modes.is_arriving(&(resume.program, resume.id.clone())));
     // Without an answer yet there is no chat for this program.
-    let mode = modes.next().unwrap_or(TabMode::Terminal);
+    let mode = match modes.next() {
+        _ if is_branch => TabMode::Chat,
+        next => next.unwrap_or(TabMode::Terminal),
+    };
     Workbench::start_in_mode(integrations, plan, target, resume, modes, mode, prepared_at)
 }
 
@@ -2036,6 +2042,29 @@ impl AppModel {
         self.start_pending = true;
     }
 
+    /// Open the branch that an agent made of a chat in a tab of its own. One
+    /// launch goes at a time.
+    fn open_branches(&mut self) {
+        if self.start_pending || self.shutdown_done {
+            return;
+        }
+        let mut tabs = self.workspaces.iter_mut();
+        let Some((session, folder)) = tabs.find_map(|(_, tab)| tab.take_branch()) else {
+            return;
+        };
+        let Some(tui) = self.session_integration(session.program) else {
+            return;
+        };
+        match LaunchPlan::for_session(&folder) {
+            Ok(plan) => self.start_tui_plan(tui, plan, Some(session)),
+            Err(error) => {
+                if let Some(workbench) = self.workbench_mut() {
+                    workbench.set_notice(error.message());
+                }
+            }
+        }
+    }
+
     /// The program that waits for the choice between the terminal and the chat.
     pub fn mode_question(&self) -> Option<&'static str> {
         let question = self.mode_question.as_ref()?;
@@ -2843,6 +2872,7 @@ impl AppModel {
         // END remote-path
         self.poll_remote_closes();
         self.persist_remote_consent();
+        self.open_branches();
         self.sync_screen(ctx);
         self.apply_focus_reset(ctx);
         self.poll_pending_start();

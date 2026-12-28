@@ -1424,6 +1424,13 @@ pub(crate) enum LineIcon {
     Expand,
     /// A box in space: a model of an unknown maker.
     Cube,
+    /// Four squares: images and files beside each other.
+    Grid,
+    /// A speech bubble with lines: the place in the conversation.
+    Place,
+    /// An arrow that turns back.
+    Undo,
+    Branch,
 }
 
 /// A stroke of a [`LineIcon`], on a grid of 24 points.
@@ -1623,6 +1630,38 @@ impl LineIcon {
                 Line(&[(10.0, 19.0), (5.0, 19.0), (5.0, 14.0)]),
                 Line(&[(19.0, 5.0), (13.0, 11.0)]),
                 Line(&[(5.0, 19.0), (11.0, 13.0)]),
+            ],
+            Self::Grid => &[
+                Panel([4.0, 4.0, 11.0, 11.0], 2.0),
+                Panel([13.0, 4.0, 20.0, 11.0], 2.0),
+                Panel([4.0, 13.0, 11.0, 20.0], 2.0),
+                Panel([13.0, 13.0, 20.0, 20.0], 2.0),
+            ],
+            Self::Place => &[
+                Closed(&[
+                    (5.0, 5.0),
+                    (19.0, 5.0),
+                    (19.0, 16.0),
+                    (12.0, 16.0),
+                    (8.0, 20.0),
+                    (8.0, 16.0),
+                    (5.0, 16.0),
+                ]),
+                Line(&[(9.0, 9.0), (15.0, 9.0)]),
+                Line(&[(9.0, 12.0), (13.0, 12.0)]),
+            ],
+            Self::Undo => &[
+                Line(&[(9.0, 5.0), (5.0, 9.0), (9.0, 13.0)]),
+                Line(&[(5.0, 9.0), (14.0, 9.0)]),
+                Curve([(14.0, 9.0), (20.0, 9.0), (20.0, 18.0), (14.0, 18.0)]),
+                Line(&[(14.0, 18.0), (9.0, 18.0)]),
+            ],
+            Self::Branch => &[
+                Circle((7.0, 6.0), 2.0),
+                Circle((7.0, 18.0), 2.0),
+                Circle((17.0, 8.0), 2.0),
+                Line(&[(7.0, 8.0), (7.0, 16.0)]),
+                Curve([(17.0, 10.0), (17.0, 14.0), (8.0, 12.0), (7.0, 16.0)]),
             ],
         }
     }

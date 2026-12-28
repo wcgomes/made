@@ -1,6 +1,7 @@
 //! Subagents and background commands: the strip above the message field, and
 //! the view of one of them.
 
+use std::collections::HashSet;
 use std::time::{Duration, SystemTime};
 
 use eframe::egui::{self, Color32, CornerRadius, Id, Rangef, Rect, Response, Sense, Stroke, Ui};
@@ -280,9 +281,26 @@ pub(super) fn show_card(ui: &Ui, rect: Rect, id: Id, task: &Task, cx: &mut Cx<'_
 
 /// What works beside the conversation: the step the agent is at, and what
 /// runs in the background.
-#[derive(Default)]
 pub(super) struct Strip {
     open: bool,
+    /// Since when the user could see here that a task failed. What failed
+    /// before is no news.
+    since: SystemTime,
+    /// Those that ran in sight: not every agent tells when one ended.
+    ran: HashSet<TaskId>,
+    /// Those that the user has seen since they failed.
+    seen: HashSet<TaskId>,
+}
+
+impl Default for Strip {
+    fn default() -> Self {
+        Self {
+            open: false,
+            since: SystemTime::now(),
+            ran: HashSet::new(),
+            seen: HashSet::new(),
+        }
+    }
 }
 
 impl Strip {
@@ -294,6 +312,7 @@ impl Strip {
         base: Id,
         now: Option<&Now>,
         thread: &Thread,
+        opened: Option<&TaskId>,
         cx: &mut Cx<'_>,
     ) -> bool {
         let tasks = cx.conversation.tasks();
@@ -308,7 +327,30 @@ impl Strip {
             .iter()
             .filter(|task| task.state != TaskState::Running && !thread.names(&task.id));
         let ended = ended.count();
-        if running.is_empty() && ended == 0 {
+        let failed: Vec<&Task> = beside
+            .iter()
+            .filter(|task| task.state == TaskState::Failed)
+            .filter(|task| {
+                let news = task.ended.is_some_and(|ended| ended >= self.since);
+                news || self.ran.contains(&task.id)
+            })
+            .copied()
+            .collect();
+        for task in &running {
+            if !self.ran.contains(&task.id) {
+                self.ran.insert(task.id.clone());
+            }
+        }
+        for task in &failed {
+            if self.open || opened == Some(&task.id) {
+                self.seen.insert(task.id.clone());
+            }
+        }
+        let failed = failed.into_iter().rev();
+        let failed: Vec<&Task> = failed
+            .filter(|task| !self.seen.contains(&task.id))
+            .collect();
+        if running.is_empty() && ended == 0 && failed.is_empty() {
             self.open = false;
             if now.is_none() {
                 return false;
@@ -318,7 +360,7 @@ impl Strip {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, PILLS), Sense::hover());
         let center = rect.top() + PILL / 2.0;
         let mut right = rect.right() - 4.0;
-        if !beside.is_empty() && (!running.is_empty() || ended > 0) {
+        if !beside.is_empty() && (!running.is_empty() || ended > 0 || !failed.is_empty()) {
             let name = if self.open {
                 "Hide details"
             } else {
@@ -338,10 +380,12 @@ impl Strip {
             right -= 34.0;
             // Beside the steps there is less room, and the pills say it.
             if now.is_none() || self.open {
-                let words = if running.is_empty() {
+                let words = if !running.is_empty() {
+                    format!("{} in background", running.len())
+                } else if ended > failed.len() || failed.is_empty() {
                     format!("{ended} finished")
                 } else {
-                    format!("{} in background", running.len())
+                    String::new()
                 };
                 let at = egui::pos2(right, center);
                 right = kit::text_before(ui, at, &words, kit::font(12.5), theme::TEXT_TERTIARY);
@@ -356,6 +400,18 @@ impl Strip {
             at.x = end + CARD_GAP;
         }
         if !self.open {
+            // What failed comes first, until the user has seen it.
+            if let Some((task, more)) = failed.split_first() {
+                let id = base.with("failed");
+                let (end, pressed) = show_failed(ui, at, right, id, task, more.len(), cx);
+                at.x = end + CARD_GAP;
+                if pressed && more.is_empty() {
+                    cx.follow = Some(task.id.clone());
+                } else if pressed {
+                    self.open = true;
+                    ui.ctx().request_repaint();
+                }
+            }
             for task in &running {
                 let id = base.with(("pill", task.id.as_str()));
                 match show_pill(ui, at, right, id, task, cx) {
@@ -454,6 +510,51 @@ fn show_now(
     ui.painter().galley(at, words, color);
     let at = egui::pos2(after, left.y - count.size().y / 2.0);
     ui.painter().galley(at, count, theme::TEXT_TERTIARY);
+    (rect.right(), pressed)
+}
+
+/// Says that a task failed, and how many more did. Returns where it ends and
+/// whether the user wants to see.
+fn show_failed(
+    ui: &Ui,
+    left: egui::Pos2,
+    right: f32,
+    id: Id,
+    task: &Task,
+    more: usize,
+    cx: &mut Cx<'_>,
+) -> (f32, bool) {
+    let end = if more == 0 {
+        "failed".to_owned()
+    } else {
+        format!("and {more} more failed")
+    };
+    let name = format!("{}: {} {end}. Open", words::task_kind(task), title(task));
+    let color = theme::ERROR;
+    let end = ui.painter().layout_no_wrap(end, kit::font(13.0), color);
+    let font = match task.kind {
+        TaskKind::Subagent => kit::bold(13.0),
+        TaskKind::Command(_) => kit::mono(12.5),
+    };
+    let around = 33.0 + 7.0 + end.size().x + 11.0;
+    let room = (right - left.x - around).clamp(24.0, NAME);
+    let tone = theme::TEXT_PRIMARY;
+    let job = theme::ellipsized_job(title(task), font, tone, room);
+    let words = ui.painter().layout_job(job);
+    let size = egui::vec2(around + words.size().x, PILL);
+    let rect = Rect::from_min_size(egui::pos2(left.x, left.y - PILL / 2.0), size);
+    let (_, pressed) = pill(ui, rect, id, &name, cx);
+    let line = Stroke::new(1.0, color.gamma_multiply(0.45));
+    let radius = CornerRadius::same(9);
+    ui.painter()
+        .rect_stroke(rect, radius, line, egui::StrokeKind::Inside);
+    let mark = egui::pos2(rect.left() + 18.0, left.y);
+    paint_line_icon(ui.painter(), mark, 15.0, LineIcon::Warning, color);
+    let at = egui::pos2(rect.left() + 33.0, left.y - words.size().y / 2.0);
+    let after = at.x + words.size().x + 7.0;
+    ui.painter().galley(at, words, tone);
+    let at = egui::pos2(after, left.y - end.size().y / 2.0);
+    ui.painter().galley(at, end, color);
     (rect.right(), pressed)
 }
 
@@ -728,7 +829,7 @@ fn show_bar(ui: &mut Ui, column: Rect, rect: Rect, base: Id, task: &Task, cx: &m
     let name = "Back to the conversation";
     let back = icon_button(ui, place, id, LineIcon::Back, name, cx);
     // The corner belongs to the tab.
-    let right = column.right().min(rect.right() - super::CORNER.x);
+    let right = column.right().min(rect.right() - cx.corner_width);
     let mut right = egui::pos2(right, center);
     if task.state == TaskState::Running && task.can_stop {
         let button = Button::new("Stop", Kind::Soft);

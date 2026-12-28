@@ -1404,7 +1404,7 @@ impl Page {
     /// Calls `each` with every text of `row`, in reading order, empty ones
     /// included: its part, what separates it from the text before it and the
     /// text. The first one is separated by `lead`.
-    fn row_texts(
+    pub(super) fn row_texts(
         &self,
         flow: &Flow,
         row: &Row,

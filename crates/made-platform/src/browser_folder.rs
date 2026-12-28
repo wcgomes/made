@@ -19,6 +19,20 @@ const MAX_SOCKET_PATH: usize = 100;
 /// The CLI's name of the browser. Each one has a folder of its own, so that a
 /// command for all of a folder's browsers reaches no other conversation's.
 const SESSION: &str = "b";
+/// A sound or video file that a page address names starts by itself in Chrome.
+/// This takes that from the page that Chrome makes for a local one, and from
+/// no other page.
+const QUIET_MEDIA: &str = "\
+if (location.protocol === 'file:' && /^(audio|video)\\//.test(document.contentType)) {
+    new MutationObserver((_, observer) => {
+        const media = document.querySelector('video, audio');
+        if (media) {
+            media.autoplay = false;
+            observer.disconnect();
+        }
+    }).observe(document, { childList: true, subtree: true });
+}
+";
 
 /// The files of one browser, in its own folder: the CLI's files, and Chrome's
 /// temporary profile, by which its processes are recognized.
@@ -61,7 +75,13 @@ impl Folder {
         }
         crate::ensure_app_directory(&self.0)
             .map_err(|error| format!("browser unavailable: {error}"))?;
-        std::fs::write(self.config(), "{}").map_err(|error| format!("browser unavailable: {error}"))
+        let script = self.0.join("quiet.js");
+        let path = script.to_string_lossy();
+        let path = path.replace('\\', r"\\").replace('"', "\\\"");
+        let config = format!(r#"{{"initScripts":["{path}"]}}"#);
+        std::fs::write(&script, QUIET_MEDIA)
+            .and_then(|()| std::fs::write(self.config(), config))
+            .map_err(|error| format!("browser unavailable: {error}"))
     }
 
     #[must_use]

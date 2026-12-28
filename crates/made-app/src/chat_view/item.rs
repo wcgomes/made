@@ -22,14 +22,14 @@ use made_explorer::markup::links::{FileRef, PathBase};
 
 use super::changes::{self, Changed};
 use super::escape::{one_line, path, plain, readable, reveal, Shown};
+use super::files::{files_of, images_of, FileLook, Files, Thing};
 use super::images::{Images, Look};
 use super::kit::{self, Button, Kind, Notice};
 use super::text_block::{Style, TextBlock};
 use super::words::{self, Phrase};
 use super::{ChatIntent, TEXT_INTERVAL};
-use crate::browser::is_page;
+use crate::browser::{page_kind, PageKind};
 use crate::diff_view::CellKind;
-use crate::rendered_images::{data_address_bytes, Named};
 use crate::rendered_view::document::{Document, DocumentOutput};
 use crate::rendered_view::{LinkActivation, RenderedParams};
 use crate::theme::{self, paint_line_icon, LineIcon};
@@ -53,6 +53,10 @@ const IMAGE_BESIDE: f32 = 244.0;
 const CAPTION: f32 = 26.0;
 /// Lines of a card in the conversation.
 const CARD_LINE: f32 = 62.0;
+/// Widest card of a file that the user sent.
+const PAGE_SENT: f32 = 420.0;
+/// Side of the control that copies an answer.
+const COPY: f32 = 26.0;
 const IMAGE_WAITING: egui::Vec2 = egui::vec2(180.0, 96.0);
 /// Text of a change that is compared in the frame; more goes to a thread.
 const COMPARE_HERE: usize = 48 * 1024;
@@ -64,6 +68,7 @@ const STEPS_TOP: f32 = 60.0;
 
 /// What the parts of a frame share.
 pub(super) struct Cx<'a> {
+    pub(super) ctx: &'a egui::Context,
     /// Color of the mark of a call at work.
     pub(super) busy: Color32,
     pub(super) conversation: &'a Conversation,
@@ -71,6 +76,7 @@ pub(super) struct Cx<'a> {
     pub(super) browser: bool,
     pub(super) mark: Option<crate::integrations::Mark>,
     pub(super) images: &'a mut Images,
+    pub(super) files: &'a mut Files,
     pub(super) pages: &'a mut HashMap<PathBuf, &'static str>,
     pub(super) intents: &'a mut Vec<ChatIntent>,
     /// Tells the views of a window apart.
@@ -90,16 +96,37 @@ pub(super) struct Cx<'a> {
     pub(super) owner: Option<Id>,
     /// The height of the visible part.
     pub(super) screen: f32,
-    /// The end of the corner of the view that belongs to the tab.
+    /// The end of the corner of the view that belongs to the tab, and how
+    /// wide that is.
     pub(super) corner: f32,
+    pub(super) corner_width: f32,
+    /// What lies over the conversation.
+    pub(super) covered: Option<Rect>,
+    /// What to bring on screen of the item that is painted.
+    pub(super) seek: Option<Target>,
+    /// Where that was.
+    pub(super) sought: Option<Rect>,
     /// A task to show instead of the conversation.
     pub(super) follow: Option<TaskId>,
+    /// What a text in the message field asked for instead of a message.
+    pub(super) wants: Option<super::rewind::Wants>,
     /// Something to say about a link that does not open.
     pub(super) note: Option<String>,
     /// How far the selection reaches out of the screen.
     pub(super) selecting: Option<f32>,
     /// Brings this range of the screen into view, to its top when asked.
     pub(super) reveal: Option<(Rangef, bool)>,
+}
+
+/// Something to bring on screen in an item.
+#[derive(Clone)]
+pub(super) enum Target {
+    Thing(Thing),
+    /// The place number `nth` of these words, which are in small letters.
+    Words {
+        words: String,
+        nth: usize,
+    },
 }
 
 /// A place of the Tab order.
@@ -253,7 +280,15 @@ enum Content {
         counts: Option<(usize, usize)>,
         note: &'static str,
     },
-    Page(PathBuf),
+    /// A page or another file for the browser.
+    Page {
+        path: PathBuf,
+        kind: PageKind,
+        /// At the right, as what the user says.
+        right: bool,
+    },
+    /// The control that copies the answer above it.
+    CopyAnswer,
     Follow(TaskId),
     Steps(Vec<(StepState, String)>),
     /// What was asked, and what the user chose.
@@ -329,6 +364,8 @@ pub(super) struct Body {
     folded: bool,
     rest: Vec<Part>,
     can_open: bool,
+    /// The files that the text names are among the parts.
+    filed: bool,
     /// The subagent that is shown in place of the call that started it.
     agent: Option<TaskId>,
     fold_height: f32,
@@ -405,6 +442,7 @@ impl Body {
             folded: false,
             rest: Vec::new(),
             can_open: false,
+            filed: false,
             agent: agent_of(item, cx.conversation),
             fold_height: 0.0,
             open: 0.0,
@@ -508,6 +546,7 @@ impl Body {
     fn build(&mut self, item: &Item, cx: &mut Cx<'_>) {
         self.head = head(item, cx);
         self.can_open = matches!(item.kind, ItemKind::Tool(_));
+        self.filed = false;
         self.rest.clear();
         if let Some(task) = &self.agent {
             let card = part(Content::Agent(task.clone()), 3.0, 0.0);
@@ -517,16 +556,14 @@ impl Body {
         }
         match &item.kind {
             ItemKind::User(user) => {
-                let mut text = String::new();
-                if let Some(command) = &user.command {
-                    let commands = cx.conversation.commands();
-                    let known = commands.iter().find(|known| known.id == *command);
-                    let name = known.map_or(command.as_str(), |known| known.name.as_str());
-                    text = format!("/{} ", name.trim_start_matches('/'));
-                }
-                text.push_str(&user.text);
                 self.add_images(&user.images, true);
-                let text = readable(text.trim_end());
+                for mention in &user.mentions {
+                    let kind = page_kind(&mention.path).filter(|kind| *kind != PageKind::Page);
+                    if let Some(kind) = kind.filter(|_| !mention.folder) {
+                        self.add_page(cx.folder.join(mention.path.as_path()), kind, true);
+                    }
+                }
+                let text = user_words(user, cx.conversation);
                 if !text.is_empty() {
                     let block = TextBlock::of(Style::reading(theme::TEXT_PRIMARY), &text);
                     let gap = if self.rest.is_empty() { 0.0 } else { 7.0 };
@@ -564,9 +601,9 @@ impl Body {
                 }
                 self.add_images(&tool.images, false);
                 for change in &tool.changes {
-                    if is_page(&change.path) && change.kind != FileChangeKind::Deleted {
-                        let page = Content::Page(cx.folder.join(change.path.as_path()));
-                        self.rest.push(part(page, 5.0, 0.0));
+                    let kind = page_kind(&change.path);
+                    if let Some(kind) = kind.filter(|_| change.kind != FileChangeKind::Deleted) {
+                        self.add_page(cx.folder.join(change.path.as_path()), kind, false);
                     }
                 }
             }
@@ -680,6 +717,11 @@ impl Body {
         }
     }
 
+    fn add_page(&mut self, path: PathBuf, kind: PageKind, right: bool) {
+        let page = Content::Page { path, kind, right };
+        self.rest.push(part(page, 5.0, 0.0));
+    }
+
     fn add_images(&mut self, images: &[Image], right: bool) {
         if !images.is_empty() {
             let indent = if self.head.is_some() { INDENT } else { 0.0 };
@@ -782,14 +824,15 @@ impl Body {
     }
 
     /// Lays out `width` wide what is `visible`, measured from the top of the
-    /// item. `open` is how far the fold is open.
+    /// item. `open` is how far the fold is open; `last` says that nothing more
+    /// follows on what the user said.
     pub(super) fn lay_out(
         &mut self,
         ui: &mut Ui,
         item: &Item,
-        width: f32,
-        visible: Rangef,
+        (width, visible): (f32, Rangef),
         open: f32,
+        last: bool,
         cx: &mut Cx<'_>,
     ) -> Extent {
         self.update(item, cx);
@@ -800,6 +843,8 @@ impl Body {
             self.build_fold(item, cx);
         }
         self.search_images(cx);
+        self.search_files(item, cx);
+        self.set_copy(item, last);
         let same = (self.width - width).abs() < 0.5;
         self.width = width;
         self.open = open;
@@ -844,23 +889,7 @@ impl Body {
                 return;
             }
             doc.searched = doc.fed;
-            for (image, alt) in doc.document.images() {
-                let source = match image.named() {
-                    Named::Web(address) => ImageSource::Remote(address.into()),
-                    Named::File(Some(file)) => ImageSource::File(target(file, cx.folder).into()),
-                    Named::File(None) => ImageSource::Missing,
-                    Named::Data(address) => {
-                        data_address_bytes(address).map_or(ImageSource::Missing, |bytes| {
-                            ImageSource::Data {
-                                media_type: "image/*".into(),
-                                bytes: bytes.into(),
-                            }
-                        })
-                    }
-                };
-                let name = (!alt.is_empty()).then(|| alt.into());
-                found.push(Image { source, name });
-            }
+            found.extend(images_of(&doc.document, cx.folder));
         }
         if found.is_empty() {
             return;
@@ -890,6 +919,123 @@ impl Body {
         }
     }
 
+    /// Adds the videos, sounds and PDFs that the text of a finished answer
+    /// leads to.
+    fn search_files(&mut self, item: &Item, cx: &Cx<'_>) {
+        let ItemKind::Answer(answer) = &item.kind else {
+            return;
+        };
+        if self.filed || item.state == ItemState::Running {
+            return;
+        }
+        let doc = self.rest.iter().find_map(|part| match &part.content {
+            Content::Doc(doc) => Some(doc),
+            _ => None,
+        });
+        let Some(doc) = doc else {
+            self.filed = true;
+            return;
+        };
+        if doc.searched != answer.text.len() {
+            return;
+        }
+        self.filed = true;
+        for (path, kind) in files_of(&doc.document, cx.folder) {
+            if kind != PageKind::Page {
+                self.add_page(path, kind, false);
+            }
+        }
+    }
+
+    /// The control that copies an answer stands below the last one before the
+    /// user speaks again. The others have it while they are pointed at.
+    fn set_copy(&mut self, item: &Item, last: bool) {
+        let wanted = last && is_answer(item);
+        let is_copy = |part: &Part| matches!(part.content, Content::CopyAnswer);
+        let at_end = self.rest.last().is_some_and(is_copy);
+        if wanted == at_end && (wanted || !self.rest.iter().any(is_copy)) {
+            return;
+        }
+        self.rest.retain(|part| !is_copy(part));
+        if wanted {
+            self.rest.push(part(Content::CopyAnswer, 4.0, 0.0));
+        }
+    }
+
+    /// Finds what is sought among the parts and marks it. Returns where it is,
+    /// below the top of the item, when that is known.
+    fn seek(&mut self, id: &str, cx: &mut Cx<'_>) -> Option<Rangef> {
+        let target = cx.seek.clone()?;
+        let mut left = match &target {
+            Target::Words { nth, .. } => *nth,
+            Target::Thing(_) => 0,
+        };
+        for (index, part) in self.rest.iter_mut().enumerate() {
+            let range = Rangef::new(part.top, part.top + part.height);
+            let owner = part_id(cx.serial, id, "rest", index);
+            match (&target, &mut part.content) {
+                (Target::Thing(Thing::File(path, _)), Content::Page { path: known, .. })
+                    if path == known =>
+                {
+                    return Some(range);
+                }
+                (Target::Thing(Thing::Image(image)), Content::Images { images, .. }) => {
+                    let full = |known: &Image| match (&known.source, &image.source) {
+                        (ImageSource::File(known), ImageSource::File(path)) => {
+                            cx.folder.join(known.as_path()) == path.as_path()
+                        }
+                        (known, source) => known == source,
+                    };
+                    if let Some(at) = images.iter().position(full) {
+                        let look = cx.images.look(cx.ctx, &images[at].source);
+                        // Its place is another one when it is here.
+                        if look == Look::Waiting {
+                            return None;
+                        }
+                        let (placed, _) = place_images(
+                            cx.ctx,
+                            images,
+                            self.width - part.indent,
+                            false,
+                            cx.images,
+                        );
+                        let place = placed[at].1.y_range();
+                        return Some(Rangef::new(part.top + place.min, part.top + place.max));
+                    }
+                }
+                (Target::Words { words, .. }, Content::Doc(doc)) if doc.plain.is_none() => {
+                    if doc.document.find(words, left) {
+                        cx.owner = Some(owner);
+                        // The document brings its line on screen by itself.
+                        return Some(Rangef::NOTHING);
+                    }
+                }
+                (
+                    Target::Words { words, .. },
+                    Content::Bubble(block)
+                    | Content::Block(block)
+                    | Content::Told {
+                        text: Some(block), ..
+                    },
+                ) => match block.find(words, left) {
+                    Ok(place) => {
+                        cx.owner = Some(owner);
+                        let inset = match &part.content {
+                            Content::Bubble(_) => BUBBLE_PAD.y,
+                            Content::Told { .. } => TOLD_TEXT,
+                            _ => 0.0,
+                        };
+                        let top = part.top + inset;
+                        return Some(Rangef::new(top + place.min, top + place.max));
+                    }
+                    Err(count) => left -= count,
+                },
+                _ => {}
+            }
+        }
+        None
+    }
+
     /// Paints with the top left corner at `origin`. Returns whether the line
     /// was activated.
     pub(super) fn paint(
@@ -902,6 +1048,21 @@ impl Body {
     ) -> bool {
         let id = item.id.as_str();
         let mut toggled = false;
+        if let Some(range) = self.seek(id, cx) {
+            let known = range.min <= range.max;
+            let top = if known {
+                origin.y + range.min
+            } else {
+                origin.y
+            };
+            let height = if known { range.span() } else { 0.0 };
+            let place =
+                Rect::from_min_size(egui::pos2(origin.x, top), egui::vec2(self.width, height));
+            cx.sought = Some(place);
+            if known {
+                cx.reveal = Some((place.y_range(), false));
+            }
+        }
         let mut top = origin.y;
         if let Some(head) = &self.head {
             let rect = Rect::from_min_size(origin, egui::vec2(self.width, HEAD));
@@ -935,6 +1096,26 @@ impl Body {
                 continue;
             }
             part.paint(ui, origin, self.width, part_id, cx);
+        }
+        if let ItemKind::Answer(answer) = &item.kind {
+            let copy = self.rest.iter().find(|part| {
+                let part = &part.content;
+                matches!(part, Content::CopyAnswer)
+            });
+            let below = |part: &Part| origin.y + part.top + part.height;
+            let end = self.rest.last().map_or(origin.y, below);
+            let whole = Rect::from_min_max(origin, egui::pos2(origin.x + self.width, end));
+            if is_answer(item) && near(ui, whole) {
+                let side = egui::Vec2::splat(COPY);
+                let place = match copy {
+                    Some(copy) => Rect::from_min_size(origin + egui::vec2(-4.0, copy.top), side),
+                    None => {
+                        Rect::from_min_size(whole.right_bottom() - egui::vec2(COPY, 12.0), side)
+                    }
+                };
+                let id = part_id(cx.serial, id, "copy", 0);
+                paint_copy_answer(ui, &answer.text, whole, place, copy.is_some(), id, cx);
+            }
         }
         toggled
     }
@@ -990,7 +1171,7 @@ impl Stack {
 
 /// Where a link of an answer leads. Agents name files from the root of the
 /// computer or from the folder that they work in.
-fn target(file: &FileRef, folder: &Path) -> PathBuf {
+pub(super) fn target(file: &FileRef, folder: &Path) -> PathBuf {
     let mut at = match file.base {
         PathBase::Document => folder.to_path_buf(),
         PathBase::Root => PathBuf::from("/"),
@@ -1475,7 +1656,8 @@ impl Part {
                 place_images(ui.ctx(), images, width, *right, cx.images).1
             }
             Content::Label(..) | Content::Ending(..) => 20.0,
-            Content::Page(_) => CARD_LINE,
+            Content::Page { .. } => CARD_LINE,
+            Content::CopyAnswer => COPY,
             Content::Agent(_) => super::tasks::CARD,
             Content::Steps(steps) => STEPS_TOP + steps.len() as f32 * STEP + 8.0,
             Content::Answered(answered) => {
@@ -1589,7 +1771,16 @@ impl Part {
                     });
                 }
             }
-            Content::Page(path) => paint_page(ui, path, rect, id, cx),
+            Content::Page { path, kind, right } => {
+                let left = if *right {
+                    rect.right() - rect.width().min(PAGE_SENT)
+                } else {
+                    rect.left()
+                };
+                paint_page(ui, path, *kind, rect.with_min_x(left), id, cx);
+            }
+            // The item paints it: it needs the text.
+            Content::CopyAnswer => {}
             Content::Follow(task) => {
                 let state = cx.conversation.task(task).map(|task| task.state);
                 let note = state.map_or("", words::task_state);
@@ -1731,7 +1922,7 @@ fn place_images(
 }
 
 /// The name of an image: what the agent calls it, or its file.
-fn image_name(image: &Image) -> Option<String> {
+pub(super) fn image_name(image: &Image) -> Option<String> {
     if let Some(name) = &image.name {
         return Some(one_line(name, 80));
     }
@@ -1871,7 +2062,7 @@ fn paint_image(
 }
 
 /// The frame of something that is not here.
-fn paint_dashed(ui: &Ui, rect: Rect) {
+pub(super) fn paint_dashed(ui: &Ui, rect: Rect) {
     const RADIUS: f32 = 12.0;
     let rect = rect.shrink(0.5);
     let mut points = Vec::with_capacity(33);
@@ -1894,11 +2085,23 @@ fn paint_dashed(ui: &Ui, rect: Rect) {
 
 /// Two lines of text around the height of `left`.
 fn two_lines(ui: &Ui, left: Pos2, title: &str, font: FontId, below: &str, room: f32) {
+    let colors = [theme::TEXT_PRIMARY, theme::TEXT_TERTIARY];
+    two_lines_in(ui, left, [title, below], font, colors, room);
+}
+
+/// The same with a color for each of them.
+pub(super) fn two_lines_in(
+    ui: &Ui,
+    left: Pos2,
+    [title, below]: [&str; 2],
+    font: FontId,
+    colors: [Color32; 2],
+    room: f32,
+) {
     let first = left - egui::vec2(0.0, 9.0);
-    kit::text(ui, first, title, font, theme::TEXT_PRIMARY, room);
+    kit::text(ui, first, title, font, colors[0], room);
     let second = left + egui::vec2(0.0, 10.0);
-    let color = theme::TEXT_TERTIARY;
-    kit::text(ui, second, below, kit::font(12.5), color, room);
+    kit::text(ui, second, below, kit::font(12.5), colors[1], room);
 }
 
 /// A quiet button. Returns whether it was activated.
@@ -1908,12 +2111,49 @@ pub(super) fn small_button(ui: &Ui, center: Pos2, words: &str, id: Id, cx: &mut 
     button.press(ui, Rect::from_center_size(center, size), id, cx)
 }
 
-fn paint_page(ui: &mut Ui, path: &Path, rect: Rect, id: Id, cx: &mut Cx<'_>) {
-    let radius = CornerRadius::same(12);
-    ui.painter().rect_filled(rect, radius, kit::PANEL);
+/// What is said of a file for the browser, under its name.
+pub(super) fn page_words(kind: PageKind, look: FileLook) -> String {
+    let words = words::page(kind);
+    match look {
+        FileLook::Here(size) if kind != PageKind::Page => {
+            format!("{words} \u{b7} {}", words::size(size))
+        }
+        _ => words.to_owned(),
+    }
+}
+
+pub(super) const GONE: &str = "Not there any more";
+
+/// The icon of a file that is gone.
+pub(super) fn faint_icon(ui: &mut Ui, center: Pos2, side: f32, name: &str) {
+    let mut faint = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
+    faint.multiply_opacity(0.5);
+    kit::file_icon(&faint, center, side, name);
+}
+
+pub(super) fn file_name(path: &Path) -> String {
     let name = path.file_name().unwrap_or(path.as_os_str());
-    let name = one_line(&name.to_string_lossy(), 120);
+    one_line(&name.to_string_lossy(), 120)
+}
+
+fn paint_page(ui: &mut Ui, path: &Path, kind: PageKind, rect: Rect, id: Id, cx: &mut Cx<'_>) {
+    let radius = CornerRadius::same(12);
+    let name = file_name(path);
     let icon = egui::pos2(rect.left() + 27.0, rect.center().y);
+    let look = cx.files.look(path, cx.now);
+    if look == FileLook::Gone {
+        paint_dashed(ui, rect);
+        faint_icon(ui, icon, 28.0, &name);
+        let at = egui::pos2(rect.left() + 54.0, rect.center().y);
+        let colors = [theme::TEXT_SECONDARY, theme::WARNING];
+        let room = rect.right() - 13.0 - at.x;
+        two_lines_in(ui, at, [&name, GONE], kit::mono(13.5), colors, room);
+        let response = ui.interact(rect, id.with("gone"), Sense::hover());
+        let words = format!("{name}. {GONE}");
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &words));
+        return;
+    }
+    ui.painter().rect_filled(rect, radius, kit::PANEL);
     kit::file_icon(ui, icon, 28.0, &name);
     let mut right = egui::pos2(rect.right() - 13.0, rect.center().y);
     if cx.browser {
@@ -1925,13 +2165,17 @@ fn paint_page(ui: &mut Ui, path: &Path, rect: Rect, id: Id, cx: &mut Cx<'_>) {
             cx.intents.push(ChatIntent::OpenPage(path.to_path_buf()));
         }
     }
-    let source = Button::new("Open source", Kind::Ghost);
-    let (end, pressed) = source.before(ui, right, id.with("source"), cx);
-    if pressed {
-        cx.intents.push(ChatIntent::OpenFile {
-            path: path.to_path_buf(),
-            line: None,
-        });
+    let mut end = right.x;
+    if kind == PageKind::Page {
+        let source = Button::new("Open source", Kind::Ghost);
+        let (begins, pressed) = source.before(ui, right, id.with("source"), cx);
+        end = begins;
+        if pressed {
+            cx.intents.push(ChatIntent::OpenFile {
+                path: path.to_path_buf(),
+                line: None,
+            });
+        }
     }
     let at = egui::pos2(rect.left() + 54.0, rect.center().y);
     let room = end - 8.0 - at.x;
@@ -1946,12 +2190,20 @@ fn paint_page(ui: &mut Ui, path: &Path, rect: Rect, id: Id, cx: &mut Cx<'_>) {
         response.on_hover_text(why);
         return;
     }
-    let below = if cx.browser {
-        "Comment on the page and send it back to the agent"
-    } else {
-        "A page that the agent wrote"
+    let below = match (kind, cx.browser) {
+        (PageKind::Page, true) => "Comment on the page and send it back to the agent".to_owned(),
+        (PageKind::Page, false) => "A page that the agent wrote".to_owned(),
+        (_, true) => page_words(kind, look),
+        (_, false) => format!("{}. There is no browser to open it", page_words(kind, look)),
     };
-    two_lines(ui, at, &name, title, below, room);
+    two_lines(ui, at, &name, title, &below, room);
+    let place = Rect::from_min_max(
+        at - egui::vec2(0.0, 20.0),
+        at + egui::vec2(room.max(1.0), 20.0),
+    );
+    let response = ui.interact(place, id.with("name"), Sense::hover());
+    let words = format!("{name}. {below}");
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &words));
 }
 
 /// A name that opens what it names. Returns where it ends, and whether it was
@@ -2251,6 +2503,69 @@ pub(super) fn scroll_by_keyboard(ui: &mut Ui, rect: Rect, id: Id, name: &str, cx
             ui.scroll_with_delta_animation(egui::vec2(0.0, delta), none);
         }
     }
+}
+
+/// An answer that can be copied: it is complete and has text.
+fn is_answer(item: &Item) -> bool {
+    match &item.kind {
+        ItemKind::Answer(answer) => {
+            item.state != ItemState::Running && !answer.text.trim().is_empty()
+        }
+        _ => false,
+    }
+}
+
+/// What a message of the user says, as it is shown.
+pub(super) fn user_words(user: &made_chat::UserMessage, conversation: &Conversation) -> String {
+    let mut text = String::new();
+    if let Some(command) = &user.command {
+        let commands = conversation.commands();
+        let known = commands.iter().find(|known| known.id == *command);
+        let name = known.map_or(command.as_str(), |known| known.name.as_str());
+        text = format!("/{} ", name.trim_start_matches('/'));
+    }
+    text.push_str(&user.text);
+    readable(text.trim_end())
+}
+
+/// The control that copies `text`, all of the answer in `whole` as the agent
+/// wrote it. One that does not `stay` shows while the answer is pointed at.
+fn paint_copy_answer(
+    ui: &Ui,
+    text: &str,
+    whole: Rect,
+    place: Rect,
+    stays: bool,
+    id: Id,
+    cx: &mut Cx<'_>,
+) {
+    let (response, pressed) = row_button(ui, place, id, "Copy answer", cx);
+    let focused = response.has_focus();
+    if pressed {
+        ui.ctx().copy_text(text.to_owned());
+        ui.ctx().data_mut(|data| data.insert_temp(id, cx.now));
+        ui.ctx().request_repaint_after(Duration::from_millis(1250));
+    }
+    let lit = response.hovered() || focused;
+    if !stays && !lit && !ui.rect_contains_pointer(whole) {
+        return;
+    }
+    let radius = CornerRadius::same(7);
+    if lit || !stays {
+        ui.painter().rect_filled(place, radius, kit::SOFT);
+    }
+    let copied = ui.ctx().data(|data| data.get_temp::<f64>(id));
+    let copied = copied.is_some_and(|at| cx.now - at < 1.2);
+    let (icon, color) = match (copied, lit) {
+        (true, _) => (LineIcon::Check, theme::ACCENT),
+        (_, true) => (LineIcon::Copy, theme::TEXT_PRIMARY),
+        _ => (LineIcon::Copy, theme::TEXT_TERTIARY),
+    };
+    paint_line_icon(ui.painter(), place.center(), 15.0, icon, color);
+    if focused {
+        theme::paint_inside_focus_ring(ui.painter(), place, radius);
+    }
+    response.on_hover_text(if copied { "Copied" } else { "Copy answer" });
 }
 
 /// The control that copies a box, in its corner while the pointer or the
