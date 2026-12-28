@@ -95,7 +95,7 @@ The conversation's content MUST be on screen while the other side opens, with a 
 
 The chat MUST show the conversation in order: the user's messages with their images and files, the agent's answers as rendered Markdown with highlighted code, its thinking where the agent gives it, its tool calls, plans, and notices such as errors, limits and compaction. An answer MUST appear as the agent produces it. A conversation opened with earlier messages MUST show them, newest first in time to load, and older ones on scrolling.
 
-A tool call MUST be one line that says in plain words what is done and to what, with its state (running, done, failed, refused), and MUST open to its input and output. A change to a file MUST open as a highlighted diff. A failed call MUST show its error without opening. Consecutive finished calls MAY be grouped. A kind of content that Made does not know MUST appear as a plain named line, never be dropped silently or stop the conversation.
+A tool call MUST be one line that says in plain words what is done and to what, with its state (running, done, failed, refused), and MUST open to its input and output. A change to a file MUST open as a highlighted diff. A failed call MUST show its error without opening. Consecutive finished calls MAY be grouped. A file or folder that the chat names in a call, a request, a list or an attachment MUST have the icon it has in the explorer. A list of steps MUST show how many are done and which one is under way, also above the message field while the list itself is out of view. A kind of content that Made does not know MUST appear as a plain named line, never be dropped silently or stop the conversation.
 
 The view MUST follow the end while it is there, MUST stay where the user scrolled otherwise, and MUST then offer a way back that says when there is something new. Text MUST be selectable and copyable, code blocks MUST have a copy control, file paths of the workspace MUST open in Made's preview, and web links MUST use the question of `URL Open Confirmation Card`.
 
@@ -244,12 +244,17 @@ A question that the agent asks with its own tool MUST show as a card with the qu
 
 ### Requirement: Subagents and background work (CV-09)
 
-While there are any, the chat MUST show the subagents and background commands of the conversation in one place, each with its description, its state and how long it has run. A subagent MUST open to its task, steps and result, as far as the agent reveals them, with a way back; a command MUST open to its output. Made MUST offer to stop each one where the agent lets a client do so, and otherwise MUST NOT show a stop control for it. Finished ones MUST stay readable in the conversation. A running foreground command MUST show its output as the agent delivers it.
+While there are any, the chat MUST show the subagents and background commands of the conversation in one place, each with its description, its state and how long it has run. A subagent MUST be shown by the name the agent gives it, with a mark and a color that stay the same for that name, and with its model and effort where the agent tells them; what the agent does not tell MUST be left out, never guessed. Color MUST NOT be the only difference. A subagent that the main agent waits for MUST stand in the conversation, and one known to run in the background, like a background command, above the message field. A subagent MUST open to its task, steps and result, as far as the agent reveals them, with a way back; a command MUST open to its output. Made MUST offer to stop each one where the agent lets a client do so, and otherwise MUST NOT show a stop control for it. Finished ones MUST stay readable in the conversation. A running foreground command MUST show its output as the agent delivers it.
 
 #### Scenario: Watch and stop a background command
 - Given an agent that lets a client stop background commands and has one running
 - When the user opens it and stops it
 - Then its output was visible, its process ends, and its state says stopped
+
+#### Scenario: Who works
+- Given an agent that started one subagent it waits for and one in the background, and that tells the model of only the first
+- When both work
+- Then each shows its name, mark and task, the first in the conversation with its model, the second above the message field without one, and the word subagent is not needed to tell them from a command
 
 #### Scenario: Follow a subagent
 - Given an agent that started a subagent
