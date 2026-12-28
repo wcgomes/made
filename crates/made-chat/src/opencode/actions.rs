@@ -448,8 +448,10 @@ impl Worker {
         if let Err(HttpError::Lost) = self.post("POST", "/interrupt", None) {
             return Err(Halt::Lost);
         }
-        // A command that has run may have its message in line already.
-        while !self.strange.is_empty() && !self.commands_due.is_empty() {
+        // A command that has run may have its message in line already. With
+        // more messages than commands one is of another window, and stays.
+        let is_clear = self.strange.len() <= self.commands_due.len();
+        while is_clear && !self.strange.is_empty() {
             let (_, command) = self.commands_due.remove(0);
             self.end_command(command)?;
         }

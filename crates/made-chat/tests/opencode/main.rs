@@ -1064,6 +1064,40 @@ fn a_command_whose_answer_fails_at_once_leaves_the_chat_idle() {
 }
 
 #[test]
+fn a_stop_takes_back_a_command_but_no_message_of_another_window() {
+    for others in [0, 1] {
+        let server = Server::new();
+        let mut user = fresh(&server);
+        user.write(Prompt {
+            text: "123".into(),
+            command: Some("command:review".into()),
+            ..Prompt::default()
+        });
+        server.wait_for("POST", &format!("/api/session/{SESSION}/command"));
+        user.settle();
+        let ids = ["msg_8", "msg_9"];
+        for id in &ids[1 - others..] {
+            let stored = message(id, "Fix the parser");
+            server.says(
+                "session.inbox.enqueued",
+                json!({ "inboxID": id, "item": { "type": "user", "payload": stored } }),
+            );
+        }
+        user.settle();
+        user.act(Action::Stop);
+        server.wait_for("POST", &format!("/api/session/{SESSION}/interrupt"));
+        user.settle();
+        let withdrawn = |id: &str| {
+            server
+                .asked("DELETE", &format!("/api/session/{SESSION}/inbox/{id}"))
+                .len()
+        };
+        assert_eq!(withdrawn("msg_8"), 0);
+        assert_eq!(withdrawn("msg_9"), 1 - others);
+    }
+}
+
+#[test]
 fn a_patch_with_two_changes_of_one_file_names_the_right_one_as_moved() {
     for (first, status) in [("Delete", "deleted"), ("Update", "modified")] {
         let server = Server::new();
