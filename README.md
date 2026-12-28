@@ -23,6 +23,8 @@
 
 Made keeps the terminal at the center and puts what you need around it: files, git, worktrees and agent sessions. Run Claude Code, Codex, OpenCode or no agent at all.
 
+**Made is not another agent harness.** The harness is still the agent you installed, with its own account, settings, models and tools. Made is the environment around it: it helps with your day-to-day work and lets you get the most out of the agents you already use.
+
 ## Features
 
 <table>
