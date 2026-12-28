@@ -533,7 +533,7 @@ fn the_states_of_a_connection_are_distinct() {
     bench.frames(2);
     assert!(bench.has("Loading the conversation"));
     bench.open(Vec::new(), false);
-    assert!(bench.has("What should Agent do?"));
+    assert!(bench.has("What are we building?"));
     bench.say(Event::Activity(Activity::Working));
     bench.say(Event::Item(answer("a", "I begin with", ItemState::Running)));
     bench.settle_text();
@@ -541,7 +541,7 @@ fn the_states_of_a_connection_are_distinct() {
     bench.say(Event::Activity(Activity::Ended(Reason::Ended.into())));
     bench.settle();
     assert!(bench.has("I begin with") && bench.has("Interrupted"));
-    assert!(bench.has("Agent has stopped"));
+    assert!(bench.has("Agent stopped unexpectedly"));
     bench.press("Reconnect");
     assert_eq!(bench.intents, [ChatIntent::Reopen]);
     bench.chat.reopen();
@@ -557,7 +557,7 @@ fn an_old_version_and_a_missing_sign_in_lead_to_the_terminal() {
     };
     for (reason, words) in [
         (old, vec!["1.0.88", "2.1.0"]),
-        (Reason::SignedOut, vec!["not signed in"]),
+        (Reason::SignedOut, vec!["Sign in to"]),
     ] {
         let mut bench = Bench::connecting(FakeAgent::silent());
         bench.say(Event::Activity(Activity::Ended(reason.into())));
@@ -565,7 +565,7 @@ fn an_old_version_and_a_missing_sign_in_lead_to_the_terminal() {
         for words in words {
             assert!(bench.has(words), "{words}");
         }
-        bench.press("Use terminal");
+        bench.press("Open terminal");
         assert_eq!(bench.intents, [ChatIntent::UseTerminal]);
     }
 }
@@ -597,7 +597,7 @@ fn every_control_is_reached_with_tab_and_has_a_name() {
         "Messages",
         "Ran ls",
         "Message Agent",
-        "Add a file or an image",
+        "Add images or files",
         "Model: Large 5",
         "Permissions: Ask first",
     ] {

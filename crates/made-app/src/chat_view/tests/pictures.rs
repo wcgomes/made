@@ -436,6 +436,8 @@ fn render(name: &str, size: egui::Vec2, state: RenderState, folder: &Path) {
                 files_for: &files_for,
                 folder: &folder_of_work,
                 browser: true,
+                mark: Some(crate::integrations::CLAUDE_CODE.descriptor().mark),
+                branch: Some("feat/chat-view"),
             };
             view.show(&mut ui, &chat, &context);
         });

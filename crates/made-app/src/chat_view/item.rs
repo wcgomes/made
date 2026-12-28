@@ -54,6 +54,7 @@ pub(super) struct Cx<'a> {
     pub(super) conversation: &'a Conversation,
     pub(super) folder: &'a Path,
     pub(super) browser: bool,
+    pub(super) mark: Option<crate::integrations::Mark>,
     pub(super) images: &'a mut Images,
     pub(super) pages: &'a mut HashMap<PathBuf, &'static str>,
     pub(super) intents: &'a mut Vec<ChatIntent>,

@@ -2077,6 +2077,11 @@ impl Workbench {
             .map(Path::to_path_buf)
             .unwrap_or_default();
         let browser = self.browser.is_available();
+        let mark = match &self.terminal_target {
+            TerminalTarget::Tui(entry) => Some(entry.descriptor().mark),
+            _ => None,
+        };
+        let branch = self.branch_of(&folder.to_string_lossy());
         let Some(chat) = self.modes.chat.as_mut() else {
             return;
         };
@@ -2090,6 +2095,8 @@ impl Workbench {
                 files_for: &chat.files_for,
                 folder: &folder,
                 browser,
+                mark,
+                branch: branch.as_deref(),
             },
         );
         if active {

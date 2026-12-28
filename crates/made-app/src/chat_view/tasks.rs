@@ -6,12 +6,12 @@ use std::time::{Duration, SystemTime};
 use eframe::egui::{self, CornerRadius, FontId, Id, Rangef, Rect, Sense, Ui};
 use made_chat::{ItemState, Task, TaskId, TaskKind, TaskState};
 
-use super::composer::icon_button;
 use super::escape::reveal;
 use super::item::{
     fill_output, lines_height, named, paint_lines, paint_state, row_button, scroll_by_keyboard,
     small_button, Cx, Doc,
 };
+use super::kit::icon_button;
 use super::list::{Source, Thread, COLUMN, SIDE};
 use super::text_block::{Style, TextBlock};
 use super::{words, ChatIntent};
@@ -362,7 +362,7 @@ fn show_bar(ui: &mut Ui, column: Rect, rect: Rect, base: Id, task: &Task, cx: &m
     );
     let id = base.with("back");
     let name = "Back to the conversation";
-    let back = icon_button(ui, place, id, IconGlyph::Back, name, cx);
+    let back = icon_button(ui, place, id, crate::theme::LineIcon::Back, name, cx);
     // The corner belongs to the tab.
     let mut right = column.right().min(rect.right() - super::CORNER.x);
     if task.state == TaskState::Running && task.can_stop {

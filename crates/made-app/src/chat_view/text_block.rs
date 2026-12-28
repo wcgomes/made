@@ -12,11 +12,20 @@ use eframe::egui::{
 };
 
 use super::escape::Shown;
-use crate::diff_view::{marker_color, text_color, tint_for, CellKind};
+use crate::diff_view::{marker_color, text_color, CellKind};
 use crate::theme;
 
-const NUMBER_WIDTH: f32 = 34.0;
-const MARKER_WIDTH: f32 = 16.0;
+/// Width of a digit of a line number.
+const DIGIT: f32 = 7.0;
+/// Room for the mark of a changed line, between its number and its text.
+const MARKER_WIDTH: f32 = 32.0;
+/// How far the color of a changed line reaches beside the text, to the edge
+/// of its box.
+const BLEED: f32 = 13.0;
+const NUMBER: Color32 = Color32::from_rgb(0x7F, 0x88, 0x98);
+
+/// Parts of a text with a color of their own, in order and apart.
+pub(super) type Colors = Vec<(Range<usize>, Color32)>;
 
 #[derive(Clone, Debug)]
 pub(super) struct Style {
@@ -32,8 +41,8 @@ pub(super) struct Style {
 impl Style {
     pub(super) fn code() -> Self {
         Self {
-            font: FontId::monospace(12.0),
-            row: 17.0,
+            font: FontId::monospace(12.5),
+            row: 19.0,
             color: theme::TEXT_SECONDARY,
             words: false,
             gutter: false,
@@ -43,14 +52,15 @@ impl Style {
     pub(super) fn change() -> Self {
         Self {
             gutter: true,
+            row: 20.0,
             ..Self::code()
         }
     }
 
     pub(super) fn reading(color: Color32) -> Self {
         Self {
-            font: crate::render::document_font(14.0, false, false),
-            row: 21.0,
+            font: crate::render::document_font(15.0, false, false),
+            row: 23.0,
             color,
             words: true,
             gutter: false,
@@ -65,6 +75,14 @@ impl Style {
             words: true,
             gutter: false,
         }
+    }
+}
+
+fn tint(kind: CellKind) -> Option<Color32> {
+    match kind {
+        CellKind::Added => Some(theme::SUCCESS.gamma_multiply(0.12)),
+        CellKind::Removed => Some(theme::ERROR.gamma_multiply(0.12)),
+        _ => None,
     }
 }
 
@@ -84,6 +102,7 @@ pub(super) struct TextBlock {
     style: Style,
     text: String,
     marks: Vec<Range<usize>>,
+    colors: Colors,
     lines: Vec<Line>,
     rows: Vec<Row>,
     /// Lines that `rows` has.
@@ -109,6 +128,7 @@ impl TextBlock {
             style,
             text: String::new(),
             marks: Vec::new(),
+            colors: Vec::new(),
             lines: Vec::new(),
             rows: Vec::new(),
             broken: 0,
@@ -185,6 +205,23 @@ impl TextBlock {
         }
     }
 
+    /// Gives parts of the text a color. Escapes keep theirs.
+    pub(super) fn color(&mut self, colors: Colors) {
+        self.colors = colors;
+    }
+
+    /// Whether something in it was written out because it would not show.
+    pub(super) fn has_marks(&self) -> bool {
+        !self.marks.is_empty()
+    }
+
+    /// The lines with their places in the text.
+    pub(super) fn parts(&self) -> impl Iterator<Item = (CellKind, Range<usize>)> + '_ {
+        self.lines
+            .iter()
+            .map(|line| (line.kind, line.range.clone()))
+    }
+
     pub(super) fn lines(&self) -> usize {
         self.lines.len()
     }
@@ -213,11 +250,20 @@ impl TextBlock {
     fn gutter(&self) -> f32 {
         if !self.style.gutter {
             0.0
-        } else if self.has_numbers() {
-            2.0 * NUMBER_WIDTH + MARKER_WIDTH
         } else {
-            MARKER_WIDTH
+            self.number_width() + MARKER_WIDTH
         }
+    }
+
+    /// Room for the numbers of the lines, which rise.
+    fn number_width(&self) -> f32 {
+        if !self.has_numbers() {
+            return 0.0;
+        }
+        let numbers = self.lines.iter().rev().take(8);
+        let most = numbers.filter_map(|line| line.numbers[1].max(line.numbers[0]));
+        let digits = most.max().map_or(1, |most| most.max(1).ilog10() + 1);
+        (digits as f32 * DIGIT).max(20.0)
     }
 
     fn has_numbers(&self) -> bool {
@@ -293,24 +339,43 @@ impl TextBlock {
         let mut job = LayoutJob::default();
         job.wrap.max_width = f32::INFINITY;
         job.keep_trailing_whitespace = true;
-        let format = TextFormat::simple(self.style.font.clone(), color);
+        let mut mark = self.marks.partition_point(|mark| mark.end <= range.start);
+        let mut tone = self
+            .colors
+            .partition_point(|(part, _)| part.end <= range.start);
         let mut at = range.start;
-        let first = self.marks.partition_point(|mark| mark.end <= range.start);
-        for mark in self.marks[first..]
-            .iter()
-            .take_while(|mark| mark.start < range.end)
-        {
-            let (from, to) = (mark.start.max(range.start), mark.end.min(range.end));
-            if from > at {
-                job.append(&self.text[at..from], 0.0, format.clone());
+        while at < range.end {
+            while self.marks.get(mark).is_some_and(|mark| mark.end <= at) {
+                mark += 1;
             }
-            let mut hidden = TextFormat::simple(self.style.font.clone(), theme::WARNING);
-            hidden.background = theme::WARNING_TINT;
-            job.append(&self.text[from..to], 0.0, hidden);
-            at = to;
-        }
-        if at < range.end {
-            job.append(&self.text[at..range.end], 0.0, format);
+            while self
+                .colors
+                .get(tone)
+                .is_some_and(|(part, _)| part.end <= at)
+            {
+                tone += 1;
+            }
+            let mut format = TextFormat::simple(self.style.font.clone(), color);
+            let mut end = range.end;
+            if let Some((part, own)) = self.colors.get(tone) {
+                if part.start <= at {
+                    format.color = *own;
+                    end = end.min(part.end);
+                } else {
+                    end = end.min(part.start);
+                }
+            }
+            if let Some(mark) = self.marks.get(mark) {
+                if mark.start <= at {
+                    format.color = theme::WARNING;
+                    format.background = theme::WARNING.gamma_multiply(0.25);
+                    end = range.end.min(mark.end);
+                } else {
+                    end = end.min(mark.start);
+                }
+            }
+            job.append(&self.text[at..end], 0.0, format);
+            at = end;
         }
         job
     }
@@ -404,7 +469,8 @@ impl TextBlock {
             let mut color = self.style.color;
             if self.style.gutter {
                 color = text_color(line.kind);
-                if let Some(tint) = tint_for(line.kind) {
+                if let Some(tint) = tint(line.kind) {
+                    let rect = rect.expand2(egui::vec2(BLEED, 0.0));
                     painter.rect_filled(rect, CornerRadius::ZERO, tint);
                 }
                 if row.first {
@@ -447,25 +513,24 @@ impl TextBlock {
 
     fn paint_gutter(&self, painter: &egui::Painter, rect: Rect, line: &Line, gutter: f32) {
         if self.has_numbers() {
-            for (slot, number) in line.numbers.iter().enumerate() {
-                if let Some(number) = number {
-                    painter.text(
-                        egui::pos2(
-                            rect.left() + (slot + 1) as f32 * NUMBER_WIDTH - 6.0,
-                            rect.center().y,
-                        ),
-                        Align2::RIGHT_CENTER,
-                        number.to_string(),
-                        FontId::monospace(theme::SMALL_SIZE),
-                        theme::TEXT_TERTIARY,
-                    );
-                }
+            // The number that the line has now, or had before it was removed.
+            if let Some(number) = line.numbers[1].or(line.numbers[0]) {
+                painter.text(
+                    egui::pos2(rect.left() + gutter - MARKER_WIDTH, rect.center().y),
+                    Align2::RIGHT_CENTER,
+                    number.to_string(),
+                    self.style.font.clone(),
+                    NUMBER,
+                );
             }
         }
         let mark = line.kind.marker();
         if !mark.is_empty() {
             painter.text(
-                egui::pos2(rect.left() + gutter - MARKER_WIDTH * 0.5, rect.center().y),
+                egui::pos2(
+                    rect.left() + gutter - MARKER_WIDTH * 0.5 - 1.0,
+                    rect.center().y,
+                ),
                 Align2::CENTER_CENTER,
                 mark,
                 self.style.font.clone(),

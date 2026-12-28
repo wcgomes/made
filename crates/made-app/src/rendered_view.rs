@@ -1025,7 +1025,7 @@ fn highlight(flow: &Flow, code: &Code, clock: impl FnMut() -> Duration) -> CodeL
 }
 
 /// The runs of a highlighted line, in colors that are readable here.
-fn line_colors(line: &HighlightedLine) -> Vec<(u32, Color32)> {
+pub(crate) fn line_colors(line: &HighlightedLine) -> Vec<(u32, Color32)> {
     let background = [theme::BG_CARD.r(), theme::BG_CARD.g(), theme::BG_CARD.b()];
     line.spans
         .iter()

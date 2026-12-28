@@ -7,6 +7,7 @@ mod composer;
 mod escape;
 mod images;
 mod item;
+mod kit;
 mod list;
 mod options;
 mod request;
@@ -35,6 +36,8 @@ use item::Cx;
 use list::{Scroll, Source, Thread, COLUMN, SIDE};
 use request::Requests;
 use tasks::{OpenTask, Strip};
+
+use crate::integrations::Mark;
 
 /// New text shows at most this often. The tab wakes the window at this pace
 /// when the connection tells of text.
@@ -116,6 +119,10 @@ pub struct ChatContext<'a> {
     pub folder: &'a Path,
     /// Pages can be opened in the browser of the tab.
     pub browser: bool,
+    /// The mark of the agent.
+    pub mark: Option<Mark>,
+    /// The branch that is checked out in the folder, when it is known.
+    pub branch: Option<&'a str>,
 }
 
 /// State of the view of one tab: what is typed, attached, open and scrolled.
@@ -191,6 +198,7 @@ impl ChatView {
             conversation,
             folder: context.folder,
             browser: context.browser,
+            mark: context.mark,
             images: &mut self.images,
             pages: &mut self.pages,
             intents: &mut intents,
@@ -218,11 +226,8 @@ impl ChatView {
         let asked = !conversation.requests().is_empty();
         let width = (rect.width() - 2.0 * SIDE).clamp(80.0, COLUMN).round();
         let left = (rect.center().x - width / 2.0).round();
-        // The frame of the field stands a little out, so that its text and
-        // that of the conversation begin at the same place.
-        let out = ((rect.width() - width) / 2.0 - 8.0).clamp(0.0, 14.0);
         // Where the column reaches the corner, it begins below it.
-        let beside = left + width + out <= rect.right() - CORNER.x;
+        let beside = left + width <= rect.right() - CORNER.x;
         let top = if beside { 0.0 } else { CORNER.y };
         let tight = rect.height() - top < TIGHT;
         let least = if asked && tight { top } else { LEAST + top };
@@ -237,7 +242,9 @@ impl ChatView {
                 back = open.show(ui, above, base, task, &mut cx);
             }
         } else if items.is_empty() {
-            status::show_empty(ui, below_corner, base.with("empty"), context.agent, &mut cx);
+            let id = base.with("empty");
+            let (agent, branch) = (context.agent, context.branch);
+            status::show_empty(ui, below_corner, id, agent, branch, &mut cx);
         } else {
             let source = Source {
                 items,
@@ -248,10 +255,8 @@ impl ChatView {
             self.thread.show(ui, below_corner, list, &source, &mut cx);
         }
 
-        let place = Rect::from_min_max(
-            egui::pos2(left - out, above.bottom()),
-            egui::pos2(left + width + out, rect.bottom()),
-        );
+        // As wide as the view, for the shadows of the cards.
+        let place = Rect::from_min_max(above.left_bottom(), rect.max);
         let mut below = ui.new_child(egui::UiBuilder::new().max_rect(place));
         let shown = egui::ScrollArea::vertical()
             .id_salt(base.with("dock"))
@@ -259,48 +264,49 @@ impl ChatView {
             .stick_to_bottom(true)
             .max_height(place.height())
             .show(&mut below, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                if !(asked && tight) {
-                    ui.horizontal(|ui| {
-                        ui.add_space(out);
+                let column = Rect::from_min_size(
+                    egui::pos2(left, ui.cursor().top()),
+                    egui::vec2(width, f32::INFINITY),
+                );
+                let column = egui::UiBuilder::new().max_rect(column);
+                ui.scope_builder(column, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    if !(asked && tight) {
                         let empty = items.is_empty();
                         status::show_line(ui, empty, self.note.as_deref(), &cx);
-                    });
-                }
-                self.strip.show(ui, base, &mut cx);
-                // What is asked for gets the room that the controls leave: they
-                // must be in sight with it.
-                let rest = self.dock - self.requests.content_height();
-                let share = (most - rest).clamp(52.0, (rect.height() * 0.4).clamp(52.0, 380.0));
-                self.requests.show(ui, share, tight, &mut cx);
-                let ended = match conversation.activity() {
-                    Activity::Ended(error) => Some(error),
-                    _ => None,
-                };
-                if let Some(error) = ended.filter(|_| !items.is_empty()) {
-                    let id = base.with("ended");
-                    ui.horizontal(|ui| {
-                        ui.add_space(out);
-                        ui.vertical(|ui| {
-                            status::show_trouble(ui, id, context.agent, error, &mut cx);
-                        });
-                    });
-                }
-                // A chat that never began has nothing to write to.
-                if ended.is_none() || !items.is_empty() || self.composer.has_draft() {
-                    let share = if !asked {
-                        (rect.height() * 0.35).clamp(44.0, 320.0)
-                    } else {
-                        64.0
+                    }
+                    self.strip.show(ui, base, &mut cx);
+                    // What is asked for gets the room that the controls leave:
+                    // they must be in sight with it.
+                    let rest = self.dock - self.requests.content_height();
+                    let share = (most - rest).clamp(52.0, (rect.height() * 0.4).clamp(52.0, 380.0));
+                    let whole = (most - rest).max(52.0);
+                    self.requests.show(ui, share, whole, tight, &mut cx);
+                    let ended = match conversation.activity() {
+                        Activity::Ended(error) => Some(error),
+                        _ => None,
                     };
-                    let given = Given {
-                        agent: context.agent,
-                        files: context.files,
-                        files_for: context.files_for,
-                    };
-                    self.composer.show(ui, field, share, &given, &mut cx);
-                }
-                ui.add_space(12.0);
+                    if let Some(error) = ended.filter(|_| !items.is_empty()) {
+                        let id = base.with("ended");
+                        status::show_trouble(ui, id, context.agent, error, &mut cx);
+                        ui.add_space(10.0);
+                    }
+                    // A chat that never began has nothing to write to.
+                    if ended.is_none() || !items.is_empty() || self.composer.has_draft() {
+                        let share = if !asked {
+                            (rect.height() * 0.35).clamp(44.0, 320.0)
+                        } else {
+                            64.0
+                        };
+                        let given = Given {
+                            agent: context.agent,
+                            files: context.files,
+                            files_for: context.files_for,
+                        };
+                        self.composer.show(ui, field, share, &given, &mut cx);
+                    }
+                    ui.add_space(if tight { 10.0 } else { 16.0 });
+                });
                 ui.min_rect().height()
             });
         if (shown.inner - self.dock).abs() > 0.5 {

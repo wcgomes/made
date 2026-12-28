@@ -35,7 +35,7 @@ fn choice(id: &str) -> Answer {
 fn a_command_is_allowed_by_a_press_after_it_was_seen() {
     let mut bench = asking(allow_command("r", "cargo test"));
     assert!(bench.has("Run this command?") && bench.has("cargo test"));
-    assert!(bench.has("The agent says:") && bench.has("The tests show whether"));
+    assert!(bench.has("The agent says") && bench.has("The tests show whether"));
     assert!(bench.has("Everything that matches cargo test:*"));
     assert!(bench.has("Kept in your user settings"));
     bench.press("Allow once");
@@ -169,11 +169,17 @@ fn controls_that_were_hidden_must_be_seen_again() {
 fn refusing_can_say_why() {
     let mut bench = asking(allow_command("r", "git push"));
     bench.wait(1.0);
-    bench.press("Why not?");
+    bench.press("Refuse…");
+    assert!(answers(&bench).is_empty(), "it is a step, not the answer");
+    assert!(bench.control("Allow once").is_none());
     bench.write("Not on Friday");
     bench.key(Key::Enter);
     assert!(answers(&bench).is_empty(), "Enter there decides nothing");
-    bench.press("Refuse");
+    // The controls of the second step must be seen, too.
+    bench.press("Refuse and tell the agent");
+    assert!(answers(&bench).is_empty(), "too early");
+    bench.wait(0.6);
+    bench.press("Refuse and tell the agent");
     assert_eq!(
         answers(&bench),
         [Answer::Choice {
@@ -184,13 +190,42 @@ fn refusing_can_say_why() {
 }
 
 #[test]
+fn refusing_can_be_taken_back() {
+    let mut bench = asking(allow_command("r", "git push"));
+    bench.wait(1.0);
+    bench.press("Refuse…");
+    bench.write("No");
+    bench.wait(0.6);
+    bench.press("Back");
+    assert!(bench.control("Refuse and tell").is_none());
+    bench.wait(0.6);
+    bench.press("Allow once");
+    assert_eq!(answers(&bench), [choice("once")]);
+}
+
+/// A refusal that takes no words is one press.
+#[test]
+fn refusing_without_a_reason_needs_no_second_step() {
+    let mut request = allow_command("r", "ls");
+    if let RequestKind::Permission(asked) = &mut request.kind {
+        for choice in &mut asked.choices {
+            choice.takes_reason = false;
+        }
+    }
+    let mut bench = asking(request);
+    bench.wait(1.0);
+    bench.press("Refuse");
+    assert_eq!(answers(&bench), [choice("no")]);
+}
+
+#[test]
 fn a_long_command_can_be_read_to_its_end() {
     let lines: Vec<String> = (1..=200).map(|line| format!("step {line};")).collect();
     let mut bench = asking(allow_command("r", &lines.join("\n")));
     for size in [egui::vec2(1000.0, 700.0), egui::vec2(700.0, 390.0)] {
         bench.size = size;
         bench.frames(4);
-        assert!(bench.has("step 1;") && bench.has("There is more below: 200 lines"));
+        assert!(bench.has("step 1;") && bench.has("more lines") && bench.has("Read all 200 lines"));
         for name in ["Allow once", "Refuse", "Always allow"] {
             let rect = bench.control(name).unwrap().rect;
             assert!(
@@ -204,7 +239,7 @@ fn a_long_command_can_be_read_to_its_end() {
     for _ in 0..12 {
         bench.wheel(at, -2000.0);
     }
-    assert!(bench.has("step 200;") && !bench.has("There is more below"));
+    assert!(bench.has("step 200;") && !bench.has("more line"));
 }
 
 #[test]
@@ -228,8 +263,10 @@ fn an_incomplete_request_offers_no_approval() {
         assert!(bench.has("cannot be allowed here"));
         assert!(bench.control("Allow once").is_none());
         assert!(bench.control("Always allow").is_none());
-        bench.press("Use terminal");
+        bench.press("Open terminal");
         assert_eq!(bench.intents, [ChatIntent::UseTerminal]);
+        bench.press("Refuse…");
+        bench.wait(0.6);
         bench.press("Refuse");
         assert_eq!(answers(&bench), [choice("no")]);
     }
@@ -265,7 +302,7 @@ fn several_requests_come_one_after_the_other() {
     bench.press("Allow once");
     bench.frames(3);
     assert!(bench.has("git status") && !bench.has("1 of 2"));
-    assert!(bench.has("Asked by the subagent \"Find the callers of the parser\""));
+    assert!(bench.has("Asked by") && bench.has("Find the callers of the parser"));
     // It has to be seen, too.
     bench.press("Allow once");
     assert_eq!(answers(&bench).len(), 1);
@@ -300,7 +337,7 @@ fn a_question_is_answered_with_a_key_or_a_press() {
 fn a_question_takes_own_words_or_none() {
     let mut bench = asking(questions());
     bench.wait(0.6);
-    bench.press("Or your own answer");
+    bench.press("Something else…");
     bench.write("Both 2");
     bench.press("Answer");
     let [Answer::Replies(replies)] = &answers(&bench)[..] else {
@@ -336,6 +373,8 @@ fn several_questions_go_in_steps_and_a_secret_stays_hidden() {
     bench.press("Hidden while you type");
     bench.write("hunter2");
     assert!(!bench.has("hunter2"));
+    // The question changed, so its controls must be seen again.
+    bench.wait(0.6);
     bench.press("Answer");
     let [Answer::Replies(replies)] = &answers(&bench)[..] else {
         panic!("{:?}", bench.taken())
@@ -348,7 +387,12 @@ fn several_questions_go_in_steps_and_a_secret_stays_hidden() {
 fn a_plan_shows_as_a_document_and_is_approved() {
     let mut bench = asking(plan_approval());
     bench.settle_text();
-    assert!(bench.has("Goal") && !bench.has("## Goal") && bench.has("Keep the open block"));
+    assert!(
+        bench.has("Goal")
+            && !bench.has("## Goal")
+            && bench.has("2 steps")
+            && bench.has("Keep the open block")
+    );
     bench.wait(0.6);
     bench.press("Approve");
     assert_eq!(answers(&bench), [choice("yes")]);

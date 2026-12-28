@@ -206,7 +206,7 @@ fn images_attach_up_to_the_limits_and_can_be_removed() {
 #[test]
 fn an_image_is_chosen_from_the_files_and_attached() {
     let mut bench = ready();
-    bench.press("Add a file or an image");
+    bench.press("Add images or files");
     bench.write("shot");
     bench.files = vec!["shots/shot.png".into()];
     bench.files_for = "shot".into();
@@ -265,7 +265,7 @@ fn a_message_waits_while_the_agent_works_and_stopping_keeps_it() {
     bench.write("next");
     bench.key(Key::Enter);
     bench.frames(2);
-    assert!(bench.has("next") && bench.has("Waiting"));
+    assert!(bench.has("next") && bench.has("Queued"));
     assert!(bench.taken().is_empty());
     bench.key(Key::Escape);
     assert_eq!(bench.taken(), [Action::Stop]);

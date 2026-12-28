@@ -3,10 +3,13 @@
 //! Nothing of what the agent sent is left out: text that is not a well-formed
 //! patch shows as it is, colored by the first character of its lines.
 
+use std::path::Path;
+use std::sync::mpsc::{self, Receiver};
+
 use made_chat::Diff;
 
 use super::escape::reveal;
-use super::text_block::{Style, TextBlock};
+use super::text_block::{Colors, Style, TextBlock};
 use crate::diff_view::CellKind;
 
 /// Unchanged lines around a change that is computed here.
@@ -55,6 +58,58 @@ pub(super) fn build(diff: &Diff) -> Option<Changed> {
         added: to.added,
         removed: to.removed,
     })
+}
+
+/// Finds the colors of the code in `block`, a change to the file `path`, on a
+/// thread of its own: the text shows without them until they come. `None` when
+/// it stays so.
+pub(super) fn color(block: &TextBlock, path: &Path) -> Option<Receiver<Colors>> {
+    if !made_explorer::highlight::can_highlight(block.text()) {
+        return None;
+    }
+    let text = block.text().to_owned();
+    let parts: Vec<_> = block.parts().collect();
+    let path = path.to_path_buf();
+    let (sender, colors) = mpsc::channel();
+    let wake = crate::wake::ambient();
+    std::thread::Builder::new()
+        .name("made-chat-colors".to_owned())
+        .spawn(move || {
+            // The change may be closed already.
+            let _ = sender.send(find_colors(&text, &parts, &path));
+            wake.wake();
+        })
+        .ok()?;
+    Some(colors)
+}
+
+fn find_colors(text: &str, parts: &[(CellKind, std::ops::Range<usize>)], path: &Path) -> Colors {
+    let mut colors = Colors::new();
+    // The file as it was and as it is are each read by themselves.
+    for (now, other) in [(true, CellKind::Removed), (false, CellKind::Added)] {
+        let side: Vec<_> = parts
+            .iter()
+            .filter(|(kind, _)| *kind != other && *kind != CellKind::Hunk)
+            .collect();
+        let code: Vec<&str> = side.iter().map(|(_, at)| &text[at.clone()]).collect();
+        let file = crate::editor_view::shared_highlighter().highlight(path, &code.join("\n"));
+        for (line, (kind, at)) in file.lines.iter().zip(&side) {
+            // What both have is colored once.
+            if *kind == CellKind::Context && !now {
+                continue;
+            }
+            let mut from = at.start;
+            for (length, color) in crate::rendered_view::line_colors(line) {
+                let end = (from + length as usize).min(at.end);
+                if from < end && text.is_char_boundary(from) && text.is_char_boundary(end) {
+                    colors.push((from..end, color));
+                }
+                from = end;
+            }
+        }
+    }
+    colors.sort_by_key(|(at, _)| at.start);
+    colors
 }
 
 /// Lines added and removed, without building anything.

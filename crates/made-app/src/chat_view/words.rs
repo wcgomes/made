@@ -153,6 +153,19 @@ pub(super) fn task_kind(task: &Task) -> &'static str {
     }
 }
 
+/// The name that the agent gave a subagent, or else what the task is for.
+pub(super) fn task_title(task: &Task) -> String {
+    let name = task.name.as_ref().map(|name| one_line(name, 80));
+    name.filter(|name| !name.is_empty())
+        .unwrap_or_else(|| task_name(task))
+}
+
+/// What the task is for, where its title does not say it already.
+pub(super) fn task_purpose(task: &Task) -> Option<String> {
+    let purpose = one_line(&task.description, 200);
+    (!purpose.is_empty() && purpose != task_title(task)).then_some(purpose)
+}
+
 pub(super) fn task_name(task: &Task) -> String {
     let name = one_line(&task.description, 200);
     match &task.kind {
@@ -203,8 +216,8 @@ pub(super) fn trouble(agent: &str, error: &ChatError) -> Trouble {
             true,
         ),
         Reason::SignedOut => (
-            format!("{agent} is not signed in"),
-            "Sign in through the terminal, then come back to the chat.".to_owned(),
+            format!("Sign in to {agent} first"),
+            "Its own sign-in opens in the terminal.".to_owned(),
             Some("Try again"),
             true,
         ),
@@ -233,8 +246,8 @@ pub(super) fn trouble(agent: &str, error: &ChatError) -> Trouble {
             true,
         ),
         Reason::Ended | Reason::Refused | Reason::Withdrawn => (
-            format!("{agent} has stopped"),
-            "The conversation is kept.".to_owned(),
+            format!("{agent} stopped unexpectedly"),
+            "The conversation is saved.".to_owned(),
             Some("Reconnect"),
             false,
         ),
@@ -280,9 +293,9 @@ pub(super) fn permission(asked: &Permission) -> &'static str {
             FileChangeKind::Added => "Create this file?",
             FileChangeKind::Deleted => "Delete this file?",
             FileChangeKind::Moved { .. } => "Move this file?",
-            FileChangeKind::Modified => "Change this file?",
+            FileChangeKind::Modified => "Edit this file?",
         },
-        [Subject::Changes(_)] => "Change these files?",
+        [Subject::Changes(_)] => "Edit these files?",
         [Subject::Files {
             access: Access::Read,
             ..
@@ -308,7 +321,7 @@ pub(super) fn choice(choice: &Choice, plan: bool) -> (String, Vec<String>) {
     let label = match (choice.effect, choice.lasts) {
         (Effect::Allow, _) if plan => match &mode {
             Some(mode) => format!("Approve, and change to {mode}"),
-            None => "Approve".to_owned(),
+            None => "Approve and start".to_owned(),
         },
         (Effect::Allow, Lasts::Once) => "Allow once".to_owned(),
         (Effect::Allow, Lasts::Conversation) => "Allow in this conversation".to_owned(),
