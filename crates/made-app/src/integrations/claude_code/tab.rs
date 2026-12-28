@@ -352,6 +352,21 @@ impl TabState for ClaudeTabState {
         launch_contribution(&launch)
     }
 
+    /// The plugin with its skills and hooks, without a spool: the connection
+    /// tells what the hooks would.
+    fn prepare_chat(&mut self, ctx: &mut LaunchCtx<'_>) -> EnvContribution {
+        self.plugin = ctx
+            .paths
+            .and_then(|paths| ready_claude_plugin_dir(shipped_claude_plugin_dir(paths).as_deref()));
+        let existing = std::env::var_os(CLAUDE_CODE_PLUGIN_DIRS_ENV);
+        launch_contribution(&claude_launch_env(
+            TerminalTarget::Tui(CLAUDE_CODE),
+            self.plugin.as_deref(),
+            existing.as_deref(),
+            None,
+        ))
+    }
+
     fn on_spawned(&mut self, pid: Option<u32>) {
         let Some(launching) = self.launching.take() else {
             return;

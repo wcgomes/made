@@ -6,6 +6,10 @@
 //! performs synchronous config/PTY setup (including shell policy preflight);
 //! callers must not mistake that remaining launch cost for background work.
 
+mod chat;
+mod chat_ui;
+mod files;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
@@ -49,6 +53,7 @@ use crate::sanitize::{sanitize_copy_text, sanitize_display};
 use crate::session_focus::{FocusErrorKind, FocusOutcome, FocusUpdate, SessionFocusController};
 use crate::session_follow::{SessionFollowCoordinator, SessionFollowUpdate};
 use crate::session_map::{SessionActivity, SessionMap};
+use crate::tab_mode::{TabMode, TabModes};
 use crate::terminal_view::{TerminalPane, DEFAULT_COLS, DEFAULT_ROWS};
 use crate::theme::EXPLORER_DEFAULT_WIDTH_WIDE;
 use crate::tui::{ResumeSession, TerminalTarget};
@@ -60,6 +65,10 @@ use crate::worktree::{
     WorktreeMetadata, DISCARD_PENDING_AFTER,
 };
 use crate::{APP_NAME, APP_VERSION};
+pub(crate) use chat::Content;
+use chat::Modes;
+pub use chat::{CardPlace, ModeSwitch, Reply, TabCard};
+pub use chat_ui::tab_mode_action_id;
 
 /// Default application title.
 const BASE_TITLE: &str = APP_NAME;
@@ -1182,6 +1191,10 @@ struct Origin {
     wake: AppWake,
     /// The stored session the tab is opened for.
     resume: Option<ResumeSession>,
+    /// What the tabs of the window share about their modes.
+    modes: TabModes,
+    /// How an agent opens. Ignored where there is no chat.
+    mode: TabMode,
 }
 
 impl Origin {
@@ -1190,6 +1203,8 @@ impl Origin {
             remote: None,
             wake: AppWake::new(),
             resume: None,
+            modes: TabModes::default(),
+            mode: TabMode::Terminal,
         }
     }
 }
@@ -1363,6 +1378,8 @@ pub struct Workbench {
     /// The conversations that the tab's programs showed last, the one the
     /// browser follows first.
     conversations: Vec<crate::browser::Conversation>,
+    /// Whether the agent runs in the terminal or the chat, and the chat.
+    pub(crate) modes: Modes,
 }
 
 /// `now` with the conversation used last first: one that was not there
@@ -1442,17 +1459,26 @@ impl Workbench {
         )
     }
 
-    /// [`Self::start_in`] for a tab opened for the stored session `resume`: its
-    /// program resumes it where the plan says and is never retried elsewhere.
-    pub(crate) fn start_resuming_in(
+    /// [`Self::start_in`] for a tab that shares its modes with the window's
+    /// other tabs and shows an agent in `mode` where its integration has a
+    /// chat. A tab opened for the stored session `resume` opens it where the
+    /// plan says and is never retried elsewhere.
+    #[doc(hidden)]
+    pub fn start_in_mode(
         integrations: IntegrationList,
         plan: LaunchPlan,
         terminal_target: TerminalTarget,
-        resume: ResumeSession,
+        resume: Option<ResumeSession>,
+        modes: TabModes,
+        mode: TabMode,
         started_at: Instant,
     ) -> Self {
-        // The folder may have gone since the plan was made.
-        let plan = LaunchPlan::for_session(&plan.explorer_root).unwrap_or(plan);
+        debug_assert_eq!(crate::integrations::validate(integrations), Ok(()));
+        // The folder of a session may have gone since the plan was made.
+        let plan = match &resume {
+            Some(_) => LaunchPlan::for_session(&plan.explorer_root).unwrap_or(plan),
+            None => plan,
+        };
         let cwd = plan.terminal_cwd().to_path_buf();
         Self::start_with(
             integrations,
@@ -1462,7 +1488,9 @@ impl Workbench {
             terminal_target,
             started_at,
             Origin {
-                resume: Some(resume),
+                resume,
+                modes,
+                mode,
                 ..Origin::local()
             },
         )
@@ -1522,6 +1550,7 @@ impl Workbench {
                 remote: Some(remote),
                 wake,
                 resume,
+                ..Origin::local()
             },
         ))
     }
@@ -1635,7 +1664,21 @@ impl Workbench {
             remote,
             wake,
             resume,
+            modes,
+            mode,
         } = origin;
+        let has_chat = match terminal_target {
+            TerminalTarget::Tui(tui) => tui.session_program().and(tui.chat()).is_some(),
+            _ => false,
+        };
+        let attached = resume
+            .as_ref()
+            .is_some_and(|session| session.attach.is_some());
+        let mode = if has_chat && !attached {
+            mode
+        } else {
+            TabMode::Terminal
+        };
         let is_remote = remote.is_some();
         let remote_sync = crate::git_sync::RemoteSyncTab::new(wake.clone());
         let platform = host_platform();
@@ -1816,6 +1859,7 @@ impl Workbench {
             url_open: crate::url_open::PaneUrlOpen::default(),
             browser: crate::browser::PaneBrowser::default(),
             conversations: Vec::new(),
+            modes: Modes::new(modes, mode),
         };
 
         if let Some(error) = path_error {
@@ -1907,8 +1951,13 @@ impl Workbench {
             );
             return workbench;
         }
-        workbench.start_integration();
-        workbench.start_terminal();
+        match mode {
+            TabMode::Terminal => {
+                workbench.start_integration();
+                workbench.start_terminal();
+            }
+            TabMode::Chat => workbench.start_chat(),
+        }
         workbench.refresh_shell_capability();
 
         if let Some(root) = workbench.explorer_root().map(Path::to_path_buf) {
@@ -2014,10 +2063,15 @@ impl Workbench {
         // a TUI resolves to the same executable for both.
         let path = std::env::var_os("PATH").unwrap_or_default();
         let cwd = self.terminal_cwd.clone();
+        let kept = self.kept_options();
         let options = match &self.resume {
             Some(session) => self.terminal_target.resume_pty_options(cwd, &path, session),
             None => self.terminal_target.pty_options(cwd, &path),
-        };
+        }
+        .map(|mut options| {
+            options.args.extend(kept.iter().cloned());
+            options
+        });
         let Some(options) = options else {
             let detail = format!(
                 "{} is not available on PATH",
@@ -2063,7 +2117,10 @@ impl Workbench {
                 // except for a session, whose folder was chosen just above.
                 let fallback = fallback_terminal_cwd();
                 if self.resume.is_none() && fallback != self.terminal_cwd {
-                    if let Some(retry) = self.terminal_target.pty_options(fallback.clone(), &path) {
+                    if let Some(mut retry) =
+                        self.terminal_target.pty_options(fallback.clone(), &path)
+                    {
+                        retry.args.extend(kept);
                         let retry =
                             launch_pty_options(&self.platform, retry, options.size, &contributions);
                         if let Ok(pane) = TerminalPane::spawn(&self.platform, retry) {
@@ -2138,21 +2195,23 @@ impl Workbench {
         // The core BROWSER contribution comes first, so it wins over any
         // integration's. Remote targets never receive local variables.
         if !target.is_remote() {
-            let helper = self.url_open.helper_path();
-            let inherited = std::env::var_os(made_platform::open_url::BROWSER_ENV);
-            let original = std::env::var_os(made_platform::open_url::ORIGINAL_BROWSER_ENV);
-            contributions.insert(
-                0,
-                self.url_open.launch_contribution(
-                    self.paths.as_ref(),
-                    helper.as_deref(),
-                    inherited.as_deref(),
-                    original.as_deref(),
-                    &self.wake,
-                ),
-            );
+            contributions.insert(0, self.browser_contribution());
         }
         (contributions, configured)
+    }
+
+    /// The variables with which a program of this tab opens a link in Made.
+    fn browser_contribution(&mut self) -> EnvContribution {
+        let helper = self.url_open.helper_path();
+        let inherited = std::env::var_os(made_platform::open_url::BROWSER_ENV);
+        let original = std::env::var_os(made_platform::open_url::ORIGINAL_BROWSER_ENV);
+        self.url_open.launch_contribution(
+            self.paths.as_ref(),
+            helper.as_deref(),
+            inherited.as_deref(),
+            original.as_deref(),
+            &self.wake,
+        )
     }
 
     /// Tell every integration state that the terminal child started.
@@ -2160,6 +2219,7 @@ impl Workbench {
         for state in self.tab_states.iter_mut() {
             state.on_spawned(pid);
         }
+        self.modes.note_launch();
         self.browser.set_root(pid);
     }
 
@@ -2226,6 +2286,7 @@ impl Workbench {
         );
         self.teardown_tab_states();
         self.terminal_target = TerminalTarget::Shell;
+        self.modes.leave_agent();
         self.resume = None;
         self.terminal_cwd = cwd;
         self.last_osc7_cwd = None;
@@ -2399,6 +2460,15 @@ impl Workbench {
     /// How the integration at `index` of this tab's list brands the tab, or
     /// `None` when it does not.
     pub(crate) fn presentation_of(&self, index: usize) -> Option<Presentation> {
+        if self.is_outside_terminal() {
+            return self.chat_presentation(index);
+        }
+        self.reported_presentation(index)
+            .or_else(|| self.kept_presentation(index))
+    }
+
+    /// The same, from what the terminal and its channels report.
+    fn reported_presentation(&self, index: usize) -> Option<Presentation> {
         let state = self.tab_states.get(index)?;
         let terminal = self.terminal.as_ref();
         state.presentation(&PresentationCtx {
@@ -2717,6 +2787,15 @@ impl Workbench {
     /// The conversations that the tab's programs show, as far as they reveal
     /// them. A shell can have run several.
     pub(crate) fn displayed_conversations(&self) -> Vec<crate::browser::Conversation> {
+        if self.is_outside_terminal() {
+            let shown = self.integrations.iter().filter_map(|entry| {
+                Some(crate::browser::Conversation {
+                    agent: entry.descriptor().key,
+                    id: self.held_session(entry.session_program()?)?,
+                })
+            });
+            return shown.collect();
+        }
         crate::integrations::rank_order(self.integrations)
             .into_iter()
             .filter_map(|index| {
@@ -2770,7 +2849,8 @@ impl Workbench {
         let enter = self
             .terminal
             .as_ref()
-            .and_then(TerminalPane::input_submitted_at);
+            .and_then(TerminalPane::input_submitted_at)
+            .max(self.chat_sent_at());
         self.browser.note(nameless, enter);
         if !shown.is_empty() {
             self.conversations = latest_first(&self.conversations, shown);
@@ -3034,6 +3114,7 @@ impl Workbench {
             .as_mut()
             .is_some_and(ExplorerPane::take_close_tab_ready)
             || std::mem::take(&mut self.remote_close_tab_ready)
+            || self.take_chat_close()
     }
 
     /// Start saving the document with unsaved edits for the quit prompt.
@@ -3317,6 +3398,9 @@ impl Workbench {
     /// live program last reported, or the one the tab was opened for while the
     /// program still runs without having reported another.
     pub(crate) fn open_session(&self, program: SessionProgram) -> Option<String> {
+        if self.is_outside_terminal() {
+            return self.held_session(program);
+        }
         self.reported_session(program).or_else(|| {
             let session = self.resume.as_ref()?;
             (session.program == program
@@ -3381,6 +3465,9 @@ impl Workbench {
         entry: crate::integrations::IntegrationRef,
         dots: usize,
     ) -> Option<usize> {
+        if self.is_outside_terminal() {
+            return (dots > 0).then_some(0);
+        }
         let index = self.integrations.iter().position(|known| *known == entry)?;
         self.tab_states.get(index)?.reported_dot(dots)
     }
@@ -8602,7 +8689,12 @@ impl Workbench {
 
         self.poll_shell_root_revalidation(now);
         self.sync_shell_root_watch();
-        self.poll_integrations(now);
+        if !self.is_outside_terminal() {
+            self.poll_integrations(now);
+        }
+        if self.tick_modes(ctx, now) {
+            active = true;
+        }
         // After the integrations applied what the TUI reported before it
         // exited.
         self.replace_cleanly_exited_tui();
@@ -8675,7 +8767,8 @@ impl Workbench {
             .explorer
             .as_ref()
             .is_none_or(|explorer| explorer.is_root_ready());
-        if !self.startup_recorded && self.terminal.is_some() && explorer_ready {
+        let content_ready = self.terminal.is_some() || self.mode() == TabMode::Chat;
+        if !self.startup_recorded && content_ready && explorer_ready {
             self.metrics.record_startup(self.started_at.elapsed());
             self.startup_recorded = true;
             self.diag.log_mut().record(
@@ -10063,6 +10156,7 @@ impl Workbench {
         self.shell_root_worker.shutdown();
         self.shell_root_watch = None;
 
+        self.shut_chat();
         if let Some(mut terminal) = self.terminal.take() {
             terminal.terminate(self.diag.log_mut());
         }
@@ -10256,6 +10350,7 @@ impl Workbench {
         for (key, report) in self.row_reports() {
             snapshot.set_row(key, report);
         }
+        snapshot.set_chats(self.chat_reports());
         snapshot
     }
 
@@ -10314,6 +10409,7 @@ impl Workbench {
                     .map(ToString::to_string)
                     .unwrap_or_else(|| "none".to_owned())
             ),
+            None if self.mode() == TabMode::Chat => "chat".to_owned(),
             None => "absent".to_owned(),
         };
         let explorer = match &self.explorer {
@@ -13326,7 +13422,10 @@ mod tests {
             .contains("reason: Focus is unavailable: OpenCode is not connected.\n"));
     }
 
-    fn idle_workbench(target: TerminalTarget, terminal: Option<TerminalPane>) -> Workbench {
+    pub(super) fn idle_workbench(
+        target: TerminalTarget,
+        terminal: Option<TerminalPane>,
+    ) -> Workbench {
         let cwd = std::env::temp_dir();
         let now = Instant::now();
         Workbench {
@@ -13339,6 +13438,7 @@ mod tests {
             paths: None,
             config_failure: None,
             diag: Diagnostics::unavailable("grok running probe"),
+            modes: Modes::new(TabModes::default(), TabMode::Terminal),
             metrics: Metrics::new(),
             integration: IntegrationState::new(None, cwd),
             follow: None,

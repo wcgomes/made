@@ -164,6 +164,8 @@ pub struct EditorView {
     /// Deferred editor action triggered from the context menu so `TextEdit`
     /// executes it through its native input, selection, and undoer pipeline.
     pending_action: Option<EditorMenuAction>,
+    /// The line, counted from one, to put the cursor in and show.
+    pending_line: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,7 +213,13 @@ impl EditorView {
             cache: None,
             reset_pending: true,
             pending_action: None,
+            pending_line: None,
         }
+    }
+
+    /// Put the cursor in `line`, counted from one, and bring it into view.
+    pub(crate) fn go_to_line(&mut self, line: usize) {
+        self.pending_line = Some(line);
     }
 
     /// The document being edited.
@@ -396,6 +404,7 @@ impl EditorView {
             highlight,
             plain,
             cache,
+            pending_line,
             ..
         } = self;
         let plain = *plain;
@@ -427,7 +436,7 @@ impl EditorView {
             .id_salt(params.id.with("scroll"))
             .auto_shrink([false, false])
             .show_viewport(&mut code_ui, |ui, viewport| {
-                let edit = egui::TextEdit::multiline(document.text_mut())
+                let mut edit = egui::TextEdit::multiline(document.text_mut())
                     .id(params.id)
                     .font(code_font())
                     .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 0)))
@@ -437,6 +446,24 @@ impl EditorView {
                     .layouter(&mut layouter)
                     .interactive(params.interactive)
                     .show(ui);
+                if let Some(line) = pending_line.take() {
+                    let text = document.text();
+                    let start = text
+                        .split_inclusive('\n')
+                        .take(line.saturating_sub(1))
+                        .map(|line| line.chars().count())
+                        .sum::<usize>();
+                    let cursor = egui::text::CCursor::new(start);
+                    let place = edit.galley.pos_from_cursor(cursor);
+                    ui.scroll_to_rect(
+                        place.translate(edit.galley_pos.to_vec2()),
+                        Some(egui::Align::Center),
+                    );
+                    edit.state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::one(cursor)));
+                    edit.state.clone().store(ui.ctx(), params.id);
+                }
                 // The offset the text was painted at, which the scroll area's
                 // returned state is a step ahead of while it scrolls.
                 (edit, viewport.min.y)

@@ -21,6 +21,7 @@ use made_app::app::{AppModel, AppOptions};
 use made_app::cli::{self, CliAction};
 use made_app::isolated_render;
 use made_app::preferences::PreferenceStore;
+use made_app::tab_mode::TabModes;
 use made_app::updates::{command_line_update, PlatformCapability, UpdateScheduler};
 use made_app::window_chrome::{self, WindowRequest};
 use made_platform::update::{self as platform_update, CliApplyOutcome, Updater};
@@ -221,6 +222,11 @@ fn run(args: cli::LaunchArgs) -> ExitCode {
         }
         (Some(_), Some(_)) => model.set_updates(UpdateScheduler::unavailable(true), None),
         (None, _) => {}
+    }
+
+    // A smoke run asks nothing and starts no agent.
+    if smoke.is_none() {
+        model.set_tab_modes(TabModes::stored(PreferenceStore::from_app_paths()));
     }
 
     if let Ok(program) = made_platform::render_child::own_program() {

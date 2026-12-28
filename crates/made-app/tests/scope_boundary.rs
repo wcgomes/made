@@ -1,5 +1,6 @@
-//! V1 scope-boundary tests: OpenCode v2, Grok Build and Claude Code only, no chat UI, no
-//! worktree management beyond deleting a linked worktree, and no separate server requirement.
+//! V1 scope-boundary tests: the agents of the product only, no chat UI but the chat mode of
+//! their tabs, no worktree management beyond deleting a linked worktree, and no separate
+//! server requirement.
 
 use std::path::{Path, PathBuf};
 
@@ -103,8 +104,19 @@ fn integration_sources() -> Vec<(PathBuf, String)> {
 }
 
 #[test]
-fn there_is_no_chat_ui_or_other_agent_integration() {
-    const { assert!(!V1_SCOPE.chat_ui) };
+fn the_chat_mode_of_an_agent_tab_is_the_only_chat_ui_and_no_other_agent_is_integrated() {
+    const { assert!(V1_SCOPE.chat_ui) };
+    // Only an agent of the product has a chat, and the interface of that
+    // agent opens in the same tab.
+    assert_eq!(PRODUCT.len(), V1_SCOPE.agent_integrations.len());
+    for entry in PRODUCT.iter().filter(|entry| entry.chat().is_some()) {
+        let program = entry.session_program().expect("an agent with sessions");
+        assert!(V1_SCOPE
+            .agent_integrations
+            .iter()
+            .any(|offered| offered.descriptor().key == entry.descriptor().key));
+        assert!(made_remote::sessions::resume_arguments(program, "conversation").is_some());
+    }
     for source in CORE_SOURCES {
         let lower = source.to_ascii_lowercase();
         for forbidden in FORBIDDEN_SURFACES {
