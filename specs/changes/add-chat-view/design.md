@@ -64,7 +64,7 @@ The complete app in a release build, in a window of its own, same computer, with
 | Chat, 20 messages | 61 | 12.0% | 1.5 / 3.3 ms |
 | Chat, 2,000 messages, lines gliding at 30 frames per second | 34 | 9.0% | 1.7 / 3.1 ms |
 
-The goal of 1.2 times the terminal's processor use is not met: it is 2.2 times, and 1.6 times when lines glide at 30 frames per second. A profile shows no single waste: most of a frame is drawing the window through the graphics card, about a fifth is the chat. The frames of the gliding are the difference that can be chosen. Before this measurement the gliding asked for each next frame at once and ran without limit when the display did not hold it back. The conversation of 2,000 messages added 10 MB. At rest no frame ran, or one in 10 seconds.
+The goal of 1.2 times the terminal's processor use is not met: it is 2.2 times, and 1.6 times when lines glide at 30 frames per second. A profile shows no single waste: most of a frame is drawing the window through the graphics card, about a fifth is the chat. The frames of the gliding are the difference that can be chosen. The user chose to keep 60 frames per second for its smoothness, and accepts the cost (2026-12-28). Before this measurement the gliding asked for each next frame at once and ran without limit when the display did not hold it back. The conversation of 2,000 messages added 10 MB. At rest no frame ran, or one in 10 seconds.
 
 Not measured: with the display on, on Windows and on Linux, and with a real agent working.
 
