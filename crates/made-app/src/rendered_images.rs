@@ -144,6 +144,23 @@ impl ImageSource {
     pub(crate) const fn key(&self) -> &[u8; 32] {
         &self.key
     }
+
+    /// What it names, for an owner that shows the image itself.
+    pub(crate) fn named(&self) -> Named<'_> {
+        match &self.origin {
+            Origin::Local { file, .. } => Named::File(file.as_ref()),
+            Origin::Web(address) => Named::Web(address),
+            Origin::Data(address) => Named::Data(address),
+        }
+    }
+}
+
+/// See [`ImageSource::named`].
+pub(crate) enum Named<'a> {
+    /// `None` for a name that is no text.
+    File(Option<&'a FileRef>),
+    Web(&'a str),
+    Data(&'a str),
 }
 
 /// Why an image is not shown.

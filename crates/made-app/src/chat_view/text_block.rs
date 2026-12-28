@@ -1,0 +1,513 @@
+//! Plain text in lines of one height: a message of the user, a command, an
+//! output, the lines of a change.
+//!
+//! Lines are broken to the width when it changes and only the visible ones are
+//! painted, so a long text costs what is on screen. Text can grow at its end.
+
+use std::ops::Range;
+
+use eframe::egui::{
+    self, text::LayoutJob, Align2, Color32, CornerRadius, FontId, Id, Key, Modifiers, Pos2, Rect,
+    Sense, TextFormat, Ui,
+};
+
+use super::escape::Shown;
+use crate::diff_view::{marker_color, text_color, tint_for, CellKind};
+use crate::theme;
+
+const NUMBER_WIDTH: f32 = 34.0;
+const MARKER_WIDTH: f32 = 16.0;
+
+#[derive(Clone, Debug)]
+pub(super) struct Style {
+    pub(super) font: FontId,
+    pub(super) row: f32,
+    pub(super) color: Color32,
+    /// Breaks between words where it can.
+    pub(super) words: bool,
+    /// Room for the line numbers and the mark of a change.
+    pub(super) gutter: bool,
+}
+
+impl Style {
+    pub(super) fn code() -> Self {
+        Self {
+            font: FontId::monospace(12.0),
+            row: 17.0,
+            color: theme::TEXT_SECONDARY,
+            words: false,
+            gutter: false,
+        }
+    }
+
+    pub(super) fn change() -> Self {
+        Self {
+            gutter: true,
+            ..Self::code()
+        }
+    }
+
+    pub(super) fn reading(color: Color32) -> Self {
+        Self {
+            font: crate::render::document_font(14.0, false, false),
+            row: 21.0,
+            color,
+            words: true,
+            gutter: false,
+        }
+    }
+
+    pub(super) fn small(color: Color32) -> Self {
+        Self {
+            font: crate::render::document_font(12.5, false, false),
+            row: 18.0,
+            color,
+            words: true,
+            gutter: false,
+        }
+    }
+}
+
+struct Line {
+    range: Range<usize>,
+    kind: CellKind,
+    numbers: [Option<u32>; 2],
+}
+
+struct Row {
+    range: Range<usize>,
+    line: u32,
+    first: bool,
+}
+
+pub(super) struct TextBlock {
+    style: Style,
+    text: String,
+    marks: Vec<Range<usize>>,
+    lines: Vec<Line>,
+    rows: Vec<Row>,
+    /// Lines that `rows` has.
+    broken: usize,
+    width: f32,
+    widest: f32,
+    ascii: Option<[f32; 128]>,
+    /// The end that stays and the one that moves, in bytes.
+    selection: Option<(usize, usize)>,
+}
+
+/// What the user did in a block.
+#[derive(Default)]
+pub(super) struct BlockOutput {
+    /// The pointer selects this far above (negative) or below the screen.
+    pub(super) selecting: Option<f32>,
+    pub(super) pressed: bool,
+}
+
+impl TextBlock {
+    pub(super) fn new(style: Style) -> Self {
+        Self {
+            style,
+            text: String::new(),
+            marks: Vec::new(),
+            lines: Vec::new(),
+            rows: Vec::new(),
+            broken: 0,
+            width: 0.0,
+            widest: 0.0,
+            ascii: None,
+            selection: None,
+        }
+    }
+
+    pub(super) fn of(style: Style, text: &str) -> Self {
+        let mut block = Self::new(style);
+        block.push(text);
+        block
+    }
+
+    pub(super) fn revealed(style: Style, shown: Shown) -> Self {
+        let mut block = Self::new(style);
+        block.push(&shown.text);
+        block.marks = shown.marks;
+        block
+    }
+
+    /// Adds whole lines.
+    pub(super) fn push(&mut self, text: &str) {
+        for line in text.split('\n') {
+            self.push_line(CellKind::Context, [None, None], line);
+        }
+    }
+
+    pub(super) fn push_line(&mut self, kind: CellKind, numbers: [Option<u32>; 2], text: &str) {
+        if !self.lines.is_empty() {
+            self.text.push('\n');
+        }
+        let start = self.text.len();
+        self.text.push_str(text);
+        self.lines.push(Line {
+            range: start..self.text.len(),
+            kind,
+            numbers,
+        });
+    }
+
+    pub(super) fn push_shown(&mut self, kind: CellKind, numbers: [Option<u32>; 2], shown: Shown) {
+        self.push_line(kind, numbers, &shown.text);
+        let start = self.text.len() - shown.text.len();
+        let moved = shown
+            .marks
+            .into_iter()
+            .map(|mark| mark.start + start..mark.end + start);
+        self.marks.extend(moved);
+    }
+
+    /// Keeps the first `count` lines.
+    pub(super) fn truncate(&mut self, count: usize) {
+        if count >= self.lines.len() {
+            return;
+        }
+        let end = count
+            .checked_sub(1)
+            .map_or(0, |last| self.lines[last].range.end);
+        self.text.truncate(end);
+        self.lines.truncate(count);
+        self.broken = self.broken.min(count);
+        let kept = self
+            .rows
+            .partition_point(|row| (row.line as usize) < self.broken);
+        self.rows.truncate(kept);
+        if self
+            .selection
+            .is_some_and(|(from, to)| from.max(to) > self.text.len())
+        {
+            self.selection = None;
+        }
+    }
+
+    pub(super) fn lines(&self) -> usize {
+        self.lines.len()
+    }
+
+    pub(super) fn rows(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub(super) fn row_height(&self) -> f32 {
+        self.style.row
+    }
+
+    pub(super) fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub(super) fn height(&self) -> f32 {
+        self.rows.len() as f32 * self.style.row
+    }
+
+    /// The width that the text takes, up to the one it was laid out for.
+    pub(super) fn used_width(&self) -> f32 {
+        self.widest.ceil()
+    }
+
+    fn gutter(&self) -> f32 {
+        if !self.style.gutter {
+            0.0
+        } else if self.has_numbers() {
+            2.0 * NUMBER_WIDTH + MARKER_WIDTH
+        } else {
+            MARKER_WIDTH
+        }
+    }
+
+    fn has_numbers(&self) -> bool {
+        // The first line of a change is its header, which has none.
+        self.lines
+            .iter()
+            .take(8)
+            .any(|line| line.numbers != [None, None])
+    }
+
+    /// Breaks the lines that are new, or all for another width. Returns the
+    /// height.
+    pub(super) fn lay_out(&mut self, ui: &Ui, width: f32) -> f32 {
+        if (width - self.width).abs() > 0.5 {
+            self.width = width;
+            self.rows.clear();
+            self.broken = 0;
+            self.widest = 0.0;
+        }
+        if self.broken < self.lines.len() {
+            // Room for what rounding adds.
+            let room = (width - self.gutter() - 2.0).max(self.style.font.size * 2.0);
+            let style = &self.style;
+            ui.fonts_mut(|fonts| {
+                let ascii = *self.ascii.get_or_insert_with(|| {
+                    std::array::from_fn(|at| fonts.glyph_width(&style.font, at as u8 as char))
+                });
+                for index in self.broken..self.lines.len() {
+                    let line = &self.lines[index];
+                    let text = &self.text[line.range.clone()];
+                    let mut start = 0;
+                    let mut used = 0.0;
+                    // Where a word could end, and the width up to there.
+                    let mut space = None;
+                    for (at, character) in text.char_indices() {
+                        let wide = match ascii.get(character as usize) {
+                            Some(width) => *width,
+                            None => fonts.glyph_width(&style.font, character),
+                        };
+                        if used + wide > room && at > start {
+                            let (end, before) = space
+                                .filter(|(end, _)| *end > start && *end < at + 1)
+                                .unwrap_or((at, used));
+                            self.rows.push(Row {
+                                range: line.range.start + start..line.range.start + end,
+                                line: index as u32,
+                                first: start == 0,
+                            });
+                            self.widest = self.widest.max(before);
+                            start = end;
+                            used -= before;
+                            space = None;
+                        }
+                        used += wide;
+                        if style.words && matches!(character, ' ' | '\t') {
+                            space = Some((at + character.len_utf8(), used));
+                        }
+                    }
+                    self.widest = self.widest.max(used);
+                    self.rows.push(Row {
+                        range: line.range.start + start..line.range.end,
+                        line: index as u32,
+                        first: start == 0,
+                    });
+                }
+            });
+            self.broken = self.lines.len();
+        }
+        self.height()
+    }
+
+    fn row_job(&self, range: &Range<usize>, color: Color32) -> LayoutJob {
+        let mut job = LayoutJob::default();
+        job.wrap.max_width = f32::INFINITY;
+        job.keep_trailing_whitespace = true;
+        let format = TextFormat::simple(self.style.font.clone(), color);
+        let mut at = range.start;
+        let first = self.marks.partition_point(|mark| mark.end <= range.start);
+        for mark in self.marks[first..]
+            .iter()
+            .take_while(|mark| mark.start < range.end)
+        {
+            let (from, to) = (mark.start.max(range.start), mark.end.min(range.end));
+            if from > at {
+                job.append(&self.text[at..from], 0.0, format.clone());
+            }
+            let mut hidden = TextFormat::simple(self.style.font.clone(), theme::WARNING);
+            hidden.background = theme::WARNING_TINT;
+            job.append(&self.text[from..to], 0.0, hidden);
+            at = to;
+        }
+        if at < range.end {
+            job.append(&self.text[at..range.end], 0.0, format);
+        }
+        job
+    }
+
+    /// Paints what is inside the clip rectangle of `ui`, with the first line at
+    /// `origin`.
+    pub(super) fn paint(&mut self, ui: &mut Ui, origin: Pos2, id: Id) -> BlockOutput {
+        let mut output = BlockOutput::default();
+        let clip = ui.clip_rect();
+        let row_height = self.style.row;
+        let gutter = self.gutter();
+        let area = Rect::from_min_size(origin, egui::vec2(self.width, self.height()));
+        // Not a stop of Tab: a copy control beside it is.
+        let mut sense = Sense::CLICK | Sense::DRAG;
+        if ui.memory(|memory| memory.has_focus(id)) {
+            // It has the keyboard after a press, and would lose it otherwise.
+            sense |= Sense::FOCUSABLE;
+        }
+        let response = ui.interact(area.intersect(clip), id, sense);
+        let left = origin.x + gutter;
+        let row_at = |y: f32| {
+            let row = ((y - origin.y) / row_height).floor().max(0.0) as usize;
+            row.min(self.rows.len().saturating_sub(1))
+        };
+        let first = row_at(clip.top());
+        let last = (row_at(clip.bottom()) + 1).min(self.rows.len());
+
+        let pointer = response.interact_pointer_pos();
+        let pressed =
+            ui.input(|input| input.pointer.primary_pressed()) && response.contains_pointer();
+        if let (Some(at), false) = (pointer, self.rows.is_empty()) {
+            if pressed || response.dragged_by(egui::PointerButton::Primary) {
+                let row = &self.rows[row_at(at.y)];
+                let galley = ui
+                    .painter()
+                    .layout_job(self.row_job(&row.range, self.style.color));
+                let cursor = galley.cursor_from_pos(egui::vec2(at.x - left, 1.0));
+                let text = &self.text[row.range.clone()];
+                let at_byte = text
+                    .char_indices()
+                    .nth(cursor.index.0)
+                    .map_or(text.len(), |(at, _)| at);
+                let here = row.range.start + at_byte;
+                let shift = ui.input(|input| input.modifiers.shift);
+                self.selection = match self.selection {
+                    Some((from, _)) if !pressed || shift => Some((from, here)),
+                    _ => Some((here, here)),
+                };
+                if pressed {
+                    ui.memory_mut(|memory| memory.request_focus(id));
+                    output.pressed = true;
+                }
+                if at.y < clip.top() {
+                    output.selecting = Some(at.y - clip.top());
+                } else if at.y > clip.bottom() {
+                    output.selecting = Some(at.y - clip.bottom());
+                }
+            }
+        }
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+        }
+        if ui.memory(|memory| memory.has_focus(id)) {
+            if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::A)) {
+                self.selection = Some((0, self.text.len()));
+            }
+            let copy = ui.input(|input| {
+                input
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, egui::Event::Copy))
+            });
+            if let Some(text) = self.selected().filter(|_| copy) {
+                ui.ctx().copy_text(text.to_owned());
+            }
+        }
+        self.context_menu(&response);
+
+        let selection = self
+            .selection
+            .map(|(from, to)| from.min(to)..from.max(to))
+            .filter(|range| !range.is_empty());
+        let painter = ui.painter().with_clip_rect(clip);
+        for (index, row) in self.rows.iter().enumerate().take(last).skip(first) {
+            let line = &self.lines[row.line as usize];
+            let top = origin.y + index as f32 * row_height;
+            let rect = Rect::from_min_size(
+                egui::pos2(origin.x, top),
+                egui::vec2(self.width, row_height),
+            );
+            let mut color = self.style.color;
+            if self.style.gutter {
+                color = text_color(line.kind);
+                if let Some(tint) = tint_for(line.kind) {
+                    painter.rect_filled(rect, CornerRadius::ZERO, tint);
+                }
+                if row.first {
+                    self.paint_gutter(&painter, rect, line, gutter);
+                }
+            }
+            let galley = painter.layout_job(self.row_job(&row.range, color));
+            if let Some(range) = &selection {
+                let (from, to) = (
+                    range.start.max(row.range.start),
+                    range.end.min(row.range.end),
+                );
+                let whole = range.start <= row.range.end && range.end > row.range.end;
+                if from < to || (whole && from <= to) {
+                    let count = |end: usize| self.text[row.range.start..end].chars().count();
+                    let x = |end: usize| {
+                        let cursor = egui::text::CCursor::new(count(end));
+                        galley.pos_from_cursor(cursor).left()
+                    };
+                    let (start, mut end) = (x(from), x(to));
+                    if whole {
+                        end += 5.0;
+                    }
+                    let [r, g, b] = theme::TERMINAL_SELECTION_BACKGROUND;
+                    painter.rect_filled(
+                        Rect::from_min_max(
+                            egui::pos2(left + start, top),
+                            egui::pos2(left + end, top + row_height),
+                        ),
+                        CornerRadius::ZERO,
+                        Color32::from_rgb(r, g, b),
+                    );
+                }
+            }
+            let y = top + (row_height - galley.size().y) / 2.0;
+            painter.galley(egui::pos2(left, y), galley, color);
+        }
+        output
+    }
+
+    fn paint_gutter(&self, painter: &egui::Painter, rect: Rect, line: &Line, gutter: f32) {
+        if self.has_numbers() {
+            for (slot, number) in line.numbers.iter().enumerate() {
+                if let Some(number) = number {
+                    painter.text(
+                        egui::pos2(
+                            rect.left() + (slot + 1) as f32 * NUMBER_WIDTH - 6.0,
+                            rect.center().y,
+                        ),
+                        Align2::RIGHT_CENTER,
+                        number.to_string(),
+                        FontId::monospace(theme::SMALL_SIZE),
+                        theme::TEXT_TERTIARY,
+                    );
+                }
+            }
+        }
+        let mark = line.kind.marker();
+        if !mark.is_empty() {
+            painter.text(
+                egui::pos2(rect.left() + gutter - MARKER_WIDTH * 0.5, rect.center().y),
+                Align2::CENTER_CENTER,
+                mark,
+                self.style.font.clone(),
+                marker_color(line.kind),
+            );
+        }
+    }
+
+    pub(super) fn selected(&self) -> Option<&str> {
+        let (from, to) = self.selection?;
+        (from != to).then(|| &self.text[from.min(to)..from.max(to)])
+    }
+
+    pub(super) fn clear_selection(&mut self) {
+        self.selection = None;
+    }
+
+    fn context_menu(&mut self, response: &egui::Response) {
+        let id = response.id.with("menu");
+        egui::Popup::menu(response)
+            .id(id)
+            .open_memory(
+                response
+                    .secondary_clicked()
+                    .then_some(egui::SetOpenCommand::Bool(true)),
+            )
+            .at_pointer_fixed()
+            .show(|ui| {
+                let width = theme::context_menu_width(ui, &["Copy", "Select All"]);
+                ui.set_width(width);
+                let selected = self.selected().map(str::to_owned);
+                let enabled = selected.is_some();
+                let copy = theme::context_menu_action(ui, id.with("copy"), "Copy", enabled, width);
+                if let Some(text) = selected.filter(|_| copy.activated) {
+                    ui.ctx().copy_text(text);
+                    ui.close();
+                }
+                let all = theme::context_menu_action(ui, id.with("all"), "Select All", true, width);
+                if all.activated {
+                    self.selection = Some((0, self.text.len()));
+                    ui.close();
+                }
+            });
+    }
+}

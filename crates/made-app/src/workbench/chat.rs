@@ -10,6 +10,7 @@
 //! screen: the pane without its child in [`Modes::still`], or the conversation.
 
 use std::ffi::{OsStr, OsString};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -1674,6 +1675,13 @@ impl Workbench {
             ChatIntent::LoadImage(_) => {
                 return self.set_notice("Images from the web load in a later version.")
             }
+            ChatIntent::OpenImage(image) => {
+                return match image.source {
+                    ImageSource::File(path) => self.open_chat_file(path.as_path(), None),
+                    _ => self.set_notice("Only an image that is a file opens on its own."),
+                }
+            }
+            ChatIntent::AttachFiles(paths) => return self.attach_to_chat(paths),
             ChatIntent::FindFiles(query) => return self.find_chat_files(query),
             _ => {}
         }
@@ -1832,19 +1840,75 @@ impl Workbench {
             chat.files = found.files;
             chat.files_for = found.query;
         }
-        let pasted = chat.pasted.as_ref().map(Receiver::try_recv);
-        match pasted {
-            None | Some(Err(TryRecvError::Empty)) => {}
-            Some(Ok(Ok(image))) => {
-                chat.pasted = None;
-                chat.view.attach_image(image);
+        let mut notice = None;
+        while let Some(pasted) = chat.pasted.as_ref().map(Receiver::try_recv) {
+            match pasted {
+                Ok(Ok(image)) => chat.view.attach_image(image),
+                Ok(Err(reason)) => notice = Some(reason),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => chat.pasted = None,
             }
-            Some(Ok(Err(notice))) => {
-                chat.pasted = None;
-                self.set_notice(notice);
-            }
-            Some(Err(TryRecvError::Disconnected)) => chat.pasted = None,
         }
+        if let Some(notice) = notice {
+            self.set_notice(notice);
+        }
+    }
+
+    /// Put files into the message: an image as such when the agent takes it,
+    /// anything else by its name.
+    fn attach_to_chat(&mut self, paths: Vec<PathBuf>) {
+        let wake = self.wake.clone();
+        let Some(chat) = self.modes.chat.as_mut() else {
+            return;
+        };
+        let limits = chat.conversation.capabilities().images.clone();
+        let mut images = Vec::new();
+        for path in paths {
+            let kind = limits.as_ref().and_then(|limits| {
+                let kind = image_type(&path)?;
+                limits.media_types.contains(&kind).then_some(kind)
+            });
+            match kind {
+                Some(kind) => images.push((path, kind)),
+                None => chat.view.insert_file(path),
+            }
+        }
+        let Some(limits) = limits.filter(|_| !images.is_empty()) else {
+            return;
+        };
+        let (sender, pasted) = mpsc::channel();
+        chat.pasted = Some(pasted);
+        let _ = std::thread::Builder::new()
+            .name("made-chat-attach".to_owned())
+            .spawn(move || {
+                for (path, kind) in images.into_iter().take(limits.per_prompt) {
+                    let mut bytes = Vec::new();
+                    let read = made_platform::open_regular_nonblocking(&path)
+                        .map_err(|_| ())
+                        .and_then(|file| {
+                            file.take(limits.bytes as u64 + 1)
+                                .read_to_end(&mut bytes)
+                                .map_err(|_| ())
+                        });
+                    let _ = sender.send(match read {
+                        Err(()) => Err("An image could not be read."),
+                        Ok(_) if bytes.len() > limits.bytes => {
+                            Err("An image is too large for the agent.")
+                        }
+                        Ok(_) => Ok(Image {
+                            source: ImageSource::Data {
+                                media_type: kind.into(),
+                                bytes: bytes.into(),
+                            },
+                            name: path
+                                .file_name()
+                                .map(|name| name.to_string_lossy().into_owned().into()),
+                        }),
+                    });
+                }
+                drop(sender);
+                wake.wake();
+            });
     }
 
     fn paste_into_chat(&mut self) {
@@ -1902,6 +1966,10 @@ impl Workbench {
     pub(super) fn show_conversation(&mut self, ui: &mut egui::Ui, live: bool) {
         let agent = self.agent_label();
         let active = live && self.visible && self.modes.ask.is_none();
+        let folder = self
+            .chat_directory()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
         let Some(chat) = self.modes.chat.as_mut() else {
             return;
         };
@@ -1913,6 +1981,8 @@ impl Workbench {
                 active,
                 files: &chat.files,
                 files_for: &chat.files_for,
+                folder: &folder,
+                browser: false,
             },
         );
         if active {
@@ -1964,6 +2034,18 @@ impl Workbench {
             })
             .collect()
     }
+}
+
+/// The kind of an image by the name of its file.
+fn image_type(path: &Path) -> Option<&'static str> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match extension.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        _ => return None,
+    })
 }
 
 fn capitalized(text: &str) -> String {

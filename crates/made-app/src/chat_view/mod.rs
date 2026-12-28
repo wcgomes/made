@@ -1,12 +1,50 @@
 //! The chat of an agent tab: draws a [`Conversation`] and tells the tab what
-//! the user wants. It starts nothing and reads no file by itself.
+//! the user wants. It starts nothing. The only files it reads are the images
+//! that the conversation names, on a thread of its own.
 
-use std::path::PathBuf;
+mod changes;
+mod composer;
+mod escape;
+mod images;
+mod item;
+mod list;
+mod options;
+mod request;
+mod status;
+mod tasks;
+mod text_block;
+mod words;
 
-use eframe::egui::Ui;
+#[cfg(test)]
+mod tests;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use eframe::egui::{self, Id, Key, Modifiers, Rect, Ui};
 use made_chat::{
-    Answer, Conversation, Image, OptionKind, Prompt, PromptId, TaskId, Ticket, ValueId,
+    Activity, Answer, Conversation, Image, OptionKind, Prompt, PromptId, TaskId, Ticket, ValueId,
 };
+
+use composer::{Composer, Given};
+use images::Images;
+use item::Cx;
+use list::{Scroll, Source, Thread, COLUMN, SIDE};
+use request::Requests;
+use tasks::{OpenTask, Strip};
+
+/// New text shows at most this often. The tab wakes the window at this pace
+/// when the connection tells of text.
+pub const TEXT_INTERVAL: Duration = Duration::from_millis(33);
+/// The conversation stays at least this high above the field.
+const LEAST: f32 = 56.0;
+/// The top right corner of the view, where the tab draws the switch and the
+/// globe over it.
+const CORNER: egui::Vec2 = egui::vec2(64.0, 34.0);
+/// A view that is lower than this saves room for what the agent asks.
+const TIGHT: f32 = 480.0;
 
 /// What the user did, for the tab to carry out, in order.
 #[derive(Debug, Clone, PartialEq)]
@@ -48,8 +86,15 @@ pub enum ChatIntent {
     },
     /// Shows an HTML page in the browser of the tab.
     OpenPage(PathBuf),
-    /// Loads one remote image that the user asked to see.
+    /// Loads one remote image that the user asked to see. The answer goes to
+    /// [`ChatView::image_loaded`].
     LoadImage(String),
+    /// Shows an image of the conversation large, in Made's image view.
+    OpenImage(Image),
+    /// Files that the user dropped on the chat or chose for it, by absolute
+    /// path. The tab gives an image to [`ChatView::attach_image`], any other
+    /// to [`ChatView::insert_file`].
+    AttachFiles(Vec<PathBuf>),
     /// From a state that the chat cannot help with, such as a missing sign-in.
     UseTerminal,
     /// Opens a conversation that ended again, in the chat.
@@ -66,36 +111,345 @@ pub struct ChatContext<'a> {
     pub files: &'a [PathBuf],
     /// The query that `files` answers.
     pub files_for: &'a str,
+    /// Where the agent works. Paths below it are shown without it.
+    pub folder: &'a Path,
+    /// Pages can be opened in the browser of the tab.
+    pub browser: bool,
 }
 
 /// State of the view of one tab: what is typed, attached, open and scrolled.
-#[derive(Default)]
-pub struct ChatView {}
+pub struct ChatView {
+    serial: u64,
+    thread: Thread,
+    composer: Composer,
+    requests: Requests,
+    strip: Strip,
+    /// The tasks that are open, one from within the other.
+    tasks: Vec<OpenTask>,
+    images: Images,
+    /// The part of the conversation whose text is selected.
+    owner: Option<Id>,
+    /// When new text was drawn last.
+    fed: f64,
+    /// Height of what is below the conversation.
+    dock: f32,
+    /// About a link that does not open, until something else is done.
+    note: Option<String>,
+}
+
+impl Default for ChatView {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        Self {
+            serial,
+            thread: Thread::default(),
+            composer: Composer::default(),
+            requests: Requests::default(),
+            strip: Strip::default(),
+            tasks: Vec::new(),
+            images: Images::new(serial),
+            owner: None,
+            fed: f64::NEG_INFINITY,
+            dock: 0.0,
+            note: None,
+        }
+    }
+}
+
+/// Whether anything may move. Made turns motion off with the system.
+fn motion(ctx: &egui::Context) -> bool {
+    ctx.global_style().animation_time > 0.0
+}
 
 impl ChatView {
     /// Draws the chat into the whole of `ui`.
     pub fn show(
         &mut self,
-        _ui: &mut Ui,
-        _conversation: &Conversation,
-        _context: &ChatContext<'_>,
+        ui: &mut Ui,
+        conversation: &Conversation,
+        context: &ChatContext<'_>,
     ) -> Vec<ChatIntent> {
-        Vec::new()
+        let mut intents = Vec::new();
+        let rect = ui.max_rect();
+        if rect.width() < 40.0 || rect.height() < 40.0 {
+            return intents;
+        }
+        // Nothing springs back at an end: the conversation does not, and it
+        // would be motion.
+        ui.spacing_mut().scroll.kinetic.rubber_band = false;
+        let now = ui.input(|input| input.time);
+        self.tasks
+            .retain(|open| conversation.task(&open.id).is_some());
+        self.take_keys(ui, conversation, context, &mut intents);
+        self.take_dropped(ui, context, &mut intents);
+        let mut cx = Cx {
+            conversation,
+            folder: context.folder,
+            browser: context.browser,
+            images: &mut self.images,
+            intents: &mut intents,
+            serial: self.serial,
+            now,
+            active: context.active,
+            feed: now - self.fed >= TEXT_INTERVAL.as_secs_f64() * 0.9,
+            fed: false,
+            unfed: false,
+            stops: Vec::new(),
+            boxes: Vec::new(),
+            owner: self.owner,
+            screen: rect.height(),
+            corner: rect.top() + CORNER.y,
+            follow: None,
+            note: None,
+            selecting: None,
+            reveal: None,
+        };
+        let base = Id::unique(("made-chat", self.serial));
+        let field = field_id(self.serial);
+
+        // What is below has the height that it had. When that changes, the
+        // frame is done again before anyone sees it.
+        let asked = !conversation.requests().is_empty();
+        let tight = rect.height() < TIGHT;
+        let width = (rect.width() - 2.0 * SIDE).clamp(80.0, COLUMN).round();
+        let left = (rect.center().x - width / 2.0).round();
+        // The frame of the field stands a little out, so that its text and
+        // that of the conversation begin at the same place.
+        let out = ((rect.width() - width) / 2.0 - 8.0).clamp(0.0, 14.0);
+        // Where the column reaches the corner, it begins below it.
+        let beside = left + width + out <= rect.right() - CORNER.x;
+        let top = if beside { 0.0 } else { CORNER.y };
+        let least = if asked && tight { top } else { LEAST + top };
+        let most = (rect.height() - least).max(40.0);
+        let dock = self.dock.min(most).round();
+        let above = Rect::from_min_max(rect.min, egui::pos2(rect.right(), rect.bottom() - dock));
+        let below_corner = above.with_min_y((rect.top() + top).min(above.bottom()));
+        let items = conversation.items(None);
+        let mut back = false;
+        if let Some(open) = self.tasks.last_mut() {
+            if let Some(task) = conversation.task(&open.id) {
+                back = open.show(ui, above, base, task, &mut cx);
+            }
+        } else if items.is_empty() {
+            status::show_empty(ui, below_corner, base.with("empty"), context.agent, &mut cx);
+        } else {
+            let source = Source {
+                items,
+                older: conversation.older(None),
+                parent: None,
+            };
+            let list = base.with("list");
+            self.thread.show(ui, below_corner, list, &source, &mut cx);
+        }
+
+        let place = Rect::from_min_max(
+            egui::pos2(left - out, above.bottom()),
+            egui::pos2(left + width + out, rect.bottom()),
+        );
+        let mut below = ui.new_child(egui::UiBuilder::new().max_rect(place));
+        let shown = egui::ScrollArea::vertical()
+            .id_salt(base.with("dock"))
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .max_height(place.height())
+            .show(&mut below, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                if !(asked && tight) {
+                    ui.horizontal(|ui| {
+                        ui.add_space(out);
+                        let empty = items.is_empty();
+                        status::show_line(ui, empty, self.note.as_deref(), &cx);
+                    });
+                }
+                self.strip.show(ui, base, &mut cx);
+                // What is asked for gets the room that the controls leave: they
+                // must be in sight with it.
+                let rest = self.dock - self.requests.content_height();
+                let share = (most - rest).clamp(52.0, (rect.height() * 0.4).clamp(52.0, 380.0));
+                self.requests.show(ui, share, tight, &mut cx);
+                let ended = match conversation.activity() {
+                    Activity::Ended(error) => Some(error),
+                    _ => None,
+                };
+                if let Some(error) = ended.filter(|_| !items.is_empty()) {
+                    let id = base.with("ended");
+                    ui.horizontal(|ui| {
+                        ui.add_space(out);
+                        ui.vertical(|ui| {
+                            status::show_trouble(ui, id, context.agent, error, &mut cx);
+                        });
+                    });
+                }
+                // A chat that never began has nothing to write to.
+                if ended.is_none() || !items.is_empty() || self.composer.has_draft() {
+                    let share = if !asked {
+                        (rect.height() * 0.35).clamp(44.0, 320.0)
+                    } else {
+                        64.0
+                    };
+                    let given = Given {
+                        agent: context.agent,
+                        files: context.files,
+                        files_for: context.files_for,
+                    };
+                    self.composer.show(ui, field, share, &given, &mut cx);
+                }
+                ui.add_space(12.0);
+                ui.min_rect().height()
+            });
+        if (shown.inner - self.dock).abs() > 0.5 {
+            self.dock = shown.inner;
+            ui.ctx()
+                .request_discard("the message field changed its height");
+        }
+
+        self.owner = cx.owner;
+        if cx.fed {
+            self.fed = now;
+        }
+        if cx.unfed {
+            let next = item::next_text(now - self.fed);
+            ui.ctx().request_repaint_after(next);
+        }
+        let follow = cx.follow.take();
+        if let Some(note) = cx.note.take() {
+            self.note = Some(note);
+        } else if !intents.is_empty() {
+            self.note = None;
+        }
+        if back {
+            self.go_back(&mut intents);
+        }
+        if let Some(task) = follow {
+            intents.push(ChatIntent::FollowTask {
+                task: task.clone(),
+                open: true,
+            });
+            self.tasks.push(OpenTask::new(task));
+            ui.ctx().request_repaint();
+        }
+        if intents
+            .iter()
+            .any(|intent| matches!(intent, ChatIntent::Send(_)))
+        {
+            while !self.tasks.is_empty() {
+                self.go_back(&mut intents);
+            }
+            self.thread.follow();
+            ui.ctx().request_repaint();
+        }
+        intents
+    }
+
+    fn go_back(&mut self, intents: &mut Vec<ChatIntent>) {
+        if let Some(open) = self.tasks.pop() {
+            intents.push(ChatIntent::FollowTask {
+                task: open.id,
+                open: false,
+            });
+        }
+    }
+
+    /// Keys that work wherever the keyboard is in the chat.
+    fn take_keys(
+        &mut self,
+        ui: &mut Ui,
+        conversation: &Conversation,
+        context: &ChatContext<'_>,
+        intents: &mut Vec<ChatIntent>,
+    ) {
+        if !context.active || egui::Popup::is_any_open(ui.ctx()) || self.composer.holds_escape() {
+            return;
+        }
+        let key = |key| ui.input_mut(|input| input.consume_key(Modifiers::NONE, key));
+        let field = field_id(self.serial);
+        let pages = if key(Key::PageUp) {
+            -1.0
+        } else if key(Key::PageDown) {
+            1.0
+        } else {
+            0.0
+        };
+        if pages != 0.0 {
+            let thread = match self.tasks.last_mut() {
+                Some(open) => open.thread(),
+                None => &mut self.thread,
+            };
+            thread.scroll(Scroll::Page(pages));
+        }
+        if self.composer.is_composing() || Requests::holds_escape(conversation) {
+            return;
+        }
+        if !key(Key::Escape) {
+            return;
+        }
+        if !self.tasks.is_empty() {
+            self.go_back(intents);
+        } else if *conversation.activity() == Activity::Working {
+            intents.push(ChatIntent::Stop);
+        }
+        // Escape took the keyboard from what had it.
+        ui.memory_mut(|memory| {
+            if memory.focused().is_none() {
+                memory.request_focus(field);
+            }
+        });
+    }
+
+    fn take_dropped(&self, ui: &Ui, context: &ChatContext<'_>, intents: &mut Vec<ChatIntent>) {
+        if !context.active {
+            return;
+        }
+        let paths: Vec<PathBuf> = ui.input(|input| {
+            let files = input.raw.dropped_files.iter();
+            files
+                .map(|file| file.path().to_path_buf())
+                .filter(|path| !path.as_os_str().is_empty())
+                .collect()
+        });
+        if !paths.is_empty() {
+            intents.push(ChatIntent::AttachFiles(paths));
+        }
+    }
+
+    /// The message field. It asks for a paste with [`ChatIntent::Paste`], so
+    /// the window leaves its clipboard keys alone.
+    pub fn field_id(&self) -> Id {
+        field_id(self.serial)
     }
 
     /// Puts text into the message field at the cursor.
-    pub fn insert_text(&mut self, _text: &str) {}
+    pub fn insert_text(&mut self, text: &str) {
+        self.composer.insert_text(text);
+    }
 
     /// Puts a reference to a file into the message field at the cursor.
-    pub fn insert_file(&mut self, _path: PathBuf) {}
+    pub fn insert_file(&mut self, path: PathBuf) {
+        self.composer.insert_file(path);
+    }
 
-    pub fn attach_image(&mut self, _image: Image) {}
+    pub fn attach_image(&mut self, image: Image) {
+        self.composer.attach(image);
+    }
+
+    /// Brings the image that [`ChatIntent::LoadImage`] asked for; `None` when
+    /// it could not be loaded.
+    pub fn image_loaded(&mut self, address: &str, bytes: Option<Arc<[u8]>>) {
+        self.images.arrived(address, bytes);
+    }
 
     /// Typed text or attachments that closing the chat would lose.
     pub fn has_draft(&self) -> bool {
-        false
+        self.composer.has_draft()
     }
 
     /// Gives the keyboard to the message field in the next frame.
-    pub fn focus(&mut self) {}
+    pub fn focus(&mut self) {
+        self.composer.focus();
+    }
+}
+
+fn field_id(serial: u64) -> Id {
+    Id::unique(("made-chat-field", serial))
 }
