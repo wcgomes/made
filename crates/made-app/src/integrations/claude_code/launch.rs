@@ -106,13 +106,15 @@ mod tests {
     /// nothing more from Made.
     #[test]
     fn the_launch_names_the_whole_package() {
-        let package = Path::new("/made/plugins/claude-code-made");
-        let launch = claude_launch_env(TerminalTarget::Tui(CLAUDE_CODE), Some(package), None, None);
+        // Absolute on every system.
+        let package = std::env::temp_dir().join("plugins/claude-code-made");
+        let target = TerminalTarget::Tui(CLAUDE_CODE);
+        let launch = claude_launch_env(target, Some(&package), None, None);
         assert_eq!(
             launch.env,
             [(
                 OsString::from(CLAUDE_CODE_PLUGIN_DIRS_ENV),
-                package.as_os_str().to_owned()
+                package.into_os_string()
             )]
         );
     }
