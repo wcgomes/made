@@ -97,6 +97,17 @@ impl Settings {
         }
     }
 
+    /// The name in the list of a model that a subagent uses, or `model` when
+    /// the list does not have it.
+    pub(super) fn model_name(&self, model: &str) -> Text {
+        self.reported
+            .iter()
+            .filter(|known| known.kind == OptionKind::Model)
+            .flat_map(|known| &known.values)
+            .find(|value| value.id.as_str() == model)
+            .map_or_else(|| model.into(), |value| value.name.clone())
+    }
+
     pub(super) fn current(&self, kind: OptionKind) -> Option<&str> {
         let reported = self.reported.iter().find(|known| known.kind == kind);
         let added = || self.added.iter().find(|(known, _, _)| *known == kind);

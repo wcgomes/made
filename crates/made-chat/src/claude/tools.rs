@@ -241,6 +241,20 @@ impl Ending<'_> {
         string(self.result(), "backgroundTaskId").or_else(|| string(self.result(), "agentId"))
     }
 
+    /// The definition of the subagent that the call started.
+    pub(super) fn agent(&self) -> Option<&str> {
+        string(self.result(), "agentType")
+    }
+
+    /// The complete name of the model that the subagent used last, as far as
+    /// the result tells.
+    pub(super) fn model(&self) -> Option<&str> {
+        list(self.result(), "modelsUsed")
+            .last()
+            .and_then(Value::as_str)
+            .or_else(|| string(self.result(), "resolvedModel"))
+    }
+
     /// The call returned while what it started goes on.
     pub(super) fn goes_on(&self) -> bool {
         string(self.result(), "backgroundTaskId").is_some()
@@ -263,6 +277,12 @@ impl Ending<'_> {
         })?;
         Some(path)
     }
+}
+
+/// The effort that a call asks for its subagent. One that continues the
+/// conversation as a fork ignores it.
+pub(super) fn asked_effort(input: &Value) -> Option<&str> {
+    string(input, "effort").filter(|_| string(input, "subagent_type") != Some("fork"))
 }
 
 /// Adds the result to a call and says how it ended.

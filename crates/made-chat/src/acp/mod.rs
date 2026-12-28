@@ -140,6 +140,11 @@ trait Agent: Send {
     /// `None` for a command that does not belong into the chat.
     fn command(&self, command: &Value) -> Option<CommandKind>;
 
+    /// Whether a call says that the agent goes on while its subagent works.
+    fn is_background(&self, _call: &Value) -> bool {
+        false
+    }
+
     /// The request that ends a task; `None` where there is none.
     fn stop_task(
         &self,
@@ -214,6 +219,9 @@ struct Started {
     call: Option<String>,
     kind: TaskKind,
     description: String,
+    /// The definition of a subagent, and the identifier of its model.
+    name: Option<Text>,
+    model: Option<Text>,
     /// The session of a subagent.
     session: Option<String>,
     /// Where the output of a command goes.

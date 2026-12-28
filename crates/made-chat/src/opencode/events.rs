@@ -121,6 +121,7 @@ impl Worker {
                 self.used.model = data["model"].clone();
                 self.tell_settings(false);
             }
+            "session.agent.selected" | "session.model.selected" => self.learn(session, data),
             "session.deleted" if main => return Err(Halt::End(Reason::NotFound.into())),
             "session.revert.staged" | "session.revert.cleared" | "session.revert.committed"
                 if main =>
@@ -186,8 +187,11 @@ impl Worker {
         };
         if self.talks.contains_key(parent) && !self.talks.contains_key(session) {
             let title = str_of(data, "title").unwrap_or_default();
-            self.tell_task(parent, Task::new(session, TaskKind::Subagent, title));
+            let mut task = Task::new(session, TaskKind::Subagent, title);
+            task.background = true;
+            self.tell_task(parent, task);
         }
+        self.learn(session, data);
     }
 
     // Parts of an answer.
@@ -199,6 +203,7 @@ impl Worker {
         let id = str_of(data, "id").unwrap_or_default();
         match kind {
             "session.step.started" => {
+                self.learn(session, data);
                 if let Some(talk) = self.talks.get_mut(session) {
                     talk.seen.insert(message.to_owned());
                     talk.last = message.to_owned();

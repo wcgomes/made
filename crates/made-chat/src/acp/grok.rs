@@ -328,6 +328,8 @@ impl Agent for Grok {
                 call: string(update, "tool_call_id").map(str::to_owned),
                 kind: TaskKind::Command(own("command").into()),
                 description: own("description"),
+                name: None,
+                model: None,
                 session: None,
                 file: string(update, "output_file")
                     .filter(|path| !path.is_empty())
@@ -351,6 +353,8 @@ impl Agent for Grok {
                 call: None,
                 kind: TaskKind::Subagent,
                 description: own("description"),
+                name: string(update, "subagent_type").map(Text::from),
+                model: string(update, "model").map(Text::from),
                 session: string(update, "child_session_id").map(str::to_owned),
                 file: None,
             }),
@@ -462,6 +466,16 @@ impl Agent for Grok {
         } else {
             CommandKind::Command
         })
+    }
+
+    /// The input says it, or, before the program completed that, a note that
+    /// the program itself adds.
+    fn is_background(&self, call: &Value) -> bool {
+        let told = |place: &str, key: &str| call.get(place)?.get(key)?.as_bool();
+        told("rawInput", "run_in_background")
+            .or_else(|| told("rawInput", "background"))
+            .or_else(|| told("_meta", "subagentBackground"))
+            .unwrap_or(false)
     }
 
     fn stop_task(

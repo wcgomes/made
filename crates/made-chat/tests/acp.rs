@@ -347,7 +347,7 @@ fn options(agent: Agent, model: &str, effort: &str, mode: &str) -> Value {
     };
     let mut options = json!([
         { "id": "model", "category": "model", "type": "select", "currentValue": model,
-            "options": values(&["big", "small"]) },
+            "options": [{ "value": "big", "name": "Big" }, { "value": "small", "name": "Small" }] },
         { "id": "effort-1", "category": "thought_level", "type": "select",
             "currentValue": effort, "options": [{ "group": "all", "options": values(&["low", "high"]) }] },
         { "id": "colour", "category": "_other", "type": "select", "currentValue": "x",
@@ -1507,8 +1507,101 @@ fn spawn(chat: &mut Chat, background: bool) {
         "subagent_spawned",
         json!({
             "subagent_id": "child", "child_session_id": "child-session", "description": "Look",
+            "subagent_type": "general-purpose", "effective_context_source": "new", "model": "big",
         }),
     );
+}
+
+/// The name and model of a subagent, and whether it is in the background.
+/// Grok Build does not tell the effort.
+fn facts(chat: &Chat, id: &str) -> (Option<String>, Option<String>, bool) {
+    let task = chat.conversation.task(&id.into()).expect("a known task");
+    assert_eq!(task.effort, None);
+    let own = |text: &Option<Text>| text.as_ref().map(|text| text.as_str().to_owned());
+    (own(&task.name), own(&task.model), task.background)
+}
+
+fn told(name: &str, model: &str, background: bool) -> (Option<String>, Option<String>, bool) {
+    (Some(name.to_owned()), Some(model.to_owned()), background)
+}
+
+#[test]
+fn the_program_says_whether_a_subagent_is_in_the_background() {
+    let mut chat = Chat::new(Grok);
+    chat.ask("Work");
+    // A call that leaves it out begins one in the background, as the note of
+    // the program says; the input that it completed says it itself.
+    let calls = [
+        (
+            "a",
+            json!({}),
+            json!({ "subagentBackground": true }),
+            None,
+            true,
+        ),
+        (
+            "b",
+            json!({}),
+            json!({ "subagentBackground": true }),
+            Some(false),
+            false,
+        ),
+        ("c", json!({}), json!({}), None, false),
+    ];
+    for (id, input, note, completed, _) in &calls {
+        let input = with(
+            json!({ "description": id, "prompt": "Look" }),
+            input.clone(),
+        );
+        let tool = json!({ "x.ai/tool": { "name": "spawn_subagent" } });
+        chat.update(
+            "tool_call",
+            json!({ "toolCallId": id, "title": "spawn_subagent", "rawInput": input,
+                "_meta": with(tool.clone(), note.clone()) }),
+        );
+        if let Some(background) = completed {
+            chat.update(
+                "tool_call_update",
+                json!({ "toolCallId": id, "title": id, "_meta": tool, "rawInput": {
+                    "variant": "Task", "description": id, "prompt": "Look",
+                    "run_in_background": background, "task_id": null } }),
+            );
+        }
+        chat.own(
+            "_x.ai/session_notification",
+            "subagent_spawned",
+            json!({ "subagent_id": format!("agent-{id}"), "child_session_id": id,
+                "subagent_type": "explore", "description": id, "model": "gone" }),
+        );
+    }
+    chat.until(|chat| chat.tasks().len() == 3);
+    for (id, .., background) in calls {
+        let known = facts(&chat, &format!("agent-{id}"));
+        assert_eq!(known, told("explore", "gone", background), "{id}");
+    }
+}
+
+/// It tells when it began one, and not how that ended.
+#[test]
+fn a_subagent_of_antigravity_is_only_a_call() {
+    let mut chat = Chat::new(Antigravity);
+    chat.ask("Work");
+    for (kind, status) in [
+        ("tool_call", "in_progress"),
+        ("tool_call_update", "completed"),
+    ] {
+        chat.update(kind, json!({
+            "toolCallId": "s1", "name": "invoke_subagent", "title": "Invoking subagent",
+            "status": status, "kind": "other",
+            "rawInput": { "Model": "Big (Low)", "Prompt": "Look", "Role": "Scout", "TypeName": "research" },
+        }));
+    }
+    chat.until(|chat| {
+        chat.item(&"s1".into())
+            .is_some_and(|item| item.state == ItemState::Done)
+    });
+    assert_eq!(chat.tool("s1").what, ToolUse::Delegate("Scout".into()));
+    assert!(chat.conversation.tasks().is_empty());
 }
 
 #[test]
@@ -1543,6 +1636,7 @@ fn a_subagent_has_its_own_conversation() {
         (known.prompt.clone(), known.can_stop),
         (Some("Look around".into()), true)
     );
+    assert_eq!(facts(&chat, "child"), told("general-purpose", "Big", false));
 
     // It asks for itself, in the name of the conversation.
     let mut call = command(Grok, "c1", "ls");
@@ -1574,6 +1668,7 @@ fn a_subagent_has_its_own_conversation() {
         (known.state, known.result.clone()),
         (TaskState::Done, Some("Nothing".into()))
     );
+    assert_eq!(facts(&chat, "child"), told("general-purpose", "Big", false));
     assert_eq!(chat.state("s1"), ItemState::Done);
     let steps = chat.conversation.items(Some(&task));
     assert!(steps.iter().all(|item| item.state.is_finished()));
@@ -1702,6 +1797,8 @@ fn tasks_of_the_history_do_not_run_any_more() {
         );
         let child = chat.conversation.task(&"child".into()).unwrap();
         assert_eq!(child.state, TaskState::Lost);
+        assert_eq!(facts(&chat, "child"), told("general-purpose", "Big", true));
+        assert!(task.background);
         assert_eq!(chat.conversation.items(Some(&child.id)).len(), 1);
     }
 }

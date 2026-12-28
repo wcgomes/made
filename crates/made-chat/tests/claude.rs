@@ -1385,6 +1385,134 @@ fn a_subagent_has_its_own_conversation() {
     );
 }
 
+/// The name, model and effort of a task, and whether it is in the background.
+fn facts(chat: &Conversation, id: &str) -> (Option<String>, Option<String>, Option<String>, bool) {
+    let task = chat.task(&id.into()).expect("a known task");
+    let own = |text: &Option<Text>| text.as_ref().map(|text| text.as_str().to_owned());
+    let (name, model) = (own(&task.name), own(&task.model));
+    (name, model, own(&task.effort), task.background)
+}
+
+fn told(
+    name: &str,
+    model: &str,
+    effort: &str,
+    background: bool,
+) -> (Option<String>, Option<String>, Option<String>, bool) {
+    let own = |text: &str| (!text.is_empty()).then(|| text.to_owned());
+    (own(name), own(model), own(effort), background)
+}
+
+#[test]
+fn a_subagent_has_its_name_model_effort_and_place() {
+    let mut chat = Chat::new();
+    chat.ask("Delegate");
+    chat.begin();
+    chat.call(
+        "one",
+        "Agent",
+        json!({ "description": "Look", "prompt": "Look around", "subagent_type": "reviewer",
+            "effort": "high", "run_in_background": false }),
+    );
+    let started = |run: &str, background: bool| {
+        json!({ "task_id": "a1", "run_id": run, "tool_use_id": "one", "task_type": "local_agent",
+            "description": "Look", "prompt": "Look around", "subagent_type": "reviewer",
+            "is_backgrounded": background, "spawn_depth": 1 })
+    };
+    chat.system("task_started", started("r1", false));
+    chat.until(|chat| !chat.tasks().is_empty());
+    let known = facts(&chat.conversation, "a1");
+    assert_eq!(known, told("reviewer", "", "high", false));
+
+    let said = |agent: &str, uuid: &str, model: &str| {
+        json!({ "type": "assistant", "uuid": uuid, "agent_id": agent, "parent_tool_use_id": "one",
+            "subagent_type": "reviewer", "task_description": "Look",
+            "message": { "id": uuid, "model": model, "content": [{ "type": "text", "text": "Found" }] } })
+    };
+    chat.say(said("a1", "s1", "claude-small-1"));
+    chat.until(|chat| chat.tasks()[0].model.is_some());
+    let known = facts(&chat.conversation, "a1");
+    assert_eq!(known, told("reviewer", "Small", "high", false));
+    // What the program wrote itself names no model.
+    chat.say(said("a1", "s2", "<synthetic>"));
+    chat.system(
+        "task_updated",
+        json!({ "task_id": "a1", "run_id": "r1", "patch": { "is_backgrounded": true } }),
+    );
+    chat.until(|chat| chat.tasks()[0].background);
+    chat.system(
+        "task_updated",
+        json!({ "task_id": "a1", "run_id": "r1", "patch": { "status": "completed", "end_time": 5000 } }),
+    );
+    chat.until(|chat| chat.tasks()[0].state == TaskState::Done);
+    let known = facts(&chat.conversation, "a1");
+    assert_eq!(known, told("reviewer", "Small", "high", true));
+
+    // Going on, it keeps its effort. Its model is told again.
+    chat.system("task_started", started("r2", true));
+    chat.until(|chat| chat.tasks().len() == 2);
+    let known = facts(&chat.conversation, "a1/r2");
+    assert_eq!(known, told("reviewer", "", "high", true));
+
+    // One whose beginning was not reported, on a model that only the entry for
+    // the default has.
+    chat.say(said("a2", "s3", "claude-big-1"));
+    chat.until(|chat| {
+        chat.task(&"a2".into())
+            .is_some_and(|task| task.model.is_some())
+    });
+    let known = facts(&chat.conversation, "a2");
+    assert_eq!(known, told("reviewer", "claude-big-1", "", false));
+}
+
+#[test]
+fn the_result_of_a_call_tells_what_the_beginning_did_not() {
+    let mut chat = Chat::new();
+    chat.ask("Delegate");
+    chat.begin();
+    // A fork works with the effort of the main agent, whatever the call says.
+    for (call, kind, result) in [
+        (
+            "one",
+            "general-purpose",
+            json!({ "status": "completed", "agentId": "one-agent",
+            "agentType": "general-purpose", "resolvedModel": "claude-small-1",
+            "content": [{ "type": "text", "text": "Found" }] }),
+        ),
+        (
+            "two",
+            "fork",
+            json!({ "status": "async_launched", "isAsync": true, "agentId": "two-agent",
+            "description": "Look", "resolvedModel": "claude-other-1", "prompt": "Look around",
+            "outputFile": "/tmp/two" }),
+        ),
+    ] {
+        chat.call(
+            call,
+            "Agent",
+            json!({ "description": "Look", "prompt": "Look around",
+            "subagent_type": kind, "effort": "low" }),
+        );
+        // As versions before the fields wrote it.
+        chat.system(
+            "task_started",
+            json!({ "task_id": format!("{call}-agent"),
+            "tool_use_id": call, "task_type": "local_agent", "description": "Look" }),
+        );
+        chat.returned(
+            call,
+            json!([{ "type": "text", "text": "noise" }]),
+            result,
+            json!({}),
+        );
+    }
+    chat.until(|chat| chat.tasks().len() == 2 && chat.tasks()[1].background);
+    let known = facts(&chat.conversation, "one-agent");
+    assert_eq!(known, told("general-purpose", "Small", "low", false));
+    let known = facts(&chat.conversation, "two-agent");
+    assert_eq!(known, told("", "claude-other-1", "", true));
+}
+
 #[test]
 fn a_background_command_goes_on_and_can_be_watched_and_stopped() {
     let mut chat = Chat::new();
@@ -1421,6 +1549,7 @@ fn a_background_command_goes_on_and_can_be_watched_and_stopped() {
     let known = chat.conversation.task(&task).unwrap();
     assert_eq!(known.kind, TaskKind::Command("serve".into()));
     assert!(known.can_stop && known.state == TaskState::Running);
+    assert!(known.background);
     assert_eq!(chat.state("bash"), Some(ItemState::Running));
 
     chat.act(Action::Follow {
@@ -2042,6 +2171,90 @@ fn stored_subagents_and_commands_are_tasks() {
     chat.until(|chat| chat.task(&"three".into()).unwrap().state == TaskState::Stopped);
 }
 
+#[test]
+fn a_stored_subagent_has_its_name_model_effort_and_place() {
+    let mut store = Store::new();
+    store.user("u1", "One");
+    let agent = |more: Value| {
+        with(
+            json!({ "description": "Look", "prompt": "Look around" }),
+            more,
+        )
+    };
+    let calls = [
+        // What its own file says counts more than how it began.
+        (
+            "one",
+            agent(json!({ "run_in_background": false, "effort": "low" })),
+            json!({ "status": "completed", "agentId": "one", "agentType": "general-purpose",
+                "resolvedModel": "claude-big-1", "content": [{ "type": "text", "text": "Found" }] }),
+        ),
+        // Without a file of its own.
+        (
+            "two",
+            agent(json!({ "subagent_type": "explorer", "effort": "low" })),
+            json!({ "status": "async_launched", "isAsync": true, "agentId": "two",
+                "resolvedModel": "claude-small-1" }),
+        ),
+        // Only the description says what it was.
+        (
+            "three",
+            agent(json!({})),
+            json!({ "status": "async_launched", "agentId": "three" }),
+        ),
+        // Nothing says it.
+        (
+            "four",
+            agent(json!({ "model": "opus" })),
+            json!({ "status": "completed", "agentId": "four" }),
+        ),
+    ];
+    for (id, input, ended) in calls {
+        store.add(&format!("a-{id}"), answer(id, called(id, "Agent", input)));
+        store.add(&format!("r-{id}"), result(id, "noise", ended));
+    }
+    store.add(
+        "a-five",
+        answer(
+            "five",
+            called("five", "Agent", agent(json!({ "run_in_background": true }))),
+        ),
+    );
+    let subagents = store.beside().join("subagents");
+    std::fs::create_dir_all(&subagents).unwrap();
+    let write = |name: &str, text: String| std::fs::write(subagents.join(name), text).unwrap();
+    let line = |uuid: &str, model: &str, effort: &str| {
+        let said = answer(uuid, json!({ "type": "text", "text": "I look" }));
+        let mut line = with(
+            said,
+            json!({ "uuid": uuid, "isSidechain": true, "agentId": "one", "effort": effort }),
+        );
+        line["message"]["model"] = model.into();
+        format!("{line}\n")
+    };
+    write(
+        "agent-one.jsonl",
+        line("s1", "claude-big-1", "high")
+            + &line("s2", "claude-small-1", "medium")
+            + &line("s3", "<synthetic>", "high"),
+    );
+    for (id, kind) in [("three", "planner"), ("five", "planner")] {
+        let about = json!({ "agentType": kind, "description": "Look", "toolUseId": id,
+            "spawnDepth": 1, "model": "claude-small-1" });
+        write(&format!("agent-{id}.meta.json"), about.to_string());
+    }
+    let chat = store.open();
+    let known = |id: &str| facts(&chat.conversation, id);
+    assert_eq!(
+        known("one"),
+        told("general-purpose", "Small", "medium", false)
+    );
+    assert_eq!(known("two"), told("explorer", "Small", "low", true));
+    assert_eq!(known("three"), told("planner", "Small", "", true));
+    assert_eq!(known("four"), told("", "", "", false));
+    assert_eq!(known("five"), told("planner", "Small", "", true));
+}
+
 #[cfg(unix)]
 #[test]
 fn links_out_of_the_data_directory_are_not_followed() {
@@ -2109,7 +2322,7 @@ fn no_content_reaches_debug_or_an_error() {
         "blocked_path": MARKER, "decision_reason": MARKER,
         "permission_suggestions": [{ "type": "addDirectories", "directories": [MARKER], "destination": "session" }],
     }));
-    chat.system("task_started", json!({ "task_id": MARKER, "task_type": "local_agent", "description": MARKER, "prompt": MARKER }));
+    chat.system("task_started", json!({ "task_id": MARKER, "task_type": "local_agent", "description": MARKER, "prompt": MARKER, "subagent_type": MARKER }));
     chat.system("informational", json!({ "content": MARKER }));
     chat.say(json!({ "type": MARKER, "content": MARKER }));
     chat.until(|chat| chat.items(None).len() == 7);

@@ -91,6 +91,17 @@ impl Offer {
             .find(|model| model["enabled"] != false && model_id(model).as_deref() == Some(id))
     }
 
+    /// The name of a model that a subagent uses, and its effort when one was
+    /// chosen.
+    pub(super) fn told(&self, model: &Value) -> (Option<Text>, Option<Text>) {
+        let Some(id) = model_id(model) else {
+            return (None, None);
+        };
+        let known = self.known_model(&id).and_then(name);
+        let effort = str_of(model, "variant").filter(|effort| *effort != NO_VARIANT);
+        (Some(known.unwrap_or(&id).into()), effort.map(Text::from))
+    }
+
     fn efforts(&self, model: &Value) -> Vec<&str> {
         let known = model_id(model).and_then(|id| self.known_model(&id));
         let variants = known.and_then(|known| known["variants"].as_array());

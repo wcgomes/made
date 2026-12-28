@@ -235,9 +235,11 @@ fn a_stored_conversation_opens_in_pages() {
                     command("c1", "completed", json!({ "aggregatedOutput": "ok\n", "exitCode": 0 })),
                     command("c2", "inProgress", json!({})),
                     { "type": "subAgentActivity", "id": "s1", "kind": "started",
-                      "agentThreadId": "agent-1", "agentPath": "/root/helper" },
+                      "agentThreadId": "agent-1", "agentPath": "/root/helper",
+                      "model": "small-1", "reasoningEffort": "low" },
                     { "type": "subAgentActivity", "id": "s2", "kind": "completed",
-                      "agentThreadId": "agent-1", "agentPath": "/root/helper" },
+                      "agentThreadId": "agent-1", "agentPath": "/root/helper",
+                      "model": null, "reasoningEffort": null },
                     { "type": "subAgentActivity", "id": "s3", "kind": "started",
                       "agentThreadId": "agent-2", "agentPath": "/root/lost" },
                     message("a2", "Second"),
@@ -245,6 +247,18 @@ fn a_stored_conversation_opens_in_pages() {
             ],
             "nextCursor": "older-1",
         }),
+    );
+    // An older record does not have the model.
+    let asked = chat.expect("thread/read");
+    assert_eq!(
+        asked["params"],
+        json!({ "threadId": "agent-2", "includeTurns": false })
+    );
+    chat.answer(
+        &asked,
+        json!({ "thread": { "id": "agent-2", "status": { "type": "notLoaded" },
+            "agentNickname": "Euclid", "agentRole": "explorer",
+            "model": "gone-1", "reasoningEffort": null } }),
     );
     let asked = chat.expect("thread/backgroundTerminals/list");
     chat.answer(&asked, json!({ "data": [] }));
@@ -288,6 +302,9 @@ fn a_stored_conversation_opens_in_pages() {
             ("lost".to_owned(), TaskState::Lost)
         ]
     );
+    assert_eq!(facts(&chat, "agent-1"), told("helper", "Small", "low"));
+    chat.until(|chat| chat.tasks()[1].model.is_some());
+    assert_eq!(facts(&chat, "agent-2"), told("lost", "gone-1", ""));
     let loading = position(&chat, |event| {
         matches!(event, Event::Activity(Activity::Loading))
     });
@@ -955,8 +972,10 @@ fn a_subagent_has_its_own_conversation_and_goes_on_as_another_task() {
     let mut chat = Chat::new();
     chat.ask("Delegate");
     let activity = |kind: &str| {
+        let told = kind == "started";
         json!({ "type": "subAgentActivity", "id": format!("s-{kind}"), "kind": kind,
-                "agentThreadId": "agent-1", "agentPath": "/root/helper" })
+                "agentThreadId": "agent-1", "agentPath": "/root/helper",
+                "model": told.then_some("small-1"), "reasoningEffort": told.then_some("medium") })
     };
     let child = |chat: &mut Chat, method: &str, params: Value| {
         let params = with(json!({ "threadId": "agent-1", "turnId": "x1" }), params);
@@ -1021,6 +1040,7 @@ fn a_subagent_has_its_own_conversation_and_goes_on_as_another_task() {
     let known = chat.conversation.task(&task).unwrap();
     assert_eq!(known.state, TaskState::Done);
     assert_eq!(known.result.as_ref().unwrap().as_str(), "Found it");
+    assert_eq!(facts(&chat, "agent-1"), told("helper", "Small", "medium"));
     assert_eq!(*chat.conversation.activity(), Activity::Working);
 
     child(&mut chat, "turn/started", turn("x2", "inProgress"));
@@ -1036,6 +1056,71 @@ fn a_subagent_has_its_own_conversation_and_goes_on_as_another_task() {
         chat.conversation.task(&again).unwrap().state,
         TaskState::Running
     );
+    // Its settings change. One that is not set says nothing.
+    child(
+        &mut chat,
+        "thread/settings/updated",
+        json!({ "threadSettings": { "model": "big-1", "effort": null } }),
+    );
+    chat.sync();
+    assert_eq!(facts(&chat, "agent-1/x2"), told("helper", "Big", "medium"));
+    let rerouted = json!({ "fromModel": "big-1", "toModel": "other-1", "reason": "x" });
+    child(&mut chat, "model/rerouted", rerouted);
+    chat.sync();
+    assert_eq!(
+        facts(&chat, "agent-1/x2"),
+        told("helper", "other-1", "medium")
+    );
+    let main = chat.conversation.option(OptionKind::Model).unwrap();
+    assert_eq!(main.current, Some("big-1".into()));
+}
+
+/// The name, model and effort of a subagent, which works in the background.
+fn facts(chat: &Chat, id: &str) -> [Option<String>; 3] {
+    let task = chat.conversation.task(&id.into()).expect("a known task");
+    assert!(task.background);
+    [&task.name, &task.model, &task.effort]
+        .map(|text| text.as_ref().map(|text| text.as_str().to_owned()))
+}
+
+fn told(name: &str, model: &str, effort: &str) -> [Option<String>; 3] {
+    [name, model, effort].map(|text| (!text.is_empty()).then(|| text.to_owned()))
+}
+
+#[test]
+fn a_subagent_without_a_path_gets_its_name_from_its_conversation() {
+    let mut chat = Chat::new();
+    chat.ask("Delegate");
+    let spawn = |state: &str, threads: Value| {
+        json!({ "type": "collabAgentToolCall", "id": "s1", "tool": "spawnAgent", "status": state,
+                "senderThreadId": THREAD, "receiverThreadIds": threads, "prompt": "Look around",
+                "model": "small-1", "reasoningEffort": null, "agentsStates": {} })
+    };
+    chat.item("started", spawn("inProgress", json!([])));
+    chat.item("completed", spawn("completed", json!(["agent-1"])));
+    let asked = chat.expect("thread/read");
+    chat.sync();
+    assert_eq!(facts(&chat, "agent-1"), told("", "Small", ""));
+    // It is loaded here, so there is nothing to join.
+    chat.answer(
+        &asked,
+        json!({ "thread": { "id": "agent-1", "status": { "type": "active", "activeFlags": [] },
+            "agentNickname": "Euclid", "agentRole": "explorer",
+            "model": "big-1", "reasoningEffort": "high" } }),
+    );
+    chat.until(|chat| chat.tasks()[0].name.is_some());
+    assert_eq!(facts(&chat, "agent-1"), told("Euclid", "Big", "high"));
+    // Waiting for it is another call, and says nothing about it.
+    chat.item(
+        "completed",
+        json!({ "type": "collabAgentToolCall", "id": "s2", "tool": "wait", "status": "completed",
+                "senderThreadId": THREAD, "receiverThreadIds": ["agent-1"], "prompt": null,
+                "model": null, "reasoningEffort": null,
+                "agentsStates": { "agent-1": { "status": "completed", "message": "Found it" } } }),
+    );
+    chat.sync();
+    assert_eq!(chat.conversation.tasks()[0].state, TaskState::Done);
+    assert_eq!(facts(&chat, "agent-1"), told("Euclid", "Big", "high"));
 }
 
 #[test]
@@ -1519,7 +1604,7 @@ fn no_content_reaches_debug_or_errors() {
     chat.item(
         "completed",
         json!({ "type": "subAgentActivity", "id": "s", "kind": "started",
-                "agentThreadId": MARK, "agentPath": MARK }),
+                "agentThreadId": MARK, "agentPath": MARK, "model": MARK, "reasoningEffort": MARK }),
     );
     chat.say(
         "error",

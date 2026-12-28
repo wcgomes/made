@@ -11,8 +11,10 @@ use serde_json::{json, Value};
 
 use super::options::{Catalog, Settings};
 use super::requests::{self, Asked};
-use super::tools::{announced, called, finish, flag, list, string, Ending};
-use super::transcript::{first_field, last_field, level, said, task_state, Files, Page, Pages};
+use super::tools::{announced, asked_effort, called, finish, flag, list, string, Ending};
+use super::transcript::{
+    first_field, last_field, level, model_of, said, task_state, Files, Page, Pages,
+};
 use super::{is_supported, new_id, NEEDED};
 use crate::process::{Input, Process};
 use crate::wire::Message;
@@ -60,6 +62,7 @@ pub(super) fn run(start: Start, outlet: Outlet, process: Process, inbox: Receive
         phase: Phase::Opening(Vec::new()),
         files: None,
         pages: None,
+        efforts: HashMap::new(),
         subagents: HashMap::new(),
         stored: HashMap::new(),
         sent: 0,
@@ -171,6 +174,8 @@ struct Session {
 
     files: Option<Files>,
     pages: Option<Pages>,
+    /// The effort that a call asks for the subagent it starts.
+    efforts: HashMap<String, String>,
     /// The subagents whose stored conversation was opened.
     subagents: HashMap<TaskId, Pages>,
     /// Tasks of earlier runs.
@@ -645,11 +650,18 @@ impl Session {
         if parent.is_none() && string(message, "error").is_some() {
             self.told = true;
         }
+        if let (Some(task), Some(model)) = (&parent, model_of(message)) {
+            let model = Some(self.settings.model_name(model));
+            self.task_told(task, |task| task.model = model);
+        }
         for (index, block) in list(body, "content").iter().enumerate() {
             if string(block, "type") == Some("tool_use") {
                 let call = string(block, "id").unwrap_or_default();
                 let name = string(block, "name").unwrap_or_default();
                 let input = block.get("input").unwrap_or(&Value::Null);
+                if let Some(effort) = asked_effort(input) {
+                    self.efforts.insert(call.to_owned(), effort.to_owned());
+                }
                 let item = of(Item::new(call, called(name, input), ItemState::Running));
                 self.calls.insert(call.to_owned(), item.clone());
                 self.put(item);
@@ -751,6 +763,16 @@ impl Session {
             .and_then(|path| self.files()?.output(path));
         let task = ending.task().and_then(|raw| self.current.get(raw)).cloned();
         let goes_on = ending.goes_on();
+        self.efforts.remove(call);
+        if let Some(task) = &task {
+            let name = ending.agent().map(Text::from);
+            let model = ending.model().map(|model| self.settings.model_name(model));
+            self.task_told(task, |task| {
+                task.name = task.name.take().or(name);
+                task.model = task.model.take().or(model);
+                task.background |= goes_on;
+            });
+        }
         if let (ItemKind::Tool(tool), Some(task)) = (&mut item.kind, &task) {
             tool.task = Some(task.clone());
         }
@@ -1006,6 +1028,7 @@ impl Session {
             "task_id": raw,
             "tool_use_id": message.get("parent_tool_use_id"),
             "description": message.get("task_description"),
+            "subagent_type": message.get("subagent_type"),
             "task_type": "local_agent",
         });
         self.task_started(&about);
@@ -1022,6 +1045,12 @@ impl Session {
         let mut id = TaskId::from(raw);
         let is_over = |task: &Task| task.state != TaskState::Running;
         let before = self.tasks.get(&id).map(|known| &known.task);
+        // The effort of a call stays when its subagent goes on.
+        let last = self.current.get(raw).and_then(|id| self.tasks.get(id));
+        let effort = string(message, "tool_use_id")
+            .and_then(|call| self.efforts.remove(call))
+            .map(Text::from)
+            .or_else(|| last?.task.effort.clone());
         if before.or_else(|| self.stored.get(&id)).is_some_and(is_over) {
             // A subagent that goes on is another task: what ended has ended.
             let run =
@@ -1051,6 +1080,11 @@ impl Session {
             let parent = string(message, "parent_task_id")?;
             self.current.get(parent).cloned()
         });
+        if is_agent {
+            task.name = string(message, "subagent_type").map(Text::from);
+            task.effort = effort;
+        }
+        task.background = flag(message, "is_backgrounded");
         task.prompt = string(message, "prompt").map(Text::from);
         task.started = Some(SystemTime::now());
         task.can_stop = true;
@@ -1084,6 +1118,20 @@ impl Session {
         }
     }
 
+    /// Applies what another message says about a task, and reports it when
+    /// that is new.
+    fn task_told(&mut self, id: &TaskId, change: impl FnOnce(&mut Task)) {
+        let Some(known) = self.tasks.get_mut(id) else {
+            return;
+        };
+        let before = known.task.clone();
+        change(&mut known.task);
+        if known.shown && known.task != before {
+            let task = known.task.clone();
+            self.emit(Event::Task(task));
+        }
+    }
+
     /// Applies what `change` says about the task of `message`.
     fn task_changed(&mut self, message: &Value, change: &Value) {
         let raw = string(message, "task_id").unwrap_or_default();
@@ -1110,6 +1158,9 @@ impl Session {
         let was_shown = known.shown;
         known.shown |= flag(change, "is_backgrounded");
         let task = &mut known.task;
+        if let Some(background) = change.get("is_backgrounded").and_then(Value::as_bool) {
+            task.background = background;
+        }
         if let Some(text) = string(change, "description").filter(|text| !text.is_empty()) {
             task.description = text.into();
         }
@@ -1456,8 +1507,10 @@ impl Session {
     }
 
     fn stored_tasks(&mut self, tasks: Vec<Task>) {
-        for task in tasks {
+        for mut task in tasks {
             if !self.tasks.contains_key(&task.id) {
+                let model = task.model.take();
+                task.model = model.map(|model| self.settings.model_name(model.as_str()));
                 self.stored.insert(task.id.clone(), task.clone());
                 self.emit(Event::Task(task));
             }

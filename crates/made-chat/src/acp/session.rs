@@ -21,8 +21,8 @@ use crate::{
     Action, Activity, Answer, AnswerText, Capabilities, ChatError, Command, Effect, Event,
     FilePath, ImageLimits, ImageSource, Item, ItemId, ItemKind, ItemState, Mention, Notice,
     NoticeKind, Opened, OptionKind, Outcome, Outlet, Output, Plan, PlanStep, Prompt, PromptId,
-    QuestionRecord, Reason, Request, RequestId, RequestKind, StepState, Task, TaskId, TaskState,
-    Text, Thinking, ToolUse, Unknown, UserMessage, ValueId,
+    QuestionRecord, Reason, Request, RequestId, RequestKind, StepState, Task, TaskId, TaskKind,
+    TaskState, Text, Thinking, ToolUse, Unknown, UserMessage, ValueId,
 };
 
 /// How often the output of a background command is read while it is open.
@@ -509,6 +509,9 @@ impl Session {
             *call = None;
         }
         for known in &mut self.tasks {
+            // The list of models came after the history.
+            let model = known.task.model.take();
+            known.task.model = model.map(|model| self.settings.model_name(model.as_str()));
             if known.task.state == TaskState::Running {
                 known.task.state = TaskState::Lost;
                 known.task.can_stop = false;
@@ -972,6 +975,15 @@ impl Session {
             .or_else(|| self.delegating(&parent, &started.description));
         let mut task = Task::new(id.clone(), started.kind, started.description);
         task.parent = parent;
+        task.name = started.name;
+        task.model = started
+            .model
+            .map(|model| self.settings.model_name(model.as_str()));
+        let said = call
+            .as_ref()
+            .and_then(|call| self.calls.get(call)?.as_ref());
+        task.background = task.kind != TaskKind::Subagent
+            || said.is_some_and(|call| self.agent.is_background(&call.said));
         task.can_stop = self
             .agent
             .stop_task(&self.id, &task.kind, &started.id)

@@ -15,7 +15,7 @@ use super::content::{
 use super::link::Link;
 use super::requests::{self, Asked, Call};
 use super::settings::{Catalog, Settings};
-use super::threads::{Agent, Background, Pages};
+use super::threads::{Agent, Background, Facts, Pages};
 use super::{greeting, is_supported, version_in, NEEDED};
 use crate::process::Input;
 use crate::wire::Message;
@@ -625,6 +625,7 @@ impl Session {
             (Ours::Models, Ok(answer)) => {
                 self.settings.set_models(list(&answer, "data"));
                 self.tell_options();
+                self.name_models();
             }
             (Ours::Skills, Ok(answer)) => {
                 self.catalog.set_skills(list(&answer, "data"));
@@ -734,6 +735,11 @@ impl Session {
                 let kind = notice(NoticeKind::Information, text);
                 self.put(Item::new(id, kind, ItemState::Done));
             }
+            "model/rerouted" => {
+                let mut facts = Facts::default();
+                facts.model = string(params, "toModel").map(Text::from);
+                self.agent_told(thread, facts);
+            }
             "thread/name/updated" if is_main => {
                 if let Some(name) = string(params, "threadName").filter(|name| !name.is_empty()) {
                     self.emit(Event::Title(name.into()));
@@ -751,6 +757,11 @@ impl Session {
                         }
                     }
                 }
+            }
+            "thread/settings/updated" => {
+                let settings = params.get("threadSettings").unwrap_or(&null);
+                let facts = Facts::of(settings, None, "effort");
+                self.agent_told(thread, facts);
             }
             "thread/reverted" if is_main => self.ask_page(&self.thread.clone(), false),
             "thread/closed" | "thread/deleted" | "thread/archived" if is_main => {

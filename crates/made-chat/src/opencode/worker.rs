@@ -106,6 +106,11 @@ pub(super) struct Talk {
     /// Its items are reported. Those of a subagent only while the user looks.
     pub(super) shown: bool,
     pub(super) running: bool,
+    /// The agent and the model of a subagent, as the service last told them.
+    pub(super) agent: Option<String>,
+    pub(super) model: Value,
+    /// The service was asked for them.
+    pub(super) asked: bool,
     /// Messages whose items were reported.
     pub(super) seen: HashSet<String>,
     /// The newest message that an error can belong to.
@@ -489,6 +494,11 @@ impl Worker {
             let commands = offer.commands() != self.offer.commands();
             self.offer = offer;
             self.tell_settings(commands);
+            // The names of models may be others now.
+            let tasks: Vec<_> = self.tasks.values().map(|one| one.task.clone()).collect();
+            for task in tasks {
+                self.tell_task(&self.owner(&task.id), task);
+            }
         }
         Ok(())
     }
@@ -715,7 +725,7 @@ impl Worker {
         if let Some(session) = &session {
             self.note_tasks(session, &page.messages);
         }
-        Ok(())
+        self.ask_subagents()
     }
 
     /// Reports what happened while the connection was lost, from the first
@@ -888,6 +898,16 @@ impl Worker {
             task.description = command.clone();
         }
         task.prompt = str_of(input, "prompt").map(Text::from);
+        // A subagent always works in the background, unless a service that
+        // could wait for one says so.
+        task.background =
+            part["state"]["status"] != "completed" || metadata["status"] != "completed";
+        if task.kind == TaskKind::Subagent {
+            let talk = self.talks.entry(id.as_str().to_owned()).or_default();
+            if talk.agent.is_none() {
+                talk.agent = str_of(input, "agent").map(str::to_owned);
+            }
+        }
         let background = metadata["status"] == "running";
         task.state = match str_of(&part["state"], "status") {
             Some("completed") if !background => TaskState::Done,
@@ -912,6 +932,8 @@ impl Worker {
         if task.kind == TaskKind::Subagent {
             let talk = self.talks.entry(task.id.as_str().to_owned()).or_default();
             talk.task = Some(task.id.clone());
+            task.name = talk.agent.as_deref().map(Text::from);
+            (task.model, task.effort) = self.offer.told(&talk.model);
         }
         let known = self.tasks.get(&task.id);
         if let Some((state, text)) = self.results.get(&task.id) {
@@ -939,6 +961,47 @@ impl Worker {
             self.emit(Event::Task(task.clone()));
             self.tasks.insert(task.id.clone(), Known { task, read });
         }
+    }
+
+    /// Takes over the agent and the model that `data` has for the session of
+    /// a subagent.
+    pub(super) fn learn(&mut self, session: &str, data: &Value) {
+        let Some(talk) = self.talks.get_mut(session) else {
+            return;
+        };
+        if let Some(agent) = str_of(data, "agent") {
+            talk.agent = Some(agent.to_owned());
+        }
+        if data["model"].is_object() {
+            talk.model = data["model"].clone();
+        }
+        let id = TaskId::from(session);
+        if let Some(known) = self.tasks.get(&id) {
+            let task = known.task.clone();
+            self.tell_task(&self.owner(&id), task);
+        }
+    }
+
+    /// Asks once for each subagent whose model no message told.
+    fn ask_subagents(&mut self) -> Step {
+        let unknown: Vec<String> = self
+            .tasks
+            .keys()
+            .map(|id| id.as_str().to_owned())
+            .filter(|id| {
+                let talk = self.talks.get(id);
+                talk.is_some_and(|talk| talk.task.is_some() && talk.model.is_null() && !talk.asked)
+            })
+            .collect();
+        for session in unknown {
+            if let Some(talk) = self.talks.get_mut(&session) {
+                talk.asked = true;
+            }
+            if let Some(info) = self.read(&Self::session_path(&session, ""))? {
+                self.learn(&session, &info);
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn end_task(&mut self, id: &TaskId, state: TaskState, text: Option<Text>) {
@@ -1015,7 +1078,7 @@ impl Worker {
         for task in self.followed.clone() {
             self.show_task(&task)?;
         }
-        Ok(())
+        self.ask_subagents()
     }
 
     /// Takes what the service says about a task; false when it belongs to a
@@ -1032,7 +1095,14 @@ impl Worker {
             (Some(known), _) => known.task.clone(),
             (None, Some("subagent")) => {
                 let named = str_of(job, "description").or(str_of(job, "title"));
-                Task::new(id.clone(), TaskKind::Subagent, named.unwrap_or_default())
+                let mut task = Task::new(id.clone(), TaskKind::Subagent, named.unwrap_or_default());
+                task.background = true;
+                let talk = self.talks.entry(id.as_str().to_owned()).or_default();
+                talk.agent = talk
+                    .agent
+                    .take()
+                    .or(str_of(job, "agent").map(str::to_owned));
+                task
             }
             // One that the agent waits for is a tool call and no task.
             (None, _) => return true,
