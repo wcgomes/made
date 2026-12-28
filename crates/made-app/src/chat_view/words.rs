@@ -364,6 +364,23 @@ pub(super) fn trouble(agent: &str, error: &ChatError) -> Trouble {
     }
 }
 
+/// A number of tokens, as short as it can be told.
+pub(super) fn tokens(count: u64) -> String {
+    let short = |count: f64, unit: &str| {
+        let rounded = if count < 10.0 {
+            format!("{count:.1}")
+        } else {
+            format!("{count:.0}")
+        };
+        format!("{}{unit}", rounded.trim_end_matches(".0"))
+    };
+    match count {
+        0..1_000 => count.to_string(),
+        1_000..999_500 => short(count as f64 / 1e3, "K"),
+        _ => short(count as f64 / 1e6, "M"),
+    }
+}
+
 /// One line for something that the agent did not take.
 pub(super) fn refusal(error: &ChatError) -> String {
     match error.detail() {

@@ -22,6 +22,8 @@ mod asked;
 mod costs;
 mod pictures;
 mod reading;
+mod references;
+mod rewinding;
 mod writing;
 
 const FOLDER: &str = "/work/project";
@@ -83,6 +85,8 @@ struct Bench {
     files_for: String,
     browser: bool,
     active: bool,
+    /// What the agent calls an image in a text.
+    form: &'static str,
     /// Everything the user wanted, in order.
     intents: Vec<ChatIntent>,
     texts: Vec<Painted>,
@@ -123,6 +127,7 @@ impl Bench {
             files_for: String::new(),
             browser: true,
             active: true,
+            form: "Image #",
             intents: Vec::new(),
             texts: Vec::new(),
             triangles: false,
@@ -169,6 +174,9 @@ impl Bench {
         while let Ok(event) = self.events.try_recv() {
             self.chat.apply(event);
         }
+        if let Some(rewound) = self.chat.take_rewound() {
+            self.view.rewound(rewound, &self.chat);
+        }
     }
 
     fn frames(&mut self, count: usize) {
@@ -208,6 +216,7 @@ impl Bench {
                 browser: self.browser,
                 mark: None,
                 branch: None,
+                image_form: self.form,
             };
             intents.extend(self.view.show(&mut ui, &self.chat, &context));
         });
@@ -280,6 +289,12 @@ impl Bench {
             ChatIntent::StopTask(id) => self.chat.stop_task(&id),
             ChatIntent::FollowTask { task, open } => Some(Action::Follow { task, open }),
             ChatIntent::LoadOlder { parent } => self.chat.load_older(parent.as_ref()),
+            ChatIntent::ListPoints => self.chat.list_points(),
+            ChatIntent::Preview(point) => self.chat.preview(&point),
+            ChatIntent::TakeBack { point, scope } => self.chat.take_back(&point, scope),
+            ChatIntent::TakeBackLast => self.chat.take_back_last(),
+            ChatIntent::Restore => self.chat.restore(),
+            ChatIntent::Branch { before, name } => self.chat.branch(before.as_ref(), name),
             _ => None,
         };
         if let Some(action) = action {

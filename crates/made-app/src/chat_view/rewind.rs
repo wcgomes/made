@@ -1,0 +1,1121 @@
+//! Taking back messages, bringing them back and branching: the list of
+//! messages, what the user reads before it happens, and what became of it.
+//! Everything in it is what the agent says it can do and did.
+
+use std::time::{Duration, SystemTime};
+
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, EventFilter, Id, Key, Margin, Modifiers, Rect, Sense,
+    Stroke, Ui,
+};
+use made_chat::{
+    Asked, ChatError, Conversation, FilePath, FileRule, Function, NotCovered, Part, Point, PointId,
+    Preview, Restored, Rewound, Scope, TaskKind, TaskState, Text,
+};
+
+use super::composer::may_change;
+use super::escape::{self, one_line};
+use super::item::Cx;
+use super::kit::{self, icon_button, Button, Kind, Notice};
+use super::{words, ChatIntent};
+use crate::theme::{self, paint_line_icon, LineIcon};
+
+/// Time that what will happen is in sight before a button takes it.
+const SEEN: f64 = 0.5;
+const LIST: f32 = 380.0;
+const ROW: f32 = 52.0;
+const HEAD: f32 = 58.0;
+const FOOT: f32 = 38.0;
+/// Room for the names of files before they scroll.
+const FILES: f32 = 104.0;
+
+/// What a text in the message field asked for instead of a message.
+pub(super) enum Wants {
+    Own(Function, Option<Text>),
+    OnlyThere(String),
+}
+
+struct Confirm {
+    point: PointId,
+    /// When everything that is told about it was first in sight.
+    since: Option<f64>,
+}
+
+struct Open {
+    /// Taking back, or making a branch.
+    function: Function,
+    /// `None` for the last row.
+    row: Option<usize>,
+    confirm: Option<Confirm>,
+    /// Brings the row into view, once it is drawn.
+    scroll: bool,
+    /// It has the keyboard.
+    held: bool,
+}
+
+/// What the agent did, or why nothing happened, until the user goes on.
+struct Told {
+    icon: LineIcon,
+    tone: Color32,
+    title: String,
+    text: String,
+    terminal: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Rewind {
+    open: Option<Open>,
+    /// When Escape was pressed for the first time.
+    escape: Option<f64>,
+    told: Option<Told>,
+}
+
+impl Rewind {
+    pub(super) fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+
+    /// The user went on: what was told is over.
+    pub(super) fn go_on(&mut self) {
+        self.told = None;
+        self.escape = None;
+        self.open = None;
+    }
+
+    pub(super) fn take(&mut self, wants: Wants, agent: &str, cx: &mut Cx<'_>) {
+        self.told = None;
+        let own = &cx.conversation.capabilities().own;
+        match wants {
+            Wants::Own(Function::TakeBack, _) => {
+                if own.take_back.is_some_and(|back| back.chosen) {
+                    self.list(Function::TakeBack, cx.intents);
+                } else {
+                    cx.intents.push(ChatIntent::TakeBackLast);
+                }
+            }
+            Wants::Own(Function::Restore, _) => cx.intents.push(ChatIntent::Restore),
+            Wants::Own(Function::Branch, name) => {
+                let chosen = own.branch.is_some_and(|branch| branch.before_message);
+                if chosen && name.is_none() && !cx.conversation.items(None).is_empty() {
+                    self.list(Function::Branch, cx.intents);
+                } else {
+                    cx.intents.push(ChatIntent::Branch { before: None, name });
+                }
+            }
+            Wants::OnlyThere(typed) => {
+                let command = one_line(&typed, 60);
+                self.told = Some(Told {
+                    icon: LineIcon::Prompt,
+                    tone: theme::INFO,
+                    title: format!("{command} works only in the terminal"),
+                    text: format!(
+                        "{agent} has it in its own interface. Nothing was sent, and the \
+                         conversation goes on there."
+                    ),
+                    terminal: true,
+                });
+            }
+        }
+    }
+
+    fn list(&mut self, function: Function, intents: &mut Vec<ChatIntent>) {
+        intents.push(ChatIntent::ListPoints);
+        self.told = None;
+        self.open = Some(Open {
+            function,
+            row: None,
+            confirm: None,
+            scroll: true,
+            held: false,
+        });
+    }
+
+    /// Escape with nothing else to do. Twice opens the list of messages, where
+    /// the agent has that.
+    pub(super) fn escape(
+        &mut self,
+        conversation: &Conversation,
+        now: f64,
+        intents: &mut Vec<ChatIntent>,
+    ) {
+        let Some(twice) = conversation.capabilities().own.escape_twice else {
+            return;
+        };
+        if !may_change(conversation) || conversation.items(None).is_empty() {
+            self.escape = None;
+            return;
+        }
+        let within = twice
+            .within
+            .map_or(f64::INFINITY, |time| time.as_secs_f64());
+        if self.escape.is_some_and(|first| now - first <= within) {
+            self.escape = None;
+            self.list(Function::TakeBack, intents);
+        } else {
+            self.escape = Some(now);
+        }
+    }
+
+    /// Something else happened: the next Escape is a first one again.
+    pub(super) fn follow_input(&mut self, ui: &Ui, conversation: &Conversation) {
+        let Some(first) = self.escape else { return };
+        let other = ui.input(|input| {
+            input.events.iter().any(|event| match event {
+                egui::Event::Key { key, pressed, .. } => *pressed && *key != Key::Escape,
+                egui::Event::PointerButton { .. }
+                | egui::Event::Text(_)
+                | egui::Event::Ime(_)
+                | egui::Event::Paste(_) => true,
+                _ => false,
+            })
+        });
+        let twice = conversation.capabilities().own.escape_twice;
+        let within = twice.and_then(|twice| twice.within);
+        let left = within.map(|time| first + time.as_secs_f64() - ui.input(|input| input.time));
+        if other || !may_change(conversation) || left.is_some_and(|left| left < 0.0) {
+            self.escape = None;
+        } else if let Some(left) = left {
+            let left = Duration::from_secs_f64(left + 0.005);
+            ui.ctx().request_repaint_after(left);
+        }
+    }
+
+    /// The words for the line above the message field, and whether it goes on.
+    pub(super) fn line(&self, conversation: &Conversation) -> Option<(&'static str, bool)> {
+        match conversation.changing() {
+            Some(Function::TakeBack) => Some(("Taking back…", true)),
+            Some(Function::Restore) => Some(("Bringing back…", true)),
+            Some(Function::Branch) => Some(("Making a copy…", true)),
+            None if self.escape.is_some() => {
+                Some(("Press Escape again to go back to a message", false))
+            }
+            None => None,
+        }
+    }
+
+    pub(super) fn tell(&mut self, rewound: &Rewound) {
+        self.told = Some(told(rewound));
+    }
+
+    pub(super) fn branch_failed(&mut self, error: &ChatError) {
+        self.told = Some(Told {
+            icon: LineIcon::Branch,
+            tone: theme::WARNING,
+            title: "There is no branch".to_owned(),
+            text: format!("{} This conversation is as it was.", words::refusal(error)),
+            terminal: false,
+        });
+    }
+
+    /// Says what became of it, with the way back as long as there is one.
+    pub(super) fn show_told(&mut self, ui: &mut Ui, base: Id, cx: &mut Cx<'_>) {
+        let restore = cx.conversation.can_restore() && may_change(cx.conversation);
+        let own = cx.conversation.own_commands();
+        let restore = restore
+            .then(|| {
+                own.into_iter()
+                    .find(|own| own.function == Function::Restore)
+            })
+            .flatten();
+        let standing;
+        let told = match &self.told {
+            Some(told) => told,
+            None if restore.is_some() => {
+                standing = Told {
+                    icon: LineIcon::Undo,
+                    tone: theme::INFO,
+                    title: "Messages are taken back".to_owned(),
+                    text: "They can come back until the next message.".to_owned(),
+                    terminal: false,
+                };
+                &standing
+            }
+            None => return,
+        };
+        let command = restore.map(|own| format!("/{}", own.name));
+        let mut back = Button::new("Bring back", Kind::Soft).icon(LineIcon::Undo);
+        back.code = command.as_deref().unwrap_or_default();
+        let terminal = Button::new("Use terminal", Kind::Soft).icon(LineIcon::Prompt);
+        let button = if told.terminal {
+            Some((terminal, ChatIntent::UseTerminal))
+        } else {
+            restore.map(|_| (back, ChatIntent::Restore))
+        };
+        // It cannot be closed while it is the way back.
+        let closes = restore.is_none();
+        let width = ui.available_width();
+        let mut right = button
+            .as_ref()
+            .map_or(0.0, |(button, _)| button.width(ui) + 8.0);
+        if closes {
+            right += 32.0;
+        }
+        let notice = Notice {
+            icon: told.icon,
+            tone: told.tone,
+            title: &told.title,
+            text: &told.text,
+        };
+        let size = egui::vec2(width, notice.height(ui, width, right));
+        let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+        Notice::paint_ground(ui, rect, told.tone);
+        notice.paint(ui, rect, right);
+        let spoken = format!("{}. {}", told.title, told.text);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &spoken));
+        let mut at = egui::pos2(rect.right() - 10.0, rect.center().y);
+        let mut close = false;
+        if closes {
+            let place = Rect::from_center_size(at - egui::vec2(14.0, 0.0), egui::Vec2::splat(28.0));
+            let id = base.with("told-close");
+            close = icon_button(ui, place, id, LineIcon::Close, "Close this note", cx);
+            at.x -= 34.0;
+        }
+        if let Some((button, intent)) = button {
+            if button.before(ui, at, base.with("told-act"), cx).1 {
+                cx.intents.push(intent);
+                close = true;
+            }
+        }
+        ui.add_space(10.0);
+        if close {
+            self.told = None;
+        }
+    }
+
+    /// Draws the list or the question over `card`, the message field. Returns
+    /// whether it was closed, so that the field gets the keyboard again.
+    pub(super) fn show(&mut self, ui: &mut Ui, base: Id, card: Rect, cx: &mut Cx<'_>) -> bool {
+        let Some(open) = &mut self.open else {
+            return false;
+        };
+        // A request or an answer comes first, and the messages are others then.
+        if !may_change(cx.conversation) || !cx.conversation.requests().is_empty() {
+            self.open = None;
+            return true;
+        }
+        let id = base.with("rewind");
+        let screen = ui.ctx().content_rect();
+        let most = (card.top() - 8.0 - screen.top() - 12.0).max(120.0);
+        let width = card.width();
+        let shown = egui::Area::new(id.with("area"))
+            .order(egui::Order::Foreground)
+            .pivot(Align2::LEFT_BOTTOM)
+            .fixed_pos(card.left_top() - egui::vec2(0.0, 8.0))
+            .constrain(false)
+            .show(ui.ctx(), |ui| {
+                kit::menu_frame()
+                    .inner_margin(Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.set_width(width - 14.0);
+                        ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                        ui.spacing_mut().scroll.kinetic.rubber_band = false;
+                        open.hold_keyboard(ui, id, cx);
+                        open.show(ui, id, most - 14.0, cx)
+                    })
+                    .inner
+            });
+        let outside = ui.input(|input| {
+            let at = input.pointer.interact_pos();
+            input.pointer.any_pressed() && at.is_some_and(|at| !shown.response.rect.contains(at))
+        });
+        if shown.inner || outside {
+            self.open = None;
+            ui.ctx().request_repaint();
+        }
+        // Outside, what was pressed takes the keyboard.
+        shown.inner
+    }
+}
+
+impl Open {
+    /// The keyboard is on the whole, and Tab goes to the buttons in it.
+    fn hold_keyboard(&mut self, ui: &Ui, id: Id, cx: &Cx<'_>) {
+        if !cx.active {
+            return;
+        }
+        let spot = Rect::from_min_size(ui.cursor().min, egui::vec2(1.0, 1.0));
+        let response = ui.interact(spot, id, Sense::focusable_noninteractive());
+        response.widget_info(|| {
+            let name = match self.function {
+                Function::Branch => "Branch the conversation",
+                _ => "Go back to a message",
+            };
+            egui::WidgetInfo::labeled(egui::Role::Dialog, true, name)
+        });
+        if !self.held {
+            self.held = true;
+            ui.memory_mut(|memory| memory.request_focus(id));
+        }
+        let filter = EventFilter {
+            tab: self.confirm.is_none(),
+            horizontal_arrows: true,
+            vertical_arrows: true,
+            escape: true,
+        };
+        ui.memory_mut(|memory| memory.set_focus_lock_filter(id, filter));
+    }
+
+    /// Returns whether it is done.
+    fn show(&mut self, ui: &mut Ui, id: Id, most: f32, cx: &mut Cx<'_>) -> bool {
+        let points = match cx.conversation.points() {
+            Asked::Here(points) => points,
+            Asked::Refused(error) => {
+                let why = words::refusal(error);
+                return self.show_words(ui, id, "The messages could not be listed.", &why, cx);
+            }
+            Asked::Not | Asked::Waiting => {
+                ui.ctx().request_repaint_after(Duration::from_secs(1));
+                return self.show_words(ui, id, "Looking for the messages…", "", cx);
+            }
+        };
+        let branch = self.function == Function::Branch;
+        let rows: Vec<&Point> = points
+            .points
+            .iter()
+            .filter(|point| !branch || point.can_branch)
+            .collect();
+        if rows.is_empty() && !branch {
+            let words = "There is no message to go back to.";
+            return self.show_words(ui, id, words, "", cx);
+        }
+        if let Some(confirm) = &mut self.confirm {
+            let Some(at) = rows.iter().position(|point| point.id == confirm.point) else {
+                self.confirm = None;
+                return false;
+            };
+            let after = rows.len() - at - 1;
+            return match confirm.show(ui, id, rows[at], after, most, cx) {
+                Answer::None => false,
+                Answer::Back => {
+                    self.confirm = None;
+                    self.held = false;
+                    self.scroll = true;
+                    ui.ctx().request_repaint();
+                    false
+                }
+                Answer::Done => true,
+            };
+        }
+        self.show_list(ui, id, &rows, points.more, most, cx)
+    }
+
+    fn show_words(
+        &mut self,
+        ui: &mut Ui,
+        id: Id,
+        title: &str,
+        text: &str,
+        cx: &mut Cx<'_>,
+    ) -> bool {
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 44.0), Sense::hover());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, title));
+        let at = egui::pos2(rect.left() + 10.0, rect.center().y);
+        let room = rect.width() - 54.0;
+        let end = kit::text(ui, at, title, kit::font(13.5), theme::TEXT_PRIMARY, room);
+        let at = egui::pos2(end + 8.0, at.y);
+        let room = rect.right() - 44.0 - at.x;
+        kit::text(ui, at, text, kit::font(13.0), theme::TEXT_TERTIARY, room);
+        let place = Rect::from_center_size(
+            egui::pos2(rect.right() - 20.0, rect.center().y),
+            egui::Vec2::splat(28.0),
+        );
+        let close = icon_button(ui, place, id.with("close"), LineIcon::Close, "Close", cx);
+        close || ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+    }
+
+    fn show_list(
+        &mut self,
+        ui: &mut Ui,
+        id: Id,
+        rows: &[&Point],
+        more: bool,
+        most: f32,
+        cx: &mut Cx<'_>,
+    ) -> bool {
+        let branch = self.function == Function::Branch;
+        // A branch can also have everything.
+        let count = rows.len() + usize::from(branch);
+        let marked = self.row.unwrap_or(count - 1).min(count - 1);
+        let mut row = marked;
+        let key = |key| ui.input_mut(|input| input.consume_key(Modifiers::NONE, key));
+        if key(Key::Escape) {
+            return true;
+        }
+        if key(Key::ArrowUp) {
+            row = (row + count - 1) % count;
+        }
+        if key(Key::ArrowDown) {
+            row = (row + 1) % count;
+        }
+        if key(Key::Home) {
+            row = 0;
+        }
+        if key(Key::End) {
+            row = count - 1;
+        }
+        let page = 6;
+        if key(Key::PageUp) {
+            row = row.saturating_sub(page);
+        }
+        if key(Key::PageDown) {
+            row = (row + page).min(count - 1);
+        }
+        let mut chosen = (key(Key::Enter) || key(Key::Tab)).then_some(row);
+        self.scroll |= row != marked;
+        self.row = Some(row);
+
+        let (title, text) = if branch {
+            ("Branch the conversation", "The copy opens in a new tab.")
+        } else {
+            (
+                "Go back to a message",
+                "Choose the message to take back, with all that came after it.",
+            )
+        };
+        let head = egui::vec2(ui.available_width(), HEAD);
+        let (head, _) = ui.allocate_exact_size(head, Sense::hover());
+        let at = egui::pos2(head.left() + 10.0, head.top() + 18.0);
+        let room = head.width() - 20.0;
+        kit::text(ui, at, title, kit::bold(14.5), theme::TEXT_PRIMARY, room);
+        let mut text = text.to_owned();
+        if more {
+            text.push_str(" Earlier ones are not in the list.");
+        }
+        let at = egui::pos2(at.x, head.top() + 38.0);
+        kit::text(ui, at, &text, kit::font(12.5), theme::TEXT_TERTIARY, room);
+
+        let tall = count as f32 * (ROW + 2.0) - 2.0;
+        let tall = tall.min(LIST).min((most - HEAD - FOOT).max(ROW));
+        let now = SystemTime::now();
+        egui::ScrollArea::vertical()
+            .id_salt(id.with("rows"))
+            .auto_shrink([false, false])
+            .min_scrolled_height(tall)
+            .max_height(tall)
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for index in 0..count {
+                    let size = egui::vec2(ui.available_width(), ROW);
+                    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                    if index == row && self.scroll {
+                        self.scroll = false;
+                        let none = egui::style::ScrollAnimation::none();
+                        ui.scroll_to_rect_animation(rect, None, none);
+                    }
+                    if !ui.is_rect_visible(rect) {
+                        continue;
+                    }
+                    let id = id.with(("row", index));
+                    if show_row(ui, rect, id, rows.get(index).copied(), index == row, now) {
+                        chosen = Some(index);
+                    }
+                }
+            });
+        let (foot, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), FOOT), Sense::hover());
+        let line = Stroke::new(1.0, kit::LINE);
+        ui.painter().hline(foot.x_range(), foot.top() + 4.0, line);
+        let at = egui::pos2(foot.left() + 10.0, foot.top() + 22.0);
+        let hints = [("↑↓", "move"), ("Enter", "choose"), ("Esc", "close")];
+        kit::keys(ui, at, &hints, 14.0);
+
+        let Some(chosen) = chosen else { return false };
+        self.row = Some(chosen);
+        let point = rows.get(chosen);
+        if branch {
+            let before = point.map(|point| point.id.clone());
+            cx.intents.push(ChatIntent::Branch { before, name: None });
+            return true;
+        }
+        let Some(point) = point.filter(|point| !point.scopes.is_empty()) else {
+            return false;
+        };
+        let back = cx.conversation.capabilities().own.take_back;
+        if back.is_some_and(|back| back.files != FileRule::Stay) {
+            cx.intents.push(ChatIntent::Preview(point.id.clone()));
+        }
+        self.confirm = Some(Confirm {
+            point: point.id.clone(),
+            since: None,
+        });
+        ui.ctx().request_repaint();
+        false
+    }
+}
+
+/// One message of the list; without one, all of the conversation.
+fn show_row(
+    ui: &Ui,
+    rect: Rect,
+    id: Id,
+    point: Option<&Point>,
+    marked: bool,
+    now: SystemTime,
+) -> bool {
+    let response = ui.interact(rect.intersect(ui.clip_rect()), id, Sense::CLICK);
+    let radius = CornerRadius::same(9);
+    if marked {
+        ui.painter().rect_filled(rect, radius, kit::MARKED);
+    } else if response.hovered() {
+        let fill = kit::MARKED.gamma_multiply(0.5);
+        ui.painter().rect_filled(rect, radius, fill);
+    }
+    let (title, mut details) = match point {
+        Some(point) => {
+            let text = one_line(&point.text, 200);
+            let text = if text.is_empty() {
+                "A message without text".to_owned()
+            } else {
+                text
+            };
+            let ago = point.sent.and_then(|sent| now.duration_since(sent).ok());
+            (
+                text,
+                ago.map_or(String::new(), |ago| ago_words(ago.as_secs())),
+            )
+        }
+        None => (
+            "All of the conversation".to_owned(),
+            "The copy has every message".to_owned(),
+        ),
+    };
+    let open = point.is_none_or(|point| point.can_branch || !point.scopes.is_empty());
+    if !open {
+        details = "This message cannot be taken back".to_owned();
+    }
+    let center = rect.center().y;
+    let left = rect.left() + 10.0;
+    let slot = Rect::from_center_size(egui::pos2(left + 14.0, center), egui::Vec2::splat(28.0));
+    let (icon, tone) = match point {
+        Some(_) => (LineIcon::Place, theme::INFO),
+        None => (LineIcon::Branch, theme::ACCENT),
+    };
+    let tone = if open { tone } else { theme::TEXT_DISABLED };
+    kit::tile(ui, slot, icon, tone);
+    let left = left + 39.0;
+    let room = rect.right() - 10.0 - left;
+    let first = if details.is_empty() {
+        center
+    } else {
+        center - 9.5
+    };
+    let color = if open {
+        theme::TEXT_PRIMARY
+    } else {
+        theme::TEXT_DISABLED
+    };
+    kit::text(
+        ui,
+        egui::pos2(left, first),
+        &title,
+        kit::font(14.0),
+        color,
+        room,
+    );
+    let at = egui::pos2(left, center + 9.5);
+    let color = theme::TEXT_TERTIARY;
+    kit::text(ui, at, &details, kit::font(12.5), color, room);
+    let name = format!("{title}. {details}");
+    let role = egui::Role::MenuItem;
+    response.widget_info(|| egui::WidgetInfo::selected(role, open, marked, &name));
+    open && response.clicked()
+}
+
+fn ago_words(seconds: u64) -> String {
+    match seconds {
+        0..60 => "Just now".to_owned(),
+        60..86_400 => {
+            // Minutes say nothing any more after an hour.
+            let seconds = if seconds < 3600 {
+                seconds
+            } else {
+                seconds / 3600 * 3600
+            };
+            format!("{} ago", words::elapsed(seconds).0)
+        }
+        86_400..172_800 => "1 day ago".to_owned(),
+        _ => format!("{} days ago", seconds / 86_400),
+    }
+}
+
+enum Answer {
+    None,
+    Back,
+    Done,
+}
+
+/// What the user has to know about the files before they go back.
+struct Files<'a> {
+    names: &'a [FilePath],
+    words: String,
+    tone: Color32,
+    /// The agent can put them back here.
+    can: bool,
+    /// What else has to be told of it.
+    rule: Option<Restored>,
+}
+
+impl Confirm {
+    /// Says what will happen, and asks. `after` messages came later.
+    fn show(
+        &mut self,
+        ui: &mut Ui,
+        id: Id,
+        point: &Point,
+        after: usize,
+        most: f32,
+        cx: &mut Cx<'_>,
+    ) -> Answer {
+        if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+            return Answer::Back;
+        }
+        let Some(back) = cx.conversation.capabilities().own.take_back else {
+            return Answer::Back;
+        };
+        let empty = Asked::Not;
+        let preview = match back.files {
+            FileRule::Stay => &empty,
+            _ => cx.conversation.preview_of(&self.point),
+        };
+        let choice = point.scopes.len() > 1;
+        let files = files_told(back.files, preview, &point.scopes, choice);
+        let mut answer = Answer::None;
+        egui::Frame::new()
+            .inner_margin(Margin {
+                left: 10,
+                right: 10,
+                top: 8,
+                bottom: 8,
+            })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
+                let title = egui::RichText::new("Go back to before this message?")
+                    .font(kit::bold(15.0))
+                    .color(theme::TEXT_PRIMARY);
+                ui.add(egui::Label::new(title).selectable(false));
+                let buttons = Button::HEIGHT + 12.0;
+                let room = (most - 16.0 - 30.0 - buttons - 20.0).max(48.0);
+                egui::ScrollArea::vertical()
+                    .id_salt(id.with("facts"))
+                    .auto_shrink([false, true])
+                    .min_scrolled_height(room)
+                    .max_height(room)
+                    .show(ui, |ui| self.show_facts(ui, point, after, &files, cx));
+                answer = self.show_buttons(ui, id, point, &files, cx);
+            });
+        answer
+    }
+
+    fn show_facts(
+        &self,
+        ui: &mut Ui,
+        point: &Point,
+        after: usize,
+        files: &Option<Files<'_>>,
+        cx: &Cx<'_>,
+    ) {
+        ui.spacing_mut().item_spacing.y = 9.0;
+        egui::Frame::new()
+            .fill(kit::CODE)
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(12, 9))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let color = theme::TEXT_PRIMARY;
+                let text = one_line(&point.text, 400);
+                let mut job = egui::text::LayoutJob::simple(
+                    text,
+                    kit::font(13.5),
+                    color,
+                    ui.available_width(),
+                );
+                job.wrap.max_rows = 2;
+                ui.add(egui::Label::new(job).selectable(false));
+            });
+        if point.scopes.iter().any(|scope| *scope != Scope::Files) {
+            let words = match after {
+                0 => "The message and its answer leave the conversation.".to_owned(),
+                1 => "The message leaves the conversation, with the one after it and their \
+                      answers."
+                    .to_owned(),
+                _ => format!(
+                    "The message leaves the conversation, with the {after} after it and their \
+                     answers."
+                ),
+            };
+            let words = format!("{words} Its text comes back to the message field.");
+            fact(ui, LineIcon::Place, theme::TEXT_SECONDARY, &words);
+        }
+        let Some(files) = files else {
+            // Known in a moment.
+            fact(
+                ui,
+                LineIcon::Clock,
+                theme::TEXT_TERTIARY,
+                "Finding out what happens to files…",
+            );
+            return;
+        };
+        fact(ui, LineIcon::Pen, files.tone, &files.words);
+        if !files.names.is_empty() {
+            show_names(ui, files.names, cx);
+        }
+        if let Some(rule) = files.rule {
+            if rule.loses_later_changes {
+                let words =
+                    "What you or others changed in these files since then is lost for good.";
+                fact(ui, LineIcon::Warning, theme::WARNING, words);
+            }
+            if !rule.not_covered.is_empty() {
+                let words = format!("Not put back: {}.", not_covered(rule.not_covered));
+                fact(ui, LineIcon::Shield, theme::TEXT_SECONDARY, &words);
+            }
+        }
+        let back = cx.conversation.capabilities().own.take_back;
+        let runs = cx.conversation.tasks().iter().any(|task| {
+            task.state == TaskState::Running && matches!(task.kind, TaskKind::Command(_))
+        });
+        if runs && back.is_some_and(|back| back.ends_commands) {
+            let words = "Commands that run in the background end.";
+            fact(ui, LineIcon::Prompt, theme::WARNING, words);
+        }
+        let words = match back {
+            Some(back) if back.restorable => "It can be brought back until the next message.",
+            Some(back) if back.returns_unsent => {
+                "It is final with the next message. If the chat closes before it, the messages \
+                 are there again."
+            }
+            _ => "The messages cannot be brought back.",
+        };
+        fact(ui, LineIcon::Undo, theme::TEXT_SECONDARY, words);
+    }
+
+    fn show_buttons(
+        &mut self,
+        ui: &mut Ui,
+        id: Id,
+        point: &Point,
+        files: &Option<Files<'_>>,
+        cx: &mut Cx<'_>,
+    ) -> Answer {
+        let can = files.as_ref().is_some_and(|files| files.can);
+        let scopes: Vec<Scope> = point
+            .scopes
+            .iter()
+            .copied()
+            .filter(|scope| can || files.is_none() || *scope == Scope::Conversation)
+            .collect();
+        let loses = files.as_ref().and_then(|files| files.rule);
+        let loses = loses.is_some_and(|rule| rule.loses_later_changes);
+        // What will happen has to be known and in sight for a moment.
+        if files.is_some() && self.since.is_none() {
+            self.since = Some(cx.now);
+        }
+        let left = self
+            .since
+            .map_or(f64::INFINITY, |since| since + SEEN - cx.now);
+        let open = left <= 0.0;
+        if left.is_finite() && !open {
+            let left = Duration::from_secs_f64(left + 0.005);
+            ui.ctx().request_repaint_after(left);
+        }
+        let mut answer = Answer::None;
+        ui.horizontal(|ui| {
+            for scope in &scopes {
+                let label = match scope {
+                    _ if scopes.len() == 1 && point.scopes.len() == 1 => "Take back",
+                    Scope::Both => "Conversation and files",
+                    Scope::Conversation => "Only the conversation",
+                    Scope::Files => "Only the files",
+                };
+                let kind = if *scope != Scope::Conversation && loses {
+                    Kind::Danger
+                } else {
+                    Kind::Soft
+                };
+                let mut button = Button::new(label, kind);
+                button.waits = !open;
+                let size = egui::vec2(button.width(ui), Button::HEIGHT);
+                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                let pressed = button.press(ui, rect, id.with(label), cx);
+                if pressed && open {
+                    cx.intents.push(ChatIntent::TakeBack {
+                        point: self.point.clone(),
+                        scope: *scope,
+                    });
+                    answer = Answer::Done;
+                }
+            }
+            if Button::new("Back", Kind::Ghost).show(ui, id.with("back"), cx) {
+                answer = Answer::Back;
+            }
+        });
+        answer
+    }
+}
+
+/// What happens to the files, or `None` while the agent has not said it.
+fn files_told<'a>(
+    rule: FileRule,
+    preview: &'a Asked<Preview>,
+    scopes: &[Scope],
+    choice: bool,
+) -> Option<Files<'a>> {
+    let quiet = |words: String, can| Files {
+        names: &[],
+        words,
+        tone: theme::TEXT_SECONDARY,
+        can,
+        rule: None,
+    };
+    let restored = match rule {
+        FileRule::Stay => return Some(quiet("Your files stay as they are.".to_owned(), false)),
+        FileRule::Chosen(restored) | FileRule::Always(restored) => restored,
+    };
+    if scopes.iter().all(|scope| *scope == Scope::Conversation) {
+        let words = "Your files stay as they are: the agent cannot put them back here.";
+        return Some(quiet(words.to_owned(), false));
+    }
+    let preview = match preview {
+        Asked::Not | Asked::Waiting => return None,
+        Asked::Refused(error) => {
+            let why = words::refusal(error);
+            return Some(Files {
+                tone: theme::WARNING,
+                rule: Some(restored),
+                ..quiet(
+                    format!("The agent did not say which files would change. {why}"),
+                    true,
+                )
+            });
+        }
+        Asked::Here(preview) => preview,
+    };
+    if let Some(error) = &preview.refused {
+        let why = words::refusal(error);
+        return Some(Files {
+            tone: theme::WARNING,
+            ..quiet(format!("The files cannot be put back here. {why}"), false)
+        });
+    }
+    let with = if choice { "With the files, " } else { "" };
+    let lines = preview.lines.map_or(String::new(), |(more, less)| {
+        format!(" (+{more} \u{2212}{less} lines)")
+    });
+    let (names, words): (&[FilePath], String) = match &preview.files {
+        None => (
+            &[],
+            format!(
+                "{with}those that the agent changed since then go back. It does not say which."
+            ),
+        ),
+        Some(files) => match files.len() {
+            0 => {
+                let words = "No file would change.".to_owned();
+                return Some(quiet(words, true));
+            }
+            1 => (
+                files,
+                format!("{with}1 file goes back to how it was{lines}:"),
+            ),
+            count => (
+                files,
+                format!("{with}{count} files go back to how they were{lines}:"),
+            ),
+        },
+    };
+    let words = match words.chars().next() {
+        Some(first) if with.is_empty() => {
+            first.to_uppercase().collect::<String>() + &words[first.len_utf8()..]
+        }
+        _ => words,
+    };
+    Some(Files {
+        names,
+        words,
+        tone: theme::TEXT_PRIMARY,
+        can: true,
+        rule: Some(restored),
+    })
+}
+
+fn not_covered(kinds: &[NotCovered]) -> String {
+    let words: Vec<&str> = kinds
+        .iter()
+        .map(|kind| match kind {
+            NotCovered::Commands => "what commands changed",
+            NotCovered::Subagents => "what subagents changed",
+            NotCovered::Links => "links",
+            NotCovered::LargeFiles => "new files over 2 MB",
+            NotCovered::OutsideGit => "files outside of a Git project",
+        })
+        .collect();
+    match words.split_last() {
+        Some((last, [])) => (*last).to_owned(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        None => String::new(),
+    }
+}
+
+/// A sentence with its mark.
+fn fact(ui: &mut Ui, icon: LineIcon, tone: Color32, words: &str) {
+    let width = ui.available_width();
+    let galley = ui
+        .painter()
+        .layout(words.to_owned(), kit::font(13.0), tone, width - 26.0);
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, galley.size().y), Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, words));
+    let line = galley.rows.first().map_or(16.0, |row| row.height());
+    let at = egui::pos2(rect.left() + 8.0, rect.top() + line / 2.0);
+    paint_line_icon(ui.painter(), at, 16.0, icon, tone);
+    ui.painter()
+        .galley(rect.min + egui::vec2(26.0, 0.0), galley, tone);
+}
+
+/// The files that would change, all of them, in a box that scrolls.
+fn show_names(ui: &mut Ui, names: &[FilePath], cx: &Cx<'_>) {
+    const LINE: f32 = 24.0;
+    let margin = Margin {
+        left: 26,
+        ..Margin::ZERO
+    };
+    egui::Frame::new().inner_margin(margin).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        egui::ScrollArea::vertical()
+            .id_salt("names")
+            .auto_shrink([false, true])
+            .max_height(FILES)
+            .show_rows(ui, LINE, names.len(), |ui, rows| {
+                for name in &names[rows] {
+                    let name = escape::path(name, cx.folder);
+                    let size = egui::vec2(ui.available_width(), LINE);
+                    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+                    let at = egui::pos2(rect.left() + 8.0, rect.center().y);
+                    kit::file_icon(ui, at, 16.0, &name);
+                    let at = egui::pos2(rect.left() + 23.0, at.y);
+                    let color = theme::TEXT_SECONDARY;
+                    kit::text(ui, at, &name, kit::mono(12.5), color, rect.width() - 24.0);
+                    let role = egui::Role::Label;
+                    response.widget_info(|| egui::WidgetInfo::labeled(role, true, &name));
+                }
+            });
+    });
+}
+
+/// What the agent did, part by part.
+fn told(rewound: &Rewound) -> Told {
+    let back = rewound.function == Function::Restore;
+    let failed = rewound.error.is_some();
+    let parts = [rewound.conversation, rewound.files];
+    let changed = parts.contains(&Part::Changed);
+    let unknown = parts.contains(&Part::Unknown);
+    let title = match (back, changed, failed || unknown) {
+        (_, true, true) => "Only a part of it is known to be done",
+        (_, false, _) if unknown => "It is not known what was done",
+        (false, true, false) if rewound.conversation != Part::Changed => "The files are put back",
+        (false, true, false) => "Taken back",
+        (true, true, false) => "Brought back",
+        (false, false, _) => "Nothing was taken back",
+        (true, false, _) => "Nothing was brought back",
+    };
+    let conversation = match rewound.conversation {
+        Part::Changed if back => "The messages are in the conversation again.",
+        Part::Changed if rewound.message.is_some() => {
+            "The message left the conversation and is in the field below."
+        }
+        Part::Changed => "The message left the conversation.",
+        Part::Unknown => "The agent did not say whether the conversation changed.",
+        Part::Unchanged | Part::NotAsked => "The conversation is as it was.",
+    };
+    let count = rewound.changed.len();
+    let mut files = match rewound.files {
+        Part::Changed if count == 0 => "Files were changed.".to_owned(),
+        Part::Changed => {
+            let names: Vec<String> = rewound
+                .changed
+                .iter()
+                .take(3)
+                .map(|file| {
+                    let name = file.file_name().unwrap_or(file.as_os_str());
+                    one_line(&name.to_string_lossy(), 60)
+                })
+                .collect();
+            let more = count - names.len();
+            let more = if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            };
+            let files = if count == 1 {
+                "1 file was"
+            } else {
+                &format!("{count} files were")
+            };
+            let what = if back { "changed again" } else { "put back" };
+            format!("{files} {what}: {}{more}.", names.join(", "))
+        }
+        Part::Unchanged if failed => "No file was changed.".to_owned(),
+        Part::Unchanged => "No file had to change.".to_owned(),
+        Part::NotAsked => "Your files stay as they are.".to_owned(),
+        Part::Unknown => "The agent did not say which files changed.".to_owned(),
+    };
+    if rewound.skipped > 0 {
+        match rewound.skipped {
+            1 => files.push_str(" 1 file was left as it is."),
+            count => files.push_str(&format!(" {count} files were left as they are.")),
+        }
+    }
+    let mut text = format!("{conversation} {files}");
+    if let Some(error) = &rewound.error {
+        text = format!("{} {text}", words::refusal(error));
+    }
+    let good = changed && !failed && !unknown;
+    Told {
+        icon: if good {
+            LineIcon::Undo
+        } else {
+            LineIcon::Warning
+        },
+        tone: if good { theme::INFO } else { theme::WARNING },
+        title: title.to_owned(),
+        text,
+        terminal: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_time_is_told_as_short_as_it_can_be() {
+        let told = [5, 61, 3 * 3600 + 1500, 90_000, 200_000].map(ago_words);
+        assert_eq!(
+            told,
+            [
+                "Just now",
+                "1 min ago",
+                "3 h ago",
+                "1 day ago",
+                "2 days ago"
+            ]
+        );
+    }
+
+    #[test]
+    fn what_is_not_covered_is_a_sentence() {
+        let all = [
+            NotCovered::OutsideGit,
+            NotCovered::LargeFiles,
+            NotCovered::Subagents,
+        ];
+        assert_eq!(not_covered(&all[..1]), "files outside of a Git project");
+        assert_eq!(
+            not_covered(&all),
+            "files outside of a Git project, new files over 2 MB and what subagents changed"
+        );
+    }
+}

@@ -94,6 +94,8 @@ pub(super) struct Cx<'a> {
     pub(super) corner: f32,
     /// A task to show instead of the conversation.
     pub(super) follow: Option<TaskId>,
+    /// What a text in the message field asked for instead of a message.
+    pub(super) wants: Option<super::rewind::Wants>,
     /// Something to say about a link that does not open.
     pub(super) note: Option<String>,
     /// How far the selection reaches out of the screen.

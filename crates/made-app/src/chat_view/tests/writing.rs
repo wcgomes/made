@@ -185,7 +185,7 @@ fn images_attach_up_to_the_limits_and_can_be_removed() {
     bench.view.attach_image(picture(50, 30));
     bench.settle();
     assert!(bench.view.has_draft());
-    bench.press("Remove the image screen.png");
+    bench.press("Remove image 1, screen.png");
     bench.key(Key::Enter);
     assert_eq!(sent(&bench)[0].images.len(), 1);
     for _ in 0..5 {
@@ -197,7 +197,7 @@ fn images_attach_up_to_the_limits_and_can_be_removed() {
     if let ImageSource::Data { media_type, .. } = &mut other.source {
         *media_type = "image/bmp".into();
     }
-    bench.press("Remove the image");
+    bench.press("Remove image 1");
     bench.view.attach_image(other);
     bench.frames(3);
     assert!(bench.has("does not take this kind"));

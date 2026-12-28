@@ -9,8 +9,10 @@ mod images;
 mod item;
 mod kit;
 mod list;
+mod numbered;
 mod options;
 mod request;
+mod rewind;
 mod status;
 mod tasks;
 mod text_block;
@@ -27,7 +29,8 @@ use std::time::Duration;
 
 use eframe::egui::{self, Id, Key, Modifiers, Rect, Ui};
 use made_chat::{
-    Activity, Answer, Conversation, Image, OptionKind, Prompt, PromptId, TaskId, Ticket, ValueId,
+    Activity, Answer, ChatError, Conversation, Function, Image, OptionKind, PointId, Prompt,
+    PromptId, Rewound, Scope, TaskId, Text, Ticket, UserMessage, ValueId,
 };
 
 use composer::{Composer, Given};
@@ -35,6 +38,7 @@ use images::Images;
 use item::Cx;
 use list::{Now, Scroll, Source, Thread, COLUMN, SIDE};
 use request::Requests;
+use rewind::Rewind;
 use tasks::{OpenTask, Strip};
 
 use crate::integrations::Mark;
@@ -104,6 +108,25 @@ pub enum ChatIntent {
     UseTerminal,
     /// Opens a conversation that ended again, in the chat.
     Reopen,
+    /// Asks which messages can be taken back or branched at.
+    ListPoints,
+    /// Asks what going back to one of them would do.
+    Preview(PointId),
+    /// The user has read what happens and chose it.
+    TakeBack {
+        point: PointId,
+        scope: Scope,
+    },
+    /// The command of an agent that takes back its last message at once. What
+    /// became of it goes to [`ChatView::rewound`], as after `TakeBack` and
+    /// `Restore`.
+    TakeBackLast,
+    Restore,
+    /// Opens a copy in a new tab, whole or up to before a message.
+    Branch {
+        before: Option<PointId>,
+        name: Option<Text>,
+    },
 }
 
 /// What the view needs besides the conversation.
@@ -124,6 +147,9 @@ pub struct ChatContext<'a> {
     pub mark: Option<Mark>,
     /// The branch that is checked out in the folder, when it is known.
     pub branch: Option<&'a str>,
+    /// What the agent writes for an attached image in the text of a message,
+    /// in brackets and before its number.
+    pub image_form: &'static str,
 }
 
 /// State of the view of one tab: what is typed, attached, open and scrolled.
@@ -132,6 +158,7 @@ pub struct ChatView {
     thread: Thread,
     composer: Composer,
     requests: Requests,
+    rewind: Rewind,
     strip: Strip,
     /// The tasks that are open, one from within the other.
     tasks: Vec<OpenTask>,
@@ -157,6 +184,7 @@ impl Default for ChatView {
             thread: Thread::default(),
             composer: Composer::default(),
             requests: Requests::default(),
+            rewind: Rewind::default(),
             strip: Strip::default(),
             tasks: Vec::new(),
             images: Images::new(serial),
@@ -216,6 +244,7 @@ impl ChatView {
             screen: rect.height(),
             corner: rect.top() + CORNER.y,
             follow: None,
+            wants: None,
             note: None,
             selecting: None,
             reveal: None,
@@ -276,7 +305,9 @@ impl ChatView {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     if !(asked && tight) {
                         let empty = items.is_empty();
-                        status::show_line(ui, empty, self.note.as_deref(), &cx);
+                        let note = self.note.as_deref().map(|note| (note, false));
+                        let told = self.rewind.line(conversation).or(note);
+                        status::show_line(ui, empty, told, &cx);
                     }
                     // While the agent works, its step stays in sight.
                     let working = *conversation.activity() == Activity::Working;
@@ -302,6 +333,7 @@ impl ChatView {
                         status::show_trouble(ui, id, context.agent, error, &mut cx);
                         ui.add_space(10.0);
                     }
+                    self.rewind.show_told(ui, base, &mut cx);
                     // A chat that never began has nothing to write to.
                     if ended.is_none() || !items.is_empty() || self.composer.has_draft() {
                         let share = if !asked {
@@ -313,8 +345,14 @@ impl ChatView {
                             agent: context.agent,
                             files: context.files,
                             files_for: context.files_for,
+                            form: context.image_form,
                         };
                         self.composer.show(ui, field, share, &given, &mut cx);
+                        if let Some(card) = self.composer.card() {
+                            if self.rewind.show(ui, base, card, &mut cx) {
+                                self.composer.focus();
+                            }
+                        }
                     }
                     ui.add_space(if tight { 10.0 } else { 16.0 });
                 });
@@ -330,6 +368,10 @@ impl ChatView {
                 .request_discard("the message field changed its height");
         }
 
+        if let Some(wants) = cx.wants.take() {
+            self.rewind.take(wants, context.agent, &mut cx);
+            ui.ctx().request_repaint();
+        }
         self.owner = cx.owner;
         if cx.fed {
             self.fed = now;
@@ -363,6 +405,7 @@ impl ChatView {
                 self.go_back(&mut intents);
             }
             self.thread.follow();
+            self.rewind.go_on();
             ui.ctx().request_repaint();
         }
         intents
@@ -385,7 +428,15 @@ impl ChatView {
         context: &ChatContext<'_>,
         intents: &mut Vec<ChatIntent>,
     ) {
-        if !context.active || egui::Popup::is_any_open(ui.ctx()) || self.composer.holds_escape() {
+        if *conversation.activity() == Activity::Working {
+            self.rewind.go_on();
+        }
+        self.rewind.follow_input(ui, conversation);
+        if !context.active
+            || egui::Popup::is_any_open(ui.ctx())
+            || self.composer.holds_escape()
+            || self.rewind.is_open()
+        {
             return;
         }
         let key = |key| ui.input_mut(|input| input.consume_key(Modifiers::NONE, key));
@@ -414,6 +465,9 @@ impl ChatView {
             self.go_back(intents);
         } else if *conversation.activity() == Activity::Working {
             intents.push(ChatIntent::Stop);
+        } else if !self.composer.has_draft() {
+            let now = ui.input(|input| input.time);
+            self.rewind.escape(conversation, now, intents);
         }
         // Escape took the keyboard from what had it.
         ui.memory_mut(|memory| {
@@ -459,6 +513,31 @@ impl ChatView {
         self.composer.attach(image);
     }
 
+    /// Says what became of taking back or bringing back. A message that left
+    /// the conversation comes into the field, before what is written there; one
+    /// that is in it again leaves the field, unless it was changed.
+    pub fn rewound(&mut self, rewound: Rewound, conversation: &Conversation) {
+        self.rewind.tell(&rewound);
+        let Some(message) = rewound.message else {
+            return;
+        };
+        if rewound.function == Function::Restore {
+            self.composer.leave(&message, conversation);
+        } else {
+            self.composer.bring_back(message);
+        }
+    }
+
+    /// Says why there is no branch.
+    pub fn branch_failed(&mut self, error: &ChatError) {
+        self.rewind.branch_failed(error);
+    }
+
+    /// Puts a message that is in no conversation into the field.
+    pub fn bring_back(&mut self, message: UserMessage) {
+        self.composer.bring_back(message);
+    }
+
     /// Puts lines of text into the message field at the cursor.
     pub(crate) fn insert_lines(&mut self, text: &str) {
         self.composer.insert_lines(text);
@@ -481,7 +560,7 @@ impl ChatView {
     }
 
     #[cfg(test)]
-    pub(crate) fn draft(&self) -> (&str, &[Image]) {
+    pub(crate) fn draft(&self) -> (String, Vec<Image>) {
         self.composer.draft()
     }
 

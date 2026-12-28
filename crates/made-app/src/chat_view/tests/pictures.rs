@@ -836,6 +836,7 @@ fn render(name: &str, size: egui::Vec2, state: RenderState, folder: &Path) {
                 browser: true,
                 mark: Some(crate::integrations::CLAUDE_CODE.descriptor().mark),
                 branch: Some("feat/chat-view"),
+                image_form: "Image #",
             };
             view.show(&mut ui, &chat, &context);
         });
