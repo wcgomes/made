@@ -3487,6 +3487,9 @@ const WORKSPACE_TAB_STATUS_DOT_RADIUS: f32 = 2.0;
 /// Gentle busy pulse: 1.8s period and a 0.35 minimum opacity.
 const WORKSPACE_TAB_BUSY_PULSE_PERIOD: f64 = 1.8;
 const WORKSPACE_TAB_BUSY_PULSE_MIN: f32 = 0.35;
+/// Steps from the dimmest to the brightest. The change in one is no greater
+/// than the greatest that a frame every 50 ms would show.
+const BUSY_PULSE_STEPS: f64 = 12.0;
 /// Crossfade time between the status dot and the close glyph.
 const WORKSPACE_TAB_CLOSE_FADE_TIME: f32 = 0.15;
 
@@ -3509,6 +3512,27 @@ fn workspace_busy_status_alpha(time: f64) -> u8 {
     let opacity = WORKSPACE_TAB_BUSY_PULSE_MIN
         + (1.0 - WORKSPACE_TAB_BUSY_PULSE_MIN) * (phase as f32 * 0.5 + 0.5);
     (opacity * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// The time until the pulse has changed by a step. Each step changes it as much:
+/// frames at even times would show almost nothing new where it turns, and one
+/// draws the whole window.
+fn next_busy_step(time: f64) -> std::time::Duration {
+    use std::f64::consts::PI;
+    // From where it is dimmest to where it is brightest, or back.
+    let half = WORKSPACE_TAB_BUSY_PULSE_PERIOD / 2.0;
+    let gone = (time + half / 2.0).rem_euclid(half);
+    let changed = (1.0 - (gone / half * PI).cos()) / 2.0;
+    // A frame that comes just before its step is taken for it.
+    let step = (changed * BUSY_PULSE_STEPS + 0.1).floor() + 1.0;
+    // After the last step comes the first one of the way back.
+    let (step, turn) = if step > BUSY_PULSE_STEPS {
+        (1.0, half)
+    } else {
+        (step, 0.0)
+    };
+    let at = turn + (1.0 - 2.0 * step / BUSY_PULSE_STEPS).acos() / PI * half;
+    std::time::Duration::from_secs_f64((at - gone).max(0.01))
 }
 
 /// A tab's width before the strip runs short. The status dot fits the room every
@@ -3739,9 +3763,15 @@ fn most_urgent_status(sessions: &[SessionActivity]) -> Option<SessionActivity> {
 
 /// The pulsing color of what is busy now, which keeps the window repainting.
 pub(crate) fn busy_dot_color(ui: &Ui) -> Color32 {
-    ui.ctx()
-        .request_repaint_after(crate::metrics::BUSY_REPAINT_INTERVAL);
-    let alpha = workspace_busy_status_alpha(ui.input(|input| input.time));
+    let time = ui.input(|input| input.time);
+    // Beside a turning globe it shows in the frames of that one.
+    let next = if theme::globe_turns(ui.ctx()) {
+        crate::metrics::BUSY_REPAINT_INTERVAL
+    } else {
+        next_busy_step(time)
+    };
+    ui.ctx().request_repaint_after(next);
+    let alpha = workspace_busy_status_alpha(time);
     fade_color(theme::ACCENT, f32::from(alpha) / 255.0)
 }
 
@@ -10884,6 +10914,30 @@ mod tests {
             workspace_busy_status_alpha(sample + period),
             "the pulse must repeat with its period"
         );
+    }
+
+    #[test]
+    fn workspace_busy_status_pulse_asks_only_for_frames_that_show_it() {
+        let alpha = |time| i32::from(workspace_busy_status_alpha(time));
+        let even = (0..1800).map(|at| f64::from(at) / 1000.0);
+        let greatest = even
+            .map(|time| (alpha(time + 0.05) - alpha(time)).abs())
+            .max()
+            .unwrap();
+        // Frames come a little late, or as the display allows.
+        for late in [0.0, 0.002, 0.008] {
+            let (mut time, mut frames, mut seen) = (0.3, 0, (255, 0));
+            while time < 18.3 {
+                let next = time + next_busy_step(time).as_secs_f64() + late;
+                let changed = (alpha(next) - alpha(time)).abs();
+                assert!(changed <= greatest + 3, "{changed} at {time}");
+                time = next;
+                frames += 1;
+                seen = (seen.0.min(alpha(time)), seen.1.max(alpha(time)));
+            }
+            assert!((200..=245).contains(&frames), "{frames} in ten periods");
+            assert!(seen.0 <= 92 && seen.1 >= 252, "{seen:?}");
+        }
     }
 
     #[test]

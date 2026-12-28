@@ -69,8 +69,10 @@ fn text_is_drawn_at_most_thirty_times_a_second() {
         if text != last {
             drawn += 1;
             last = text;
+        } else {
+            // Text waits, and has a frame of its own to come.
+            assert!(bench.delay <= TEXT_INTERVAL, "{:?}", bench.delay);
         }
-        assert!(bench.delay <= TEXT_INTERVAL + Duration::from_millis(20));
     }
     assert!((20..=32).contains(&drawn), "{drawn} times in a second");
     // The last words are not forgotten.

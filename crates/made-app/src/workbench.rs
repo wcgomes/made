@@ -12401,9 +12401,15 @@ mod tests {
         for in_use in [true, false] {
             panel.bench.browser_mut().pretend.as_mut().unwrap().in_use = in_use;
             // It ends where it began, within one step.
-            let output = (0..90).map(|_| panel.idle()).last().unwrap();
-            let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
-            assert_eq!(delay <= crate::metrics::BUSY_REPAINT_INTERVAL, in_use);
+            let delays = (0..90).map(|_| {
+                let output = panel.idle();
+                output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+            });
+            let delays: Vec<Duration> = delays.collect();
+            // The dot asks for no frames besides those of the globe.
+            let turns = |delay: &Duration| *delay == crate::metrics::BUSY_REPAINT_INTERVAL;
+            assert_eq!(delays[60..].iter().all(turns), in_use, "{delays:?}");
+            assert_eq!(delays.last().is_some_and(turns), in_use);
         }
         // Who sees the page is told in words.
         let mut panel = Commenting::new(BrowserLayout::Split);
@@ -12413,7 +12419,8 @@ mod tests {
             let output = (0..90).map(|_| panel.idle()).last().unwrap();
             assert_eq!(text_rect(&output, "In use by the agent").is_some(), in_use);
             let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
-            assert_eq!(delay <= crate::metrics::BUSY_REPAINT_INTERVAL, in_use);
+            // The dot pulses.
+            assert_eq!(delay < Duration::from_millis(250), in_use);
         }
 
         // Before the first mark the button says why it waits, and F6 leaves it.

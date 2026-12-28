@@ -66,7 +66,22 @@ The complete app in a release build, in a window of its own, same computer, with
 
 The goal of 1.2 times the terminal's processor use is not met: it is 2.2 times, and 1.6 times when lines glide at 30 frames per second. A profile shows no single waste: most of a frame is drawing the window through the graphics card, about a fifth is the chat. The frames of the gliding are the difference that can be chosen. The user chose to keep 60 frames per second for its smoothness, and accepts the cost (2026-12-28). Before this measurement the gliding asked for each next frame at once and ran without limit when the display did not hold it back. The conversation of 2,000 messages added 10 MB. At rest no frame ran, or one in 10 seconds.
 
-Not measured: with the display on, on Windows and on Linux, and with a real agent working.
+Then the frames that show nothing new were looked for (2026-12-28, display off, processor instructions, which vary less than time):
+
+| | Before | After |
+|---|---|---|
+| The agent only thinks | 19 frames per second, 0.040 G/s | 13, 0.026 G/s |
+| An answer of 300 bytes per second, about the pace of an agent | 46, 0.118 G/s | 48, 0.116 G/s |
+| An answer of 2 KB per second | 61, 0.274 G/s | 63, 0.265 G/s |
+
+- The pulsing dot asks for a frame when it has changed by a step, and not every 50 ms. No step is greater than the greatest was.
+- The release is optimized across crates: a frame is about 5% cheaper and the program 13% smaller. A release build takes 1.3 to 1.8 times as long.
+
+With the display on, before these two changes and in one run each, the chat used 17.9% of a core and the terminal 11.6% for the same text: 1.5 times.
+
+Looked at and left as it is: a frame in which nothing moves costs about 2 million instructions with the display off, about three quarters of them outside Made's interface, in eframe, wgpu and the system. Keeping the finished lines of a growing paragraph would save at most about 5% of an answer, against a risk for selection, links and line breaks; a paragraph is laid out once for each piece that arrives, and only the cells of a growing table more often, because its columns change. The end of a glide has no two frames alike. What would still save is fewer frames for the gliding, which the user can see.
+
+Not measured: Windows and Linux, and with a real agent working.
 
 `RenderedView` cannot be used as it is: it waits 150 ms after the last change, which a steady answer never grants, parses the whole document on each change, and owns its scroll area. Its parser, highlighter, row layout and painting can be separated and shared.
 

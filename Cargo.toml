@@ -22,3 +22,10 @@ version = "0.0.0-dev"
 edition = "2021"
 license = "MIT"
 publish = false
+
+# A frame draws the whole window, many times a second while an agent works:
+# optimizing across crates makes one about 5% cheaper and the program smaller,
+# for a release build that takes longer.
+[profile.release]
+lto = "thin"
+codegen-units = 1

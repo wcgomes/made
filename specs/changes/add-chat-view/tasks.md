@@ -13,7 +13,7 @@ One branch, `feat/chat-view`, and one pull request, on which the user tries the 
 - One reader thread per connection. It wakes the window through `wake::wake_paced`, and only for the visible tab or a change of status.
 - No conversation content in `Debug` output, errors, logs or panics: content types print their kind and length only.
 - Bounds: 8 MiB for one protocol message, 256 KiB of shown output per tool call with the rest dropped in the middle and said so, 64 MiB of decoded images per window.
-- Text at 30 frames per second at most, motion at the display's rate, motions of at most 200 ms.
+- Text at 30 frames per second at most, motion at the display's rate (the gliding of arriving lines at about 60 at most), motions of at most 200 ms.
 - The strings that `scope_boundary.rs` and `integration_modules.rs` ban change only as far as the modified `V1 Scope Boundary` allows: other agents stay banned.
 - Tests that need a real agent are `#[ignore]`, use a throwaway folder, and delete the sessions they create by identifier.
 - Interface texts are English and name no protocol. `cargo fmt`, `clippy -D warnings` and the complete test suite pass at every checkpoint.

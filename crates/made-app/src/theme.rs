@@ -1875,6 +1875,17 @@ pub fn globe_action(
     )
 }
 
+fn turning_id() -> egui::Id {
+    egui::Id::unique("made-globe-turns")
+}
+
+/// Whether a globe turned in this pass or the last one, and so keeps the window
+/// repainting.
+pub(crate) fn globe_turns(ctx: &egui::Context) -> bool {
+    let turned = ctx.data(|data| data.get_temp::<u64>(turning_id()));
+    turned.is_some_and(|pass| ctx.cumulative_pass_nr().saturating_sub(pass) <= 1)
+}
+
 /// How far apart the globe's meridians are.
 const GLOBE_STEP: f32 = std::f32::consts::FRAC_PI_3;
 const GLOBE_RADIUS: f32 = 5.75;
@@ -1904,6 +1915,8 @@ fn globe_turn(ui: &Ui, id: egui::Id, turning: bool) -> Option<f32> {
     ui.data_mut(|data| data.insert_temp(id, (began, ends)));
     ui.ctx()
         .request_repaint_after(crate::metrics::BUSY_REPAINT_INTERVAL);
+    let pass = ui.ctx().cumulative_pass_nr();
+    ui.data_mut(|data| data.insert_temp(turning_id(), pass));
     Some(((now - began) / STEP_SECONDS).fract() as f32)
 }
 
