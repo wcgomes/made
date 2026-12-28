@@ -29,6 +29,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod acp;
 mod change;
 pub mod claude;
 mod connection;

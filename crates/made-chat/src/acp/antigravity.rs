@@ -1,0 +1,189 @@
+//! Antigravity: its published program with `acp`.
+//!
+//! It asks questions with the protocol's forms and tells nothing beyond the
+//! protocol. So a background command or subagent is a call that takes long, in
+//! an answer that ends after it, and a plan is a file that the agent asks
+//! about in its answer.
+
+use std::process::Command;
+use std::sync::mpsc::Sender;
+
+use serde_json::Value;
+
+use super::{calls, flag, is_settled, list, string, text_block, Agent, Output, Role};
+use crate::{
+    ChatError, CommandKind, Connection, Event, ImageLimits, Open, Question, QuestionOption, Text,
+    ToolUse, Waker, Written,
+};
+
+/// The oldest version whose messages the connection was made for.
+pub const NEEDED: &str = "1.6.4";
+
+const IMAGES: ImageLimits = ImageLimits {
+    bytes: 5_000_000,
+    per_prompt: 5,
+    media_types: &["image/png", "image/jpeg", "image/webp"],
+};
+
+/// The commands of the program itself. It lists skills beside them without
+/// saying which is which.
+const COMMANDS: [&str; 11] = [
+    "goal", "compact", "schedule", "browser", "plan", "grill-me", "teamwork", "learn", "boost",
+    "swarm", "usage",
+];
+
+/// Nothing to see, but the message no longer begins with `/`: the program
+/// looks past blanks and empty parts for a command.
+const PLAIN: char = '\u{200b}';
+
+/// Opens a conversation with Antigravity. See [`Connection`].
+///
+/// # Errors
+///
+/// Fails with [`crate::Reason::NotStarted`] when the program cannot be
+/// started.
+pub fn open(
+    open: Open,
+    events: Sender<Event>,
+    waker: Waker,
+) -> Result<Box<dyn Connection>, ChatError> {
+    let mut command = Command::new(&open.program);
+    command.arg("acp").args(&open.arguments);
+    super::open(Box::new(Antigravity), command, open, events, waker)
+}
+
+struct Antigravity;
+
+impl Agent for Antigravity {
+    fn needed(&self) -> &'static str {
+        NEEDED
+    }
+
+    fn version<'a>(&self, hello: &'a Value) -> Option<&'a str> {
+        string(hello.get("agentInfo")?, "version")
+    }
+
+    fn images(&self) -> ImageLimits {
+        IMAGES
+    }
+
+    fn is_missing(&self, error: &Value) -> bool {
+        error.get("code").and_then(Value::as_i64) == Some(-32002)
+    }
+
+    fn plain(&self, text: &str) -> Vec<Value> {
+        vec![text_block(&format!("{PLAIN}{text}"))]
+    }
+
+    fn written<'a>(&self, text: &'a str) -> &'a str {
+        text.strip_prefix(PLAIN).unwrap_or(text)
+    }
+
+    fn role(&self, call: &Value) -> Role {
+        let input = call.get("rawInput").unwrap_or(&Value::Null);
+        let given = |key: &str| string(input, key);
+        let name = string(call, "name")
+            .or_else(|| string(call, "title"))
+            .unwrap_or("Unknown tool");
+        let description = given("toolSummary").map(Text::from);
+        let (what, told): (_, &[&str]) = match name {
+            "run_command" => (
+                ToolUse::Command {
+                    command: given("CommandLine").unwrap_or_default().into(),
+                    directory: given("Cwd").map(Into::into),
+                },
+                &["CommandLine", "Cwd", "WaitMsBeforeAsync", "toolSummary"],
+            ),
+            "read_file" if given("Path").is_some() => (
+                ToolUse::Read(given("Path").unwrap_or_default().into()),
+                &["Path", "toolSummary"],
+            ),
+            "write_file" | "edit_file" if given("Path").is_some() => (
+                ToolUse::Edit(vec![given("Path").unwrap_or_default().into()]),
+                &[
+                    "Path",
+                    "Content",
+                    "Overwrite",
+                    "Target",
+                    "Replacement",
+                    "toolSummary",
+                ],
+            ),
+            "invoke_subagent" => {
+                let role = given("Role").or(given("TypeName")).unwrap_or(name);
+                (ToolUse::Delegate(role.into()), &[])
+            }
+            "ask_question" => return Role::Question(questions(input)),
+            _ => return calls::role(call, name),
+        };
+        Role::Tool {
+            what,
+            description,
+            told,
+        }
+    }
+
+    /// Of a command the program tells the time and the exit code in words
+    /// before the output.
+    fn output(&self, call: &Value) -> Output {
+        let raw = call.get("rawOutput").unwrap_or(&Value::Null);
+        let exit_code = raw.get("exit_code").and_then(Value::as_i64);
+        let Some(told) = string(raw, "output").filter(|_| exit_code.is_some()) else {
+            return Output::from_content(call);
+        };
+        let text = match told.split_once("\n\nCommand output:\n") {
+            Some((head, output)) if head.contains("Command exited with code") => output,
+            _ if told.trim_end().ends_with("No output from the command.") => "",
+            _ => told,
+        };
+        Output {
+            text: Some(text.to_owned()),
+            exit_code: exit_code
+                .filter(|_| is_settled(call))
+                .and_then(|code| i32::try_from(code).ok()),
+            task: None,
+        }
+    }
+
+    fn is_refused(&self, call: &Value) -> bool {
+        string(call, "rawOutput").is_some_and(|text| text.contains("user denied permission"))
+    }
+
+    fn written_for<'a>(&self, property: &'a str) -> Option<&'a str> {
+        property.strip_suffix("_other")
+    }
+
+    fn skips_approvals(&self, mode: &str) -> bool {
+        mode == "auto"
+    }
+
+    fn command(&self, command: &Value) -> Option<CommandKind> {
+        Some(if COMMANDS.contains(&string(command, "name")?) {
+            CommandKind::Command
+        } else {
+            CommandKind::Skill
+        })
+    }
+}
+
+/// The questions of a call. A form with fields follows, except in the history.
+fn questions(input: &Value) -> Vec<Question> {
+    list(input, "questions")
+        .iter()
+        .enumerate()
+        .map(|(index, question)| {
+            let options = list(question, "options")
+                .iter()
+                .filter_map(Value::as_str)
+                .enumerate()
+                .map(|(index, label)| QuestionOption::new((index + 1).to_string(), label));
+            let text = string(question, "question").unwrap_or_default();
+            let id = format!("q{}", index + 1);
+            let mut shown = Question::new(id, text, options.collect());
+            shown.multiple = flag(question, "is_multi_select");
+            shown.written = Written::Text;
+            shown.required = false;
+            shown
+        })
+        .collect()
+}
