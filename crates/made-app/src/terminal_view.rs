@@ -200,6 +200,9 @@ pub struct TerminalPane {
     /// The host decided a clean exit of this remote child is not answered by
     /// a replacement shell or by closing the tab, so the exit banner shows.
     exit_banner_forced: bool,
+    /// The child was handed over to be ended: the pane only shows what is on
+    /// it until another view takes its place.
+    still: bool,
     /// Why the host could not start a shell after this remote child ended.
     open_shell_failure: Option<String>,
     options: PtyOptions,
@@ -360,6 +363,7 @@ impl TerminalPane {
             pending_image_png: None,
             remote_image_hint_shown: false,
             exit_banner_forced: false,
+            still: false,
             open_shell_failure: None,
             options,
             target: TerminalTarget::Shell,
@@ -440,6 +444,7 @@ impl TerminalPane {
             pending_image_png: None,
             remote_image_hint_shown: false,
             exit_banner_forced: false,
+            still: false,
             open_shell_failure: None,
             options,
             target,
@@ -1567,6 +1572,15 @@ impl TerminalPane {
         self.write_paste(path, log)
     }
 
+    /// Hand over the local child, to be ended away from the interface. The
+    /// pane keeps its picture and takes no input.
+    pub(crate) fn take_child(&mut self) -> Option<PtyProcess> {
+        self.pending_input.clear();
+        self.input_notice = None;
+        self.still = true;
+        self.pty.take()
+    }
+
     /// Terminate and reap the child. Idempotent.
     pub fn terminate(&mut self, log: &mut DiagnosticLog) {
         self.pending_input.clear();
@@ -1809,7 +1823,9 @@ impl TerminalPane {
                     .interact_pos()
                     .is_some_and(|pos| pane_rect.contains(pos) && !excluded(pos))
         });
-        if response.clicked() || pointer_pressed {
+        if self.still {
+            // Nothing takes input any more.
+        } else if response.clicked() || pointer_pressed {
             response.request_focus();
         } else if ctx.memory(|memory| memory.focused().is_none()) {
             // The terminal is the primary input surface. Give it focus on the
@@ -1831,7 +1847,7 @@ impl TerminalPane {
             );
         });
         let window_focused = ctx.input(|input| input.viewport().focused.unwrap_or(true));
-        let focused = response.has_focus() && window_focused;
+        let focused = response.has_focus() && window_focused && !self.still;
         if focused != self.focused {
             self.focused = focused;
             if focused {
@@ -1851,15 +1867,17 @@ impl TerminalPane {
         if output.input_sent {
             ctx.request_repaint();
         }
-        self.process_pointer(
-            &ctx,
-            &response,
-            content.grid_rect,
-            cell_metrics,
-            platform,
-            log,
-            &mut output,
-        );
+        if !self.still {
+            self.process_pointer(
+                &ctx,
+                &response,
+                content.grid_rect,
+                cell_metrics,
+                platform,
+                log,
+                &mut output,
+            );
+        }
         let pane_hovered = response.hovered();
         // The kept snapshot is moved out for the frame so the rest of it can
         // borrow the pane; it must be updated before the damage is taken.

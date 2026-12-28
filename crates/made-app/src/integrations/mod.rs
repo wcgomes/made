@@ -133,6 +133,13 @@ pub trait Integration: Sync + 'static {
         None
     }
 
+    /// The connection that shows the program's conversations in the chat mode of
+    /// a tab, for an integration that also declares a session program. `None`
+    /// leaves its tabs in terminal mode.
+    fn chat(&self) -> Option<ChatDecl> {
+        None
+    }
+
     /// How the integration takes part in explorer-root follow.
     fn follow(&self) -> FollowKind {
         FollowKind::None
@@ -206,6 +213,61 @@ pub trait Integration: Sync + 'static {
     fn reason_is_absence(&self, _reason_code: &str) -> bool {
         false
     }
+}
+
+/// Opens a connection to the agent. What it reports goes to the sender.
+pub type OpenChat = fn(
+    made_chat::Open,
+    std::sync::mpsc::Sender<made_chat::Event>,
+    made_chat::Waker,
+) -> Result<Box<dyn made_chat::Connection>, made_chat::ChatError>;
+
+/// How an integration shows its conversations in the chat (CV-01, AIA-07).
+#[derive(Clone, Copy)]
+pub struct ChatDecl {
+    /// Opens a conversation. It does not wait for the agent.
+    pub open: OpenChat,
+    /// Whose the process is that the connection starts.
+    pub process: ChatProcess,
+    /// The documented options with which the program begins or resumes a
+    /// conversation in a given model, effort, mode or permission mode. Each
+    /// goes before its value, as an argument of its own.
+    pub options: &'static [(made_chat::OptionKind, &'static str)],
+    pub permission: PermissionScope,
+    /// How the permission mode of an interface that has ended is learned.
+    pub recorded: Option<RecordedPermission>,
+}
+
+/// Reads the permission mode that a program writes into its stored
+/// conversation when its interface ends.
+#[derive(Clone, Copy)]
+pub struct RecordedPermission {
+    /// The length of the stored conversation of a folder and identifier.
+    pub length: fn(&Path, &str) -> Option<u64>,
+    /// The mode written after that length.
+    pub since: fn(&Path, &str, u64) -> Option<String>,
+    /// The mode that asks before everything, for when none was written.
+    pub strictest: &'static str,
+}
+
+/// The process behind a chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatProcess {
+    /// It belongs to the tab and gets the variables of its direct launch.
+    OfTab,
+    /// A service that the program shares between its windows and that outlives
+    /// the tab: it gets no variable of a tab.
+    Shared,
+}
+
+/// Where the program keeps how much it asks before it acts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionScope {
+    /// With the conversation or the configuration: both modes ask alike.
+    Conversation,
+    /// In each process: a new one asks as its options or the user's
+    /// configuration say, whatever the earlier one did.
+    Process,
 }
 
 /// The pill and the one sentence beside it on a diagnostics row.
@@ -442,6 +504,26 @@ pub fn apply_contributions(contributions: &[EnvContribution], options: PtyOption
         .iter()
         .rev()
         .fold(options, |options, contribution| contribution.apply(options))
+}
+
+/// The variables of `contributions` for a process that is not a terminal's,
+/// with the precedence of [`apply_contributions`]. One to be removed is set to
+/// nothing, which its readers take as absent: the interface of a chat
+/// connection has no way to remove one.
+pub(crate) fn contributed_environment(
+    contributions: &[EnvContribution],
+) -> Vec<(OsString, OsString)> {
+    let mut environment = std::collections::BTreeMap::new();
+    for contribution in contributions.iter().rev() {
+        environment.extend(contribution.set.iter().cloned());
+        for key in &contribution.strip {
+            environment.remove(std::ffi::OsStr::new(key));
+            if std::env::var_os(key).is_some() {
+                environment.insert(key.into(), OsString::new());
+            }
+        }
+    }
+    environment.into_iter().collect()
 }
 
 /// The core `BROWSER` contribution of a local shell or TUI launch. It is not an
@@ -774,6 +856,13 @@ pub trait TabState: Any + Send {
         _covered: bool,
         _ctx: &mut LaunchCtx<'_>,
     ) -> EnvContribution {
+        EnvContribution::default()
+    }
+
+    /// The variables for the process of a chat, which reports for itself what
+    /// the integration's channels report for a terminal: those of a direct
+    /// launch without the binding to such a channel.
+    fn prepare_chat(&mut self, _ctx: &mut LaunchCtx<'_>) -> EnvContribution {
         EnvContribution::default()
     }
 

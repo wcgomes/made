@@ -5,12 +5,13 @@ pub(crate) mod follow;
 pub(crate) mod plugin;
 pub(crate) mod tab;
 
+use made_chat::OptionKind;
 use made_remote::sessions::SessionProgram;
 
 use super::{
-    AppInit, AppState, Descriptor, DiagnosticsDecl, FollowKind, FollowPolicy, Integration,
-    IntegrationList, Mark, OnUnusable, Rank, RowDecl, Slots, TabInit, TabState, WhileOutranked,
-    GROK,
+    AppInit, AppState, ChatDecl, ChatProcess, Descriptor, DiagnosticsDecl, FollowKind,
+    FollowPolicy, Integration, IntegrationList, Mark, OnUnusable, PermissionScope, Rank, RowDecl,
+    Slots, TabInit, TabState, WhileOutranked, GROK,
 };
 use crate::app::{AppModel, WorkspaceId};
 use crate::tui::TerminalTarget;
@@ -44,6 +45,21 @@ impl Integration for Grok {
 
     fn session_program(&self) -> Option<SessionProgram> {
         Some(SessionProgram::Grok)
+    }
+
+    /// The program does not tell in which permission mode it is.
+    fn chat(&self) -> Option<ChatDecl> {
+        Some(ChatDecl {
+            open: made_chat::grok::open,
+            process: ChatProcess::OfTab,
+            options: &[
+                (OptionKind::Model, "--model"),
+                (OptionKind::Effort, "--reasoning-effort"),
+                (OptionKind::Permission, "--permission-mode"),
+            ],
+            permission: PermissionScope::Process,
+            recorded: None,
+        })
     }
 
     fn conversation_variable(&self) -> Option<&'static str> {

@@ -19,6 +19,7 @@ mod tools;
 mod transcript;
 
 use std::fmt::Write as _;
+use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc::Sender;
 
@@ -26,6 +27,25 @@ use crate::{ChatError, Connection, Event, Open, OptionKind, Outlet, Reason, Wake
 
 /// The oldest version whose messages the connection was made for.
 pub const NEEDED: &str = "2.1.358";
+
+/// How long the stored conversation is, for [`permission_since`].
+pub fn stored_length(folder: &Path, id: &str) -> Option<u64> {
+    files(folder, id)?.length()
+}
+
+/// The permission mode that the program wrote into the stored conversation
+/// after it was `from` bytes long. Its interface writes a change only when it
+/// ends, so an earlier record can name a mode that is no longer in use.
+pub fn permission_since(folder: &Path, id: &str, from: u64) -> Option<String> {
+    files(folder, id)?.permission_since(from)
+}
+
+fn files(folder: &Path, id: &str) -> Option<transcript::Files> {
+    if !transcript::is_plain(id) {
+        return None;
+    }
+    transcript::Files::find(&transcript::data_directory(&[])?, folder, id)
+}
 
 /// Opens a conversation with Claude Code. See [`Connection`].
 ///

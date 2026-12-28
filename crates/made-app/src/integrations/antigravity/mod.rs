@@ -8,9 +8,9 @@ pub(crate) mod tab;
 use made_remote::sessions::SessionProgram;
 
 use super::{
-    AppInit, AppState, Descriptor, DiagnosticsDecl, FollowKind, FollowPolicy, Integration,
-    IntegrationList, Mark, OnUnusable, Rank, RowDecl, RowReport, Slots, TabInit, TabState,
-    WhileOutranked, ANTIGRAVITY,
+    AppInit, AppState, ChatDecl, ChatProcess, Descriptor, DiagnosticsDecl, FollowKind,
+    FollowPolicy, Integration, IntegrationList, Mark, OnUnusable, PermissionScope, Rank, RowDecl,
+    RowReport, Slots, TabInit, TabState, WhileOutranked, ANTIGRAVITY,
 };
 use crate::diagnostics::DiagnosticsPill;
 use crate::tui::TerminalTarget;
@@ -42,6 +42,18 @@ impl Integration for Antigravity {
 
     fn session_program(&self) -> Option<SessionProgram> {
         Some(SessionProgram::Antigravity)
+    }
+
+    /// Its options name models and modes differently from its connection, so
+    /// none is passed on.
+    fn chat(&self) -> Option<ChatDecl> {
+        Some(ChatDecl {
+            open: made_chat::antigravity::open,
+            process: ChatProcess::OfTab,
+            options: &[],
+            permission: PermissionScope::Process,
+            recorded: None,
+        })
     }
 
     fn conversation_variable(&self) -> Option<&'static str> {

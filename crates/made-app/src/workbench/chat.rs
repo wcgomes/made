@@ -1,0 +1,2078 @@
+//! The two modes of an agent tab: the agent's interface in the terminal, or
+//! the chat, which Made draws from a connection to the same agent.
+//!
+//! Exactly one of them runs. What belongs to the terminal alone is the pane
+//! with its child and the integrations' [`TabState`]s with their channels;
+//! what belongs to the chat alone is [`Chat`]. Everything else of the
+//! [`Workbench`] is the tab's and stays through a switch. A switch ends one
+//! side on a thread of its own, waits for that in [`Step::Ending`], and starts
+//! the other with new state. Meanwhile the content of the old side stays on
+//! screen: the pane without its child in [`Modes::still`], or the conversation.
+
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use made_chat::{
+    Action, Activity, ChatError, Connection, Conversation, ConversationId, Event, Image,
+    ImageSource, Open, OptionKind, Prompt, PromptId, QueuedState, Reason, TaskKind, TaskState,
+    ValueId, Wake,
+};
+use made_platform::{Clipboard, Platform};
+use made_remote::sessions::{directory_state, valid_session_id, DirectoryState, SessionProgram};
+
+use super::files::Finder;
+use super::{IntegrationState, RootSwitchOrigin, SessionFocusController, SessionMap, Workbench};
+use crate::chat_view::{ChatIntent, ChatView};
+use crate::diagnostics::{DiagnosticLog, LogLevel};
+use crate::folder_trust::{Coverage, Reach};
+use crate::integrations::{
+    contributed_environment, ChatDecl, ChatProcess, FollowKind, IntegrationRef, LaunchCtx,
+    PermissionScope, Presentation, Slots, TabInit,
+};
+use crate::sanitize::sanitize_display;
+use crate::session_map::SessionActivity;
+use crate::tab_mode::{Claim, Ended, Key, TabMode, TabModes};
+use crate::terminal_view::TerminalPane;
+use crate::tui::{ResumeSession, TerminalTarget};
+
+/// The time between frames for text that arrives.
+const TEXT_PACE: Duration = Duration::from_millis(33);
+/// Events of one frame; the rest comes in the next.
+const MAX_EVENTS: usize = 2_000;
+/// A program that ends with an error this soon after a switch did not open the
+/// conversation.
+const OPENING: Duration = Duration::from_secs(10);
+/// A terminal that shows nothing for this long takes the place of the chat
+/// anyway.
+const SILENT_START: Duration = Duration::from_secs(3);
+
+/// A mode, and what a switch between both keeps.
+pub(crate) struct Modes {
+    shared: TabModes,
+    mode: TabMode,
+    /// The chat side. It stays, without a connection, while the terminal runs,
+    /// for the text that the user has typed.
+    chat: Option<Box<Chat>>,
+    /// The terminal that ended, for as long as the chat has nothing to show.
+    pub(super) still: Option<TerminalPane>,
+    step: Option<Step>,
+    ask: Option<Ask>,
+    /// Why the terminal did not open after a switch.
+    failure: Option<String>,
+    /// Model, effort and permission mode that the chat had, for the program in
+    /// the terminal.
+    carried: Vec<(OptionKind, ValueId)>,
+    /// When the program in the terminal started.
+    launched_at: Option<Instant>,
+    /// It started after a switch and may still fail to open the conversation.
+    opening: bool,
+    /// How the tab was called before a switch, until the new side tells.
+    kept_name: Option<KeptName>,
+    /// What the user did in the frame that is being drawn.
+    intents: Vec<ChatIntent>,
+    replies: Vec<Reply>,
+    /// Counts the switches, for the motion of each.
+    pub(super) serial: u64,
+    close_ready: bool,
+}
+
+struct KeptName {
+    title: Option<String>,
+    session: Option<String>,
+}
+
+enum Step {
+    /// The user switches when the agent has finished, and agreed to what these
+    /// lines say.
+    WhenIdle { agreed: Vec<String> },
+    /// The side in `mode` ends.
+    Ending {
+        /// `None` when nothing had to end.
+        ended: Option<Ended>,
+        log: Arc<Mutex<DiagnosticLog>>,
+        session: Option<String>,
+        /// The permission mode in which the terminal ended.
+        permission: Arc<Mutex<Option<ValueId>>>,
+        /// The chat goes on in the model, effort and permission mode it had.
+        carry: bool,
+    },
+    /// The side in `mode` has started and shows nothing yet.
+    Arriving { since: Instant },
+}
+
+/// A question about the tab.
+enum Ask {
+    Working { lines: Vec<String> },
+    Losses { lines: Vec<String> },
+    Trust { coverage: Coverage, then: Then },
+    Close,
+}
+
+/// What waits for the answer about a folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Then {
+    Open,
+    Send,
+    Switch,
+}
+
+/// The answers of the tab's cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reply {
+    StopAndSwitch,
+    SwitchWhenDone,
+    Switch,
+    Stay,
+    Trust,
+    NotNow,
+    UseTerminal,
+    UseChat,
+    TryAgain,
+    ShowTerminal,
+    CancelWaiting,
+    CloseTab,
+    KeepOpen,
+    /// The switch button.
+    Toggle,
+}
+
+/// How a card stands over the content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardPlace {
+    /// It takes all input until it is answered.
+    Dialog,
+    /// In the middle of an empty tab.
+    Page,
+    /// Below the content, which can be read.
+    Foot,
+}
+
+/// A question, a failure or a state of the tab with the ways on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabCard {
+    pub title: String,
+    pub lines: Vec<String>,
+    /// The first is the proposed one. The last is what Escape does in a dialog.
+    pub actions: Vec<(Reply, &'static str)>,
+    pub place: CardPlace,
+}
+
+/// The switch of an agent tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModeSwitch {
+    pub to: TabMode,
+    /// Why it cannot be used now, or what else to know.
+    pub hint: Option<String>,
+    pub enabled: bool,
+}
+
+/// What an agent tab shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Content {
+    Terminal,
+    /// The terminal that ended.
+    Still,
+    /// The conversation; `live` when it takes input.
+    Chat {
+        live: bool,
+    },
+}
+
+#[derive(Default)]
+struct Chat {
+    view: ChatView,
+    conversation: Conversation,
+    link: Link,
+    /// The conversation to open; `None` begins one.
+    wanted: Option<String>,
+    /// The agent has the conversation, so that it can be opened again.
+    begun: bool,
+    /// Where the program runs.
+    folder: PathBuf,
+    /// For the next connection.
+    keep: Vec<(OptionKind, ValueId)>,
+    /// The user did not trust the folder of the messages that wait.
+    declined: bool,
+    followed: Option<(Option<String>, PathBuf)>,
+    sent_at: Option<Instant>,
+    finder: Option<Finder>,
+    files: Vec<PathBuf>,
+    files_for: String,
+    pasted: Option<Receiver<Result<Image, &'static str>>>,
+}
+
+#[derive(Default)]
+enum Link {
+    #[default]
+    None,
+    /// An earlier process of the conversation is still ending.
+    Waiting,
+    Open {
+        connection: Box<dyn Connection>,
+        events: Receiver<Event>,
+    },
+}
+
+impl Chat {
+    fn id(&self) -> Option<String> {
+        let id = self.conversation.id().map(|id| id.as_str().to_owned());
+        id.or_else(|| self.wanted.clone())
+    }
+
+    /// The options in use, for a process that takes the conversation over.
+    fn options_in_use(&self) -> Vec<(OptionKind, ValueId)> {
+        [
+            OptionKind::Model,
+            OptionKind::Effort,
+            OptionKind::Mode,
+            OptionKind::Permission,
+        ]
+        .into_iter()
+        .filter_map(|kind| {
+            let value = self.conversation.option(kind)?.current.clone()?;
+            is_plain_value(&value).then_some((kind, value))
+        })
+        .collect()
+    }
+
+    /// Gives an action to the agent, or puts it back.
+    fn dispatch(&mut self, action: Action) {
+        if let Link::Open { connection, .. } = &self.link {
+            if matches!(action, Action::Prompt { .. }) {
+                self.sent_at = Some(Instant::now());
+            }
+            self.conversation.dispatch(connection.as_ref(), action);
+        }
+    }
+
+    fn waiting_messages(&self) -> usize {
+        let queue = self.conversation.queue().iter();
+        queue
+            .filter(|queued| !matches!(queued.state(), QueuedState::Sending))
+            .count()
+    }
+
+    fn has_failed(&self) -> bool {
+        matches!(self.conversation.activity(), Activity::Ended(_))
+    }
+
+    fn fail(&mut self, error: ChatError) {
+        self.link = Link::None;
+        self.conversation
+            .apply(Event::Activity(Activity::Ended(error)));
+    }
+}
+
+/// Whether a value can stand after an option on a command line.
+fn is_plain_value(value: &ValueId) -> bool {
+    let value = value.as_str();
+    !value.is_empty() && !value.starts_with('-') && !value.contains(char::is_control)
+}
+
+impl Modes {
+    pub(super) fn new(shared: TabModes, mode: TabMode) -> Self {
+        Self {
+            shared,
+            mode,
+            chat: None,
+            still: None,
+            step: None,
+            ask: None,
+            failure: None,
+            carried: Vec::new(),
+            launched_at: None,
+            opening: false,
+            kept_name: None,
+            intents: Vec::new(),
+            replies: Vec::new(),
+            serial: 0,
+            close_ready: false,
+        }
+    }
+
+    /// The tab shows the side that it switched to.
+    pub(super) fn is_settled(&self) -> bool {
+        self.still.is_none()
+            && !matches!(self.step, Some(Step::Ending { .. } | Step::Arriving { .. }))
+    }
+
+    /// The program in the terminal has started, and nothing was sent to it.
+    pub(crate) fn note_launch(&mut self) {
+        self.launched_at = Some(Instant::now());
+    }
+
+    /// The agent left the tab to a shell.
+    pub(super) fn leave_agent(&mut self) {
+        let shared = self.shared.clone();
+        *self = Self {
+            serial: self.serial,
+            ..Self::new(shared, TabMode::Terminal)
+        };
+    }
+}
+
+impl Workbench {
+    /// Whether this tab shows its agent in the terminal or in the chat. A
+    /// shell and an SSH tab are always in terminal mode.
+    pub fn mode(&self) -> TabMode {
+        self.modes.mode
+    }
+
+    /// The conversation of the chat, while the tab has one.
+    pub fn conversation(&self) -> Option<&Conversation> {
+        self.modes.chat.as_ref().map(|chat| &chat.conversation)
+    }
+
+    /// The agent of this tab and its chat, when it can have one.
+    fn chat_entry(&self) -> Option<(IntegrationRef, SessionProgram, ChatDecl)> {
+        let TerminalTarget::Tui(tui) = self.terminal_target else {
+            return None;
+        };
+        Some((tui, tui.session_program()?, tui.chat()?))
+    }
+
+    fn agent_label(&self) -> &'static str {
+        self.terminal_target.program_label()
+    }
+
+    /// The terminal does not run, so that nothing it or its channels said
+    /// describes the tab.
+    pub(crate) fn is_outside_terminal(&self) -> bool {
+        self.modes.mode == TabMode::Chat || matches!(self.modes.step, Some(Step::Ending { .. }))
+    }
+
+    /// Whether the sessions of `entry` in this tab come from the session
+    /// channel.
+    pub(crate) fn lists_channel_sessions(&self, entry: IntegrationRef) -> bool {
+        entry.follow() == FollowKind::SessionChannel && !self.is_outside_terminal()
+    }
+
+    /// The conversation of the tab while no terminal tells it.
+    pub(super) fn held_session(&self, program: SessionProgram) -> Option<String> {
+        let (_, own, _) = self.chat_entry()?;
+        if own != program {
+            return None;
+        }
+        match &self.modes.step {
+            Some(Step::Ending { session, .. }) => session.clone(),
+            _ => self.modes.chat.as_ref()?.id(),
+        }
+    }
+
+    /// The declared options with which the program in the terminal keeps what
+    /// the chat had.
+    pub(super) fn kept_options(&self) -> Vec<OsString> {
+        let Some((_, _, decl)) = self.chat_entry() else {
+            return Vec::new();
+        };
+        let carried = self.modes.carried.iter();
+        carried
+            .filter_map(|(kind, value)| {
+                let (_, option) = decl.options.iter().find(|(known, _)| known == kind)?;
+                Some([OsString::from(option), value.as_str().into()])
+            })
+            .flatten()
+            .collect()
+    }
+
+    /// Take part in what the tabs of the window share.
+    pub(crate) fn share_modes(&mut self, modes: &TabModes) {
+        self.modes.shared = modes.clone();
+    }
+
+    // ── Start ───────────────────────────────────────────────────────────────
+
+    /// Open the chat of a new tab.
+    pub(super) fn start_chat(&mut self) {
+        let id = self.resume.as_ref().map(|session| session.id.clone());
+        self.begin_chat(id, Vec::new());
+    }
+
+    /// Show conversation `id` in the chat, or a new one.
+    fn begin_chat(&mut self, id: Option<String>, keep: Vec<(OptionKind, ValueId)>) {
+        let chat = self.modes.chat.get_or_insert_default();
+        let same = match &id {
+            Some(_) => chat.id() == id,
+            None => !chat.begun,
+        };
+        if same {
+            chat.conversation.reopen();
+        } else {
+            chat.conversation = Conversation::new();
+        }
+        chat.begun = id.is_some();
+        chat.wanted = id;
+        chat.keep = keep;
+        chat.followed = None;
+        self.connect_chat();
+    }
+
+    /// Open the conversation again after its connection ended.
+    fn reopen_chat(&mut self) {
+        self.close_connection();
+        let Some((_, _, decl)) = self.chat_entry() else {
+            return;
+        };
+        let Some(chat) = self.modes.chat.as_mut() else {
+            return;
+        };
+        let stored = chat.begun && decl.permission == PermissionScope::Conversation;
+        let in_use = chat.options_in_use();
+        if !stored && !in_use.is_empty() {
+            chat.keep = in_use;
+        }
+        chat.wanted = if chat.begun { chat.id() } else { None };
+        chat.conversation.reopen();
+        self.connect_chat();
+    }
+
+    /// Where the agent runs: the folder of the tab, or of its session.
+    fn chat_folder(&self) -> PathBuf {
+        let folder = self
+            .plan
+            .as_ref()
+            .map_or(&self.terminal_cwd, |plan| &plan.explorer_root);
+        if self.resume.is_some() && directory_state(folder) == DirectoryState::Missing {
+            if let Ok(home) = self.platform.home_dir() {
+                return home;
+            }
+        }
+        if self.resume.is_some() {
+            folder.clone()
+        } else {
+            self.terminal_cwd.clone()
+        }
+    }
+
+    /// Start the connection of the chat, once the user trusts the folder and
+    /// no other process has the conversation.
+    fn connect_chat(&mut self) {
+        let Some((tui, program, decl)) = self.chat_entry() else {
+            return;
+        };
+        let folder = match self.resume_folder() {
+            Some(Ok(folder)) => {
+                self.terminal_cwd.clone_from(&folder);
+                folder
+            }
+            Some(Err(detail)) => {
+                return self.fail_chat(ChatError::with_detail(Reason::NotStarted, detail))
+            }
+            None => self.terminal_cwd.clone(),
+        };
+        match self.modes.shared.untrusted(&folder) {
+            Ok(None) => {}
+            Ok(Some(coverage)) => {
+                self.modes.ask = Some(Ask::Trust {
+                    coverage,
+                    then: Then::Open,
+                });
+                return;
+            }
+            Err(detail) => {
+                return self.fail_chat(ChatError::with_detail(Reason::NotStarted, detail))
+            }
+        }
+        let wanted = self
+            .modes
+            .chat
+            .as_ref()
+            .and_then(|chat| chat.wanted.clone());
+        if let Some(id) = &wanted {
+            if !valid_session_id(id) {
+                return self.fail_chat(Reason::NotFound.into());
+            }
+            let key = (program, id.clone());
+            match self.modes.shared.claim(&self.pane_id, &key) {
+                Claim::Free => {}
+                Claim::Elsewhere => return self.fail_chat(Reason::InUse.into()),
+                Claim::Ending => {
+                    if let Some(chat) = self.modes.chat.as_mut() {
+                        chat.link = Link::Waiting;
+                    }
+                    return;
+                }
+            }
+        }
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let found =
+            made_platform::find_executable_on_path(OsStr::new(tui.descriptor().program), &path);
+        let Some(executable) = found else {
+            let detail = format!("{} is not available on PATH", tui.descriptor().label);
+            return self.fail_chat(ChatError::with_detail(Reason::NotStarted, detail));
+        };
+        let environment = self.chat_environment(tui, decl);
+        let wake = self.wake.clone();
+        let shown = Arc::clone(&self.terminal_shown);
+        let waker = Arc::new(move |why: Wake| match why {
+            Wake::Status => wake.wake(),
+            Wake::Content if shown.load(Ordering::Relaxed) => wake.wake_paced(TEXT_PACE),
+            // A hidden tab takes it with its next frame.
+            Wake::Content => {}
+        });
+        let Some(chat) = self.modes.chat.as_mut() else {
+            return;
+        };
+        chat.folder.clone_from(&folder);
+        let (sender, events) = mpsc::channel();
+        let opened = (decl.open)(
+            Open {
+                program: executable,
+                arguments: Vec::new(),
+                folder,
+                environment,
+                conversation: wanted.as_deref().map(ConversationId::from),
+                options: chat.keep.clone(),
+            },
+            sender,
+            waker,
+        );
+        match opened {
+            Ok(connection) => {
+                chat.link = Link::Open { connection, events };
+                self.diag.log_mut().record(
+                    LogLevel::Info,
+                    format!("chat {} opened", self.terminal_target.log_label()),
+                );
+            }
+            Err(error) => self.fail_chat(error),
+        }
+    }
+
+    fn fail_chat(&mut self, error: ChatError) {
+        self.note_chat_end(&error);
+        if let Some(chat) = self.modes.chat.as_mut() {
+            chat.fail(error);
+        }
+    }
+
+    /// What every direct launch of the agent gets, with the endpoint for the
+    /// links that it opens. A service that outlives the tab gets nothing.
+    fn chat_environment(
+        &mut self,
+        tui: IntegrationRef,
+        decl: ChatDecl,
+    ) -> Vec<(OsString, OsString)> {
+        self.browser.join(self.paths.as_ref(), &self.wake);
+        if let Some(reason) = self.browser.take_failure() {
+            self.diag.log_mut().record(LogLevel::Warn, reason);
+        }
+        if decl.process == ChatProcess::Shared {
+            return Vec::new();
+        }
+        let mut contributions = vec![self.browser_contribution()];
+        for (index, entry) in self.integrations.iter().enumerate() {
+            let state = self.tab_states.get_mut(index);
+            contributions.push(match state {
+                Some(state) if *entry == tui => state.prepare_chat(&mut LaunchCtx {
+                    paths: self.paths.as_ref(),
+                    pane_id: &self.pane_id,
+                    log: self.diag.log_mut(),
+                    wake: &self.wake,
+                }),
+                _ => entry.env_policy().uncovered_contribution(),
+            });
+        }
+        contributed_environment(&contributions)
+    }
+
+    // ── What the agent reports ──────────────────────────────────────────────
+
+    /// Take what the agent said, go on with a switch, and tell the other tabs
+    /// what this one has open. Whether the tab showed something new.
+    pub(super) fn tick_modes(&mut self, ctx: &egui::Context, now: Instant) -> bool {
+        let active = self.take_chat_events(now);
+        self.take_chat_files();
+        self.step_modes(ctx, now);
+        self.send_waiting_messages();
+        self.forget_kept_name();
+        self.publish_conversations();
+        active
+    }
+
+    fn take_chat_events(&mut self, now: Instant) -> bool {
+        let Some(chat) = self.modes.chat.as_mut() else {
+            return false;
+        };
+        let Link::Open { events, .. } = &chat.link else {
+            return false;
+        };
+        let mut taken = Vec::new();
+        while taken.len() < MAX_EVENTS {
+            match events.try_recv() {
+                Ok(event) => taken.push(event),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    // A connection says itself why it ended, just before.
+                    let told = |event: &Event| matches!(event, Event::Activity(Activity::Ended(_)));
+                    if !chat.has_failed() && !taken.iter().any(told) {
+                        taken.push(Event::Activity(Activity::Ended(Reason::Ended.into())));
+                    }
+                    break;
+                }
+            }
+        }
+        if taken.is_empty() {
+            return false;
+        }
+        if taken.len() == MAX_EVENTS {
+            self.wake.wake();
+        }
+        for event in taken {
+            chat.begun |= matches!(event, Event::PromptAccepted(..));
+            chat.conversation.apply(event);
+        }
+        self.last_activity = now;
+        let ended = match chat.conversation.activity() {
+            Activity::Ended(error) => Some(error.clone()),
+            _ => None,
+        };
+        if let (Some((tui, ..)), Some(version)) = (
+            self.chat_entry(),
+            self.conversation().and_then(Conversation::version),
+        ) {
+            let version = sanitize_display(version, 40);
+            self.modes
+                .shared
+                .note_chat(tui.descriptor().key, Ok(version));
+        }
+        if let Some(error) = ended {
+            self.note_chat_end(&error);
+            self.close_connection();
+        }
+        self.keep_session();
+        self.follow_chat();
+        self.visible && self.terminal_on_screen()
+    }
+
+    /// Remember for diagnostics what an ending says about every chat with the
+    /// agent, in fixed words.
+    fn note_chat_end(&mut self, error: &ChatError) {
+        let Some((tui, ..)) = self.chat_entry() else {
+            return;
+        };
+        self.diag.log_mut().record(
+            LogLevel::Warn,
+            format!("chat {} ended: {error}", self.terminal_target.log_label()),
+        );
+        let reason = match error.reason() {
+            Reason::TooOld { needed, installed } => format!(
+                "{error} (needs {needed}, installed {})",
+                sanitize_display(installed, 40)
+            ),
+            Reason::SignedOut | Reason::NotStarted | Reason::Protocol => error.to_string(),
+            _ => return,
+        };
+        self.modes
+            .shared
+            .note_chat(tui.descriptor().key, Err(reason));
+    }
+
+    /// The tab is from now on the one of the conversation that began in it.
+    fn keep_session(&mut self) {
+        let Some((_, program, _)) = self.chat_entry() else {
+            return;
+        };
+        let Some(chat) = self.modes.chat.as_ref().filter(|chat| chat.begun) else {
+            return;
+        };
+        let Some(id) = chat.id().filter(|id| valid_session_id(id)) else {
+            return;
+        };
+        if self.resume.as_ref().is_none_or(|known| known.id != id) {
+            self.resume = Some(ResumeSession {
+                program,
+                id,
+                attach: None,
+            });
+        }
+    }
+
+    fn follow_chat(&mut self) {
+        let Some((tui, ..)) = self.chat_entry() else {
+            return;
+        };
+        let Some(chat) = self.modes.chat.as_mut() else {
+            return;
+        };
+        let Some(folder) = chat.conversation.directory() else {
+            return;
+        };
+        let now = (chat.id(), folder.as_path().to_path_buf());
+        if chat.followed.as_ref() == Some(&now)
+            || (now.0.is_none() && tui.follow() == FollowKind::SessionChannel)
+        {
+            return;
+        }
+        let outcome = self.follow.as_mut().map(|follow| {
+            follow.follow_conversation(tui, now.0.as_deref().unwrap_or_default(), &now.1)
+        });
+        chat.followed = Some(now);
+        if let Some(outcome) = outcome {
+            if outcome.root_switched || self.explorer_generation_mismatch(outcome.generation) {
+                self.switch_root(outcome.root, outcome.generation, RootSwitchOrigin::Session);
+            }
+        }
+    }
+
+    /// End the connection of the chat away from the interface.
+    fn close_connection(&mut self) -> Option<Ended> {
+        let (_, program, _) = self.chat_entry()?;
+        let chat = self.modes.chat.as_mut()?;
+        let Link::Open { connection, .. } = std::mem::take(&mut chat.link) else {
+            return None;
+        };
+        let key = chat.id().map(|id| (program, id));
+        Some(self.modes.shared.close(key, self.wake.clone(), connection))
+    }
+
+    fn publish_conversations(&self) {
+        let programs = self
+            .integrations
+            .iter()
+            .filter_map(|entry| entry.session_program());
+        let open: Vec<Key> = programs
+            .filter_map(|program| Some((program, self.open_session(program)?)))
+            .collect();
+        self.modes.shared.publish(&self.pane_id, open);
+    }
+
+    // ── Status and name ─────────────────────────────────────────────────────
+
+    /// How the chat brands its tab: one status, and the title that the agent
+    /// gave the conversation.
+    pub(super) fn chat_presentation(&self, index: usize) -> Option<Presentation> {
+        let (tui, ..) = self.chat_entry()?;
+        if self.integrations.get(index) != Some(&tui) {
+            return None;
+        }
+        let chat = self.modes.chat.as_ref();
+        let chat = chat.filter(|_| self.modes.mode == TabMode::Chat);
+        let activity = match chat.map(|chat| &chat.conversation) {
+            Some(it) if it.needs_attention() => SessionActivity::Attention,
+            Some(it) if it.is_working() => SessionActivity::Busy,
+            _ => SessionActivity::Idle,
+        };
+        let title = chat.and_then(|chat| chat.conversation.title());
+        Some(Presentation {
+            dots: vec![activity],
+            title: title
+                .map(|title| title.as_str().to_owned())
+                .or_else(|| self.kept_title()),
+        })
+    }
+
+    /// The name from before a switch, for a side that has not told its own.
+    pub(crate) fn kept_title(&self) -> Option<String> {
+        self.modes.kept_name.as_ref()?.title.clone()
+    }
+
+    /// The tab keeps its brand while the terminal says nothing after a switch.
+    pub(super) fn kept_presentation(&self, index: usize) -> Option<Presentation> {
+        let (tui, ..) = self.chat_entry()?;
+        let kept = self.modes.kept_name.as_ref()?;
+        (self.integrations.get(index) == Some(&tui)).then(|| Presentation {
+            dots: Vec::new(),
+            title: kept.title.clone(),
+        })
+    }
+
+    fn keep_name(&mut self) {
+        let Some((tui, program, _)) = self.chat_entry() else {
+            return;
+        };
+        let title = crate::ui::tab_session_state(self, program).1.or_else(|| {
+            let index = self.integrations.iter().position(|entry| *entry == tui)?;
+            self.presentation_of(index)?.title
+        });
+        self.modes.kept_name = Some(KeptName {
+            title,
+            session: self.open_session(program),
+        });
+    }
+
+    /// Whether the new side names the tab itself, or shows something else.
+    fn forget_kept_name(&mut self) {
+        let Some((tui, program, _)) = self.chat_entry() else {
+            self.modes.kept_name = None;
+            return;
+        };
+        let Some(kept) = self.modes.kept_name.as_ref() else {
+            return;
+        };
+        if self.modes.step.is_some() {
+            return;
+        }
+        let named = match self.modes.mode {
+            TabMode::Chat => self
+                .conversation()
+                .is_some_and(|conversation| conversation.title().is_some()),
+            TabMode::Terminal => {
+                let map = &self.session_map;
+                map.active_session_id().is_some() || self.reports_title(tui)
+            }
+        };
+        let open = self.open_session(program);
+        let another = kept.session.is_some() && open.is_some() && open != kept.session;
+        if named || another {
+            self.modes.kept_name = None;
+        }
+    }
+
+    fn reports_title(&self, tui: IntegrationRef) -> bool {
+        let index = self.integrations.iter().position(|entry| *entry == tui);
+        index
+            .and_then(|index| self.reported_presentation(index))
+            .is_some_and(|presentation| presentation.title.is_some())
+    }
+
+    // ── Switch ──────────────────────────────────────────────────────────────
+
+    /// The switch, for a tab that has one.
+    pub fn mode_switch(&self) -> Option<ModeSwitch> {
+        self.chat_entry()?;
+        let to = self.modes.mode.other();
+        let state = |enabled, hint: Option<String>| Some(ModeSwitch { to, hint, enabled });
+        match &self.modes.step {
+            Some(Step::Ending { .. } | Step::Arriving { .. }) => {
+                return state(false, Some("The switch is under way.".to_owned()))
+            }
+            Some(Step::WhenIdle { .. }) => {
+                return state(
+                    true,
+                    Some("It switches when the agent finishes.".to_owned()),
+                )
+            }
+            None => {}
+        }
+        match self.switched_conversation() {
+            Err(reason) => state(false, Some(reason)),
+            Ok(_) if to == TabMode::Chat => {
+                state(true, Some("Text not yet sent is lost.".to_owned()))
+            }
+            Ok(_) => state(true, None),
+        }
+    }
+
+    /// The conversation that a switch would open, `None` for a new one, or why
+    /// there can be no switch.
+    fn switched_conversation(&self) -> Result<Option<String>, String> {
+        let label = self.agent_label();
+        let (_, program, _) = self.chat_entry().ok_or_else(String::new)?;
+        let id = match self.modes.mode {
+            TabMode::Chat => {
+                let chat = self.modes.chat.as_ref();
+                let Some(chat) = chat.filter(|chat| chat.begun) else {
+                    return Ok(None);
+                };
+                chat.id()
+                    .filter(|id| valid_session_id(id))
+                    .ok_or_else(|| format!("{label} has not named this conversation yet."))?
+            }
+            TabMode::Terminal => match self.terminal_conversation(program)? {
+                Some(id) => id,
+                None => return Ok(None),
+            },
+        };
+        let key = (program, id);
+        if self.modes.shared.check(&self.pane_id, &key) == Claim::Elsewhere {
+            return Err("Another tab has this conversation open.".to_owned());
+        }
+        Ok(Some(key.1))
+    }
+
+    /// Whether a line was sent to the program in the terminal since it started.
+    fn has_submitted(&self) -> bool {
+        let sent = self
+            .terminal
+            .as_ref()
+            .and_then(TerminalPane::input_submitted_at);
+        sent.is_some_and(|sent| self.modes.launched_at.is_none_or(|start| sent >= start))
+    }
+
+    fn terminal_conversation(&self, program: SessionProgram) -> Result<Option<String>, String> {
+        let label = self.agent_label();
+        if self
+            .resume
+            .as_ref()
+            .is_some_and(|session| session.attach.is_some())
+        {
+            return Err("This conversation runs in a process outside the tab.".to_owned());
+        }
+        let Some(index) = self
+            .integrations
+            .iter()
+            .position(|entry| entry.session_program() == Some(program))
+        else {
+            return Ok(None);
+        };
+        let reported = self.reported_session(program);
+        let channel = self.integrations[index].follow() == FollowKind::SessionChannel;
+        let displayed = self
+            .tab_states
+            .get(index)
+            .filter(|_| !channel)
+            .and_then(|state| state.displayed_conversation());
+        if displayed.is_some() && displayed != reported {
+            return Err(format!(
+                "{label} shows a conversation that runs outside the tab."
+            ));
+        }
+        let id = match (&self.resume, self.has_submitted()) {
+            (Some(session), false) if !channel => Some(session.id.clone()),
+            (session, false) if channel => {
+                reported.or_else(|| session.as_ref().map(|session| session.id.clone()))
+            }
+            (_, false) => None,
+            (_, true) => Some(reported.ok_or_else(|| {
+                format!("Made does not know yet which conversation {label} shows.")
+            })?),
+        };
+        match id {
+            Some(id) if !valid_session_id(&id) => Err(format!(
+                "Made does not know yet which conversation {label} shows."
+            )),
+            id => Ok(id),
+        }
+    }
+
+    /// The agent produces an answer or waits for the user inside one.
+    fn agent_works(&self) -> bool {
+        match self.modes.mode {
+            TabMode::Chat => self
+                .conversation()
+                .is_some_and(|conversation| conversation.is_working()),
+            TabMode::Terminal => {
+                self.terminal.as_ref().is_some_and(TerminalPane::is_running)
+                    && self.chat_entry().is_some_and(|(_, program, _)| {
+                        matches!(
+                            crate::ui::tab_session_state(self, program).0,
+                            Some(SessionActivity::Busy | SessionActivity::Attention)
+                        )
+                    })
+            }
+        }
+    }
+
+    /// What the user has to agree to before a switch.
+    fn switch_costs(&self) -> Vec<String> {
+        let Some((_, program, decl)) = self.chat_entry() else {
+            return Vec::new();
+        };
+        let label = self.agent_label();
+        let mut lines = Vec::new();
+        let own = decl.process == ChatProcess::OfTab;
+        match self.modes.mode {
+            TabMode::Chat => {
+                let Some(chat) = self.modes.chat.as_ref() else {
+                    return lines;
+                };
+                let running = chat.conversation.tasks().iter();
+                for task in running.filter(|task| own && task.state == TaskState::Running) {
+                    let (what, name) = match &task.kind {
+                        TaskKind::Command(command) => ("command", command),
+                        TaskKind::Subagent => ("subagent", &task.description),
+                    };
+                    lines.push(format!(
+                        "The {what} \u{201c}{}\u{201d} ends.",
+                        sanitize_display(name, 80)
+                    ));
+                }
+                match chat.waiting_messages() {
+                    0 => {}
+                    1 => lines.push("1 waiting message is not sent.".to_owned()),
+                    count => lines.push(format!("{count} waiting messages are not sent.")),
+                }
+                let known = decl.permission == PermissionScope::Conversation
+                    || (chat
+                        .options_in_use()
+                        .iter()
+                        .any(|(kind, _)| *kind == OptionKind::Permission)
+                        && decl
+                            .options
+                            .iter()
+                            .any(|(kind, _)| *kind == OptionKind::Permission));
+                // What never opened had no permission mode to keep.
+                if !known && chat.conversation.version().is_some() {
+                    lines.push(format!(
+                        "{label} does not tell its permission mode. In the terminal it begins \
+                         in the one you configured, which may ask for less than now."
+                    ));
+                }
+            }
+            TabMode::Terminal => {
+                if self.terminal.as_ref().is_none_or(|it| !it.is_running()) {
+                    return lines;
+                }
+                let Ok(Some(id)) = self.switched_conversation() else {
+                    return lines;
+                };
+                let others = crate::ui::other_active_sessions(self, program, &id);
+                if own && others > 0 {
+                    lines.push(match others {
+                        1 => "Another session in this terminal ends.".to_owned(),
+                        count => format!("{count} other sessions in this terminal end."),
+                    });
+                }
+                if decl.permission == PermissionScope::Process && decl.recorded.is_none() {
+                    lines.push(format!(
+                        "Made cannot see the permission mode that {label} has in the terminal. \
+                         In the chat it begins in the one you configured, which may ask for \
+                         less than now."
+                    ));
+                }
+            }
+        }
+        lines
+    }
+
+    /// Switch the tab to its other mode, after the questions that this needs.
+    pub fn request_switch(&mut self) {
+        if !self.mode_switch().is_some_and(|switch| switch.enabled) {
+            return;
+        }
+        if self.modes.mode == TabMode::Terminal {
+            match self.modes.shared.untrusted(&self.chat_folder()) {
+                Ok(None) => {}
+                Ok(Some(coverage)) => {
+                    self.modes.ask = Some(Ask::Trust {
+                        coverage,
+                        then: Then::Switch,
+                    });
+                    return;
+                }
+                Err(detail) => return self.set_notice(detail),
+            }
+        }
+        let lines = self.switch_costs();
+        self.modes.ask = if self.agent_works() {
+            Some(Ask::Working { lines })
+        } else if lines.is_empty() {
+            return self.switch(true);
+        } else {
+            Some(Ask::Losses { lines })
+        };
+    }
+
+    /// End this mode and open the other. `chosen` is false when the user only
+    /// left a chat that did not open: later tabs open as before.
+    fn switch(&mut self, chosen: bool) {
+        let to = self.modes.mode.other();
+        self.modes.ask = None;
+        // It may have changed while a question was open.
+        let session = match self.switched_conversation() {
+            Ok(session) => session,
+            Err(reason) => return self.set_notice(reason),
+        };
+        if chosen {
+            if let Err(notice) = self.modes.shared.choose(to) {
+                self.set_notice(notice);
+            }
+        }
+        self.keep_name();
+        // Nothing was changed in a terminal that took no input.
+        let carry = session.is_none() || self.modes.failure.is_some();
+        self.modes.failure = None;
+        self.modes.opening = false;
+        self.modes.serial += 1;
+        let log = Arc::new(Mutex::new(DiagnosticLog::new()));
+        let permission = Arc::new(Mutex::new(None));
+        let ended = match to {
+            TabMode::Chat => {
+                self.end_terminal(session.clone(), Arc::clone(&log), Arc::clone(&permission))
+            }
+            TabMode::Terminal => self.end_chat(),
+        };
+        self.modes.step = Some(Step::Ending {
+            ended,
+            log,
+            session,
+            permission,
+            carry,
+        });
+        self.last_activity = Instant::now();
+        self.wake.wake();
+    }
+
+    /// End the program in the terminal, and with it what listened to it.
+    fn end_terminal(
+        &mut self,
+        session: Option<String>,
+        log: Arc<Mutex<DiagnosticLog>>,
+        permission: Arc<Mutex<Option<ValueId>>>,
+    ) -> Option<Ended> {
+        let (_, program, decl) = self.chat_entry()?;
+        let recorded = decl.recorded.zip(session.clone());
+        let folder = self.chat_folder();
+        let mut pane = self.terminal.take();
+        let child = pane.as_mut().and_then(TerminalPane::take_child);
+        self.modes.still = pane;
+        self.terminal_error = None;
+        let mut states = self.renew_tab_states();
+        Some(self.modes.shared.end(
+            session.map(|id| (program, id)),
+            self.wake.clone(),
+            move || {
+                if let Some(mut child) = child {
+                    let before = recorded
+                        .as_ref()
+                        .and_then(|(recorded, id)| (recorded.length)(&folder, id));
+                    let _ = child.terminate();
+                    if let Some((recorded, id)) = recorded {
+                        let mode = before
+                            .and_then(|length| (recorded.since)(&folder, &id, length))
+                            .unwrap_or_else(|| recorded.strictest.to_owned());
+                        *permission.lock().unwrap_or_else(PoisonError::into_inner) =
+                            Some(mode.into());
+                    }
+                }
+                let mut log = log.lock().unwrap_or_else(PoisonError::into_inner);
+                for state in states.iter_mut() {
+                    state.teardown();
+                    state.shutdown(&mut log);
+                    state.after_shutdown();
+                }
+            },
+        ))
+    }
+
+    /// Replace what the integrations keep of a terminal. The old states still
+    /// have their channels open.
+    fn renew_tab_states(&mut self) -> Slots<Box<dyn crate::integrations::TabState>> {
+        let fresh = Slots::from_list(self.integrations, |entry| {
+            entry.new_tab_state(
+                self.terminal_target,
+                &TabInit {
+                    paths: self.paths.as_ref(),
+                    remote: false,
+                },
+            )
+        });
+        let launch_root = self.plan.as_ref().map(|plan| plan.explorer_root.clone());
+        self.integration = IntegrationState::new(launch_root, self.terminal_cwd.clone());
+        self.session_map = SessionMap::new();
+        self.focus = SessionFocusController::new();
+        self.focus_unavailable = None;
+        self.config_failure = None;
+        self.last_osc7_cwd = None;
+        std::mem::replace(&mut self.tab_states, fresh)
+    }
+
+    /// End the connection of the chat, and the work that would go on unseen.
+    fn end_chat(&mut self) -> Option<Ended> {
+        let (_, _, decl) = self.chat_entry()?;
+        let chat = self.modes.chat.as_mut()?;
+        self.modes.carried = chat.options_in_use();
+        chat.keep = self.modes.carried.clone();
+        if let Some(stop) = chat.conversation.stop() {
+            chat.dispatch(stop);
+        }
+        if decl.process == ChatProcess::OfTab {
+            let tasks: Vec<_> = chat.conversation.tasks().iter().collect();
+            let stops: Vec<_> = tasks
+                .into_iter()
+                .filter_map(|task| chat.conversation.stop_task(&task.id))
+                .collect();
+            for stop in stops {
+                chat.dispatch(stop);
+            }
+        }
+        let ended = self.close_connection();
+        let chat = self.modes.chat.as_mut()?;
+        chat.link = Link::None;
+        chat.conversation.reopen();
+        ended
+    }
+
+    fn step_modes(&mut self, ctx: &egui::Context, now: Instant) {
+        match &self.modes.step {
+            Some(Step::WhenIdle { agreed }) => {
+                if self.agent_works() {
+                    return;
+                }
+                let costs = self.switch_costs();
+                let agreed = costs.iter().all(|line| agreed.contains(line));
+                self.modes.step = None;
+                if self.switched_conversation().is_err() {
+                    return;
+                }
+                if agreed {
+                    self.switch(true);
+                } else {
+                    self.modes.ask = Some(Ask::Losses { lines: costs });
+                }
+            }
+            Some(Step::Ending { ended, .. }) => {
+                if ended.as_ref().is_none_or(Ended::is_over) {
+                    self.start_other_side(now);
+                }
+            }
+            Some(Step::Arriving { since }) => {
+                let since = *since;
+                self.watch_arrival(ctx, now, since);
+            }
+            None => {}
+        }
+        if self.modes.opening {
+            self.watch_opening(now);
+        }
+        let waits = self
+            .modes
+            .chat
+            .as_ref()
+            .is_some_and(|chat| matches!(chat.link, Link::Waiting));
+        if waits {
+            self.connect_chat();
+        }
+    }
+
+    fn start_other_side(&mut self, now: Instant) {
+        let Some(Step::Ending {
+            log,
+            session,
+            permission,
+            carry,
+            ..
+        }) = self.modes.step.take()
+        else {
+            return;
+        };
+        {
+            let log = log.lock().unwrap_or_else(PoisonError::into_inner);
+            for entry in log.entries() {
+                self.diag.log_mut().push(entry.clone());
+            }
+        }
+        self.modes.mode = self.modes.mode.other();
+        match self.modes.mode {
+            TabMode::Chat => {
+                // The chat of a conversation that the terminal only showed
+                // takes over only what the program recorded at its end.
+                let keep = if carry {
+                    std::mem::take(&mut self.modes.carried)
+                } else {
+                    let ended_in = permission
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take();
+                    ended_in
+                        .map(|mode| (OptionKind::Permission, mode))
+                        .into_iter()
+                        .collect()
+                };
+                self.modes.step = Some(Step::Arriving { since: now });
+                self.begin_chat(session, keep);
+            }
+            TabMode::Terminal => self.open_terminal(session, now),
+        }
+        self.wake.wake();
+    }
+
+    /// Start the agent's interface on `session`, or on a new conversation.
+    fn open_terminal(&mut self, session: Option<String>, now: Instant) {
+        let Some((_, program, _)) = self.chat_entry() else {
+            return;
+        };
+        self.modes.still = None;
+        self.modes.failure = None;
+        self.resume = session.map(|id| ResumeSession {
+            program,
+            id,
+            attach: None,
+        });
+        self.terminal = None;
+        self.terminal_error = None;
+        drop(self.renew_tab_states());
+        self.start_integration();
+        self.start_terminal();
+        self.refresh_shell_capability();
+        match self.terminal_error.clone() {
+            Some(detail) => {
+                self.modes.step = None;
+                self.modes.failure = Some(detail);
+            }
+            None => {
+                self.modes.step = Some(Step::Arriving { since: now });
+                self.modes.opening = true;
+            }
+        }
+    }
+
+    /// Whether the new side has something to show.
+    fn watch_arrival(&mut self, ctx: &egui::Context, now: Instant, since: Instant) {
+        let arrived = match self.modes.mode {
+            TabMode::Terminal => {
+                let waited = now.saturating_duration_since(since);
+                let shows = self
+                    .terminal
+                    .as_ref()
+                    .is_none_or(|terminal| terminal.output_bytes() > 0 || !terminal.is_running());
+                if !shows && waited < SILENT_START {
+                    ctx.request_repaint_after(SILENT_START - waited);
+                }
+                shows || waited >= SILENT_START
+            }
+            TabMode::Chat => {
+                let activity = self.conversation().map(Conversation::activity);
+                if matches!(activity, Some(Activity::Ended(_))) {
+                    // The terminal stays on screen with the reason.
+                    self.modes.step = None;
+                    return;
+                }
+                !matches!(activity, Some(Activity::Connecting | Activity::Loading))
+            }
+        };
+        if arrived {
+            self.modes.step = None;
+            self.modes.still = None;
+            self.request_terminal_focus(ctx);
+            ctx.request_repaint();
+        }
+    }
+
+    /// A program that ends with an error right after a switch did not open the
+    /// conversation.
+    fn watch_opening(&mut self, now: Instant) {
+        let start = self.modes.launched_at.unwrap_or(now);
+        if now.saturating_duration_since(start) > OPENING || self.has_submitted() {
+            self.modes.opening = false;
+            return;
+        }
+        let failed = self
+            .terminal
+            .as_ref()
+            .is_some_and(|terminal| !terminal.is_running() && !terminal.exited_cleanly());
+        if failed {
+            self.modes.opening = false;
+            self.modes.step = None;
+            self.modes.failure = Some(format!(
+                "{} ended right after it started.",
+                self.agent_label()
+            ));
+        }
+    }
+
+    // ── Cards ───────────────────────────────────────────────────────────────
+
+    /// What the tab shows below its cards.
+    pub(crate) fn content(&self) -> Content {
+        let arriving = matches!(self.modes.step, Some(Step::Arriving { .. }));
+        let ending = matches!(self.modes.step, Some(Step::Ending { .. }));
+        if self.chat_entry().is_none() {
+            return Content::Terminal;
+        }
+        if self.modes.still.is_some() {
+            return Content::Still;
+        }
+        match self.modes.mode {
+            TabMode::Terminal if arriving || self.modes.failure.is_some() => {
+                Content::Chat { live: false }
+            }
+            TabMode::Terminal => Content::Terminal,
+            TabMode::Chat => Content::Chat { live: !ending },
+        }
+    }
+
+    /// The question or state that the tab shows over its content.
+    pub fn tab_card(&self) -> Option<TabCard> {
+        let label = self.agent_label();
+        if let Some(ask) = &self.modes.ask {
+            return Some(self.ask_card(ask, label));
+        }
+        if let Some(reason) = &self.modes.failure {
+            let mut actions = vec![
+                (Reply::TryAgain, "Try again"),
+                (Reply::UseChat, "Use the chat"),
+            ];
+            if self.terminal.is_some() {
+                actions.push((Reply::ShowTerminal, "Show terminal"));
+            }
+            return Some(TabCard {
+                title: format!("{label} did not open in the terminal"),
+                lines: vec![sanitize_display(reason, 400)],
+                actions,
+                place: CardPlace::Foot,
+            });
+        }
+        if matches!(self.modes.step, Some(Step::WhenIdle { .. })) {
+            return Some(TabCard {
+                title: match self.modes.mode {
+                    TabMode::Chat => "Switches to the terminal when the agent finishes",
+                    TabMode::Terminal => "Switches to the chat when the agent finishes",
+                }
+                .to_owned(),
+                lines: Vec::new(),
+                actions: vec![(Reply::CancelWaiting, "Cancel")],
+                place: CardPlace::Foot,
+            });
+        }
+        let chat = self.modes.chat.as_ref()?;
+        let Activity::Ended(error) = chat.conversation.activity() else {
+            return None;
+        };
+        // With messages on screen the view tells the end.
+        let empty = chat.conversation.items(None).is_empty();
+        let covered = self.modes.still.is_some();
+        if self.modes.mode != TabMode::Chat || !(covered || empty) {
+            return None;
+        }
+        let (title, line, terminal) = match error.reason() {
+            Reason::TooOld { needed, installed } => (
+                format!("{label} is too old for the chat"),
+                format!(
+                    "The chat needs version {needed} or later. Installed is {}.",
+                    sanitize_display(installed, 40)
+                ),
+                "Use the terminal",
+            ),
+            Reason::SignedOut => (
+                format!("{label} is not signed in"),
+                "Its own interface in the terminal has the sign-in.".to_owned(),
+                "Continue in the terminal",
+            ),
+            Reason::InUse => (
+                "This conversation is open elsewhere".to_owned(),
+                "It can run in one place at a time.".to_owned(),
+                "Use the terminal",
+            ),
+            Reason::NotFound => (
+                format!("{label} does not have this conversation"),
+                "Nothing was opened in its place.".to_owned(),
+                "Use the terminal",
+            ),
+            _ => (
+                format!("The chat with {label} did not open"),
+                format!("{}.", capitalized(&error.to_string())),
+                "Use the terminal",
+            ),
+        };
+        let mut lines = vec![line];
+        lines.extend(error.detail().map(|detail| sanitize_display(detail, 400)));
+        let mut actions = vec![
+            (Reply::UseTerminal, terminal),
+            (Reply::TryAgain, "Try again"),
+        ];
+        if !matches!(error.reason(), Reason::TooOld { .. } | Reason::SignedOut) {
+            actions.reverse();
+        }
+        Some(TabCard {
+            title,
+            lines,
+            actions,
+            place: if covered {
+                CardPlace::Foot
+            } else {
+                CardPlace::Page
+            },
+        })
+    }
+
+    fn ask_card(&self, ask: &Ask, label: &str) -> TabCard {
+        let unsent = (self.modes.mode == TabMode::Terminal)
+            .then(|| "Text that you typed and did not send is lost.".to_owned());
+        let place = |mode| match mode {
+            TabMode::Chat => "terminal",
+            TabMode::Terminal => "chat",
+        };
+        match ask {
+            Ask::Working { lines } => TabCard {
+                title: format!("{label} is working"),
+                lines: lines.iter().cloned().chain(unsent).collect(),
+                actions: vec![
+                    (Reply::SwitchWhenDone, "Switch when it finishes"),
+                    (Reply::StopAndSwitch, "Stop and switch"),
+                    (Reply::Stay, "Stay"),
+                ],
+                place: CardPlace::Dialog,
+            },
+            Ask::Losses { lines } => TabCard {
+                title: format!("Switch to the {}?", place(self.modes.mode)),
+                lines: lines.iter().cloned().chain(unsent).collect(),
+                actions: vec![(Reply::Switch, "Switch"), (Reply::Stay, "Stay")],
+                place: CardPlace::Dialog,
+            },
+            Ask::Trust { coverage, then } => TabCard {
+                title: match coverage.reach() {
+                    Reach::Repository => "Do you trust this repository?",
+                    _ => "Do you trust this folder?",
+                }
+                .to_owned(),
+                lines: vec![
+                    sanitize_display(&coverage.shown.display().to_string(), 400),
+                    match coverage.reach() {
+                        Reach::Repository => "Your answer covers its linked worktrees too.",
+                        Reach::Folder => {
+                            "Your answer covers the folders inside it too, except other \
+                             repositories."
+                        }
+                        Reach::FolderAlone => {
+                            "Your answer covers only this folder itself, until Made closes."
+                        }
+                    }
+                    .to_owned(),
+                    format!(
+                        "{label} can read, change and run what is in it. Commands and servers \
+                         that the project configures can start without another question."
+                    ),
+                ],
+                actions: match then {
+                    Then::Open => vec![
+                        (Reply::Trust, "Trust and open"),
+                        (Reply::UseTerminal, "Use the terminal"),
+                    ],
+                    Then::Send => {
+                        vec![(Reply::Trust, "Trust and send"), (Reply::NotNow, "Not now")]
+                    }
+                    Then::Switch => {
+                        vec![(Reply::Trust, "Trust and switch"), (Reply::Stay, "Stay")]
+                    }
+                },
+                place: if *then == Then::Open {
+                    CardPlace::Page
+                } else {
+                    CardPlace::Dialog
+                },
+            },
+            Ask::Close => TabCard {
+                title: format!("{label} is working"),
+                lines: vec!["Closing the tab stops the answer.".to_owned()],
+                actions: vec![
+                    (Reply::CloseTab, "Stop and close"),
+                    (Reply::KeepOpen, "Keep open"),
+                ],
+                place: CardPlace::Dialog,
+            },
+        }
+    }
+
+    /// Carry out an answer of [`Self::tab_card`].
+    pub fn answer_card(&mut self, reply: Reply) {
+        let ask = self.modes.ask.take();
+        match reply {
+            Reply::Toggle => self.request_switch(),
+            Reply::StopAndSwitch | Reply::Switch => self.switch(true),
+            Reply::SwitchWhenDone => {
+                let agreed = match ask {
+                    Some(Ask::Working { lines }) => lines,
+                    _ => Vec::new(),
+                };
+                self.modes.step = Some(Step::WhenIdle { agreed });
+                self.wake.wake();
+            }
+            Reply::CancelWaiting => self.modes.step = None,
+            Reply::Stay | Reply::KeepOpen => {}
+            Reply::NotNow => {
+                if let Some(chat) = self.modes.chat.as_mut() {
+                    chat.declined = true;
+                }
+            }
+            Reply::Trust => {
+                if let Some(Ask::Trust { coverage, then }) = ask {
+                    if let Err(notice) = self.modes.shared.trust(&coverage) {
+                        self.set_notice(notice);
+                    }
+                    match then {
+                        Then::Open => self.connect_chat(),
+                        Then::Send => self.send_waiting_messages(),
+                        Then::Switch => self.request_switch(),
+                    }
+                }
+            }
+            Reply::UseTerminal => {
+                if self.modes.mode == TabMode::Chat {
+                    self.switch(false);
+                }
+            }
+            Reply::UseChat => {
+                if self.modes.mode == TabMode::Terminal {
+                    self.switch(false);
+                }
+            }
+            Reply::TryAgain => match self.modes.mode {
+                TabMode::Terminal => {
+                    let session = self.resume.as_ref().map(|session| session.id.clone());
+                    self.open_terminal(session, Instant::now());
+                }
+                TabMode::Chat => {
+                    if self.modes.still.is_some() {
+                        self.modes.step = Some(Step::Arriving {
+                            since: Instant::now(),
+                        });
+                    }
+                    self.reopen_chat();
+                }
+            },
+            Reply::ShowTerminal => self.modes.failure = None,
+            Reply::CloseTab => {
+                if self.has_unsaved_edits() {
+                    self.request_close_tab();
+                } else {
+                    self.modes.close_ready = true;
+                    self.wake.wake();
+                }
+            }
+        }
+        self.last_activity = Instant::now();
+    }
+
+    /// Whether the agent works in the chat, so that closing the tab asks.
+    pub(crate) fn asks_before_close(&self) -> bool {
+        self.modes.mode == TabMode::Chat && self.agent_works()
+    }
+
+    pub(crate) fn ask_before_close(&mut self) {
+        self.modes.ask = Some(Ask::Close);
+        self.set_left_surface(super::LeftSurface::Terminal);
+        self.wake.wake();
+    }
+
+    pub(super) fn take_chat_close(&mut self) -> bool {
+        std::mem::take(&mut self.modes.close_ready)
+    }
+
+    // ── What the user does ──────────────────────────────────────────────────
+
+    /// Keep what the user did for the end of the frame: while the interface is
+    /// drawn, parts of the tab are out of place.
+    pub(super) fn note_chat_input(&mut self, intents: Vec<ChatIntent>, replies: Option<Reply>) {
+        self.modes.intents.extend(intents);
+        self.modes.replies.extend(replies);
+    }
+
+    pub(crate) fn carry_out_chat_input(&mut self, ctx: &egui::Context) {
+        let intents = std::mem::take(&mut self.modes.intents);
+        let replies = std::mem::take(&mut self.modes.replies);
+        if intents.is_empty() && replies.is_empty() {
+            return;
+        }
+        for intent in intents {
+            self.carry_out(intent);
+        }
+        for reply in replies {
+            self.answer_card(reply);
+        }
+        ctx.request_repaint();
+    }
+
+    /// Do what the user wants of the chat.
+    pub fn carry_out(&mut self, intent: ChatIntent) {
+        self.last_activity = Instant::now();
+        match intent {
+            ChatIntent::UseTerminal => return self.request_terminal_from_chat(),
+            ChatIntent::Reopen => return self.reopen_chat(),
+            ChatIntent::Paste => return self.paste_into_chat(),
+            ChatIntent::OpenLink(url) => return self.offer_terminal_link(&url),
+            ChatIntent::OpenFile { path, line } => return self.open_chat_file(&path, line),
+            ChatIntent::OpenPage(_) => {
+                return self.set_notice("Pages from the chat open in a later version.")
+            }
+            ChatIntent::LoadImage(_) => {
+                return self.set_notice("Images from the web load in a later version.")
+            }
+            ChatIntent::FindFiles(query) => return self.find_chat_files(query),
+            _ => {}
+        }
+        let Some(chat) = self.modes.chat.as_mut() else {
+            return;
+        };
+        let conversation = &mut chat.conversation;
+        let action = match intent {
+            ChatIntent::Send(prompt) => return self.send_message(prompt),
+            ChatIntent::SendQueued(id) => return self.send_queued(id),
+            ChatIntent::RemoveQueued(id) => {
+                conversation.remove_queued(id);
+                None
+            }
+            ChatIntent::Stop => conversation.stop(),
+            // Gone means that the agent took the question back meanwhile.
+            ChatIntent::Answer { ticket, answer } => conversation.answer(ticket, answer).ok(),
+            ChatIntent::SetOption { option, value } => conversation.set_option(option, &value),
+            ChatIntent::StopTask(id) => conversation.stop_task(&id),
+            ChatIntent::FollowTask { task, open } => Some(Action::Follow { task, open }),
+            ChatIntent::LoadOlder { parent } => conversation.load_older(parent.as_ref()),
+            _ => None,
+        };
+        if let Some(action) = action {
+            chat.dispatch(action);
+        }
+    }
+
+    fn request_terminal_from_chat(&mut self) {
+        if self.modes.mode != TabMode::Chat || self.modes.step.is_some() {
+            return;
+        }
+        if self.agent_works() || !self.switch_costs().is_empty() {
+            self.request_switch();
+        } else if self.switched_conversation().is_ok() {
+            self.switch(false);
+        }
+    }
+
+    fn send_message(&mut self, prompt: Prompt) {
+        if let Some(chat) = self.modes.chat.as_mut() {
+            chat.conversation.enqueue(prompt);
+            chat.declined = false;
+        }
+        self.send_waiting_messages();
+    }
+
+    fn send_queued(&mut self, id: PromptId) {
+        if let Some(chat) = self.modes.chat.as_mut() {
+            chat.declined = false;
+            chat.conversation.release(id);
+        }
+        if !self.may_send() {
+            return;
+        }
+        if let Some(chat) = self.modes.chat.as_mut() {
+            if let Some(action) = chat.conversation.prompt_now(id) {
+                chat.dispatch(action);
+            }
+        }
+    }
+
+    fn send_waiting_messages(&mut self) {
+        let waits = self.modes.chat.as_ref().is_some_and(|chat| {
+            !chat.declined
+                && matches!(chat.link, Link::Open { .. })
+                && matches!(chat.conversation.activity(), Activity::Idle(_))
+                && chat
+                    .conversation
+                    .queue()
+                    .iter()
+                    .any(|queued| *queued.state() == QueuedState::Waiting)
+        });
+        if !waits || !self.may_send() {
+            return;
+        }
+        if let Some(chat) = self.modes.chat.as_mut() {
+            if let Some(action) = chat.conversation.next_prompt() {
+                chat.dispatch(action);
+            }
+        }
+    }
+
+    /// Whether a message may go now: not before a switch, and not while the
+    /// agent works in a folder that the user has not trusted.
+    fn may_send(&mut self) -> bool {
+        if self.modes.step.is_some() || self.modes.ask.is_some() {
+            return false;
+        }
+        let Some(chat) = self.modes.chat.as_ref() else {
+            return false;
+        };
+        let folder = chat.conversation.directory();
+        let folder = folder.map_or(chat.folder.as_path(), |folder| folder.as_path());
+        match self.modes.shared.untrusted(folder) {
+            Ok(Some(coverage)) => {
+                self.modes.ask = Some(Ask::Trust {
+                    coverage,
+                    then: Then::Send,
+                });
+                false
+            }
+            // Nothing can start in a folder that is gone.
+            Ok(None) | Err(_) => true,
+        }
+    }
+
+    /// Where the names of files in the conversation start.
+    fn chat_directory(&self) -> Option<&Path> {
+        let chat = self.modes.chat.as_ref()?;
+        let folder = chat.conversation.directory();
+        Some(folder.map_or(chat.folder.as_path(), |folder| folder.as_path()))
+    }
+
+    fn open_chat_file(&mut self, path: &Path, line: Option<u32>) {
+        let Some(folder) = self.chat_directory() else {
+            return;
+        };
+        let path = folder.join(path);
+        let Some(explorer) = self.explorer.as_mut() else {
+            return self.set_notice("The file view is not available in this tab.");
+        };
+        match line {
+            Some(line) => explorer.open_preview_at(path, line as usize),
+            None => explorer.open_preview(path),
+        }
+        self.wake.wake();
+    }
+
+    fn find_chat_files(&mut self, query: String) {
+        let Some(folder) = self.chat_directory().map(Path::to_path_buf) else {
+            return;
+        };
+        let wake = self.wake.clone();
+        let Some(chat) = self.modes.chat.as_mut() else {
+            return;
+        };
+        if chat
+            .finder
+            .as_ref()
+            .is_none_or(|finder| finder.folder() != folder)
+        {
+            chat.finder = Finder::start(folder, wake);
+        }
+        if let Some(finder) = &chat.finder {
+            finder.ask(query);
+        }
+    }
+
+    /// Take what the file search and a pasted image have ready.
+    fn take_chat_files(&mut self) {
+        let Some(chat) = self.modes.chat.as_mut() else {
+            return;
+        };
+        if let Some(found) = chat.finder.as_ref().and_then(Finder::take) {
+            chat.files = found.files;
+            chat.files_for = found.query;
+        }
+        let pasted = chat.pasted.as_ref().map(Receiver::try_recv);
+        match pasted {
+            None | Some(Err(TryRecvError::Empty)) => {}
+            Some(Ok(Ok(image))) => {
+                chat.pasted = None;
+                chat.view.attach_image(image);
+            }
+            Some(Ok(Err(notice))) => {
+                chat.pasted = None;
+                self.set_notice(notice);
+            }
+            Some(Err(TryRecvError::Disconnected)) => chat.pasted = None,
+        }
+    }
+
+    fn paste_into_chat(&mut self) {
+        match self.platform.clipboard() {
+            Ok(mut clipboard) => self.paste_from(clipboard.as_mut()),
+            Err(_) => self.set_notice("Clipboard unavailable; nothing was pasted."),
+        }
+    }
+
+    /// Put an image or else the text of `clipboard` into the message. The
+    /// image stays in memory.
+    pub(super) fn paste_from(&mut self, clipboard: &mut dyn Clipboard) {
+        let wake = self.wake.clone();
+        let label = self.agent_label();
+        let Some(chat) = self.modes.chat.as_mut() else {
+            return;
+        };
+        let Ok(Some(image)) = clipboard.get_image() else {
+            return match clipboard.get_text() {
+                Ok(text) if !text.is_empty() => {
+                    chat.view.insert_text(&text.replace("\r\n", "\n"));
+                }
+                _ => self.set_notice("Clipboard has no readable text or image."),
+            };
+        };
+        let opened = chat.conversation.version().is_some();
+        let limits = chat.conversation.capabilities().images.clone();
+        if opened && limits.is_none() {
+            return self.set_notice(format!("{label} takes no images here."));
+        }
+        let (sender, pasted) = mpsc::channel();
+        chat.pasted = Some(pasted);
+        let _ = std::thread::Builder::new()
+            .name("made-chat-paste".to_owned())
+            .spawn(move || {
+                let _ = sender.send(match image.to_png() {
+                    Err(_) => Err("The clipboard image could not be read."),
+                    Ok(png) if limits.is_some_and(|limits| png.len() > limits.bytes) => {
+                        Err("The clipboard image is too large for the agent.")
+                    }
+                    Ok(png) => Ok(Image {
+                        source: ImageSource::Data {
+                            media_type: "image/png".into(),
+                            bytes: png.into(),
+                        },
+                        name: None,
+                    }),
+                });
+                wake.wake();
+            });
+    }
+
+    // ── For the drawing, and the end ────────────────────────────────────────
+
+    pub(super) fn show_conversation(&mut self, ui: &mut egui::Ui, live: bool) {
+        let agent = self.agent_label();
+        let active = live && self.visible && self.modes.ask.is_none();
+        let Some(chat) = self.modes.chat.as_mut() else {
+            return;
+        };
+        let intents = chat.view.show(
+            ui,
+            &chat.conversation,
+            &crate::chat_view::ChatContext {
+                agent,
+                active,
+                files: &chat.files,
+                files_for: &chat.files_for,
+            },
+        );
+        if active {
+            self.modes.intents.extend(intents);
+        }
+    }
+
+    /// Give the keyboard to the message field, when the chat has the tab.
+    pub(crate) fn focus_chat(&mut self) -> bool {
+        if self.modes.mode != TabMode::Chat {
+            return false;
+        }
+        if let Some(chat) = self.modes.chat.as_mut() {
+            chat.view.focus();
+        }
+        true
+    }
+
+    /// When the user last gave the agent something in the chat.
+    pub(super) fn chat_sent_at(&self) -> Option<Instant> {
+        self.modes.chat.as_ref()?.sent_at
+    }
+
+    /// End the chat with its tab: the connection closes on a thread of its
+    /// own, and the content leaves memory now.
+    pub(super) fn shut_chat(&mut self) {
+        self.close_connection();
+        self.modes.chat = None;
+        self.modes.still = None;
+        self.modes.step = None;
+        self.modes.ask = None;
+        self.modes.shared.publish(&self.pane_id, Vec::new());
+    }
+
+    /// Whether the chat is available, for each agent of `diagnostics`.
+    pub(super) fn chat_reports(&self) -> Vec<(String, String)> {
+        self.integrations
+            .iter()
+            .filter(|entry| entry.session_program().is_some())
+            .map(|entry| {
+                let descriptor = entry.descriptor();
+                let state = match (entry.chat(), self.modes.shared.known_chat(descriptor.key)) {
+                    (None, _) => "unavailable: Made has no chat for it".to_owned(),
+                    (Some(_), None) => "not opened yet".to_owned(),
+                    (Some(_), Some(Ok(version))) => format!("available ({version})"),
+                    (Some(_), Some(Err(reason))) => format!("unavailable: {reason}"),
+                };
+                (format!("{} chat", descriptor.label.to_lowercase()), state)
+            })
+            .collect()
+    }
+}
+
+fn capitalized(text: &str) -> String {
+    let mut characters = text.chars();
+    characters.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(characters).collect()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use made_chat::{Capabilities, ImageLimits, Opened};
+    use made_platform::{ClipboardImage, PlatformError};
+
+    use super::*;
+
+    struct Copied(Option<&'static str>, Option<ClipboardImage>);
+
+    impl Clipboard for Copied {
+        fn get_text(&mut self) -> Result<String, PlatformError> {
+            let text = self.0.ok_or_else(|| PlatformError::message("no text"))?;
+            Ok(text.to_owned())
+        }
+
+        fn set_text(&mut self, _: &str) -> Result<(), PlatformError> {
+            unreachable!("the chat only reads")
+        }
+
+        fn get_image(&mut self) -> Result<Option<ClipboardImage>, PlatformError> {
+            Ok(self.1.clone())
+        }
+    }
+
+    fn chat_tab(folder: &Path) -> Workbench {
+        let target = TerminalTarget::Tui(crate::integrations::OPENCODE);
+        let mut tab = crate::workbench::tests::idle_workbench(target, None);
+        tab.modes.mode = TabMode::Chat;
+        tab.modes.chat = Some(Box::new(Chat {
+            folder: folder.to_path_buf(),
+            ..Chat::default()
+        }));
+        tab
+    }
+
+    fn takes_images(tab: &mut Workbench, images: Option<ImageLimits>) {
+        let chat = tab.modes.chat.as_mut().unwrap();
+        chat.conversation.apply(Event::Opened(Opened {
+            conversation: None,
+            version: Some("1".into()),
+            capabilities: Capabilities {
+                images,
+                ..Capabilities::default()
+            },
+        }));
+    }
+
+    fn picture() -> Option<ClipboardImage> {
+        Some(ClipboardImage::new(2, 1, vec![255; 8]).unwrap())
+    }
+
+    fn pasted(tab: &mut Workbench) -> Result<Image, &'static str> {
+        let chat = tab.modes.chat.as_mut().unwrap();
+        let pasted = chat.pasted.take().expect("an image on its way");
+        pasted.recv_timeout(Duration::from_secs(10)).unwrap()
+    }
+
+    #[test]
+    fn an_image_is_pasted_from_memory_within_the_limits_of_the_agent() {
+        let mut tab = chat_tab(Path::new("/"));
+        let limits = |bytes| ImageLimits {
+            bytes,
+            per_prompt: 1,
+            media_types: &["image/png"],
+        };
+        takes_images(&mut tab, Some(limits(1 << 20)));
+        // The picture goes before the text that came with it.
+        tab.paste_from(&mut Copied(Some("text"), picture()));
+        let ImageSource::Data { media_type, bytes } = pasted(&mut tab).unwrap().source else {
+            panic!("a pasted image is not a file");
+        };
+        assert_eq!(&*media_type, "image/png");
+        assert!(bytes.starts_with(b"\x89PNG"));
+
+        takes_images(&mut tab, Some(limits(4)));
+        tab.paste_from(&mut Copied(None, picture()));
+        assert!(pasted(&mut tab).unwrap_err().contains("too large"));
+
+        takes_images(&mut tab, None);
+        tab.paste_from(&mut Copied(None, picture()));
+        assert!(tab.modes.chat.as_ref().unwrap().pasted.is_none());
+        assert!(tab.notice().unwrap().contains("takes no images"));
+
+        tab.paste_from(&mut Copied(None, None));
+        assert!(tab.notice().unwrap().contains("no readable text or image"));
+    }
+
+    #[test]
+    fn files_are_found_in_the_folder_of_the_conversation_without_waiting() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join("parser.rs"), "").unwrap();
+        let mut tab = chat_tab(project.path());
+        tab.carry_out(ChatIntent::FindFiles("pars".to_owned()));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while tab.modes.chat.as_ref().unwrap().files_for != "pars" {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+            tab.take_chat_files();
+        }
+        let chat = tab.modes.chat.as_ref().unwrap();
+        assert_eq!(chat.files, [PathBuf::from("parser.rs")]);
+    }
+}

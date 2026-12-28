@@ -118,6 +118,30 @@ impl Files {
         made_platform::open_regular_nonblocking(&path).ok()
     }
 
+    /// How long the conversation's file is.
+    pub(super) fn length(&self) -> Option<u64> {
+        Some(self.open(&self.transcript)?.metadata().ok()?.len())
+    }
+
+    /// The last permission mode that was written after the first `from` bytes.
+    pub(super) fn permission_since(&self, from: u64) -> Option<String> {
+        let mut file = self.open(&self.transcript)?;
+        let length = file.metadata().ok()?.len();
+        let start = from.max(length.saturating_sub(CHUNK));
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut written = Vec::new();
+        file.take(CHUNK).read_to_end(&mut written).ok()?;
+        written
+            .split(|byte| *byte == b'\n')
+            .rev()
+            .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+            .filter(|line| string(line, "type") == Some("permission-mode"))
+            .find_map(|line| string(&line, "permissionMode").map(str::to_owned))
+            .filter(|mode| {
+                !mode.is_empty() && mode.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            })
+    }
+
     pub(super) fn conversation(&self) -> Option<Pages> {
         Pages::new(self.open(&self.transcript)?, false)
     }

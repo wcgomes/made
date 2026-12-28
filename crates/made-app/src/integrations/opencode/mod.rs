@@ -7,8 +7,8 @@ pub(crate) mod tab;
 use made_remote::sessions::SessionProgram;
 
 use super::{
-    AppInit, AppState, Descriptor, DiagnosticsDecl, EnvContribution, EnvPolicy, FollowKind,
-    Integration, Mark, Rank, TabInit, TabState, OPENCODE,
+    AppInit, AppState, ChatDecl, ChatProcess, Descriptor, DiagnosticsDecl, EnvContribution,
+    EnvPolicy, FollowKind, Integration, Mark, PermissionScope, Rank, TabInit, TabState, OPENCODE,
 };
 use crate::app::{AppModel, WorkspaceId};
 use crate::tui::TerminalTarget;
@@ -38,6 +38,18 @@ impl Integration for OpenCode {
 
     fn session_program(&self) -> Option<SessionProgram> {
         Some(SessionProgram::OpenCode)
+    }
+
+    /// The service keeps model, effort and agent with the conversation, and
+    /// asks by the agent's rules whichever window shows it.
+    fn chat(&self) -> Option<ChatDecl> {
+        Some(ChatDecl {
+            open: made_chat::opencode::open,
+            process: ChatProcess::Shared,
+            options: &[],
+            permission: PermissionScope::Conversation,
+            recorded: None,
+        })
     }
 
     fn conversation_variable(&self) -> Option<&'static str> {

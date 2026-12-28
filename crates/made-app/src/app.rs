@@ -26,6 +26,7 @@ use crate::open_workspace::{
 };
 use crate::recent_sessions::{Availability, RecentSessions, SessionKey, TabSession};
 use crate::ssh_servers::{PrivateMetadataStorage, ProbeAttempt, ServerMetadata, ServerRegistry};
+use crate::tab_mode::{TabMode, TabModes};
 use crate::tab_strip::{Slot, TabMember, TabStrip};
 use crate::theme;
 use crate::tui::{ResumeSession, TerminalTarget};
@@ -322,17 +323,21 @@ fn start_planned(
     plan: LaunchPlan,
     target: TerminalTarget,
     resume: Option<ResumeSession>,
+    modes: TabModes,
     prepared_at: Instant,
 ) -> Workbench {
-    match resume {
-        Some(resume) => {
-            Workbench::start_resuming_in(integrations, plan, target, resume, prepared_at)
-        }
-        None => {
-            let cwd = plan.terminal_cwd().to_path_buf();
-            Workbench::start_in(integrations, Some(plan), None, cwd, target, prepared_at)
-        }
-    }
+    // Without an answer yet there is no chat for this program.
+    let mode = modes.next().unwrap_or(TabMode::Terminal);
+    Workbench::start_in_mode(integrations, plan, target, resume, modes, mode, prepared_at)
+}
+
+/// A launch of an agent that waits for the choice between the terminal and the
+/// chat. Nothing else has changed for it.
+struct ModeQuestion {
+    tui: IntegrationRef,
+    plan: LaunchPlan,
+    resume: Option<ResumeSession>,
+    group_origin: Option<TabMember>,
 }
 
 /// Look up which integrations of `list` have their program on `PATH`, in list
@@ -494,6 +499,9 @@ pub struct AppModel {
     updates: UpdateScheduler,
     /// Where the REL-10 choice is stored; `None` keeps it in memory only.
     update_store: Option<crate::preferences::PreferenceStore>,
+    /// What the tabs share about their modes.
+    modes: TabModes,
+    mode_question: Option<ModeQuestion>,
     /// The inline `Restart to update` confirmation is shown.
     update_confirming: bool,
     /// Set once `Restart now` handed the update to the updater; the window
@@ -646,6 +654,8 @@ impl AppModel {
             // END remote-path
             terminal_target: TerminalTarget::Shell,
             resume: None,
+            modes: TabModes::default(),
+            mode_question: None,
             smoke,
             ssh: load_ssh_registry(),
             ssh_selected: None,
@@ -951,7 +961,10 @@ impl AppModel {
             LaunchKind::Tui(tui) => self.begin_tui_workspace_in(tui, &path),
         }
         .map_err(|error| error.message())?;
-        self.group_origin = Some(member);
+        match self.mode_question.as_mut() {
+            Some(question) => question.group_origin = Some(member),
+            None => self.group_origin = Some(member),
+        }
         Ok(())
     }
 
@@ -1981,16 +1994,77 @@ impl AppModel {
         tui: IntegrationRef,
         path: &Path,
     ) -> Result<(), WorkspaceError> {
-        self.begin_tui_plan(tui, LaunchPlan::open(path, WorkspaceSource::Picker)?);
+        self.begin_tui_plan(tui, LaunchPlan::open(path, WorkspaceSource::Picker)?, None);
         Ok(())
     }
 
-    fn begin_tui_plan(&mut self, tui: IntegrationRef, plan: LaunchPlan) {
+    /// Start `tui`, or first ask how agents are to open when the user never
+    /// chose. An agent without a chat, and a session that only its own
+    /// interface reaches, open in the terminal without the question.
+    fn begin_tui_plan(
+        &mut self,
+        tui: IntegrationRef,
+        plan: LaunchPlan,
+        resume: Option<ResumeSession>,
+    ) {
+        let attached = resume.as_ref().is_some_and(|it| it.attach.is_some());
+        let can_chat = tui.session_program().and(tui.chat()).is_some() && !attached;
+        if can_chat && self.modes.next().is_none() {
+            self.mode_question = Some(ModeQuestion {
+                tui,
+                plan,
+                resume,
+                group_origin: None,
+            });
+            return;
+        }
+        self.start_tui_plan(tui, plan, resume);
+    }
+
+    fn start_tui_plan(
+        &mut self,
+        tui: IntegrationRef,
+        plan: LaunchPlan,
+        resume: Option<ResumeSession>,
+    ) {
+        self.mode_question = None;
         self.cancel_pending_start();
         self.reset_ui_focus = true;
         self.terminal_target = TerminalTarget::Tui(tui);
         self.launch = WorkspaceLaunch::from_plan(plan);
+        self.resume = resume;
         self.start_pending = true;
+    }
+
+    /// The program that waits for the choice between the terminal and the chat.
+    pub fn mode_question(&self) -> Option<&'static str> {
+        let question = self.mode_question.as_ref()?;
+        Some(question.tui.descriptor().label)
+    }
+
+    /// Answer the question about the mode. `None` opens nothing, and the next
+    /// launch asks again.
+    pub fn answer_mode_question(&mut self, mode: Option<TabMode>) {
+        let Some(question) = self.mode_question.take() else {
+            return;
+        };
+        let Some(mode) = mode else {
+            return;
+        };
+        if let Err(note) = self.modes.choose(mode) {
+            self.record_update_note(crate::diagnostics::LogLevel::Warn, note);
+        }
+        self.start_tui_plan(question.tui, question.plan, question.resume);
+        self.group_origin = question.group_origin;
+    }
+
+    /// Share the choice of the mode and the trusted folders. The default opens
+    /// every agent in the terminal without a question.
+    pub fn set_tab_modes(&mut self, modes: TabModes) {
+        for (_, workbench) in &mut self.workspaces {
+            workbench.share_modes(&modes);
+        }
+        self.modes = modes;
     }
 
     /// The integration of this app that lists and resumes `program`'s sessions.
@@ -2042,8 +2116,7 @@ impl AppModel {
             ));
         }
         let plan = LaunchPlan::for_session(path).map_err(|error| error.message())?;
-        self.begin_tui_plan(tui, plan);
-        self.resume = Some(session);
+        self.begin_tui_plan(tui, plan, Some(session));
         Ok(())
     }
 
@@ -2239,6 +2312,11 @@ impl AppModel {
         let Some(workbench) = self.workspace_mut(id) else {
             return false;
         };
+        if workbench.asks_before_close() {
+            workbench.ask_before_close();
+            self.switch_workspace(id);
+            return false;
+        }
         if workbench.has_unsaved_edits() {
             workbench.request_close_tab();
             self.switch_workspace(id);
@@ -2339,6 +2417,7 @@ impl AppModel {
         }
         workbench.set_benchmark_frames(self.smoke.is_some());
         workbench.attach_sync(&self.sync);
+        workbench.share_modes(&self.modes);
         workbench.set_visible(false);
         workbench.set_visible(true);
         self.workspaces.push((id, workbench));
@@ -2510,6 +2589,7 @@ impl AppModel {
                     plan.clone(),
                     self.terminal_target,
                     self.resume.clone(),
+                    self.modes.clone(),
                     prepared_at,
                 );
                 self.insert_workbench(workbench, source);
@@ -2556,6 +2636,7 @@ impl AppModel {
         let worker_cancel = Arc::clone(&cancel);
         let terminal_target = self.terminal_target;
         let resume = self.resume.clone();
+        let modes = self.modes.clone();
         let integrations = self.integrations;
         let prepared_at = Instant::now();
         let (sender, receiver) = mpsc::sync_channel(1);
@@ -2567,9 +2648,14 @@ impl AppModel {
                     return;
                 }
                 let mut workbench = match planned {
-                    Ok(plan) => {
-                        start_planned(integrations, plan, terminal_target, resume, prepared_at)
-                    }
+                    Ok(plan) => start_planned(
+                        integrations,
+                        plan,
+                        terminal_target,
+                        resume,
+                        modes,
+                        prepared_at,
+                    ),
                     Err((error, cwd)) => Workbench::start_in(
                         integrations,
                         None,
@@ -3009,6 +3095,9 @@ impl AppModel {
 
     /// The current screen under the title bar.
     fn screen_ui(&mut self, ui: &mut egui::Ui, chrome: &ChromeLayout) {
+        // First, so that its keys do not reach what is below it.
+        let ctx = ui.ctx().clone();
+        ui::mode_question_ui(self, &ctx);
         if self.is_picker() {
             ui::picker_ui(self, ui);
             self.finish_band(ui, chrome, &[]);
@@ -3090,7 +3179,14 @@ impl AppModel {
                 || workbench.explorer().map(|explorer| explorer.editor_id()) == Some(focused)
         });
         if !own {
-            crate::editor_view::prepare_events(ctx, &crate::explorer_view::system_clipboard_text);
+            // The chat takes images too: it hears of a paste without text as
+            // an empty one.
+            let chat = self
+                .workbench()
+                .is_some_and(|workbench| workbench.mode() == TabMode::Chat);
+            crate::editor_view::prepare_events(ctx, &|| {
+                crate::explorer_view::system_clipboard_text().or(chat.then(String::new))
+            });
         }
     }
 
@@ -3104,6 +3200,7 @@ impl AppModel {
         // Every SSH tab is closed at the same time and has the time of one:
         // the process ends with the threads that close them.
         let closed_by = Instant::now() + crate::remote_session::CLOSE_TIMEOUT;
+        let chats_closed_by = Instant::now() + crate::tab_mode::CLOSED_BY;
         for (_, workbench) in &mut self.workspaces {
             if let Some(watch) = workbench.take_remote_close() {
                 self.remote_closes.push(watch);
@@ -3127,6 +3224,7 @@ impl AppModel {
             state.shutdown();
         }
         self.await_remote_closes(closed_by);
+        self.modes.await_ends(chats_closed_by);
         let left = closed_by.saturating_duration_since(Instant::now());
         made_platform::ssh::end_all(SSH_END_LIMIT.min(left));
         let _ = made_platform::host_platform().cleanup();

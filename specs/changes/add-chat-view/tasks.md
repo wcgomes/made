@@ -59,9 +59,9 @@ One branch, `feat/chat-view`, and one pull request, on which the user tries the 
 
 ## 4. Tabs, choice and switch
 
-- [ ] 4.1 Tab mode, connection lifetime, status, name, explorer following, `BROWSER` and the closing question from the connection; screens for an old version and a missing sign-in (CV-01, CV-12, CV-15, AIA-07); `V1_SCOPE.chat_ui` and the scope tests follow the modified requirement. (path: crates/made-app/src/workbench.rs, app.rs, integrations/, integration_status.rs, tests/scope_boundary.rs, tests/integration_modules.rs, tests/degraded.rs) (executor: builder, tier: standard, effort: raised; open decision: how the two modes share the per-tab state of an integration)
-- [ ] 4.2 First question, remembered choice and trusted folders with their reach (CV-02, CV-11), in the preference store without losing the update preference. (path: crates/made-app/src/preferences.rs, open_workspace.rs, ui.rs) (executor: builder, tier: scoped)
-- [ ] 4.3 (CV-03) Switch button beside the globe, its questions, waiting for the end, transition and failure. (path: crates/made-app/src/ui.rs, chat_view/, browser/view.rs) (executor: builder, tier: standard)
+- [x] 4.1 Tab mode, connection lifetime, status, name, explorer following, `BROWSER` and the closing question from the connection; screens for an old version and a missing sign-in (CV-01, CV-12, CV-15, AIA-07); `V1_SCOPE.chat_ui` and the scope tests follow the modified requirement. (path: crates/made-app/src/workbench.rs, app.rs, integrations/, integration_status.rs, tests/scope_boundary.rs, tests/integration_modules.rs, tests/degraded.rs) (executor: builder, tier: standard, effort: raised; open decision: how the two modes share the per-tab state of an integration)
+- [x] 4.2 First question, remembered choice and trusted folders with their reach (CV-02, CV-11), in the preference store without losing the update preference. (path: crates/made-app/src/preferences.rs, open_workspace.rs, ui.rs) (executor: builder, tier: scoped)
+- [x] 4.3 (CV-03) Switch button beside the globe, its questions, waiting for the end, transition and failure. (path: crates/made-app/src/ui.rs, chat_view/, browser/view.rs) (executor: builder, tier: standard)
 - [ ] 4.4 Identifiers of conversations begun in the chat, their place in the session list, and the mode in which resumed and active sessions open. (path: crates/made-remote/src/sessions/, crates/made-app/src/recent_sessions.rs, open_workspace.rs) (executor: builder, tier: standard)
 
 ## Checkpoint

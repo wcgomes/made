@@ -96,3 +96,7 @@ Not settled, and decided where it is built: how the permission mode of a termina
 - It stores a new conversation even when nothing was sent, so the session list leaves out one without a first message (4.4).
 - A command that needed approval starts with `processId: null`; its process is only in `thread/backgroundTerminals/list`.
 - **Open:** the connection through the shared server ran only against a scripted server; the protocol steps themselves were tried with the real one in 0.1 (7.2).
+
+## Permission mode of Claude Code's interface
+
+Its interface writes a changed permission mode into the transcript only when it ends, also when a signal ends it (2.1.358, tested in the interface with Shift+Tab, SIGHUP and SIGTERM). Reading it before the switch would give the earlier mode, which can ask for less. Made therefore notes the length of the file, ends the terminal, and takes the mode written after that length; when there is none, the chat begins in the mode that asks before everything. No question is needed.

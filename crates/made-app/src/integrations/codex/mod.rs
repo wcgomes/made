@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::{Duration, Instant, SystemTime};
 
+use made_chat::OptionKind;
 use made_platform::{
     find_executable_on_path, host_platform, AppPaths, Environment, Platform, PlatformFamily,
 };
@@ -15,10 +16,10 @@ use made_remote::sessions::{codex_turn_in_made, read_codex_status, ActiveStatus,
 use made_terminal::{ResumeToken, RESUME_TOKEN_ENV};
 
 use super::{
-    AppCtx, AppInit, AppState, Descriptor, DiagnosticsDecl, EnvContribution, EnvPolicy, FollowKind,
-    FollowPolicy, Integration, IntegrationList, LaunchCtx, Mark, OnUnusable, Presentation,
-    PresentationCtx, Rank, RowDecl, RowReport, Slots, TabInit, TabIo, TabReport, TabState,
-    WhileOutranked, WorkspaceTabs, CODEX,
+    AppCtx, AppInit, AppState, ChatDecl, ChatProcess, Descriptor, DiagnosticsDecl, EnvContribution,
+    EnvPolicy, FollowKind, FollowPolicy, Integration, IntegrationList, LaunchCtx, Mark, OnUnusable,
+    PermissionScope, Presentation, PresentationCtx, Rank, RowDecl, RowReport, Slots, TabInit,
+    TabIo, TabReport, TabState, WhileOutranked, WorkspaceTabs, CODEX,
 };
 use crate::diagnostics::DiagnosticsPill;
 use crate::session_follow::SessionFollowOutcome;
@@ -52,6 +53,18 @@ impl Integration for Codex {
 
     fn session_program(&self) -> Option<SessionProgram> {
         Some(SessionProgram::Codex)
+    }
+
+    /// Effort and approvals are configuration keys of the program, not options
+    /// of their own.
+    fn chat(&self) -> Option<ChatDecl> {
+        Some(ChatDecl {
+            open: made_chat::codex::open,
+            process: ChatProcess::OfTab,
+            options: &[(OptionKind::Model, "--model")],
+            permission: PermissionScope::Process,
+            recorded: None,
+        })
     }
 
     fn conversation_variable(&self) -> Option<&'static str> {

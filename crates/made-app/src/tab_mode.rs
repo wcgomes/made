@@ -1,0 +1,350 @@
+//! What the agent tabs of a window share about their modes: the one the user
+//! last chose (CV-02), the folders trusted in the chat (CV-11), and which tab
+//! has which conversation open, so that none runs in two processes (CV-03).
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use made_chat::Connection;
+use made_remote::sessions::SessionProgram;
+
+use crate::folder_trust::{Coverage, TrustedFolder};
+use crate::preferences::PreferenceStore;
+use crate::wake::AppWake;
+
+/// How an agent tab shows its conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabMode {
+    /// The agent's own interface in the terminal.
+    Terminal,
+    /// Made's own view of the conversation.
+    Chat,
+}
+
+impl TabMode {
+    pub fn other(self) -> Self {
+        match self {
+            Self::Terminal => Self::Chat,
+            Self::Chat => Self::Terminal,
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Terminal => "terminal",
+            Self::Chat => "chat",
+        }
+    }
+
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        [Self::Terminal, Self::Chat]
+            .into_iter()
+            .find(|mode| mode.name() == name)
+    }
+}
+
+/// How long the processes of a chat have to end on their own. With what the
+/// force takes after it, they are gone 5 seconds after their tab.
+pub(crate) const CLOSE_LIMIT: Duration = Duration::from_secs(4);
+/// When a window that closes no longer waits for them.
+pub(crate) const CLOSED_BY: Duration = Duration::from_secs(5);
+
+/// A conversation as the agent names it.
+pub(crate) type Key = (SessionProgram, String);
+
+/// Shared by the window and its tabs; clones are the same.
+#[derive(Clone)]
+pub struct TabModes(Arc<Shared>);
+
+struct Shared {
+    state: Mutex<State>,
+    /// A connection has closed.
+    closed: Condvar,
+    store: Option<PreferenceStore>,
+    home: Option<PathBuf>,
+}
+
+struct State {
+    mode: Option<TabMode>,
+    trusted: Vec<TrustedFolder>,
+    /// The conversations each tab has open.
+    open: HashMap<String, Vec<Key>>,
+    /// Those whose processes are still ending.
+    ending: Vec<Key>,
+    /// Connections whose processes are still ending.
+    closing: usize,
+    /// What the last chat with each agent showed about all of them: the
+    /// version, or in fixed words why there can be none.
+    known: HashMap<&'static str, Result<String, String>>,
+}
+
+/// Whether a conversation may be opened in a tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Claim {
+    Free,
+    /// Another tab has it.
+    Elsewhere,
+    /// Its earlier process is still ending; the window wakes when it is gone.
+    Ending,
+}
+
+impl Default for TabModes {
+    fn default() -> Self {
+        Self::always(TabMode::Terminal)
+    }
+}
+
+impl TabModes {
+    /// Agent tabs open in `mode` without a question, and nothing is stored.
+    pub fn always(mode: TabMode) -> Self {
+        Self::new(Some(mode), Vec::new(), None)
+    }
+
+    /// What the user chose before, from `store`, which also keeps what the
+    /// user chooses from now on.
+    pub fn stored(store: Option<PreferenceStore>) -> Self {
+        let mode = store.as_ref().and_then(PreferenceStore::tab_mode);
+        let trusted = store
+            .as_ref()
+            .map(PreferenceStore::trusted_folders)
+            .unwrap_or_default();
+        Self::new(mode, trusted, store)
+    }
+
+    fn new(
+        mode: Option<TabMode>,
+        trusted: Vec<TrustedFolder>,
+        store: Option<PreferenceStore>,
+    ) -> Self {
+        use made_platform::Platform;
+        Self(Arc::new(Shared {
+            state: Mutex::new(State {
+                mode,
+                trusted,
+                open: HashMap::new(),
+                ending: Vec::new(),
+                closing: 0,
+                known: HashMap::new(),
+            }),
+            closed: Condvar::new(),
+            store,
+            home: made_platform::host_platform().home_dir().ok(),
+        }))
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.0.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The mode in which the next agent tab opens; `None` asks the user.
+    pub fn next(&self) -> Option<TabMode> {
+        self.state().mode
+    }
+
+    /// The user chose a mode. An error says that it holds only until Made ends.
+    pub(crate) fn choose(&self, mode: TabMode) -> Result<(), String> {
+        let changed = self.state().mode.replace(mode) != Some(mode);
+        match &self.0.store {
+            Some(store) if changed => store.set_tab_mode(mode),
+            _ => Ok(()),
+        }
+    }
+
+    /// What the user has to be asked before an agent runs in `folder` in the
+    /// chat. `None` when an earlier answer covers it.
+    pub(crate) fn untrusted(&self, folder: &Path) -> Result<Option<Coverage>, String> {
+        let coverage = Coverage::of(folder, self.0.home.as_deref())
+            .ok_or_else(|| "The folder of this conversation cannot be read.".to_owned())?;
+        let covered = coverage.is_covered(&self.state().trusted);
+        Ok((!covered).then_some(coverage))
+    }
+
+    /// The user trusts what `coverage` covers. An error says that it holds
+    /// only until Made ends.
+    pub(crate) fn trust(&self, coverage: &Coverage) -> Result<(), String> {
+        use crate::folder_trust::Reach;
+        self.state().trusted.push(coverage.answer.clone());
+        match &self.0.store {
+            Some(store) if coverage.reach() != Reach::FolderAlone => {
+                store.add_trusted_folder(&coverage.answer)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn note_chat(&self, agent: &'static str, state: Result<String, String>) {
+        self.state().known.insert(agent, state);
+    }
+
+    pub(crate) fn known_chat(&self, agent: &str) -> Option<Result<String, String>> {
+        self.state().known.get(agent).cloned()
+    }
+
+    /// Records the conversations that `tab` has open.
+    pub(crate) fn publish(&self, tab: &str, open: Vec<Key>) {
+        let mut state = self.state();
+        if open.is_empty() {
+            state.open.remove(tab);
+        } else if state.open.get(tab) != Some(&open) {
+            state.open.insert(tab.to_owned(), open);
+        }
+    }
+
+    /// Whether `tab` could open `key`.
+    pub(crate) fn check(&self, tab: &str, key: &Key) -> Claim {
+        Self::check_in(&self.state(), tab, key)
+    }
+
+    fn check_in(state: &State, tab: &str, key: &Key) -> Claim {
+        let elsewhere = state
+            .open
+            .iter()
+            .any(|(other, keys)| other != tab && keys.contains(key));
+        if elsewhere {
+            Claim::Elsewhere
+        } else if state.ending.contains(key) {
+            Claim::Ending
+        } else {
+            Claim::Free
+        }
+    }
+
+    /// Reserves `key` for `tab`, before its process starts.
+    pub(crate) fn claim(&self, tab: &str, key: &Key) -> Claim {
+        let mut state = self.state();
+        let claim = Self::check_in(&state, tab, key);
+        if claim == Claim::Free {
+            state.open.insert(tab.to_owned(), vec![key.clone()]);
+        }
+        claim
+    }
+
+    /// Runs `end`, which waits for processes of `key` to end, on a thread of
+    /// its own, and wakes the window after it.
+    pub(crate) fn end(
+        &self,
+        key: Option<Key>,
+        wake: AppWake,
+        end: impl FnOnce() + Send + 'static,
+    ) -> Ended {
+        {
+            let mut state = self.state();
+            state.closing += 1;
+            state.ending.extend(key.clone());
+        }
+        let ended = Ended::default();
+        let guard = Ending {
+            modes: self.clone(),
+            key,
+            wake,
+            ended: ended.clone(),
+        };
+        // A thread that cannot start drops the closure, and with it the
+        // connection, which ends its processes at once, and the guard.
+        let _ = thread::Builder::new()
+            .name("made-tab-end".to_owned())
+            .spawn(move || {
+                let _guard = guard;
+                end();
+            });
+        ended
+    }
+
+    /// [`Self::end`] for a connection of a chat.
+    pub(crate) fn close(
+        &self,
+        key: Option<Key>,
+        wake: AppWake,
+        connection: Box<dyn Connection>,
+    ) -> Ended {
+        self.end(key, wake, move || connection.close(CLOSE_LIMIT))
+    }
+
+    /// Waits until everything that was given to [`Self::end`] has ended, and
+    /// no longer than `deadline`. Whether it has.
+    pub(crate) fn await_ends(&self, deadline: Instant) -> bool {
+        let mut state = self.state();
+        while state.closing > 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            state = self
+                .0
+                .closed
+                .wait_timeout(state, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        true
+    }
+}
+
+/// Tells when what [`TabModes::end`] runs is over.
+#[derive(Clone, Default)]
+pub(crate) struct Ended(Arc<std::sync::atomic::AtomicBool>);
+
+impl Ended {
+    pub(crate) fn is_over(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+struct Ending {
+    modes: TabModes,
+    key: Option<Key>,
+    wake: AppWake,
+    ended: Ended,
+}
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        {
+            let mut state = self.modes.state();
+            state.closing -= 1;
+            if let Some(key) = &self.key {
+                if let Some(at) = state.ending.iter().position(|ending| ending == key) {
+                    state.ending.swap_remove(at);
+                }
+            }
+        }
+        self.ended
+            .0
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.modes.0.closed.notify_all();
+        self.wake.wake();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(id: &str) -> Key {
+        (SessionProgram::Codex, id.to_owned())
+    }
+
+    #[test]
+    fn a_conversation_belongs_to_one_tab_until_its_process_ended() {
+        let modes = TabModes::default();
+        assert_eq!(modes.claim("one", &key("a")), Claim::Free);
+        assert_eq!(modes.claim("two", &key("a")), Claim::Elsewhere);
+        assert_eq!(modes.claim("two", &key("b")), Claim::Free);
+        assert_eq!(modes.claim("one", &key("a")), Claim::Free);
+
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        modes.publish("one", Vec::new());
+        let ended = modes.end(Some(key("a")), AppWake::new(), move || {
+            let _ = wait.recv();
+        });
+        assert_eq!(modes.claim("two", &key("a")), Claim::Ending);
+        assert!(!modes.await_ends(Instant::now() + Duration::from_millis(20)));
+        assert!(!ended.is_over());
+        drop(go);
+        assert!(modes.await_ends(Instant::now() + CLOSED_BY));
+        assert_eq!(modes.claim("two", &key("a")), Claim::Free);
+    }
+}

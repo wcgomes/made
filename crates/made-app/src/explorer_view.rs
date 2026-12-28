@@ -1405,6 +1405,8 @@ pub struct ExplorerPane {
     link_notice: Option<String>,
     /// A heading to scroll to once the file a link opened is shown.
     pending_anchor: Option<(PathBuf, String)>,
+    /// The line to show of the file that is being opened.
+    pending_line: Option<(PathBuf, usize)>,
     /// A relative link being resolved on a worker.
     link_lookup: Option<LinkLookup>,
     /// Resolves one link at a time; of those that wait, only the newest.
@@ -1522,6 +1524,7 @@ impl ExplorerPane {
             modal_card: false,
             link_notice: None,
             pending_anchor: None,
+            pending_line: None,
             link_lookup: None,
             link_pool: Arc::new(Pool::new("made-link-lookup", 1)),
             reveal_requested: false,
@@ -2170,6 +2173,7 @@ impl ExplorerPane {
             self.conflicted_open = None;
         }
         self.pending_anchor = None;
+        self.pending_line = None;
         self.preview_opened = true;
         self.focus_preview();
         if self.preview_hidden
@@ -2191,6 +2195,12 @@ impl ExplorerPane {
             return;
         }
         self.request_intent(Intent::OpenFile(path));
+    }
+
+    /// Open a file in the file view at `line`, counted from one.
+    pub(crate) fn open_preview_at(&mut self, path: PathBuf, line: usize) {
+        self.open_preview(path.clone());
+        self.pending_line = Some((path, line));
     }
 
     /// Open a conflicted file from `Merge Changes`: a Markdown or HTML file
@@ -4199,6 +4209,21 @@ impl ExplorerPane {
             });
             if ready {
                 self.pending_anchor = None;
+            }
+        }
+        if let Some((path, line)) = self.pending_line.clone() {
+            let ready = self.file.as_mut().is_some_and(|file| {
+                let editing = file
+                    .editing
+                    .as_mut()
+                    .filter(|_| file.unsaved.path() == path.as_path());
+                editing
+                    .map(|editing| editing.editor.go_to_line(line))
+                    .is_some()
+            });
+            if ready {
+                self.pending_line = None;
+                self.set_doc_mode(DocMode::Source);
             }
         }
         let mut link_out = None;

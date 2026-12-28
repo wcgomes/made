@@ -187,14 +187,19 @@ fn window_title_text_never_drives_status_identity_or_directory() {
 }
 
 /// Every `.rs` file under `dir`, found by a recursive directory walk, as
-/// (path relative to `root`, contents).
-fn read_sources(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+/// (`prefix` and path relative to `root`, contents).
+fn read_sources(
+    prefix: &str,
+    root: &std::path::Path,
+    dir: &std::path::Path,
+    out: &mut Vec<(String, String)>,
+) {
     let entries = std::fs::read_dir(dir)
         .unwrap_or_else(|error| panic!("cannot read {}: {error}", dir.display()));
     for entry in entries {
         let path = entry.expect("directory entry").path();
         if path.is_dir() {
-            read_sources(root, &path, out);
+            read_sources(prefix, root, &path, out);
         } else if path.extension().is_some_and(|extension| extension == "rs") {
             let name = path
                 .strip_prefix(root)
@@ -203,10 +208,13 @@ fn read_sources(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(St
                 .to_string();
             let source = std::fs::read_to_string(&path)
                 .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
-            out.push((format!("claude_code/{name}"), source));
+            out.push((format!("{prefix}/{name}"), source));
         }
     }
 }
+
+/// The only source of Made that reads a transcript of Claude Code.
+const TRANSCRIPT_READER: &str = "made-chat/claude/transcript.rs";
 
 #[test]
 fn made_claude_code_sources_open_no_listener_connection_or_claude_path() {
@@ -215,7 +223,7 @@ fn made_claude_code_sources_open_no_listener_connection_or_claude_path() {
         .join("src")
         .join("integrations")
         .join("claude_code");
-    read_sources(&module_dir, &module_dir, &mut sources);
+    read_sources("claude_code", &module_dir, &module_dir, &mut sources);
     assert!(
         !sources.is_empty(),
         "no Claude Code module source file was read from {}",
@@ -239,6 +247,51 @@ fn made_claude_code_sources_open_no_listener_connection_or_claude_path() {
         "made-remote/src/claude.rs".to_owned(),
         include_str!("../../made-remote/src/claude.rs").to_owned(),
     ));
+    // The chat: what all agents share and the connection to Claude Code. The
+    // connections to OpenCode and Codex are clients of those agents' own
+    // services.
+    let chat_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("made-chat")
+        .join("src");
+    let mut chat = Vec::new();
+    read_sources("made-chat", &chat_dir, &chat_dir, &mut chat);
+    chat.retain(|(name, _)| {
+        !name.starts_with("made-chat/opencode") && !name.starts_with("made-chat/codex")
+    });
+    // One file reads the transcript that Claude Code wrote, for the history
+    // of a conversation that the user opened. It is the only exception, and
+    // the only one of these files that reads any file.
+    let reader = chat
+        .iter()
+        .position(|(name, _)| name == TRANSCRIPT_READER)
+        .expect("the transcript reader");
+    let (_, reader) = chat.remove(reader);
+    for writes in [
+        "fs::write",
+        "File::create",
+        "OpenOptions",
+        "remove_",
+        "rename(",
+        "create_dir",
+        "set_permissions",
+    ] {
+        assert!(
+            !reader.contains(writes),
+            "the reader changes files: {writes}"
+        );
+    }
+    assert!(chat
+        .iter()
+        .any(|(name, _)| name == "made-chat/claude/mod.rs"));
+    for (name, source) in &chat {
+        for reads in ["std::fs", "fs::", "File::", "read_dir"] {
+            assert!(!source.contains(reads), "{name} reads files: {reads}");
+        }
+    }
+    sources.extend(chat);
+    sources.push((TRANSCRIPT_READER.to_owned(), reader));
+
     for (name, source) in &sources {
         let lower = source.to_ascii_lowercase();
         for forbidden in [
@@ -259,16 +312,31 @@ fn made_claude_code_sources_open_no_listener_connection_or_claude_path() {
             "ide_lock",
             "std::fs::read_dir(&home",
         ] {
+            // The reader names the folder that holds the transcripts.
+            if name == TRANSCRIPT_READER && forbidden == "\".claude\"" {
+                assert_eq!(lower.matches(forbidden).count(), 1);
+                continue;
+            }
             assert!(
                 !lower.contains(forbidden),
                 "{name} references forbidden surface {forbidden:?}"
             );
         }
     }
-    // Transcripts are named only to say they are ignored.
+    // Transcripts are named only to say they are ignored, and by the
+    // connection of the chat to call their one reader.
     for (name, source) in &sources {
+        if name == TRANSCRIPT_READER {
+            continue;
+        }
+        let calls = name.starts_with("made-chat/claude/");
         for line in source.lines() {
-            let lower = line.to_ascii_lowercase();
+            let mut lower = line.to_ascii_lowercase();
+            if calls {
+                lower = lower
+                    .replace("transcript::", "")
+                    .replace("mod transcript;", "");
+            }
             if lower.contains("transcript") {
                 let trimmed = line.trim_start();
                 assert!(

@@ -28,6 +28,7 @@ use crate::integration_status::IntegrationStatus;
 use crate::integrations::{rank_order, IntegrationList, IntegrationRef, Mark, Presentation};
 use crate::sanitize::{sanitize_copy_text, sanitize_display};
 use crate::session_map::{truncate_end, SessionActivity, SessionRow};
+use crate::tab_mode::TabMode;
 use crate::tab_strip::{GroupId, Slot, SlotKey, TabMember};
 use crate::terminal_view::TerminalUiOutput;
 use crate::theme::{self, Layout};
@@ -3900,13 +3901,14 @@ fn branded_session_title(
     entry: IntegrationRef,
     presentation: &Presentation,
 ) -> Option<String> {
-    let title = if entry.follow() == crate::integrations::FollowKind::SessionChannel {
+    let title = if workbench.lists_channel_sessions(entry) {
         let map = workbench.session_map();
         map.rows()
             .iter()
             .find(|row| Some(row.session_id.as_str()) == map.active_session_id())
             .map(|row| row.title.clone())
             .filter(|title| title != crate::session_map::UNTITLED)
+            .or_else(|| workbench.kept_title())
     } else {
         presentation.title.clone()
     };
@@ -3943,7 +3945,7 @@ pub(crate) fn other_active_sessions(
     let mut others = 0;
     for (entry, presentation) in tab_programs(workbench) {
         let own = entry.session_program() == Some(program);
-        others += if entry.follow() == crate::integrations::FollowKind::SessionChannel {
+        others += if workbench.lists_channel_sessions(entry) {
             let map = workbench.session_map();
             map.rows()
                 .iter()
@@ -3978,7 +3980,7 @@ pub(crate) fn tab_session_state(
         return (None, None);
     };
     let title = branded_session_title(workbench, entry, &presentation);
-    let status = if entry.follow() == crate::integrations::FollowKind::SessionChannel {
+    let status = if workbench.lists_channel_sessions(entry) {
         let map = workbench.session_map();
         map.rows()
             .iter()
@@ -5600,7 +5602,7 @@ fn drag_layer() -> egui::LayerId {
 }
 
 /// A duration for motion: zero when the style disables animation.
-fn motion_time(ctx: &egui::Context, seconds: f32) -> f32 {
+pub(crate) fn motion_time(ctx: &egui::Context, seconds: f32) -> f32 {
     if ctx.global_style().animation_time > 0.0 {
         seconds
     } else {
@@ -7290,6 +7292,7 @@ impl Workbench {
             .data_mut(|data| data.remove::<egui::Rect>(terminal_hit_rect_id()));
         self.sync_terminal_visibility(ui.ctx());
         self.main_panels(ui, layout, native_backdrop_applied);
+        self.carry_out_chat_input(ui.ctx());
         self.apply_terminal_focus_boost(ui.ctx());
         let ctx = ui.ctx().clone();
         self.toast(&ctx, layout);
@@ -7310,7 +7313,7 @@ impl Workbench {
     /// first terminal frame after a hidden preview can legitimately allocate a
     /// new auto widget id.
     pub(crate) fn request_terminal_focus(&mut self, ctx: &egui::Context) {
-        if ssh_field_held(ctx) {
+        if ssh_field_held(ctx) || self.focus_chat() {
             return;
         }
         ctx.data_mut(|data| {
@@ -7795,13 +7798,20 @@ impl Workbench {
             .as_ref()
             .is_some_and(|terminal| terminal.is_focused());
         let terminal_error = self.terminal_error.clone();
+        let tab_card = self.tab_card();
+        let other_content = self.other_content_ui(&mut body_ui, body_rect);
         let mut terminal = self.terminal.take();
         let browser_button = self.browser_button_rect(card_rect);
+        let mode_switch = self.mode_switch_rect(card_rect);
         if let Some(terminal) = terminal.as_mut() {
-            terminal.set_pointer_exclusion(if url_card.is_some() || file_prompt_open {
+            let covered = url_card.is_some() || file_prompt_open || tab_card.is_some();
+            terminal.set_pointer_exclusion(if covered {
                 Some(body_rect)
             } else {
-                browser_button
+                match (browser_button, mode_switch) {
+                    (Some(button), Some(switch)) => Some(button.union(switch)),
+                    (button, switch) => button.or(switch),
+                }
             });
         }
         let mut output = TerminalUiOutput::default();
@@ -7813,6 +7823,8 @@ impl Workbench {
                 || self.remote_can_reconnect())
         {
             remote_open_card(&mut body_ui, layout, self);
+        } else if other_content {
+            // The conversation, or the terminal that ended, is there already.
         } else if let Some(terminal) = terminal.as_mut() {
             let produced = terminal.ui(
                 &mut body_ui,
@@ -7846,8 +7858,16 @@ impl Workbench {
         }
         self.terminal = terminal;
 
+        self.switch_motion_ui(ui, body_rect, layout.card_radius);
+        if let Some(rect) = mode_switch {
+            self.mode_switch_ui(ui, rect);
+        }
         if let Some(rect) = browser_button {
             self.browser_button_ui(ui, rect);
+        }
+        // One question at a time: the link waits.
+        if url_card.is_none() && !file_prompt_open {
+            self.tab_card_ui(ui, body_rect, layout);
         }
 
         // Drawn over the terminal body after it, so it is on top: showing or
@@ -7968,7 +7988,10 @@ impl Workbench {
             }
             let label = self.terminal_target.program_label();
             match terminal.relaunch(&self.platform, self.diag.log_mut()) {
-                Ok(()) => self.set_notice(format!("{label} restarted.")),
+                Ok(()) => {
+                    self.modes.note_launch();
+                    self.set_notice(format!("{label} restarted."));
+                }
                 Err(error) => {
                     self.diag.log_mut().record(
                         crate::diagnostics::LogLevel::Error,
@@ -9012,6 +9035,92 @@ fn file_prompt_ui(
         choice = Some(Choice::Cancel);
     }
     choice
+}
+
+/// Stable id of a control of the first question about agent tabs: `chat`,
+/// `terminal`, or `cancel` for closing it without an answer.
+pub fn mode_question_action_id(action: &str) -> egui::Id {
+    egui::Id::unique(("made-mode-question", action))
+}
+
+/// The question before the first agent opens: in the chat or in the terminal.
+/// Escape opens nothing.
+pub(crate) fn mode_question_ui(model: &mut AppModel, ctx: &egui::Context) {
+    let Some(agent) = model.mode_question() else {
+        return;
+    };
+    let ids = ["chat", "terminal", "cancel"].map(mode_question_action_id);
+    let mut answer = None;
+    let modal = egui::Modal::new(mode_question_action_id("dialog"));
+    let modal = modal.frame(theme::floating_frame()).show(ctx, |ui| {
+        ui.set_width(400.0_f32.min(ctx.content_rect().width() - 48.0));
+        ui.label(
+            RichText::new(format!("How do you want to use {agent}?"))
+                .font(FontId::proportional(13.5))
+                .color(theme::TEXT_PRIMARY),
+        );
+        ui.add_space(4.0);
+        for (name, text) in [
+            (
+                "Chat",
+                "Made shows the conversation, with a message field, file changes and questions.",
+            ),
+            (
+                "Terminal",
+                "The agent's own interface runs in the terminal, as if you had started it there.",
+            ),
+        ] {
+            ui.label(
+                RichText::new(name)
+                    .font(FontId::proportional(12.0))
+                    .color(theme::TEXT_PRIMARY),
+            );
+            ui.add(egui::Label::new(theme::body(text)).wrap());
+            ui.add_space(2.0);
+        }
+        ui.add(
+            egui::Label::new(theme::micro(
+                "Agents open this way from now on. You can switch in the tab at any time.",
+            ))
+            .wrap(),
+        );
+        ui.add_space(4.0);
+        if !ids
+            .iter()
+            .any(|id| ctx.memory(|memory| memory.has_focus(*id)))
+        {
+            ctx.memory_mut(|memory| memory.request_focus(ids[0]));
+        }
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |row| {
+            row.spacing_mut().item_spacing.x = 8.0;
+            if theme::primary_action(row, ids[0], "Use the chat", 26.0, true, theme::BG_CARD)
+                .activated
+            {
+                answer = Some(Some(TabMode::Chat));
+            }
+            if theme::secondary_action(row, ids[1], "Use the terminal", 26.0, true, theme::BG_CARD)
+                .activated
+            {
+                answer = Some(Some(TabMode::Terminal));
+            }
+            if theme::ghost_action(row, ids[2], "Cancel", false, 26.0, theme::BG_CARD).activated {
+                answer = Some(None);
+            }
+        });
+    });
+    let escape = ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    if escape || modal.should_close() {
+        answer = Some(None);
+    }
+    if let Some(answer) = answer {
+        // Its keys were for it alone.
+        ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+        });
+        model.answer_mode_question(answer);
+        ctx.request_repaint();
+    }
 }
 
 /// Stable id of a control of the application's quit prompt: `save-all`,

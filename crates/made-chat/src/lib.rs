@@ -50,6 +50,7 @@ mod task;
 mod text;
 pub mod wire;
 
+pub use acp::{antigravity, grok};
 pub use change::{Change, ItemChange, ListChange, ListWhat, What};
 pub use connection::{Action, Connection, Open, Outlet, Wake, Waker};
 pub use conversation::{AnswerError, Conversation, Older};

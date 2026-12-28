@@ -603,6 +603,7 @@ impl Diagnostics {
             ssh_integration: None,
             remote_version: None,
             remote_details: Vec::new(),
+            chats: Vec::new(),
             cleanup_unconfirmed: None,
             active_session_id,
             active_session_title,
@@ -807,6 +808,8 @@ pub struct DiagnosticsSnapshot {
     /// its hooks are unavailable on this tab. Fixed wording, never session
     /// data.
     pub remote_details: Vec<(&'static str, String)>,
+    /// Whether the chat of each agent is available, in fixed words.
+    pub chats: Vec<(String, String)>,
     /// Whether remote teardown was unconfirmed.
     pub cleanup_unconfirmed: Option<bool>,
     /// Active session identifier.
@@ -1168,6 +1171,11 @@ impl DiagnosticsSnapshot {
     }
     // END remote-path
 
+    /// Name, per agent, whether its chat is available and why not.
+    pub fn set_chats(&mut self, chats: Vec<(String, String)>) {
+        self.chats = chats;
+    }
+
     /// Human-readable report suitable for copying into a bug report.
     pub fn to_text(&self) -> String {
         let mut text = String::new();
@@ -1178,6 +1186,9 @@ impl DiagnosticsSnapshot {
         for row in &self.rows {
             push_line(&mut text, row.status_key, row.pill.label());
             push_line(&mut text, row.sentence_key, &row.sentence);
+        }
+        for (agent, state) in &self.chats {
+            push_line(&mut text, agent, state);
         }
         if let Some(identity) = &self.workspace_identity {
             push_line(&mut text, "workspace identity", identity);
