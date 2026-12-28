@@ -44,7 +44,13 @@ Made only makes outbound network requests in the following cases:
   - Two lookups happen without that screen. One: so that a subagent uses the browser of the conversation that started it, Made reads that one session's identifier, subagent marker and parent from the local store of OpenCode or Grok Build. It keeps the pair in memory only.
   - A second one is for Codex, which names a new conversation to its terminal only after the first reply: when such a conversation uses the browser, Made reads from Codex's local session database whether you began it in Made and when its latest turn began, checks that no other Codex conversation began one at that time, and compares that with the time of the last Enter in each tab. It keeps in memory only those times and which tab shows the conversation.
   - For an SSH host, Made's helper reads the stores on that server and the list travels only over that SSH connection.
-- Optional third-party CLI agents (such as Antigravity, Claude Code, Grok Build, and OpenCode) are run inside your terminal and are governed by their own privacy policies.
+- When you show an agent tab as a chat, Made receives that conversation from the agent and keeps it in memory until you close the tab.
+  - Made starts the agent's own program and talks to it through that program's pipes, or to the agent's service on your computer. It opens no port for this, and does not read, keep or pass on your sign-in with the agent's provider. To talk to the agent's service it uses the password that this service keeps for programs on your computer.
+  - Claude Code does not send earlier messages when a conversation is opened again, so Made reads that conversation's file, and the files Claude Code keeps for its subagents and tool results. It reads no other conversation's messages and changes none of these files.
+  - Your messages go to the agent, and the agent sends them to its provider, as in its own interface. Made sends them nowhere else.
+  - Messages, tool output, questions, answers and text you have not sent are not written to Made's files, logs or diagnostics.
+  - An image from the web in an answer is requested only when you ask to see it.
+- Optional third-party CLI agents (such as Antigravity, Claude Code, Codex, Grok Build, and OpenCode) are run by Made, in your terminal or for its chat, and are governed by their own privacy policies.
 
 ## More Information and Contact
 

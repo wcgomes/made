@@ -114,7 +114,7 @@ Made keeps the terminal at the center and puts what you need around it: files, g
 
 ### Works with your agents
 
-Antigravity, Claude Code, Codex, Grok Build and OpenCode v2 are integrated: status, titles, sessions and folder follow. Any other terminal agent runs normally in a tab.
+Antigravity, Claude Code, Codex, Grok Build and OpenCode v2 are integrated: status, titles, sessions and folder follow. A button beside the globe shows the same conversation as a chat or in the agent's own terminal interface, whichever you prefer. Any other terminal agent runs normally in a tab.
 
 To follow them, Made adds a small status plugin to Antigravity, Codex and Grok Build when it finds them. Codex asks you to approve it once.
 

@@ -79,8 +79,8 @@ One branch, `feat/chat-view`, and one pull request, on which the user tries the 
 ## 6. The rest of the tab
 
 - [ ] 6.1 Page feedback into the message field, HTML pages in the browser, browser commands from chat conversations, and the browser instruction for OpenCode, which its plugin attaches today only from the interface (CV-10, CV-15, AB-10, AB-14). (path: crates/made-app/src/browser/, chat_view/) (executor: builder, tier: standard)
-- [ ] 6.2 Marker tests of CV-14 for all connections and a forced end; the source scan of `claude_privacy.rs` also covers `made-chat`, with the transcript reader as its only exception; diagnostics rows. (path: crates/made-app/tests/, crates/made-app/src/diagnostics.rs) (executor: builder, tier: scoped)
-- [ ] 6.3 `PRIVACY.md`, `README.md` and `THIRD-PARTY` notices if a dependency was added. The wiki follows after review. (executor: main)
+- [x] 6.2 Marker tests of CV-14 for all connections and a forced end; the source scan of `claude_privacy.rs` also covers `made-chat`, with the transcript reader as its only exception; diagnostics rows. (path: crates/made-app/tests/, crates/made-app/src/diagnostics.rs) (executor: builder, tier: scoped)
+- [x] 6.3 `PRIVACY.md`, `README.md` and `THIRD-PARTY` notices if a dependency was added. The wiki follows after review. (executor: main)
 
 ## Checkpoint
 - [ ] verify CV-07 to CV-10, CV-12, CV-14, CV-15

@@ -39,7 +39,8 @@ use made_chat::fake::FakeAgent;
 use made_chat::{
     Action, Activity, AgentOption, Answer, AnswerText, Capabilities, ChatError, Choice, Connection,
     Effect, Event, Item, ItemKind, ItemState, Lasts, Open, Opened, OptionKind, OptionValue,
-    Outcome, Prompt, Reason, Request, RequestKind, Task, TaskKind, Waker,
+    Outcome, Permission, Prompt, Reason, Request, RequestKind, Subject, Task, TaskKind, Unknown,
+    Waker,
 };
 use made_remote::sessions::SessionProgram;
 
@@ -1299,6 +1300,37 @@ fn no_content_of_a_conversation_reaches_a_file_or_a_report() {
     it.mode_is("ask");
     it.agent.say(Event::Title(MARKER.into()));
     it.talk(id, MARKER, "conversation-1");
+    // A call, a question of the agent, and a message that waits.
+    it.begin_answer(id, MARKER, "conversation-1");
+    it.agent.say(Event::Activity(Activity::Working));
+    it.agent.say(Event::Item(Item::new(
+        MARKER,
+        ItemKind::Unknown(Unknown {
+            name: MARKER.into(),
+        }),
+        ItemState::Running,
+    )));
+    let refuse = Choice::new(MARKER, Effect::Refuse, Lasts::Once);
+    it.agent.say(Event::Request(Request::new(
+        MARKER,
+        RequestKind::Permission(Permission {
+            subjects: vec![Subject::Command {
+                command: MARKER.into(),
+                directory: None,
+            }],
+            reason: Some(MARKER.into()),
+            incomplete: None,
+            choices: vec![refuse],
+        }),
+    )));
+    it.app.render();
+    it.send(id, MARKER);
+    it.app.settle();
+    let report = it.tab(id).sanitized_diagnostics_text();
+    assert!(report.contains("available (9.9.9)"), "{report}");
+    assert!(!report.contains(MARKER), "{report}");
+    // A program that is killed now leaves these files and writes no more.
+    no_file_holds(&it.home, MARKER);
     it.agent
         .say(Event::Activity(Activity::Ended(ChatError::with_detail(
             Reason::Ended,
@@ -1314,7 +1346,12 @@ fn no_content_of_a_conversation_reaches_a_file_or_a_report() {
         assert!(!report.contains(MARKER), "{report}");
     }
     it.app.model.shutdown();
-    let mut folders = vec![it.home.clone()];
+    no_file_holds(&it.home, MARKER);
+}
+
+#[track_caller]
+fn no_file_holds(home: &Path, marker: &str) {
+    let mut folders = vec![home.to_path_buf()];
     while let Some(folder) = folders.pop() {
         for entry in fs::read_dir(folder).unwrap() {
             let path = entry.unwrap().path();
@@ -1324,7 +1361,7 @@ fn no_content_of_a_conversation_reaches_a_file_or_a_report() {
             } else if kind.is_file() {
                 let content = fs::read(&path).unwrap();
                 let content = String::from_utf8_lossy(&content);
-                assert!(!content.contains(MARKER), "{}", path.display());
+                assert!(!content.contains(marker), "{}", path.display());
             }
         }
     }
