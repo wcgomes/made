@@ -42,7 +42,10 @@ use made_chat::{
     Outcome, Permission, Prompt, Reason, Request, RequestKind, Subject, Task, TaskKind, Unknown,
     Waker,
 };
-use made_remote::sessions::SessionProgram;
+use made_remote::sessions::{
+    ActiveList, ActiveSession, ActiveStatus, DirectoryState, SessionList, SessionProgram,
+    SessionRecord,
+};
 
 // ---- The agent ----
 
@@ -497,6 +500,81 @@ impl Fixture {
             .is_some());
     }
 
+    /// Show the Open workspace screen, on which `stored` sessions and those of
+    /// `active` are listed, all in `folder`.
+    fn list(
+        &mut self,
+        folder: &Path,
+        stored: &[(SessionProgram, &str)],
+        active: &[(SessionProgram, &str, &str)],
+    ) {
+        let directory = folder.to_str().unwrap().to_owned();
+        let record = |(program, id): &(SessionProgram, &str)| SessionRecord {
+            program: *program,
+            id: (*id).to_owned(),
+            title: None,
+            directory: directory.clone(),
+            directory_state: DirectoryState::Ready,
+            branch: None,
+            created_ms: None,
+            updated_ms: 1,
+        };
+        let running = |(program, id, attach): &(SessionProgram, &str, &str)| ActiveSession {
+            program: *program,
+            id: (*id).to_owned(),
+            attach: Some((*attach).to_owned()),
+            background: true,
+            title: None,
+            directory: Some(directory.clone()),
+            directory_state: Some(DirectoryState::Ready),
+            status: ActiveStatus::Running,
+            since_ms: None,
+        };
+        let model = &mut self.app.model;
+        model.hold_local_sessions(SessionList {
+            now_ms: 1,
+            home: None,
+            records: stored.iter().map(record).collect(),
+            truncated: false,
+            failures: Vec::new(),
+        });
+        model.hold_active_sessions(ActiveList {
+            now_ms: 1,
+            sessions: active.iter().map(running).collect(),
+            failures: Vec::new(),
+        });
+        model.begin_new_workspace();
+        self.app.render();
+        self.app.render();
+    }
+
+    /// Activate the row of session `id`.
+    #[track_caller]
+    fn open(&mut self, id: &str) {
+        let sessions = self.app.model.screen_sessions().expect("the screen");
+        let row = (0..sessions.len()).find(|at| sessions.row(*at).unwrap().key.id == id);
+        self.app.model.screen_open_session(row.expect("a row"));
+    }
+
+    /// The new tab of the session just opened.
+    fn opened_tab(&mut self) -> WorkspaceId {
+        self.app.model.ensure_workbench();
+        let id = self.app.model.active_workspace_id().unwrap();
+        if self.title(id).starts_with("Do you trust") {
+            self.answer(id, Reply::Trust);
+        }
+        self.app.render();
+        id
+    }
+
+    /// The conversations with which the chat connected.
+    fn joined(&self) -> Vec<Option<String>> {
+        let opened = self.agent.opened().into_iter();
+        opened
+            .map(|open| open.conversation.map(|id| id.as_str().to_owned()))
+            .collect()
+    }
+
     fn arguments(&self) -> Vec<String> {
         let text = fs::read_to_string(self.home.join("run-arguments")).unwrap_or_default();
         let lines = text.lines().filter(|line| !line.is_empty());
@@ -700,6 +778,271 @@ fn a_session_that_only_the_interface_reaches_opens_in_the_terminal() {
     assert!(!switch.enabled);
     assert!(switch.hint.unwrap().contains("outside the tab"));
     assert!(it.agent.opened().is_empty());
+}
+
+// ---- The session list ----
+
+#[test]
+fn a_stored_session_opens_in_the_remembered_mode() {
+    if isolated("a_stored_session_opens_in_the_remembered_mode") {
+        return;
+    }
+    let mut it = Fixture::new(TabModes::default());
+    it.app
+        .model
+        .set_tab_modes(TabModes::stored(Some(it.store())));
+    let folder = it.folder("project");
+    let stored = [
+        (SessionProgram::Claude, "one"),
+        (SessionProgram::OpenCode, "two"),
+    ];
+
+    // Without a choice the question comes first, and its answer opens the
+    // session itself.
+    it.list(&folder, &stored, &[]);
+    it.open("one");
+    assert_eq!(it.app.model.mode_question(), Some("Scripted"));
+    it.app.model.answer_mode_question(None);
+    it.app.render();
+    assert_eq!((it.app.model.workspace_count(), it.runs()), (0, 0));
+    it.open("one");
+    it.app.model.answer_mode_question(Some(TabMode::Chat));
+    let first = it.opened_tab();
+    assert_eq!(it.tab(first).mode(), TabMode::Chat);
+    assert_eq!(it.joined(), [Some("one".to_owned())]);
+    let opened = it.agent.opened();
+    assert_eq!(opened[0].folder, folder);
+    assert_eq!(it.tab(first).explorer_root(), Some(&*folder));
+    assert_eq!(it.runs(), 0, "no interface runs");
+    // It began elsewhere, so nothing is kept of it.
+    it.greet(Some("one"));
+    it.app.render();
+    it.talk(first, "go on", "one");
+    assert_eq!(it.store().chat_conversations(), []);
+
+    // The next one opens so too, and a double click opens one tab.
+    it.list(&folder, &stored, &[]);
+    it.open("two");
+    it.app.model.screen_open_session(1);
+    let second = it.opened_tab();
+    assert_eq!(it.app.model.workspace_count(), 2);
+    assert_eq!(it.tab(second).mode(), TabMode::Chat);
+
+    // After a switch to the terminal the next one opens there.
+    it.greet(Some("two"));
+    it.app.render();
+    it.toggle(second);
+    it.wait(|it| it.shows_terminal(second));
+    let more = [(SessionProgram::Claude, "three")];
+    it.list(&folder, &more, &[]);
+    it.open("three");
+    let third = it.opened_tab();
+    it.wait(|it| it.shows_terminal(third));
+    assert_eq!(it.arguments(), ["--resume", "three"]);
+    assert_eq!(it.tab(first).mode(), TabMode::Chat, "open tabs keep theirs");
+}
+
+#[test]
+fn a_session_without_its_folder_opens_in_the_chat_from_the_home_folder() {
+    if isolated("a_session_without_its_folder_opens_in_the_chat_from_the_home_folder") {
+        return;
+    }
+    let mut it = Fixture::new(TabModes::always(TabMode::Chat));
+    let folder = it.folder("gone");
+    it.list(&folder, &[(SessionProgram::Claude, "one")], &[]);
+    fs::remove_dir(&folder).unwrap();
+    it.open("one");
+    let id = it.opened_tab();
+    assert_eq!(it.joined(), [Some("one".to_owned())]);
+    let started = it.agent.opened()[0].folder.canonicalize().unwrap();
+    assert_eq!(started, it.home.canonicalize().unwrap());
+    assert_eq!(it.tab(id).explorer_root(), Some(&*folder));
+    assert!(!folder.exists());
+}
+
+#[test]
+fn a_running_session_opens_in_the_chat_only_where_the_chat_can_join_it() {
+    if isolated("a_running_session_opens_in_the_chat_only_where_the_chat_can_join_it") {
+        return;
+    }
+    let mut it = Fixture::new(TabModes::default());
+    it.app
+        .model
+        .set_tab_modes(TabModes::stored(Some(it.store())));
+    let folder = it.folder("project");
+    let active = [
+        (SessionProgram::OpenCode, "served", "served"),
+        (SessionProgram::Claude, "hosted", "1a2b3c4d"),
+    ];
+    // Only its interface reaches this one: no question, and none is answered.
+    it.list(&folder, &[], &active);
+    it.open("hosted");
+    assert_eq!(it.app.model.mode_question(), None);
+    let hosted = it.opened_tab();
+    it.wait(|it| it.shows_terminal(hosted));
+    assert_eq!(it.arguments(), ["attach", "1a2b3c4d"]);
+    assert_eq!(it.store().tab_mode(), None);
+
+    it.list(&folder, &[], &active);
+    it.open("served");
+    assert_eq!(it.app.model.mode_question(), Some("Service"));
+    it.app.model.answer_mode_question(Some(TabMode::Chat));
+    let served = it.opened_tab();
+    assert_eq!(it.tab(served).mode(), TabMode::Chat);
+    assert_eq!(it.joined(), [Some("served".to_owned())]);
+    assert_eq!(it.runs(), 1, "no second process");
+
+    // Closing its tab ends the connection and asks nothing of the agent.
+    it.greet(Some("served"));
+    it.app.render();
+    assert!(it.app.model.close_workspace(served));
+    it.wait(|_| LIVE.load(Ordering::SeqCst) == 0);
+    assert!(it.agent.taken().is_empty());
+
+    // With the chat as choice the other one still opens in the terminal.
+    it.app.model.close_workspace(hosted);
+    it.list(&folder, &[], &active);
+    it.open("hosted");
+    let hosted = it.opened_tab();
+    assert_eq!(it.tab(hosted).mode(), TabMode::Terminal);
+    assert_eq!(it.store().tab_mode(), Some(TabMode::Chat));
+}
+
+#[test]
+fn a_joined_session_can_switch_from_the_terminal_to_the_chat() {
+    if isolated("a_joined_session_can_switch_from_the_terminal_to_the_chat") {
+        return;
+    }
+    let mut it = Fixture::new(TabModes::always(TabMode::Terminal));
+    let folder = it.folder("project");
+    let active = [(SessionProgram::OpenCode, "served", "served")];
+    it.list(&folder, &[], &active);
+    it.open("served");
+    let id = it.opened_tab();
+    it.wait(|it| it.shows_terminal(id));
+    assert_eq!(it.arguments(), ["--session", "served"]);
+    it.toggle(id);
+    it.answer(id, Reply::Trust);
+    it.wait_opened(1);
+    assert_eq!(it.tab(id).mode(), TabMode::Chat);
+    assert_eq!(it.joined(), [Some("served".to_owned())]);
+}
+
+#[test]
+fn a_session_that_a_tab_has_open_leads_to_that_tab_in_either_mode() {
+    if isolated("a_session_that_a_tab_has_open_leads_to_that_tab_in_either_mode") {
+        return;
+    }
+    let mut it = Fixture::new(TabModes::always(TabMode::Chat));
+    let folder = it.folder("project");
+    let begun = it.chat(&OWN, &folder);
+    it.mode_is("ask");
+    it.talk(begun, "hello", "conversation-1");
+    let stored = [
+        (SessionProgram::Claude, "conversation-1"),
+        (SessionProgram::OpenCode, "two"),
+    ];
+    let count = |it: &Fixture| (it.app.model.workspace_count(), it.agent.opened().len());
+
+    it.list(&folder, &stored, &[]);
+    let sessions = it.app.model.screen_sessions().unwrap();
+    assert_eq!(sessions.active_len(), 1, "the chat's own is active");
+    it.open("two");
+    let resumed = it.opened_tab();
+    assert_eq!(count(&it), (2, 2));
+
+    // Also while it opens, and when its service reports it.
+    let served = [(SessionProgram::OpenCode, "two", "two")];
+    it.list(&folder, &stored, &served);
+    it.open("conversation-1");
+    assert_eq!(it.app.model.active_workspace_id(), Some(begun));
+    it.list(&folder, &stored, &served);
+    it.open("two");
+    assert_eq!(it.app.model.active_workspace_id(), Some(resumed));
+
+    it.toggle(begun);
+    it.app.model.switch_workspace(begun);
+    it.wait(|it| it.shows_terminal(begun));
+    it.app.model.switch_workspace(resumed);
+    it.list(&folder, &stored, &served);
+    it.open("conversation-1");
+    assert_eq!(it.app.model.active_workspace_id(), Some(begun));
+    assert_eq!(count(&it), (2, 2));
+    assert_eq!(it.runs(), 1);
+}
+
+#[test]
+fn a_session_whose_chat_is_still_ending_starts_no_second_process() {
+    if isolated("a_session_whose_chat_is_still_ending_starts_no_second_process") {
+        return;
+    }
+    let mut it = Fixture::new(TabModes::always(TabMode::Chat));
+    let folder = it.folder("project");
+    let id = it.chat(&OWN, &folder);
+    it.mode_is("ask");
+    it.talk(id, "hello", "conversation-1");
+    // The user chooses the terminal and closes the tab before the chat ended.
+    CLOSE_TAKES.store(1500, Ordering::SeqCst);
+    it.toggle(id);
+    assert!(it.app.model.close_workspace(id));
+    let stored = [(SessionProgram::Claude, "conversation-1")];
+    it.list(&folder, &stored, &[]);
+    it.open("conversation-1");
+    assert!(it.app.model.is_picker());
+    let reason = it.app.model.screen_launch_error().unwrap();
+    assert!(reason.contains("still ending"), "{reason}");
+    assert_eq!(it.runs(), 0);
+
+    it.wait(|_| LIVE.load(Ordering::SeqCst) == 0);
+    it.app.render();
+    it.open("conversation-1");
+    let id = it.opened_tab();
+    it.wait(|it| it.shows_terminal(id));
+    assert_eq!(it.arguments(), ["--resume", "conversation-1"]);
+}
+
+#[test]
+fn only_what_the_list_needs_is_kept_of_a_conversation_begun_in_the_chat() {
+    if isolated("only_what_the_list_needs_is_kept_of_a_conversation_begun_in_the_chat") {
+        return;
+    }
+    let mut it = Fixture::new(TabModes::default());
+    let store = it.store();
+    store.set_tab_mode(TabMode::Chat).unwrap();
+    it.app
+        .model
+        .set_tab_modes(TabModes::stored(Some(store.clone())));
+    let folder = it.folder("project");
+    let id = it.chat(&OWN, &folder);
+    assert_eq!(store.chat_conversations(), [], "nothing was sent");
+    it.talk(id, "SECRET", "conversation-1");
+    // A new conversation in the same chat is one more.
+    it.agent.say(Event::Identity("conversation-2".into()));
+    it.app.render();
+    let begun = |id: &str| (SessionProgram::Claude, id.to_owned());
+    let kept = [begun("conversation-1"), begun("conversation-2")];
+    assert_eq!(store.chat_conversations(), kept);
+
+    // The store of this agent does not mark its chats.
+    let other = it.chat(&SERVICE, &folder);
+    it.talk(other, "SECRET", "conversation-3");
+    // And one begun in the terminal needs nothing.
+    store.set_tab_mode(TabMode::Terminal).unwrap();
+    it.app
+        .model
+        .set_tab_modes(TabModes::stored(Some(store.clone())));
+    let terminal = it.terminal(&OWN, &folder);
+    it.submit(terminal);
+    report(Some("conversation-4"));
+    it.app.settle();
+    it.toggle(terminal);
+    it.answer(terminal, Reply::Switch);
+    it.wait_opened(3);
+    it.greet(Some("conversation-4"));
+    it.talk(terminal, "SECRET", "conversation-4");
+    assert_eq!(store.chat_conversations(), kept);
+    let text = fs::read_to_string(it.home.join("preferences").join(PREFERENCES_FILE)).unwrap();
+    assert!(!text.contains("SECRET"));
 }
 
 // ---- CV-03 ----

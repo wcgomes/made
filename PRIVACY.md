@@ -49,6 +49,7 @@ Made only makes outbound network requests in the following cases:
   - Claude Code does not send earlier messages when a conversation is opened again, so Made reads that conversation's file, and the files Claude Code keeps for its subagents and tool results. It reads no other conversation's messages and changes none of these files.
   - Your messages go to the agent, and the agent sends them to its provider, as in its own interface. Made sends them nowhere else.
   - Messages, tool output, questions, answers and text you have not sent are not written to Made's files, logs or diagnostics.
+  - So that the session list can show Claude Code conversations that you began in the chat, Made keeps their identifiers, at most the latest 1,000, in its private settings, and nothing else of them.
   - An image from the web in an answer is requested only when you ask to see it.
 - Optional third-party CLI agents (such as Antigravity, Claude Code, Codex, Grok Build, and OpenCode) are run by Made, in your terminal or for its chat, and are governed by their own privacy policies.
 

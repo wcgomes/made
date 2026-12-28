@@ -104,10 +104,15 @@ pub fn attach_arguments(program: SessionProgram, attach: &str) -> Option<Vec<OsS
         SessionProgram::Claude => {
             valid_session_id(attach).then(|| vec!["attach".into(), attach.into()])
         }
-        // Their services let every client of a session join its run.
-        SessionProgram::Codex | SessionProgram::OpenCode => resume_arguments(program, attach),
-        SessionProgram::Antigravity | SessionProgram::Grok => None,
+        _ if joins_run(program) => resume_arguments(program, attach),
+        _ => None,
     }
+}
+
+/// Whether every client of `program`'s service joins the run of a session, so
+/// that Made's chat can show one that runs there.
+pub fn joins_run(program: SessionProgram) -> bool {
+    matches!(program, SessionProgram::Codex | SessionProgram::OpenCode)
 }
 
 /// The sessions that `programs` run now for the user of `environment`, which

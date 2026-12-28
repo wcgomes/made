@@ -97,6 +97,12 @@ Not settled, and decided where it is built: how the permission mode of a termina
 - A command that needed approval starts with `processId: null`; its process is only in `thread/backgroundTerminals/list`.
 - **Open:** the connection through the shared server ran only against a scripted server; the protocol steps themselves were tried with the real one in 0.1 (7.2).
 
+## Session list (task 4.4)
+
+- Only Claude Code's store cannot tell a conversation of the chat from a run without an interface, so Made keeps the identifiers of its conversations alone, the latest 1,000, in its preferences file.
+- A Codex thread whose first message and preview are empty is left out of the recent sessions, and of the active ones while it is idle, whoever opened it.
+- The chat joins a running session where attaching is resuming by the session's own identifier: OpenCode's service and Codex's shared server. Such a tab can also switch from the terminal to the chat.
+
 ## Permission mode of Claude Code's interface
 
 Its interface writes a changed permission mode into the transcript only when it ends, also when a signal ends it (2.1.358, tested in the interface with Shift+Tab, SIGHUP and SIGTERM). Reading it before the switch would give the earlier mode, which can ask for less. Made therefore notes the length of the file, ends the terminal, and takes the mode written after that length; when there is none, the chat begins in the mode that asks before everything. No question is needed.

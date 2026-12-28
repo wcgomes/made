@@ -40,13 +40,13 @@ pub(super) fn read(
     let mut found = Vec::new();
     for id in ids {
         if let Some(thread) = threads.remove(id) {
-            found.extend(described(id, thread));
+            found.extend(described(id, thread).filter(|it| !is_unused(it, thread)));
             continue;
         }
         // The list has the latest threads of the user's own sources only.
         let answer = server.ask_more("thread/read", json!({"threadId": id}))?;
         match answer.as_ref().and_then(|answer| answer.get("thread")) {
-            Some(thread) => found.extend(described(id, thread)),
+            Some(thread) => found.extend(described(id, thread).filter(|it| !is_unused(it, thread))),
             None => found.push(untold(id)),
         }
     }
@@ -127,6 +127,13 @@ fn described(id: &str, thread: &Value) -> Option<FoundActive> {
         since_ms: time_of(thread, "updatedAt").or_else(|| time_of(thread, "createdAt")),
         ..FoundActive::in_service(id.to_owned(), status)
     })
+}
+
+/// Whether nothing was said in a thread yet, as in one that a chat or an
+/// interface just opened. The stored list leaves it out too.
+fn is_unused(session: &FoundActive, thread: &Value) -> bool {
+    session.status == ActiveStatus::Idle
+        && text_of(thread, "preview").is_some_and(|it| it.is_empty())
 }
 
 /// Whether a thread's source, a word or an object with one key, is a subagent.

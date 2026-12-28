@@ -10,9 +10,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use made_platform::Environment;
 use made_remote::sessions::{
-    self, codex_turn_in_made, opencode_root_session, read_sessions, read_sessions_within,
-    DeletionStart, DirectoryState, SessionDeletion, SessionList, SessionProgram, SessionRecord,
-    SourceFailure, MAX_SESSIONS, SOURCE_DEADLINE,
+    self, codex_turn_in_made, opencode_root_session, read_sessions, read_sessions_with_chats,
+    read_sessions_within, DeletionStart, DirectoryState, SessionDeletion, SessionList,
+    SessionProgram, SessionRecord, SourceFailure, MAX_SESSIONS, SOURCE_DEADLINE,
 };
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -630,6 +630,52 @@ fn claude_leaves_out_sidechains_headless_runs_and_empty_files() {
         &[user(&work, 1, "x", json!({}))],
     );
     assert_eq!(host.ids(Claude), ["kept"]);
+}
+
+#[test]
+fn conversations_begun_in_the_chat_are_listed_and_headless_runs_are_not() {
+    let host = Host::new();
+    let work = host.work();
+    let sdk = |changes: Value| {
+        let line = user(&work, 1, "x", json!({"entrypoint": "sdk-cli"}));
+        [merged(line, changes)]
+    };
+    host.claude("chat-claude", 1, &sdk(json!({})));
+    host.claude("run-claude", 1, &sdk(json!({})));
+    // A subagent stays one, whatever is known of its identifier.
+    host.claude("side", 1, &sdk(json!({"isSidechain": true})));
+    let codex = host.codex();
+    for id in ["chat-codex", "run-codex", "unused", "unused-too", "image"] {
+        codex_thread(&codex, id, 1, &work);
+    }
+    codex
+        .execute_batch(
+            "UPDATE threads SET source = 'vscode';
+             UPDATE threads SET source = 'exec' WHERE id = 'run-codex';
+             UPDATE threads SET first_user_message = '', preview = '' WHERE id = 'unused';
+             UPDATE threads SET first_user_message = '' WHERE id = 'unused-too';
+             UPDATE threads SET first_user_message = '', preview = '[Image]' WHERE id = 'image';",
+        )
+        .unwrap();
+    // Their stores do not mark a conversation of the chat.
+    host.grok("chat-grok", 1, json!({}));
+    host.grok("run-grok", 1, json!({"session_kind": "headless"}));
+    opencode_session(&host.opencode(), "chat-opencode", 1, &work);
+    antigravity_session(&host.antigravity(), "chat-antigravity", 1, &work);
+
+    let known = ["chat-claude", "side", "gone"].map(|id| (Claude, id.to_owned()));
+    // The identifier of one program says nothing about another's.
+    let other = (Codex, "run-claude".to_owned());
+    let known = known.into_iter().chain([other]).collect();
+    let list = read_sessions_with_chats(&ALL, &host.environment(), known);
+    assert_eq!(list.failures, []);
+    let mut ids: Vec<_> = list.records.iter().map(|record| &*record.id).collect();
+    ids.sort_unstable();
+    let chats = ["antigravity", "claude", "codex", "grok", "opencode"];
+    let chats = chats.map(|name| format!("chat-{name}"));
+    assert_eq!(ids[..5], chats);
+    assert_eq!(ids[5..], ["image"]);
+    assert_eq!(host.ids(Claude), [""; 0], "nothing is known of them");
 }
 
 #[test]

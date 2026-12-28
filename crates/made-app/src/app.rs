@@ -26,7 +26,7 @@ use crate::open_workspace::{
 };
 use crate::recent_sessions::{Availability, RecentSessions, SessionKey, TabSession};
 use crate::ssh_servers::{PrivateMetadataStorage, ProbeAttempt, ServerMetadata, ServerRegistry};
-use crate::tab_mode::{TabMode, TabModes};
+use crate::tab_mode::{Claim, TabMode, TabModes};
 use crate::tab_strip::{Slot, TabMember, TabStrip};
 use crate::theme;
 use crate::tui::{ResumeSession, TerminalTarget};
@@ -2007,8 +2007,8 @@ impl AppModel {
         plan: LaunchPlan,
         resume: Option<ResumeSession>,
     ) {
-        let attached = resume.as_ref().is_some_and(|it| it.attach.is_some());
-        let can_chat = tui.session_program().and(tui.chat()).is_some() && !attached;
+        let outside = resume.as_ref().is_some_and(ResumeSession::needs_interface);
+        let can_chat = tui.session_program().and(tui.chat()).is_some() && !outside;
         if can_chat && self.modes.next().is_none() {
             self.mode_question = Some(ModeQuestion {
                 tui,
@@ -2114,6 +2114,11 @@ impl AppModel {
                 "{} was not found. Nothing was started.",
                 tui.descriptor().label
             ));
+        }
+        // The chat waits for that end by itself.
+        let key = (session.program, session.id.clone());
+        if self.modes.next() != Some(TabMode::Chat) && self.modes.check("", &key) == Claim::Ending {
+            return Err("That session is still ending. Try again in a moment.".to_owned());
         }
         let plan = LaunchPlan::for_session(path).map_err(|error| error.message())?;
         self.begin_tui_plan(tui, plan, Some(session));
@@ -4877,8 +4882,11 @@ impl AppModel {
                 true
             }
             HostId::Local => {
-                screen.session_read =
-                    crate::recent_sessions::spawn_local_read(programs, self.wake.clone());
+                screen.session_read = crate::recent_sessions::spawn_local_read(
+                    programs,
+                    self.modes.clone(),
+                    self.wake.clone(),
+                );
                 screen.session_read.is_some()
             }
             HostId::Ssh(_) => match screen.remote.as_mut().map(|session| &mut session.link) {
