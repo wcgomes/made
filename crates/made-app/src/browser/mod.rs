@@ -1323,6 +1323,53 @@ mod tests {
         pane.quit();
     }
 
+    /// One second of silence.
+    fn wav() -> Vec<u8> {
+        let mut wav = b"RIFF\x64\x1f\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+        wav.extend(b"\x40\x1f\0\0\x40\x1f\0\0\x01\0\x08\0data\x40\x1f\0\0");
+        wav.resize(wav.len() + 8000, 128);
+        wav
+    }
+
+    /// Nothing of it plays before the user asks for it there.
+    #[test]
+    #[ignore = "needs the staged agent-browser and an installed Chrome"]
+    fn live_media_shows_and_does_not_play_by_itself() {
+        let temp = short_temp();
+        std::fs::create_dir(temp.path().join("notes")).unwrap();
+        std::fs::write(temp.path().join("notes/choice"), "installed").unwrap();
+        let work = temp.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        std::fs::write(work.join("tone.wav"), wav()).unwrap();
+        let mut files = vec!["tone.wav"];
+        if let Some(video) = std::env::var_os("MADE_TEST_VIDEO") {
+            std::fs::copy(video, work.join("film.mp4")).unwrap();
+            files.push("film.mp4");
+        }
+        let pool = live_pool(temp.path(), temp.path());
+        let mut pane = pane(&pool);
+        pane.show(talk("media"));
+        for file in files {
+            pane.open_page(&work.join(file), &work).unwrap();
+            pane.set_watching(true);
+            let browser = pane.browser().unwrap();
+            until(file, || {
+                assert_eq!(pane.page().error, None);
+                pane.page().url.ends_with(file).then_some(())
+            });
+            std::thread::sleep(Duration::from_secs(2));
+            let state = command(
+                &browser,
+                &[
+                    "eval",
+                    "(m => `${m.readyState > 0} ${m.paused} ${m.currentTime} ${m.controls}`)(document.querySelector('video,audio'))",
+                ],
+            );
+            assert_eq!(state.trim_matches('"'), "true true 0 true", "{file}");
+        }
+        pane.quit();
+    }
+
     #[test]
     #[ignore = "needs the staged agent-browser and an installed Chrome"]
     fn live_page_names_its_elements() {
