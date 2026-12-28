@@ -383,6 +383,11 @@ In chat mode the tab's name, mark and status, the explorer's root and following,
 - When the connection reports it
 - Then the explorer and Git view follow
 
+#### Scenario: A command's directory does not move the explorer in the chat
+- Given a chat with Claude Code, whose connection names the directory of the last command at the start of each answer
+- When a command changed to another directory and the session did not
+- Then the explorer stays, as `Claude Code explorer follow and precedence` defines with the agents listing, whether or not the agent says anything meanwhile, and also when its process ends
+
 #### Scenario: Browser from the chat
 - Given each of the five agents in chat mode
 - When the user asks it to open a local page
@@ -625,6 +630,238 @@ A Claude Code session MUST belong to a tab only when the Claude Code process tha
 - Given a live owned Claude Code session whose process is killed before any session end is recorded
 - When Made's liveness check runs
 - Then within about one second the session stops being live and its dot is removed
+
+### Requirement: Claude Code explorer follow and precedence
+
+<!-- specs/claude-code-session-follow.md -->
+The directory of a live owned Claude Code session MUST drive its tab's explorer root. That directory comes from two sources. The first is the working directory carried by the owned records of that session. It is the directory of the shell in which Claude Code runs its commands: a `cd` in a command changes it while the session stays where it is, and no record may tell of the return. The second is Claude Code's documented agent listing, `claude agents --json`, which names the directory of the session itself, not that of its commands, and reports a directory change made with Claude Code's `/cd` command at once, while `/cd` fires no hook and only the next hook record carries the new directory. Made MUST run the listing only on a trigger from a local tab that owns a live Claude Code session: the tab starts owning a live session, having owned none; the user submits input to that tab, meaning Enter or Return, or pasted text containing a newline; a hook record names a directory that the listing has to confirm, as below; or that tab's terminal title, as seen while a Claude Code protocol status is live in that tab, changes, which includes a protocol status becoming live again after it was absent. Each trigger MUST schedule a short burst of runs at about 0.2, 0.7 and 2 seconds after it; a trigger during a burst MUST extend that burst rather than start runs in parallel. Consecutive runs MUST start at least about 0.5 seconds apart, even under sustained triggers. Made MUST NOT run the listing while no trigger is pending, so an idle live session runs none, and hook-driven follow MUST work without any listing. A run MUST execute the `claude` absolute path found by the metadata-only PATH lookup with exactly the arguments `agents --json`, directly without a shell, with standard input closed, as the leader of its own process group on Unix (nothing is done on Windows), and never start while the previous run or its output reader is still active. The run and its process group MUST be killed and the run ignored when it has not finished within about 2 seconds or when the worker is stopped at app shutdown, which waits at most about 1 second for the worker; once the run has exited successfully, on Unix the output it wrote before exiting MUST be the listing even when another process still holds its output open, with no grace, while on other targets a run whose output has not ended within about 200 ms of its exit MUST be ignored; after any exit, successful or not, what is left of the run's process group MUST be killed when its output has not ended. Made MUST NOT signal its own process group; one app-wide worker runs the listing and one run serves every local tab. A `/cd` or session switch that reaches Claude Code without a trigger, such as scripted input with no newline, is not followed until the next trigger or hook record; this residual is accepted. In a successful listing, the entry whose `pid` equals the session's owned Claude Code process id supplies the session's directory from its `cwd`; an entry whose `kind` is `background` MUST NOT match by pid. The first record of a Claude Code process that names a directory MUST apply when it is ingested, within about 250 ms of being written; a new session id in the same process keeps the directory known of that process. A later record that names a directory other than the session's MUST NOT move it: it triggers a listing, and the first listing whose run started after that record MUST decide. When that listing names the session's current directory, the explorer never moves, and further records naming the refused directory MUST NOT trigger another listing until the session moves or about 30 seconds have passed, after which one record MAY ask again, since Claude Code reports no move into or out of a worktree made during a session; a directory refused before MUST NOT apply for want of an answer. A record that names the session's current directory again withdraws the question. When no such listing names the session's pid within about 3 seconds, the directory of the record MUST apply. A listing MUST count only if its run started after the record that last moved the session; an earlier run MUST be ignored. A listing that counts MUST apply whenever it differs from the session's directory, so hook records and the listing never alternate the explorer. A listing whose run started more than about 5 seconds ago MUST NOT be used, neither for pid matching nor for making a new title selection under `Claude Code agent-view session follow`. A malformed listing entry, or one without a pid or directory, MUST be skipped on its own without discarding the other entries. A directory change from the listing counts as a directory change when choosing among sessions below. Any listing failure, including `claude` missing from PATH, a non-zero exit, a timeout, output that is not a JSON array of agents, or no entry for the session's pid, MUST change nothing, leaving the session's directory in place, except that a waiting directory of a record applies after about 3 seconds. Made MUST use only the `pid`, `cwd`, `kind` and `name` fields of a listing entry, and the `sessionId` of the entry that `Claude Code agent-view session follow` selects as `Claude Code privacy and observation boundary` allows, and MUST NOT keep, log, display or copy any other field. Explorer root precedence per tab MUST be OpenCode, then Claude Code, then Grok, then the shell directory: a connected OpenCode session, or its usable connected view directory as `specs/opencode-session-follow.md` defines, keeps the root while Claude Code is live; a live owned Claude Code session directory wins over open Grok sessions and the shell directory. With more than one live owned Claude Code session in a tab, the directory of the session that most recently started, submitted a prompt or changed directory MUST win. When no live owned Claude Code session remains, the explorer MUST return to the next applicable source in that order. Reported directories are untrusted: they MUST be validated as local absolute paths, never executed or passed to a shell, and a relative, missing or unreadable directory MUST NOT move the explorer. Claude Code presence known only from the status protocol, without a live owned session, MUST NOT move or hold the explorer root.
+
+#### Scenario: Session start moves the explorer
+
+- Given a local shell tab whose explorer follows the shell directory
+- When the user starts Claude Code there and its session starts in a different directory
+- Then the explorer switches to that directory within about 250 ms of the session-start record being written
+
+#### Scenario: A command's directory does not move the explorer
+
+- Given the explorer follows a live owned Claude Code session and `claude agents --json` succeeds
+- When Claude runs a command that changes to another directory, and a record of the session names it
+- Then the explorer never leaves the session's directory, whether or not a later record tells of the return
+
+#### Scenario: Session moves into a directory that was refused
+
+- Given a listing refused a directory that a command had changed to
+- When the session itself later moves there, more than about 30 seconds after the refusal, and a record names it
+- Then the explorer switches to it within about a second
+
+#### Scenario: New conversation in the same process
+
+- Given the last command left the shell in another directory than the session's
+- When `/clear` starts a new session id in the same process, and its first record names the shell's directory
+- Then the explorer stays, unless the listing names another directory
+
+#### Scenario: Session that moved is followed
+
+- Given the explorer follows a live owned Claude Code session, as one started with `claude -w`, whose session start reports the original directory
+- When the session is in a worktree, and a later record of any event names it
+- Then the explorer switches to the worktree within about a second
+
+#### Scenario: `/cd` moves the explorer without a prompt
+
+- Given the explorer follows a live owned Claude Code session and `claude agents --json` succeeds
+- When the user types `/cd` to another readable directory, presses Enter and submits no prompt
+- Then within about a second after Enter the explorer switches to that directory, and the next hook record carrying the same directory leaves it there
+
+#### Scenario: Idle live session runs no listing
+
+- Given a local tab owns a live Claude Code session
+- When the user neither submits input to that tab nor its terminal title changes, and no hook record names another directory
+- Then Made runs no `claude agents --json`
+
+#### Scenario: Listing failure leaves hook-driven follow unchanged
+
+- Given the explorer follows a live owned Claude Code session, and `claude agents --json` is missing from PATH, exits non-zero, outlives its timeout, prints malformed output or lists no entry for the session's pid
+- When hook records of that session arrive with new directories
+- Then the explorer follows each of them about 3 seconds after its record, and no listing failure itself moves the explorer or changes presentation
+
+#### Scenario: Listing kept while another process holds its output
+
+- Given on Unix a live owned Claude Code session, and a `claude agents --json` run that exits successfully with a complete listing while another process still holds its output open
+- When the run has exited
+- Then the listing is used at once, and what is left of the run's process group is killed
+
+#### Scenario: Listing from before a record does not decide
+
+- Given a listing run is under way, and a record that names another directory is ingested after it started
+- When that run's result arrives, and then that of a run started after the record
+- Then the first does not decide and the second does
+
+#### Scenario: Stale record after a listing
+
+- Given the explorer moved to a directory from a listing
+- When a stale record naming the previous directory is ingested
+- Then the explorer stays where it is
+
+#### Scenario: OpenCode in the same tab keeps the root
+
+- Given OpenCode is connected in a tab where a live owned Claude Code session also exists
+- When Claude Code events and status emissions arrive
+- Then the explorer root, label, leading icon and dots stay OpenCode's, and when OpenCode disconnects while the Claude Code session is still live the root moves to the Claude Code session directory
+
+#### Scenario: Claude Code outranks Grok
+
+- Given a shell tab with an open Grok session whose directory is the explorer root
+- When the user starts Claude Code in that tab and its session starts in another directory
+- Then the explorer switches to the Claude Code session directory and Grok events do not move it back while that session is live
+
+#### Scenario: Claude Code exit restores the next source
+
+- Given the explorer follows a live owned Claude Code session, once in a tab that also has an open Grok session and once in a plain shell tab
+- When Claude Code exits
+- Then the first tab's explorer returns to the open Grok session's directory and the second tab's explorer returns to the shell directory
+
+#### Scenario: Invalid directory does not move the explorer
+
+- Given the explorer follows a live owned Claude Code session
+- When a record reports a relative, missing or unreadable directory
+- Then the explorer stays where it was and nothing in the report is executed
+
+#### Scenario: Protocol-only presence does not hold the root
+
+- Given Claude Code runs with hooks unavailable and sends status emissions, in a tab with an open Grok session
+- When the emissions arrive
+- Then the explorer follows the Grok session as before and Claude Code does not move or hold the root
+
+### Requirement: Remote Claude Code launch and status (SSH-11)
+
+<!-- specs/ssh-remote-workspaces.md -->
+Remote Claude Code support MUST mirror the local Claude Code contract of `specs/claude-code-session-follow.md` for these flows: `Claude Code presence`, `Claude Code launch`, `Program status protocol in the terminal`, the session-only plugin and its `Claude Code session events`, `Claude Code session ownership and liveness`, `Claude Code explorer follow and precedence` including `/cd` follow through `claude agents --json`, `Claude Code agent-view session follow`, `Claude Code tab presentation` including the hook-derived session title and status fallback, `Claude Code channel fallback`, the `Claude Code diagnostics row` and `Claude Code privacy and observation boundary`. In that mirror, "local tab" means the remote tab, the tab's terminal process is the remote managed terminal process that SSH-07's supervisor owns, process ancestry, liveness and the listing are evaluated on the owning server, and every directory is a remote path of that server; the deltas below take precedence over the local wording. Remote claude detection MUST be the same bounded metadata-only remote PATH lookup as SSH-01: it MUST ignore empty and relative PATH entries, MUST NOT spawn claude, MUST NOT check a version, MUST NOT install or load a plugin, and MUST NOT delay terminal or explorer startup.
+
+Choosing `Claude Code SSH` MUST start the detected remote claude absolute path with no arguments directly as a new tab bound to that server and its selected remote directory, with no shell first and no separate folder picker, while the current tab keeps running; that launch MUST NOT receive OpenCode's plugin environment and MUST NOT add any command-line argument; a session opened under SSH-12 starts the same way with only its resume arguments and in the folder that SSH-12 defines. An out-of-date companion that cannot start Claude Code MUST yield the existing update-required state from SSH-06, never a shell fallback. Typing `claude` in a supported remote shell MUST remain valid and MUST NOT be replaced by the menu.
+
+The shipped Claude Code plugin package, with its native session-event hook built for the server's own target (the same Linux glibc or macOS operating system and CPU architecture as the companion staged for that server) and the executable mode SSH-06 requires, MUST be staged and verified as part of the SSH-06 companion artifact set in the private remote version directory, so that the hook runs on the server with no interpreter, language runtime or separately installed package. The staging of the Claude Code package MUST be authorized by the existing SSH-06 per-server/version companion staging consent and needs no separate Claude Code consent; a refused staging consent writes no app-owned remote file, exactly as SSH-06 defines. On the server, Made MUST add the staged plugin's directory to `CLAUDE_CODE_PLUGIN_DIRS` and bind that tab's private remote spool in the environment of every `Claude Code SSH` launch and of every supported remote shell tab, so that `claude` typed in a remote shell loads the plugin as locally typed `claude` does. The variable MUST be composed on the server from the remote user's own value with the local rules: every existing entry kept in its original order, Made's entry added once and not again when already present, and no user entry overwritten, reordered or dropped. The host's value of `CLAUDE_CODE_PLUGIN_DIRS`, the host plugin path and the host spool path MUST NOT be sent to the server. Directly launched remote OpenCode and Grok tabs MUST NOT receive the Claude Code entry or spool binding, and the Grok launch still injects no plugin configuration. When the staged package is missing or unreadable for a tab, including a tab attached to a supervisor started from artifacts that predate the package, Made MUST still start the shell and Claude Code, MUST NOT add an entry that points to it, MUST NOT restart or replace the running supervisor, and MUST record that Claude Code session-status hooks are unavailable for that tab. Made MUST NOT run `claude plugin install` or any `claude` subcommand on the server other than the `claude agents --json` listing below, and Claude Code started on the server outside a Made tab MUST be unaffected. Claude Code parity MUST NOT write anything on the server outside app-owned remote storage: Made MUST NOT create, edit, delete or read any file of the remote user's Claude Code configuration or state, including everything under `~/.claude/**` (the reads of the SSH-12 session list excepted), and SSH-10's automatic Grok install plus SSH-14's automatic Antigravity install remain the only writes outside app-owned storage.
+
+The hook MUST append records to the tab's remote spool with exactly the fields, status derivation, title sanitization, 4 KiB record bound, 1 MiB spool bound and never-block, always-succeed behavior of `Claude Code session events`. Each remote spool MUST be in private app-owned remote storage, never in the workspace or in the remote user's Claude Code home, with directory mode 0700 and file mode 0600, created without following symlinks. The spool MUST be per-session runtime state owned by that tab's supervisor, removed by that supervisor when SSH-07 owned-session teardown ends the tab's managed terminal session and on detached-lease expiry (a Claude Code session ending does not remove it), and swept at helper start only when its owning supervisor is no longer running, leaving every live supervisor's spool intact; while the server is unreachable no removal MUST be claimed. The server side MUST apply only records appended after the tab's managed session started, MUST ignore malformed, truncated or oversized records without moving the explorer or changing presentation, and MUST NOT apply a spool owned by another tab, another Made client, or an earlier managed session.
+
+Ownership and liveness MUST be determined on the server from live remote process ancestry: a session belongs to the tab only when the Claude Code process that ran its hook is that tab's managed terminal process or a descendant of it within 32 parent hops at ingestion; records from a process outside the tab, already exited at first ingestion or unresolvable MUST be ignored, which includes Claude Code started inside a tmux server or another process outside the tab's managed process tree that inherited the tab's environment. Owned processes MUST be checked for exit about once a second, each live owned process MUST have at most one current session, and separate processes MUST remain separate sessions. Hook data from different tabs on the same server, and from different Made clients attached to the same server user, MUST NOT cross tabs.
+
+Only owned-session state MUST cross the SSH transport to the client: session identity, session directory, derived status, the sanitized session title, the recency needed to choose among sessions, and the listing-derived directory and agent-view selection results, scoped to the owning tab, connection epoch and root generation. Prompt text, the protocol `msg` field, notification message text, tool names, inputs and outputs, transcript paths or contents, environment values and any listing field other than `pid`, `cwd`, `kind` and `name` MUST NOT be stored, logged or relayed by the server side and MUST NOT be stored, logged, displayed or copied by the client; the session list of SSH-12 is a separate reading with its own limits and changes nothing here. The client MUST reject relayed state for another tab, a previous epoch or a stale revision, MUST NOT double-apply late or duplicated state, and corrupt, truncated or oversized relay data MUST fail bounded without breaking the terminal or filesystem.
+
+Remote explorer follow MUST apply the local hook-record and listing semantics, including trigger bursts, the listing that confirms the directory of a record, the about 5-second listing age limit and the agent-view selection by the tab's own sanitized and normalized remote terminal title. The listing MUST run on the owning server with the remote claude absolute path found by that server's detection and exactly the arguments `agents --json`, directly without a shell, with standard input closed, as the leader of its own process group, never in parallel with its previous run, killed with its process group after about 2 seconds or when every tab it serves, or the helper, is torn down, and only on the local trigger set for the remote tab, of which the server itself observes a record that names a directory to confirm: the tab starts owning a live session, the user submits input to that tab (Enter or Return, or pasted text containing a newline), or the tab's terminal title, as seen while a Claude Code protocol status is live in that tab, changes. The client MUST detect these triggers for its remote tab, checking input only for a submitted line, and MUST send the server a bounded trigger that carries no input bytes and no title text; one listing worker per server user MUST serve every remote tab of that client on that server, so runs for those tabs never run in parallel and one run serves them all. No listing MUST run while no trigger is pending, an idle live session MUST run none, and when claude was not detected on that server no listing runs and hook-driven follow continues. Any listing failure MUST change nothing. The published listing result kept in private app-owned remote storage MUST be removed when the last supervisor of that server user that can run the listing ends, and swept at helper start when no such supervisor is running. Every reported or listed directory MUST be validated against the owning remote authority like any SSH-02 report and MUST NOT be canonicalized, opened or resolved against the host filesystem; a relative, missing or unreadable directory MUST NOT move the explorer. Under the SSH-09 controlled profile, hook-driven moves and `/cd` follow after Enter MUST appear within the SSH-09 two-second budget, unless no listing answers and the about 3-second wait applies, instead of the local about 250 ms and about one second.
+
+Remote explorer root precedence MUST be: a connected remote OpenCode session directory or its usable sessionless view directory under SSH-06, then the agent-view selection or the live owned remote Claude Code session directory, then live owned remote Antigravity sessions under SSH-14, then open remote Grok sessions under SSH-10, then the latest validated remote shell cwd, then the remote launch directory. A Claude Code directory reported while remote OpenCode holds the root MUST be retained for when OpenCode releases it, a usable Grok directory reported while Claude Code holds the root MUST be retained for when Claude Code exits, and with more than one live owned session the most recently started, prompted or moved session wins. Claude Code presence known only from the status protocol, without a live owned session, MUST NOT move or hold the root. Remote tab presentation MUST be: while remote OpenCode is connected or its directly launched process is alive, OpenCode's label, icon and dots under SSH-06; otherwise, while Claude Code is present, the Claude Code program label, the Claude Code mark, exactly one status dot as `Claude Code tab presentation` defines it (a session the server finds running under another owned session counts with that session's lineage) or exactly one protocol dot, the local status precedence (protocol, then hook-derived, then idle), the local tooltip title rule (the tab's own remote terminal title while a protocol status is live, then the latest owned hook session title, then `Claude Code`) and accessible name, with Grok Build presentation yielding to it; otherwise SSH-10's Grok Build presentation; otherwise the remote shell label and terminal glyph. Every remote tab MUST also carry the SSH host badge, the `SSH: <server display name> (<[user@]host[:port]>)` tooltip line and the `on SSH host <server display name>` accessible-name part defined by `Brand and Workspace Tabs` in `specs/made-ui-ux.md`. The tooltip MUST otherwise be as `Workspace tab tooltip` of `specs/made-ui-ux.md` defines, the server identity MUST remain inspectable under SSH-09, and the OS window title MUST stay `Made`. Repeated switches between OpenCode, Claude Code, Grok sessions and shell directories MUST land on the correct root each time.
+
+Disconnect MUST clear that tab's remote Claude Code protocol status, dots, title and session-driven root before the SSH-07 stale presentation applies. Remote Claude Code and its hooks keep running under SSH-07, and the server side MUST keep that tab's owned-session state while its managed session lives. After reattach, the client MUST discard previous-epoch Claude Code state, MUST apply a fresh snapshot of the tab's live owned sessions, their current directories and hook-derived status only after identity and revision checks pass, MUST wait for a fresh emission rather than replay earlier protocol status, and MUST NOT replay individual records written during the outage. Lease expiry or supervisor loss MUST end the tab's sessions without a successful-reattach claim, under SSH-07.
+
+Revealed About diagnostics MUST show the single Claude Code row for a remote workspace with the local states, pills and sentences of `Claude Code diagnostics row`, driven by that tab's remote detection, staged-package state, presence, live owned sessions and observed protocol status rather than the host's: `Checking for Claude Code.` and `Claude Code is not on PATH.` from remote detection, `Claude Code is not running.`, `Claude Code is starting.`, `Claude Code session-status hooks are unavailable.` when the staged package is unavailable for that tab or no live owned session arrived within the grace period, `Waiting for Claude Code status; it appears after the next interaction.` with the inactive pill when the tab attached or re-attached to a Claude Code session that was already live before the attach (the attach-time owned-session snapshot already holds a live owned session) and no status emission has been observed since, ending as soon as one is observed, or when the first hook-derived status change (a non-nested session that starts or whose activity changes) after the attach is at least the grace period old without one, `Claude Code status protocol is unavailable.`, and the ready pill with `Claude Code session follow is ready.` when a live owned session exists and the status protocol is observed. The waiting state is remote-only, MUST NOT cache or replay a status on the server or the client, and MUST NOT apply to a Claude Code that started after the attach. The former remote sentence `Claude Code session-status hooks are unavailable over SSH.` is retired and MUST NOT be shown; a bounded remote-only reason, such as a tab on an older supervisor, MAY appear only in the sectioned diagnostics detail, not in the row sentence. No state mentions python3 or another interpreter, the row MUST stay hidden until diagnostics are revealed and out of routine chrome, and copied diagnostics MUST include it.
+
+#### Scenario: Claude Code SSH row and direct launch load the staged plugin
+
+- Given server A has claude on its remote PATH and a verified staged companion set including the Claude Code package, server B does not have claude, both supported and reachable, and A's remote user has no `CLAUDE_CODE_PLUGIN_DIRS`
+- When the user opens each server's remote launch choices and chooses `Claude Code SSH` on A
+- Then only A offers `Claude Code SSH`, A's detected claude starts with no arguments directly in a new tab bound to A and its selected remote directory with no shell first or separate picker while the current tab keeps running, that Claude Code loads the server-staged plugin for that session only with a spool bound to that tab, no host path or host variable value is sent, and B's choices omit Claude Code without affecting its terminal
+
+#### Scenario: Shell-typed remote claude and existing plugin directories
+
+- Given a supported remote shell tab on a server whose remote user's `CLAUDE_CODE_PLUGIN_DIRS` already holds two user entries
+- When the user types `claude` in that remote shell
+- Then Claude Code starts normally, the variable holds the two user entries in their original order plus Made's single server-staged entry, both the user's plugins and Made's plugin load, and no file of the remote user's Claude Code configuration changes
+
+#### Scenario: Remote hook follow and hook-derived status without the protocol
+
+- Given a remote Claude Code session with Made's staged plugin loaded and the status protocol unavailable, for example with `CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1`
+- When its session starts in another remote directory, the user submits a prompt, Claude Code requests a permission, the turn stops, and the user renames the session and submits a prompt
+- Then the explorer moves to the session's remote directory within the SSH-09 budget, the single dot is idle, busy, attention and idle in turn, the tooltip begins with the renamed title, and the explorer, dots and title of no other tab change
+
+#### Scenario: Remote `/cd` follow through the server listing
+
+- Given a remote tab following a live owned Claude Code session on a server where claude was detected
+- When the user types `/cd` to another readable remote directory, presses Enter and submits no prompt
+- Then the listing runs on that server, the explorer switches to that remote directory within the SSH-09 budget, the next hook record carrying the same directory leaves it there, and an idle session with no trigger runs no listing
+
+#### Scenario: Remote agent-view session follow
+
+- Given a remote tab with a live owned session, a live protocol status, and a server listing with exactly one background entry named `Spec task` in a remote directory
+- When the user opens that session from Claude Code's agent view and the remote terminal title becomes `✳ Spec task`, and later the title changes to `✳ Claude Code`
+- Then the explorer follows the background entry's remote directory while the title is unchanged and returns to the owned session's directory after the title change, and duplicate names, no live protocol status or no live owned session select nothing
+
+#### Scenario: Remote precedence matches local precedence
+
+- Given a remote tab with open Grok sessions under SSH-10, and a second remote tab with remote OpenCode connected
+- When the user starts Claude Code in each tab and later exits it in the first
+- Then the first tab shows `Claude Code`, its mark and only Claude Code dots with the root on the Claude Code session directory while it is present, then returns to `Grok Build`, the Grok mark, Grok dots and the Grok session's directory, and the second tab keeps OpenCode's label, icon, dots and root throughout and moves to the Claude Code session directory if OpenCode disconnects while that session is live
+
+#### Scenario: Foreign, tmux and other-tab processes are not claimed
+
+- Given two remote tabs on one server, a Claude Code started inside a tmux server launched from the first tab's shell, and a Claude Code in a separate SSH login of the same server user with a copied spool binding
+- When each Claude Code fires hook events
+- Then each tab applies only sessions owned by its own managed process ancestry, the tmux and foreign sessions are claimed by no tab, and no label, dot, title or explorer root crosses between the tabs
+
+#### Scenario: Remote disconnect and reconnect
+
+- Given a remote tab following Claude Code session B with a busy dot when the SSH transport drops, while the remote Claude Code keeps running and its hooks report a prompt and a shell-command `cd` directory change during the outage
+- When the tab reconnects before lease expiry
+- Then the disconnect clears the Claude Code status, dots, title and session-driven root, no stale dot or previous-epoch state is applied after reconnect, the fresh snapshot after the completing resnapshot frame restores the session's current directory and hook-derived status, protocol status waits for a fresh emission, no outage record is replayed individually, and the same PTY session is preserved
+
+#### Scenario: Out-of-date companion and older supervisor
+
+- Given a server whose staged companion predates the Claude Code package, and separately a tab still attached to a supervisor of an older Made version (a same-version supervisor started from older artifacts is an accepted residual, relying on every release being strictly newer than the last, which the tag-driven release enforces; see the proposal decision index)
+- When the user chooses `Claude Code SSH` on the first server, and types `claude` in the older tab's shell
+- Then the first shows the existing SSH-06 update-required state without starting a shell or other program and writes nothing for Claude Code before an approved update, any approved update follows the SSH-06 staging rules, and the older tab keeps running unchanged with Claude Code started without a Made plugin entry and its diagnostics row reporting session-status hooks unavailable
+
+#### Scenario: Staging consent declined
+
+- Given a server with claude on its remote PATH and no staged companion
+- When the user refuses the SSH-06 companion staging consent, which covers the Claude Code package
+- Then no app-owned remote file is written, the attempt fails clearly and stays retryable as SSH-06 defines, and no Claude Code plugin, spool or hook exists on the server
+
+#### Scenario: Remote hooks disabled keep protocol status only
+
+- Given remote claude 2.1.295 or later started with `--bare` in a supported remote shell tab outside tmux
+- When Claude Code sends the capability probe, emits `working`, `blocked` and `done`, sets its window title, and later exits
+- Then Made answers the probe through that remote terminal, the tab shows `Claude Code`, the Claude Code mark and one dot that is busy, attention and idle in turn, the tooltip starts with the sanitized remote title, the explorer stays on the remote root chosen without Claude Code, the diagnostics row reports session-status hooks unavailable, no other tab changes, and after exit the tab returns to the remote shell label and terminal glyph
+
+#### Scenario: Claude missing or undetected on the server
+
+- Given server A without claude, and server B where the bounded detection did not find claude but the user's interactive remote shell PATH starts a claude
+- When the user opens launch choices and works in remote shells on both
+- Then neither offers `Claude Code SSH`, A's diagnostics row says `Claude Code is not on PATH.`, B's shell-typed Claude Code still loads the staged plugin and follows hook records, no listing runs on B, and no terminal or explorer behavior breaks on either
+
+#### Scenario: Remote listing failures change nothing
+
+- Given a remote tab following a live owned session, and a server listing that exits non-zero, times out, prints malformed output or has no entry for the session's pid
+- When hook records with new remote directories arrive
+- Then the explorer follows each of them about 3 seconds after its record, or at once where the server has no `claude` to run, and no listing failure itself moves the explorer or changes presentation
+
+#### Scenario: Remote directories are validated on the server
+
+- Given a remote session whose hook records or listing report a relative path, a missing remote directory, an unreadable remote directory, and a path that exists only on the host
+- When the reports are ingested
+- Then none moves the explorer, nothing is opened or resolved on the host, and nothing in the report is executed
+
+#### Scenario: Remote privacy markers never retained or relayed
+
+- Given remote Claude Code sessions whose prompts, permission notifications, protocol `msg` fields and tool data contain unique marker strings
+- When every remote spool, relay frame, server-side log, client log, diagnostics row and copied diagnostics report is searched
+- Then no marker string is found, and the remote user's Claude Code configuration and state files are byte-for-byte unchanged and were not read by Made
+
+#### Scenario: Staged hook matches each server's target
+
+- Given one Linux glibc aarch64 server and one macOS arm64 server, both supported, with no python3 or other interpreter on PATH
+- When Made stages the companion set on each and a remote Claude Code session starts there
+- Then each staged Claude Code package carries the hook built for that server's operating system and architecture, verified by hash and executable mode under SSH-06, and the hook writes owned records that move the explorer and drive the dot
+
+#### Scenario: Remote Claude Code diagnostics
+
+- Given remote workspaces where claude is undetected, not running, started less than about 10 seconds ago with no live owned session, running with `--bare` for longer than the grace period, running with a live owned session and no session-level emission for longer than the grace period, and running with a live owned session and observed emissions
+- When the user reveals About diagnostics and copies the report
+- Then each row is driven by that tab's remote state with `Claude Code is not on PATH.`, `Claude Code is not running.`, `Claude Code is starting.`, `Claude Code session-status hooks are unavailable.`, `Claude Code status protocol is unavailable.` and the ready pill with `Claude Code session follow is ready.` respectively, no row mentions an interpreter, the rows stay out of routine chrome, and the copied report includes them
+
+#### Scenario: Remote Claude Code login opens only after confirmation
+
+- Given a `Claude Code SSH` tab, or claude typed in a remote shell, that starts a login and runs `$BROWSER` with its sign-in URL
+- When the request reaches the attached client
+- Then the tab shows the URL card `from <server>` with the host emphasized, the host browser opens that URL only when the user chooses Open, Copy places the URL on the host clipboard, and when the client is detached the helper fails so claude prints the URL in the terminal instead
 
 ### Requirement: Claude Code privacy and observation boundary
 

@@ -116,6 +116,15 @@ pub struct Descriptor {
     pub rank: Rank,
 }
 
+/// How to learn the folder of a running session from its program.
+#[derive(Clone, Copy)]
+pub struct SessionFolders {
+    /// Asks the program, away from the UI thread, and wakes the window.
+    pub ask: fn(),
+    /// The latest answer for a process, and when it was asked for.
+    pub latest: fn(u32) -> Option<(Instant, PathBuf)>,
+}
+
 /// One integration, implemented by exactly one module of this directory.
 pub trait Integration: Sync + 'static {
     /// Identity and display data.
@@ -153,6 +162,12 @@ pub trait Integration: Sync + 'static {
     /// The variable in which the program names the conversation to the commands
     /// it runs. The browser helper in its plugin reads it.
     fn conversation_variable(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Tells the folder of a running session, for programs that otherwise name
+    /// the folder of the last command.
+    fn session_folders(&self) -> Option<SessionFolders> {
         None
     }
 

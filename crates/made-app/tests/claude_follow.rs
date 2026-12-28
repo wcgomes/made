@@ -687,7 +687,8 @@ fn a_new_session_id_from_the_same_process_replaces_the_old_one() {
         vec![ClaudeActivity::Idle],
         "one dot after /clear"
     );
-    assert_eq!(tab.directory().as_deref(), Some("/new"));
+    // The process is known to be there, until the listing says otherwise.
+    assert_eq!(tab.directory().as_deref(), Some("/old"));
 
     // A resume that never recorded the old end still replaces it.
     tab.ingest(
@@ -706,7 +707,7 @@ fn a_new_session_id_from_the_same_process_replaces_the_old_one() {
         tree.parent(),
     );
     assert_eq!(tab.dots().len(), 1);
-    assert_eq!(tab.directory().as_deref(), Some("/resumed"));
+    assert_eq!(tab.directory().as_deref(), Some("/old"));
     // Its own end removes it.
     tab.ingest(
         vec![record(
@@ -721,44 +722,18 @@ fn a_new_session_id_from_the_same_process_replaces_the_old_one() {
 }
 
 #[test]
-fn the_directory_is_the_cwd_of_the_latest_owned_record_of_any_event() {
+fn the_first_record_gives_the_directory_and_a_later_one_waits_for_the_listing() {
     let tree = shell_tree();
     let mut tab = ClaudeTab::new(ROOT, false);
-    // `claude -w`: the start reports the original directory, later records the worktree.
     tab.ingest(
         vec![record("w", "/repo", "SessionStart", Some(HookStatus::Idle))],
         tree.parent(),
     );
     assert_eq!(tab.directory().as_deref(), Some("/repo"));
-    tab.ingest(
-        vec![record(
-            "w",
-            "/repo/.claude/worktrees/w",
-            "UserPromptSubmit",
-            Some(HookStatus::Working),
-        )],
-        tree.parent(),
-    );
-    assert_eq!(
-        tab.directory().as_deref(),
-        Some("/repo/.claude/worktrees/w")
-    );
-    tab.ingest(
-        vec![record(
-            "w",
-            "/elsewhere",
-            "Notification",
-            Some(HookStatus::Attention),
-        )],
-        tree.parent(),
-    );
-    assert_eq!(tab.directory().as_deref(), Some("/elsewhere"));
-    // A record without a directory keeps the last one.
-    tab.ingest(
-        vec![record("w", "", "Stop", Some(HookStatus::Idle))],
-        tree.parent(),
-    );
-    assert_eq!(tab.directory().as_deref(), Some("/elsewhere"));
+    for event in ["UserPromptSubmit", "CwdChanged", "Notification", "Stop"] {
+        tab.ingest(vec![record("w", "/repo/sub", event, None)], tree.parent());
+        assert_eq!(tab.directory().as_deref(), Some("/repo"), "{event}");
+    }
 }
 
 /// The hook leaves the directory out for an event inside a subagent.

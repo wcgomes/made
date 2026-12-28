@@ -9,6 +9,7 @@
 
 use std::io::{BufReader, Read, Write};
 use std::process::{Command, ExitStatus};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -36,6 +37,8 @@ pub(crate) enum Input {
 /// The engine's side of the agent's process.
 pub(crate) struct Process {
     child: Arc<Mutex<Held>>,
+    /// The process of `child`, which is held for long at times.
+    id: Arc<AtomicU32>,
     lines: Option<Sender<Vec<u8>>>,
     errors: Arc<Mutex<Vec<u8>>>,
     inputs: Sender<Input>,
@@ -70,10 +73,12 @@ pub(crate) fn launch(
     let failed = |_| ChatError::from(Reason::NotStarted);
     let (child, pipes) = AgentChild::spawn(command).map_err(failed)?;
     let closed = false;
+    let id = Arc::new(AtomicU32::new(child.id()));
     let child = Arc::new(Mutex::new(Held { child, closed }));
     let (lines, errors) = attend(pipes, inputs.clone())?;
     let process = Process {
         child: child.clone(),
+        id: id.clone(),
         lines: Some(lines),
         errors,
         inputs: inputs.clone(),
@@ -81,6 +86,7 @@ pub(crate) fn launch(
     let connection = ProcessConnection {
         inputs,
         child,
+        id,
         closed: false,
     };
     Ok((process, Box::new(connection)))
@@ -151,6 +157,7 @@ impl Process {
         }
         let failed = |_| ChatError::from(Reason::NotStarted);
         let (child, pipes) = AgentChild::spawn(command).map_err(failed)?;
+        self.id.store(child.id(), Ordering::Relaxed);
         held.child = child;
         let (lines, errors) = attend(pipes, self.inputs.clone())?;
         self.lines = Some(lines);
@@ -206,6 +213,8 @@ impl Process {
 struct ProcessConnection {
     inputs: Sender<Input>,
     child: Arc<Mutex<Held>>,
+    /// The process of `child`, which is held for long at times.
+    id: Arc<AtomicU32>,
     closed: bool,
 }
 
@@ -214,6 +223,10 @@ impl Connection for ProcessConnection {
         self.inputs
             .send(Input::Action(action))
             .map_err(|_| Reason::Ended.into())
+    }
+
+    fn process(&self) -> Option<u32> {
+        Some(self.id.load(Ordering::Relaxed))
     }
 
     /// The agent gets two fifths of the time to end by itself and as much

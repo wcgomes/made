@@ -12,7 +12,8 @@ use made_remote::sessions::SessionProgram;
 use super::{
     AppInit, AppState, ChatDecl, ChatProcess, Descriptor, DiagnosticsDecl, EnvPolicy, FollowKind,
     FollowPolicy, Integration, IntegrationList, Mark, OnUnusable, PermissionScope, Rank,
-    RecordedPermission, RowDecl, RowReport, Slots, TabInit, TabState, WhileOutranked, CLAUDE_CODE,
+    RecordedPermission, RowDecl, RowReport, SessionFolders, Slots, TabInit, TabState,
+    WhileOutranked, CLAUDE_CODE,
 };
 use crate::diagnostics::DiagnosticsPill;
 use crate::tui::TerminalTarget;
@@ -66,6 +67,17 @@ impl Integration for ClaudeCode {
                 since: made_chat::claude::permission_since,
                 strictest: "default",
             }),
+        })
+    }
+
+    fn session_folders(&self) -> Option<SessionFolders> {
+        Some(SessionFolders {
+            ask: agents::trigger,
+            latest: |process| {
+                let snapshot = agents::latest()?;
+                let folder = agents::cwd_for_pid(&snapshot.entries, process)?;
+                Some((snapshot.started_at, folder.into()))
+            },
         })
     }
 

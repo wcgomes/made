@@ -1086,9 +1086,10 @@ impl Session {
         }
         if let Some(folder) = string(message, "cwd").map(PathBuf::from) {
             if folder != self.directory && !is_same(&folder, &self.directory) {
-                self.directory = folder.clone();
-                self.emit(Event::Directory(folder.into()));
+                self.directory = folder;
             }
+            // Told each time: the session may be there only now.
+            self.emit(Event::Directory(self.directory.clone().into()));
         }
         self.each = list(message, "capabilities")
             .iter()

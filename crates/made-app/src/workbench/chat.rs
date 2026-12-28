@@ -24,6 +24,7 @@ use made_chat::{
     ValueId, Wake,
 };
 use made_platform::{Clipboard, Platform};
+use made_remote::claude::SessionFolder;
 use made_remote::sessions::{directory_state, valid_session_id, DirectoryState, SessionProgram};
 
 use super::files::Finder;
@@ -33,7 +34,7 @@ use crate::diagnostics::{DiagnosticLog, LogLevel};
 use crate::folder_trust::{Coverage, Reach};
 use crate::integrations::{
     contributed_environment, ChatDecl, ChatProcess, FollowKind, IntegrationRef, LaunchCtx,
-    PermissionScope, Presentation, Slots, TabInit,
+    PermissionScope, Presentation, SessionFolders, Slots, TabInit,
 };
 use crate::rendered_images::ImageService;
 use crate::sanitize::sanitize_display;
@@ -205,6 +206,9 @@ struct Chat {
     /// The user did not trust the folder of the messages that wait.
     declined: bool,
     followed: Option<(Option<String>, PathBuf)>,
+    /// Where the session is, which the explorer follows. The conversation
+    /// names the folder of the last command with some agents.
+    session_folder: SessionFolder<PathBuf, Instant>,
     sent_at: Option<Instant>,
     finder: Option<Finder>,
     files: Vec<PathBuf>,
@@ -228,6 +232,36 @@ enum Link {
 }
 
 impl Chat {
+    /// The folder that the explorer shows; see [`SessionFolder`]. `named` says
+    /// that the agent just named one.
+    fn settled_folder(&mut self, folders: Option<SessionFolders>, named: bool) -> Option<PathBuf> {
+        let directory = self.conversation.directory()?;
+        let Some(folders) = folders else {
+            return Some(directory.to_path_buf());
+        };
+        let folder = &mut self.session_folder;
+        let process = match &self.link {
+            Link::Open { connection, .. } => connection.process(),
+            _ => None,
+        };
+        let Some(process) = process else {
+            let known = folder.current().map(PathBuf::as_path);
+            return Some(known.unwrap_or(directory).to_path_buf());
+        };
+        let now = Instant::now();
+        if (named || folder.current().is_none()) && folder.reported(directory.to_path_buf(), now) {
+            (folders.ask)();
+        }
+        if let Some((asked_at, listed)) = (folders.latest)(process) {
+            folder.listed(listed, asked_at);
+        }
+        folder.unlisted(now, true);
+        if let Some(left) = folder.waits(now) {
+            crate::wake::ambient().wake_after(left);
+        }
+        folder.current().cloned()
+    }
+
     fn id(&self) -> Option<String> {
         let id = self.conversation.id().map(|id| id.as_str().to_owned());
         id.or_else(|| self.wanted.clone())
@@ -442,6 +476,7 @@ impl Workbench {
         chat.wanted = id;
         chat.keep = keep;
         chat.followed = None;
+        chat.session_folder = SessionFolder::default();
         self.connect_chat();
     }
 
@@ -664,13 +699,19 @@ impl Workbench {
             }
         }
         if taken.is_empty() {
+            // A listing comes, or is given up, while the agent says nothing.
+            if chat.session_folder.settles(now) {
+                self.follow_chat(false);
+            }
             return false;
         }
         if taken.len() == MAX_EVENTS {
             self.wake.wake();
         }
         let before = chat.id();
+        let mut placed = false;
         for event in taken {
+            placed |= matches!(event, Event::Directory(_));
             if matches!(event, Event::PromptAccepted(..)) {
                 chat.begun = true;
                 chat.unmade = false;
@@ -697,7 +738,7 @@ impl Workbench {
             self.close_connection();
         }
         self.keep_session();
-        self.follow_chat();
+        self.follow_chat(placed);
         if named {
             // The agent's first command may come before the next frame.
             self.sync_browser();
@@ -811,17 +852,17 @@ impl Workbench {
         }
     }
 
-    fn follow_chat(&mut self) {
+    fn follow_chat(&mut self, named: bool) {
         let Some((tui, ..)) = self.chat_entry() else {
             return;
         };
         let Some(chat) = self.modes.chat.as_mut() else {
             return;
         };
-        let Some(folder) = chat.conversation.directory() else {
+        let Some(folder) = chat.settled_folder(tui.session_folders(), named) else {
             return;
         };
-        let now = (chat.id(), folder.as_path().to_path_buf());
+        let now = (chat.id(), folder);
         if chat.followed.as_ref() == Some(&now)
             || (now.0.is_none() && tui.follow() == FollowKind::SessionChannel)
         {
@@ -2446,6 +2487,129 @@ mod tests {
     use made_chat::{Capabilities, ImageLimits, Opened};
     use made_platform::{ClipboardImage, PlatformError};
 
+    /// An agent that names the folder of its last command: the explorer asks
+    /// for the folder of the session instead.
+    #[test]
+    fn the_folder_of_a_command_does_not_move_the_explorer() {
+        use made_chat::{Action, ChatError, Connection, Event};
+        thread_local! {
+            static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+            static LISTED: std::cell::RefCell<Option<(Instant, PathBuf)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        struct Agent;
+        impl Connection for Agent {
+            fn send(&self, _: Action) -> Result<(), ChatError> {
+                Ok(())
+            }
+            fn process(&self) -> Option<u32> {
+                Some(7)
+            }
+            fn close(self: Box<Self>, _: Duration) {}
+        }
+        let folders = Some(SessionFolders {
+            ask: || ASKED.set(ASKED.get() + 1),
+            latest: |process| {
+                assert_eq!(process, 7);
+                LISTED.with_borrow(Clone::clone)
+            },
+        });
+        let (_events, events) = mpsc::channel();
+        let mut chat = Chat {
+            link: Link::Open {
+                connection: Box::new(Agent),
+                events,
+            },
+            ..Chat::default()
+        };
+        let named = |chat: &mut Chat, folder: &str| {
+            let folder = PathBuf::from(folder);
+            chat.conversation.apply(Event::Directory(folder.into()));
+        };
+        let work = Some(PathBuf::from("/work"));
+        named(&mut chat, "/work");
+        assert_eq!(chat.settled_folder(folders, true), work);
+        assert_eq!(ASKED.get(), 0);
+
+        named(&mut chat, "/work/sub");
+        assert_eq!(chat.settled_folder(folders, true), work);
+        assert_eq!(chat.settled_folder(folders, true), work);
+        assert_eq!(ASKED.get(), 1, "asked once");
+        std::thread::sleep(Duration::from_millis(2));
+        LISTED.set(Some((Instant::now(), PathBuf::from("/work"))));
+        assert_eq!(chat.settled_folder(folders, true), work);
+        assert_eq!(chat.session_folder.waits(Instant::now()), None);
+
+        // The session itself moves.
+        named(&mut chat, "/work/tree");
+        assert_eq!(chat.settled_folder(folders, true), work);
+        std::thread::sleep(Duration::from_millis(2));
+        let tree = PathBuf::from("/work/tree");
+        LISTED.set(Some((Instant::now(), tree.clone())));
+        assert_eq!(chat.settled_folder(folders, true), Some(tree));
+        assert_eq!(ASKED.get(), 2);
+
+        // What the last command left behind does not count at the end.
+        named(&mut chat, "/work/tree/sub");
+        chat.link = Link::None;
+        assert_eq!(
+            chat.settled_folder(folders, true),
+            Some("/work/tree".into())
+        );
+
+        // Other agents name the session's folder themselves.
+        named(&mut chat, "/work/other");
+        assert_eq!(chat.settled_folder(None, true), Some("/work/other".into()));
+    }
+
+    /// The agent may say nothing for long, and the explorer does not wait for
+    /// it.
+    #[test]
+    fn a_folder_settles_while_the_agent_is_silent() {
+        use made_chat::{Action, ChatError, Connection};
+        struct Agent;
+        impl Connection for Agent {
+            fn send(&self, _: Action) -> Result<(), ChatError> {
+                Ok(())
+            }
+            fn process(&self) -> Option<u32> {
+                Some(u32::MAX)
+            }
+            fn close(self: Box<Self>, _: Duration) {}
+        }
+        let place = tempfile::tempdir().unwrap();
+        let folder = place.path().canonicalize().unwrap();
+        let sub = folder.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let mut tab = chat_tab_of(crate::integrations::CLAUDE_CODE, &folder);
+        let (_events, events) = mpsc::channel();
+        let asked = Instant::now();
+        let chat = tab.modes.chat.as_mut().unwrap();
+        chat.link = Link::Open {
+            connection: Box::new(Agent),
+            events,
+        };
+        let directory = Event::Directory(sub.clone().into());
+        chat.conversation.apply(directory);
+        chat.session_folder.reported(folder, asked);
+        assert!(chat.session_folder.reported(sub.clone(), asked));
+
+        tab.take_chat_events(asked);
+        let shown = |tab: &Workbench| {
+            tab.modes
+                .chat
+                .as_ref()
+                .unwrap()
+                .session_folder
+                .current()
+                .cloned()
+        };
+        assert_ne!(shown(&tab), Some(sub.clone()));
+        std::thread::sleep(made_remote::claude::LISTING_WAIT);
+        tab.take_chat_events(Instant::now());
+        assert_eq!(shown(&tab), Some(sub));
+    }
+
     use super::*;
 
     struct Copied(Option<&'static str>, Option<ClipboardImage>);
@@ -2466,7 +2630,11 @@ mod tests {
     }
 
     fn chat_tab(folder: &Path) -> Workbench {
-        let target = TerminalTarget::Tui(crate::integrations::OPENCODE);
+        chat_tab_of(crate::integrations::OPENCODE, folder)
+    }
+
+    fn chat_tab_of(agent: crate::integrations::IntegrationRef, folder: &Path) -> Workbench {
+        let target = TerminalTarget::Tui(agent);
         let mut tab = crate::workbench::tests::idle_workbench(target, None);
         tab.modes.mode = TabMode::Chat;
         tab.modes.chat = Some(Box::new(Chat {

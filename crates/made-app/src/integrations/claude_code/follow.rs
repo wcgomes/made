@@ -37,7 +37,8 @@ use crate::integrations::SubmittedInput;
 use crate::sanitize::sanitize_display;
 
 pub use made_remote::claude::{
-    parse_record, HookStatus, Record, MAX_HOPS, MAX_RECORD_BYTES, MAX_TITLE_CHARS, SPOOL_BOUND,
+    parse_record, HookStatus, Record, SessionFolder, MAX_HOPS, MAX_RECORD_BYTES, MAX_TITLE_CHARS,
+    SPOOL_BOUND,
 };
 
 /// Interval between spool polls.
@@ -693,10 +694,7 @@ struct Session {
     /// The hook's ancestry as of this session's latest record, nearest first.
     chain: Vec<u32>,
     id: String,
-    cwd: String,
-    /// When a hook record last changed `cwd`. An agents snapshot applies only
-    /// when its run started after this.
-    hook_moved_at: Option<Instant>,
+    folder: SessionFolder<String, Instant>,
     hook: ClaudeActivity,
     title: String,
     /// Orders sessions by their latest start, prompt or directory change.
@@ -704,6 +702,17 @@ struct Session {
     /// A remote session the server found running under another owned
     /// session. Local sessions derive this from `chain` instead.
     nested: bool,
+}
+
+/// The folder the server decided on.
+fn remote_folder(
+    session: &made_remote::protocol::ClaudeSessionInfo,
+) -> SessionFolder<String, Instant> {
+    let mut folder = SessionFolder::default();
+    if let Some(cwd) = session.cwd.as_ref().and_then(|cwd| cwd.to_utf8().ok()) {
+        folder.reported(cwd.to_owned(), Instant::now());
+    }
+    folder
 }
 
 /// Claude Code state for one local tab.
@@ -728,12 +737,11 @@ pub struct ClaudeTab {
     /// The window title last seen, normalized by [`normalize_title`].
     /// Untrusted display text, never logged.
     window_title: String,
-    /// The directory the latest counted agents listing gave for each owned
-    /// Claude Code pid, and this tab's own trigger that a listing already
-    /// answered for it. Untrusted and unvalidated.
-    listed: Vec<(u32, String, Option<u64>)>,
-    /// The burst of this tab's latest own trigger.
-    own_trigger: Option<u64>,
+    /// A hook record named a folder that a listing has to confirm.
+    wants_listing: bool,
+    /// The process whose session ended last, and where that was: `/clear` ends
+    /// a session before it starts the next one there.
+    left: Option<(u32, SessionFolder<String, Instant>)>,
 }
 
 impl ClaudeTab {
@@ -753,14 +761,31 @@ impl ClaudeTab {
             shown: None,
             submitted: SubmittedInput::default(),
             window_title: String::new(),
-            listed: Vec::new(),
-            own_trigger: None,
+            wants_listing: false,
+            left: None,
         }
     }
 
-    /// Record that this tab triggered agents burst `burst`.
-    pub(crate) fn note_trigger(&mut self, burst: u64) {
-        self.own_trigger = Some(burst);
+    /// Whether a hook record asked for a listing since the last call.
+    pub(crate) fn take_wants_listing(&mut self) -> bool {
+        std::mem::take(&mut self.wants_listing)
+    }
+
+    /// Count the folders for which no listing came in time. Returns how long
+    /// the next one still waits.
+    pub(crate) fn accept_unlisted(&mut self, now: Instant) -> Option<Duration> {
+        let mut next: Option<Duration> = None;
+        for index in 0..self.sessions.len() {
+            let folder = &mut self.sessions[index].folder;
+            let moved = folder.unlisted(now, true);
+            if let Some(left) = folder.waits(now) {
+                next = Some(next.map_or(left, |next| next.min(left)));
+            }
+            if moved {
+                self.touch(index);
+            }
+        }
+        next
     }
 
     /// Follow a relaunched terminal process. Sessions of the old process are
@@ -853,7 +878,8 @@ impl ClaudeTab {
             if let Some(index) =
                 existing.filter(|index| self.sessions[*index].id == record.session_id)
             {
-                self.sessions.remove(index);
+                let ended = self.sessions.remove(index);
+                self.left = Some((anchor, ended.folder));
             }
             return;
         }
@@ -861,15 +887,19 @@ impl ClaudeTab {
             Some(index) if self.sessions[index].id == record.session_id => index,
             replaced => {
                 // One current session per process: a new id replaces the old.
-                if let Some(index) = replaced {
-                    self.sessions.remove(index);
-                }
+                // The listing goes by the process, whose folder stays known.
+                let replaced = match replaced {
+                    Some(index) => Some(self.sessions.remove(index).folder),
+                    None => self
+                        .left
+                        .take_if(|(left, _)| *left == anchor)
+                        .map(|(_, folder)| folder),
+                };
                 self.sessions.push(Session {
                     anchor,
                     chain: Vec::new(),
                     id: record.session_id.clone(),
-                    cwd: String::new(),
-                    hook_moved_at: None,
+                    folder: replaced.unwrap_or_default(),
                     hook: ClaudeActivity::Idle,
                     title: String::new(),
                     recency: 0,
@@ -879,16 +909,14 @@ impl ClaudeTab {
                 self.sessions.len() - 1
             }
         };
-        let moved = !record.cwd.is_empty() && self.sessions[index].cwd != record.cwd;
         let active = matches!(
             record.event.as_str(),
             "SessionStart" | "UserPromptSubmit" | "CwdChanged"
         );
         let session = &mut self.sessions[index];
         session.chain.clone_from(&record.pids);
-        if moved {
-            session.cwd = record.cwd;
-            session.hook_moved_at = Some(Instant::now());
+        if !record.cwd.is_empty() {
+            self.wants_listing |= session.folder.reported(record.cwd, Instant::now());
         }
         if let Some(status) = record.status {
             session.hook = status.into();
@@ -896,7 +924,7 @@ impl ClaudeTab {
         if !record.title.is_empty() {
             session.title = record.title;
         }
-        if moved || active {
+        if active {
             self.touch(index);
         }
         // One that runs under another session counts only when it answers what
@@ -944,62 +972,17 @@ impl ClaudeTab {
         self.sessions[index].recency = self.next_recency;
     }
 
-    /// Apply the working directories a `claude agents --json` run that started
-    /// at `observed_at`, serving trigger burst `burst`, reported. A listing
-    /// counts only when the run started after the last hook record that
-    /// changed the session's directory; an earlier run is ignored and not
-    /// remembered. Of the listings that count, the first for a process from a
-    /// burst no older than this tab's latest own trigger ([`Self::note_trigger`])
-    /// is compared with the session's current directory; any other applies
-    /// only when it differs from the directory the previous counted listing
-    /// gave for that process (on the first sighting, from the session's current
-    /// directory). An applied listing counts as a move. A listing that keeps
-    /// disagreeing with the hook so applies at most once per trigger of this
-    /// tab, never per hook record nor for another tab's trigger.
-    pub(crate) fn apply_agent_cwds(
-        &mut self,
-        entries: &[AgentCwd],
-        observed_at: Instant,
-        burst: u64,
-    ) {
-        let sessions = &self.sessions;
-        self.listed
-            .retain(|(pid, _, _)| sessions.iter().any(|session| session.anchor == *pid));
+    /// Apply the working directories that a `claude agents --json` run started
+    /// at `observed_at` reported; see [`SessionFolder`].
+    pub(crate) fn apply_agent_cwds(&mut self, entries: &[AgentCwd], observed_at: Instant) {
         for index in 0..self.sessions.len() {
-            let anchor = self.sessions[index].anchor;
-            let Some(cwd) = cwd_for_pid(entries, anchor) else {
-                continue;
-            };
-            let session = &self.sessions[index];
-            if session.hook_moved_at.is_some_and(|at| observed_at <= at) {
-                continue;
-            }
-            // The first counted listing answering this tab's own trigger.
-            let answers = self.own_trigger.filter(|own| burst >= *own);
-            let changed = match self.listed.iter_mut().find(|(pid, _, _)| *pid == anchor) {
-                Some((_, seen, answered))
-                    if seen == cwd && (answers.is_none() || *answered == answers) =>
-                {
-                    false
-                }
-                Some((_, seen, answered)) => {
-                    cwd.clone_into(seen);
-                    if answers.is_some() {
-                        *answered = answers;
-                    }
-                    true
-                }
-                None => {
-                    self.listed.push((anchor, cwd.to_owned(), answers));
-                    true
-                }
-            };
             let session = &mut self.sessions[index];
-            if !changed || session.cwd == cwd {
+            let Some(cwd) = cwd_for_pid(entries, session.anchor) else {
                 continue;
+            };
+            if session.folder.listed(cwd.to_owned(), observed_at) {
+                self.touch(index);
             }
-            session.cwd = cwd.to_owned();
-            self.touch(index);
         }
     }
 
@@ -1046,13 +1029,7 @@ impl ClaudeTab {
                 anchor: session.pid,
                 chain: Vec::new(),
                 id: session.session_id.clone(),
-                cwd: session
-                    .cwd
-                    .as_ref()
-                    .and_then(|cwd| cwd.to_utf8().ok())
-                    .unwrap_or_default()
-                    .to_owned(),
-                hook_moved_at: None,
+                folder: remote_folder(session),
                 hook: match session.activity {
                     Remote::Idle => ClaudeActivity::Idle,
                     Remote::Busy => ClaudeActivity::Busy,
@@ -1209,7 +1186,7 @@ impl ClaudeTab {
             }
         }
         let session = &self.sessions[self.latest()?];
-        (!session.cwd.is_empty()).then(|| session.cwd.clone())
+        session.folder.current().cloned()
     }
 
     /// The identifier of the tab's current session.

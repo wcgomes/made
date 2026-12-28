@@ -27,6 +27,11 @@ pub trait Connection: Send {
     /// action back.
     fn send(&self, action: Action) -> Result<(), ChatError>;
 
+    /// The agent's process, when the connection has one of its own.
+    fn process(&self) -> Option<u32> {
+        None
+    }
+
     /// Ends the connection in the agent's own way, and after `limit` by force,
     /// with the processes that it and the agent started. It returns when they
     /// have ended, so it is called on a worker thread. A pending request is

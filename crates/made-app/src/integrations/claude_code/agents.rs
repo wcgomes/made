@@ -4,16 +4,16 @@
 //! directory at the next prompt. `claude agents --json` reports every running
 //! session's process id and current working directory immediately. Nothing
 //! runs it on a timer: a tab with a live owned session [`trigger`]s a short
-//! burst of runs ([`BURST`]) when a session starts, its user submits input or
-//! its window title changes, the moments a `/cd` or an agent-view switch can
-//! happen. One app-wide worker thread does the runs (never through a shell,
+//! burst of runs ([`BURST`]) when a session starts, its user submits input,
+//! its window title changes or a hook names a folder that the listing has to
+//! confirm, the moments a `/cd` or an agent-view switch can happen. One app-wide worker thread does the runs (never through a shell,
 //! never two at once, never two starts closer than [`MIN_RUN_GAP`], in its own
 //! process group that is killed after a short timeout, when the worker is
 //! stopped, or, once the run has exited, when its output is still held open;
 //! on Unix what the run wrote before exiting is its listing even then, while
 //! elsewhere a run whose output has not ended shortly after it exits is
 //! ignored) and
-//! publishes the latest snapshot, tagged with the burst it served; tabs match
+//! publishes the latest snapshot; tabs match
 //! it to their owned Claude Code pids. Every failure leaves the previous
 //! snapshot in place, a snapshot older than a few seconds is not used, and the
 //! worker stops once no burst run is pending or the app shuts down
@@ -79,8 +79,6 @@ const MAX_OUTPUT_BYTES: u64 = 1024 * 1024;
 pub(crate) struct AgentSnapshot {
     /// When the run started: the reported directories are at least this new.
     pub started_at: Instant,
-    /// The trigger burst the run served.
-    pub burst: u64,
     pub entries: Vec<AgentCwd>,
 }
 
@@ -88,8 +86,6 @@ struct Poller {
     /// When the pending runs are due, earliest first. The worker stops once it
     /// is empty.
     due: Vec<Instant>,
-    /// Bumped by every [`trigger`]: the burst a run started now serves.
-    burst: u64,
     /// When the latest run started.
     last_started: Option<Instant>,
     running: bool,
@@ -105,7 +101,6 @@ struct Poller {
 
 static POLLER: Mutex<Poller> = Mutex::new(Poller {
     due: Vec::new(),
-    burst: 0,
     last_started: None,
     running: false,
     worker: None,
@@ -144,16 +139,13 @@ pub(crate) fn latest() -> Option<Arc<AgentSnapshot>> {
 }
 
 /// Schedule a burst of runs for a tab with a live owned session, starting the
-/// worker when it is not running, and return the burst's id. Never blocks on
-/// the command.
-pub(crate) fn trigger() -> u64 {
+/// worker when it is not running. Never blocks on the command.
+pub(crate) fn trigger() {
     let mut poller = poller();
     let wake = crate::wake::ambient();
     if wake.is_bound() {
         poller.wake = Some(wake);
     }
-    poller.burst += 1;
-    let burst = poller.burst;
     schedule_burst(&mut poller.due, Instant::now());
     if !poller.running {
         let generation = GENERATION.load(Ordering::Acquire);
@@ -165,7 +157,6 @@ pub(crate) fn trigger() -> u64 {
             poller.worker = Some(worker);
         }
     }
-    burst
 }
 
 /// Replace the pending runs in `due` with a burst triggered at `now`. A run
@@ -241,14 +232,14 @@ fn work(generation: u64) {
                 if idle {
                     poller.last_started = Some(now);
                 }
-                Ok(idle.then_some((now, poller.burst)))
+                Ok(idle.then_some(now))
             }
         };
         match run {
             // A newer trigger may move the next run earlier: wait in steps.
             Err(wait) => pause(wait.min(STEP), &stop),
             Ok(None) => {}
-            Ok(Some((started_at, burst))) => {
+            Ok(Some(started_at)) => {
                 let mut reader = None;
                 let entries = run_agents(&mut reader, &stop);
                 // The window is woken after the lock is released: a tab reads
@@ -257,7 +248,7 @@ fn work(generation: u64) {
                 let (keep, wake) = {
                     let mut poller = poller();
                     let before = poller.snapshot.clone();
-                    let keep = publish(&mut poller, &stop, reader, entries, started_at, burst);
+                    let keep = publish(&mut poller, &stop, reader, entries, started_at);
                     let changed =
                         keep && snapshot_changed(before.as_deref(), poller.snapshot.as_deref());
                     (keep, changed.then(|| poller.wake.clone()).flatten())
@@ -282,7 +273,6 @@ fn publish(
     reader: Option<ChildPipe>,
     entries: Option<Vec<AgentCwd>>,
     started_at: Instant,
-    burst: u64,
 ) -> bool {
     if stop() {
         return false;
@@ -291,7 +281,6 @@ fn publish(
     if let Some(entries) = entries {
         poller.snapshot = Some(Arc::new(AgentSnapshot {
             started_at,
-            burst,
             entries,
         }));
     }
@@ -477,6 +466,7 @@ impl Output {
 mod tests {
     use super::super::follow::{ClaudeTab, HookStatus, Record};
     use super::*;
+    use made_remote::claude::{SessionFolder, ASKED_AGAIN, LISTING_WAIT};
 
     const OUTPUT: &str = r#"[
         {"id":"b1","pid":4101,"cwd":"/work/background","kind":"background",
@@ -713,7 +703,6 @@ mod tests {
             started_at: Instant::now()
                 .checked_sub(age)
                 .expect("the clock has run long enough"),
-            burst: 0,
             entries: Vec::new(),
         };
         assert!(is_fresh(&snapshot(Duration::ZERO)));
@@ -741,7 +730,6 @@ mod tests {
     fn a_stopped_worker_leaves_the_poller_state_alone() {
         let mut poller = Poller {
             due: Vec::new(),
-            burst: 0,
             last_started: None,
             running: true,
             worker: None,
@@ -767,8 +755,7 @@ mod tests {
             &|| true,
             Some(pipe()),
             entries(),
-            Instant::now(),
-            1
+            Instant::now()
         ));
         assert!(poller.reader.is_none() && poller.snapshot.is_none());
         assert!(publish(
@@ -776,8 +763,7 @@ mod tests {
             &|| false,
             Some(pipe()),
             entries(),
-            Instant::now(),
-            1
+            Instant::now()
         ));
         assert!(poller.reader.is_some() && poller.snapshot.is_some());
     }
@@ -1146,178 +1132,162 @@ mod tests {
         let before_hook = Instant::now();
         thread::sleep(Duration::from_millis(2));
         tab.ingest(vec![record("/work/start")], alive);
-        tab.apply_agent_cwds(&[interactive(4202, "/work/after-cd")], before_hook, 1);
+        tab.apply_agent_cwds(&[interactive(4202, "/work/after-cd")], before_hook);
         assert_eq!(tab.directory().as_deref(), Some("/work/start"));
     }
 
+    /// A command's `cd` changes the folder that hooks name and not the
+    /// session's, and no hook may tell of the way back.
     #[test]
-    fn a_cd_listed_first_by_a_run_from_before_a_hook_move_still_follows() {
+    fn a_folder_in_which_only_a_command_ran_never_shows() {
+        let (mut tab, record, alive) = hooked_tab();
+        let listing = [interactive(4202, "/work/root")];
+        tab.ingest(vec![record("/work/root")], &alive);
+        assert!(!tab.take_wants_listing(), "the first folder counts at once");
+
+        tab.ingest(vec![record("/work/root/sub")], &alive);
+        assert!(tab.take_wants_listing());
+        assert_eq!(tab.directory().as_deref(), Some("/work/root"));
+        tab.apply_agent_cwds(&listing, later());
+        assert_eq!(tab.directory().as_deref(), Some("/work/root"));
+        assert_eq!(tab.accept_unlisted(later() + LISTING_WAIT), None);
+        assert_eq!(tab.directory().as_deref(), Some("/work/root"));
+
+        // The listing has answered for it: later records do not ask again.
+        for cwd in ["/work/root/sub", "/work/root", "/work/root/sub"] {
+            tab.ingest(vec![record(cwd)], &alive);
+            assert!(!tab.take_wants_listing(), "{cwd}");
+            assert_eq!(tab.directory().as_deref(), Some("/work/root"));
+        }
+    }
+
+    /// Claude Code tells nothing of some moves, so a folder in which only a
+    /// command ran may be the session's later.
+    #[test]
+    fn a_refused_folder_is_asked_about_again_after_a_while() {
+        let mut folder = SessionFolder::default();
+        let start = Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        folder.reported("/r", start);
+        for (second, command) in [(1, "/r/a"), (3, "/r/b")] {
+            assert!(folder.reported(command, at(second)));
+            assert!(!folder.listed("/r", at(second + 1)));
+        }
+        // Commands that go back and forth start nothing.
+        for command in ["/r/a", "/r/b", "/r/a", "/r/b"] {
+            assert!(!folder.reported(command, at(5)));
+        }
+        // Without an answer the earlier one stands.
+        let late = at(1) + ASKED_AGAIN;
+        assert!(folder.reported("/r/a", late));
+        assert!(!folder.unlisted(late + LISTING_WAIT, true));
+        assert!(!folder.reported("/r/a", late + LISTING_WAIT));
+        assert_eq!(folder.current(), Some(&"/r"));
+        // The session is there now.
+        let later = late + ASKED_AGAIN;
+        assert!(folder.reported("/r/a", later));
+        assert!(folder.listed("/r/a", later + Duration::from_secs(1)));
+        assert_eq!(folder.current(), Some(&"/r/a"));
+    }
+
+    #[test]
+    fn a_listing_under_way_when_the_wait_ends_still_decides() {
+        let mut folder = SessionFolder::default();
+        let start = Instant::now();
+        let at = |millis: u64| start + Duration::from_millis(millis);
+        folder.reported("/r", start);
+        assert!(folder.reported("/r/sub", at(100)));
+        assert!(!folder.unlisted(at(3000), true));
+        assert!(folder.unlisted(at(3100), true));
+        assert!(folder.settles(at(3200)) && !folder.settles(at(60_000)));
+        assert_eq!(folder.current(), Some(&"/r/sub"));
+        assert!(!folder.listed("/r", at(50)), "from before the question");
+        assert!(folder.listed("/r", at(2300)));
+        assert_eq!(folder.current(), Some(&"/r"));
+    }
+
+    /// A new conversation in the same process, as after `/clear`, is where
+    /// the listing says and not where the last command was.
+    #[test]
+    fn a_new_session_id_keeps_the_folder_until_the_listing_decides() {
+        let (mut tab, record, alive) = hooked_tab();
+        tab.ingest(vec![record("/work/root")], &alive);
+        for (id, ends) in [("s3", false), ("s4", true)] {
+            if ends {
+                let mut end = record("/work/root/sub");
+                end.session_id = "s3".into();
+                end.status = Some(HookStatus::Ended);
+                tab.ingest(vec![end], &alive);
+            }
+            let mut new = record(&format!("/work/root/{id}"));
+            new.session_id = id.into();
+            tab.ingest(vec![new], &alive);
+            assert!(tab.take_wants_listing(), "{id}");
+            assert_eq!(tab.directory().as_deref(), Some("/work/root"));
+            tab.apply_agent_cwds(&[interactive(4202, "/work/root")], later());
+            assert_eq!(tab.directory().as_deref(), Some("/work/root"));
+        }
+    }
+
+    #[test]
+    fn a_folder_the_session_left_before_the_listing_is_forgotten() {
+        let (mut tab, record, alive) = hooked_tab();
+        tab.ingest(vec![record("/work/root"), record("/work/root/sub")], &alive);
+        tab.ingest(vec![record("/work/root")], &alive);
+        assert_eq!(tab.accept_unlisted(later() + LISTING_WAIT), None);
+        assert_eq!(tab.directory().as_deref(), Some("/work/root"));
+    }
+
+    #[test]
+    fn a_session_that_moved_is_followed_once_the_listing_confirms_it() {
         let (mut tab, record, alive) = hooked_tab();
         tab.ingest(vec![record("/work/start")], &alive);
-        tab.apply_agent_cwds(&[interactive(4202, "/work/start")], later(), 1);
-        // A run starts, `/cd` happens, then a hook record moves the session
-        // before that run's snapshot is applied.
         let in_flight = later();
         thread::sleep(Duration::from_millis(2));
-        tab.ingest(vec![record("/work/hook")], &alive);
-        tab.apply_agent_cwds(&[interactive(4202, "/work/after-cd")], in_flight, 1);
-        assert_eq!(tab.directory().as_deref(), Some("/work/hook"));
-        // The next run lists the same directory: it is still a change.
-        tab.apply_agent_cwds(&[interactive(4202, "/work/after-cd")], later(), 1);
-        assert_eq!(tab.directory().as_deref(), Some("/work/after-cd"));
+        tab.ingest(vec![record("/work/tree")], &alive);
+        // A run from before the record knows nothing of it.
+        tab.apply_agent_cwds(&[interactive(4202, "/work/start")], in_flight);
+        assert!(tab.accept_unlisted(Instant::now()).is_some(), "it waits");
+        assert_eq!(tab.directory().as_deref(), Some("/work/start"));
+        tab.apply_agent_cwds(&[interactive(4202, "/work/tree")], later());
+        assert_eq!(tab.directory().as_deref(), Some("/work/tree"));
+        assert_eq!(tab.accept_unlisted(Instant::now()), None);
+    }
+
+    #[test]
+    fn without_a_listing_the_folder_of_the_hook_counts_after_a_while() {
+        let (mut tab, record, alive) = hooked_tab();
+        let before = Instant::now();
+        later();
+        tab.ingest(vec![record("/work/start"), record("/work/next")], &alive);
+        // Another process's entry says nothing of this session.
+        tab.apply_agent_cwds(&[interactive(1, "/work/other")], later());
+        assert_eq!(tab.directory().as_deref(), Some("/work/start"));
+        let late = Instant::now() + LISTING_WAIT;
+        assert_eq!(tab.accept_unlisted(late), None);
+        assert_eq!(tab.directory().as_deref(), Some("/work/next"));
+        // A listing from before that record does not undo it, a later one
+        // decides.
+        let listing = [interactive(4202, "/work/start")];
+        tab.apply_agent_cwds(&listing, before);
+        assert_eq!(tab.directory().as_deref(), Some("/work/next"));
+        tab.apply_agent_cwds(&listing, late + Duration::from_millis(1));
+        assert_eq!(tab.directory().as_deref(), Some("/work/start"));
     }
 
     #[test]
     fn a_cd_still_follows() {
         let (mut tab, record, alive) = hooked_tab();
         tab.ingest(vec![record("/work/start")], &alive);
-        tab.apply_agent_cwds(&[interactive(4202, "/work/start")], later(), 1);
-        assert_eq!(tab.directory().as_deref(), Some("/work/start"));
-
         // `/cd`: the listing changes and no hook fires.
-        tab.apply_agent_cwds(&[interactive(4202, "/work/after-cd")], later(), 1);
+        tab.apply_agent_cwds(&[interactive(4202, "/work/after-cd")], later());
         assert_eq!(tab.directory().as_deref(), Some("/work/after-cd"));
-
-        // A later hook move wins; the unchanged listing does not undo it.
-        tab.ingest(vec![record("/work/hook-later")], &alive);
-        tab.apply_agent_cwds(&[interactive(4202, "/work/after-cd")], later(), 1);
-        assert_eq!(tab.directory().as_deref(), Some("/work/hook-later"));
-
-        // The next `/cd` follows again.
-        tab.apply_agent_cwds(&[interactive(4202, "/work/second-cd")], later(), 1);
-        assert_eq!(tab.directory().as_deref(), Some("/work/second-cd"));
-    }
-
-    #[test]
-    fn a_persistent_hook_and_listing_disagreement_does_not_alternate() {
-        let (mut tab, record, alive) = hooked_tab();
-        tab.ingest(vec![record("/work/root/sub")], &alive);
-        let listing = [interactive(4202, "/work/root")];
-        let mut seen = Vec::new();
-        for _ in 0..5 {
-            tab.apply_agent_cwds(&listing, later(), 1);
-            seen.push(tab.directory().unwrap());
-            tab.ingest(vec![record("/work/root/sub")], &alive);
-            seen.push(tab.directory().unwrap());
-        }
-        // The first sighting differs from the hook directory and applies once;
-        // the next hook record takes it back and the listing never applies
-        // again.
-        assert_eq!(seen[0], "/work/root");
-        assert!(
-            seen[1..].iter().all(|cwd| cwd == "/work/root/sub"),
-            "{seen:?}"
-        );
-    }
-
-    #[test]
-    fn a_stale_hook_after_a_newer_listing_steps_back_at_most_once() {
-        let (mut tab, record, alive) = hooked_tab();
-        tab.ingest(vec![record("/work/a")], &alive);
-        let listing = [interactive(4202, "/work/b")];
-        tab.apply_agent_cwds(&listing, later(), 1);
-        assert_eq!(tab.directory().as_deref(), Some("/work/b"));
-
         // A stale record still naming the old directory is read late.
-        tab.ingest(vec![record("/work/a")], &alive);
-        assert_eq!(tab.directory().as_deref(), Some("/work/a"));
-        for _ in 0..5 {
-            tab.apply_agent_cwds(&listing, later(), 1);
-            assert_eq!(tab.directory().as_deref(), Some("/work/a"));
-        }
-        // A real change in the listing still follows.
-        tab.apply_agent_cwds(&[interactive(4202, "/work/c")], later(), 1);
-        assert_eq!(tab.directory().as_deref(), Some("/work/c"));
-    }
-
-    #[test]
-    fn a_cd_back_to_a_listed_directory_after_a_hook_move_follows() {
-        let (mut tab, record, alive) = hooked_tab();
-        tab.ingest(vec![record("/work/w")], &alive);
-        // Burst 1 (Enter after `/cd /work/a`) lists A.
-        tab.note_trigger(1);
-        tab.apply_agent_cwds(&[interactive(4202, "/work/a")], later(), 1);
-        assert_eq!(tab.directory().as_deref(), Some("/work/a"));
-        // Long after that burst a hook record moves the session to W; nothing
-        // lists it.
-        tab.ingest(vec![record("/work/w")], &alive);
-        assert_eq!(tab.directory().as_deref(), Some("/work/w"));
-        // `/cd /work/a` and Enter: burst 2 lists A again, which follows.
-        tab.note_trigger(2);
-        tab.apply_agent_cwds(&[interactive(4202, "/work/a")], later(), 2);
-        assert_eq!(tab.directory().as_deref(), Some("/work/a"));
-    }
-
-    #[test]
-    fn a_persistent_disagreement_steps_at_most_once_per_burst() {
-        let (mut tab, record, alive) = hooked_tab();
-        tab.ingest(vec![record("/work/x")], &alive);
-        let listing = [interactive(4202, "/work/y")];
-        let mut seen = Vec::new();
-        for burst in [1, 1, 1, 2, 2, 2] {
-            tab.note_trigger(burst);
-            tab.apply_agent_cwds(&listing, later(), burst);
-            seen.push(tab.directory().unwrap());
-            tab.ingest(vec![record("/work/x")], &alive);
-            seen.push(tab.directory().unwrap());
-        }
-        // Burst 1 and burst 2 each step to the listing once; every hook record
-        // takes it back, and the other runs of a burst never apply.
-        let y = |index: usize| seen[index] == "/work/y";
-        assert!(y(0) && y(6), "{seen:?}");
-        assert!(
-            (0..seen.len()).filter(|index| y(*index)).count() == 2,
-            "{seen:?}"
-        );
-    }
-
-    #[test]
-    fn another_tabs_bursts_never_step_a_persistent_disagreement() {
-        let (mut tab, record, alive) = hooked_tab();
-        tab.ingest(vec![record("/work/x")], &alive);
-        let listing = [interactive(4202, "/work/y")];
-        // Tab 1's own trigger steps once.
-        tab.note_trigger(1);
-        tab.apply_agent_cwds(&listing, later(), 1);
-        assert_eq!(tab.directory().as_deref(), Some("/work/y"));
-        tab.ingest(vec![record("/work/x")], &alive);
-        // Tab 2 triggers bursts 2 to 6; tab 1 only sees their snapshots.
-        for burst in 2..=6 {
-            tab.apply_agent_cwds(&listing, later(), burst);
-            assert_eq!(tab.directory().as_deref(), Some("/work/x"), "{burst}");
-            tab.ingest(vec![record("/work/x")], &alive);
-        }
-        // A real `/cd` in tab 1 still follows from another tab's burst.
-        tab.apply_agent_cwds(&[interactive(4202, "/work/z")], later(), 7);
-        assert_eq!(tab.directory().as_deref(), Some("/work/z"));
-    }
-
-    #[test]
-    fn without_a_new_burst_hook_records_never_bring_the_listing_back() {
-        let (mut tab, record, alive) = hooked_tab();
-        tab.ingest(vec![record("/work/x")], &alive);
-        let listing = [interactive(4202, "/work/y")];
-        tab.apply_agent_cwds(&listing, later(), 1);
-        assert_eq!(tab.directory().as_deref(), Some("/work/y"));
-        for _ in 0..5 {
-            tab.ingest(vec![record("/work/x")], &alive);
-            // The same snapshot is applied again every frame.
-            tab.apply_agent_cwds(&listing, later(), 1);
-            assert_eq!(tab.directory().as_deref(), Some("/work/x"));
-        }
-    }
-
-    #[test]
-    fn identical_listings_within_one_burst_apply_at_most_once() {
-        let (mut tab, record, alive) = hooked_tab();
-        tab.ingest(vec![record("/work/x")], &alive);
-        let listing = [interactive(4202, "/work/y")];
-        tab.apply_agent_cwds(&listing, later(), 7);
-        assert_eq!(tab.directory().as_deref(), Some("/work/y"));
-        tab.ingest(vec![record("/work/x")], &alive);
-        for _ in 0..3 {
-            tab.apply_agent_cwds(&listing, later(), 7);
-            assert_eq!(tab.directory().as_deref(), Some("/work/x"));
-        }
+        tab.ingest(vec![record("/work/start")], &alive);
+        tab.apply_agent_cwds(&[interactive(4202, "/work/after-cd")], later());
+        assert_eq!(tab.directory().as_deref(), Some("/work/after-cd"));
+        // `/cd` back to it follows again.
+        tab.apply_agent_cwds(&[interactive(4202, "/work/start")], later());
+        assert_eq!(tab.directory().as_deref(), Some("/work/start"));
     }
 }
