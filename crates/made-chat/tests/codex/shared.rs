@@ -112,7 +112,10 @@ fn a_server_that_runs_is_used_and_only_left() {
         chat.expect("thread/unsubscribe")["params"],
         json!({ "threadId": THREAD })
     );
-    assert_eq!(chat.peer.hear(), None);
+    let Peer::Server(server) = &mut chat.peer else {
+        panic!("not the server");
+    };
+    assert!(matches!(server.read(), Ok(tungstenite::Message::Close(_))));
     drop(chat.peer);
     closing.join().unwrap();
 }
