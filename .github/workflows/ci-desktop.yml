@@ -103,23 +103,6 @@ jobs:
         shell: bash
         run: bash "$RUNNER_TEMP/live.sh" live_desktop_editor_is_written_and_closed
 
-      - name: TEMPORARY diagnosis
-        if: ${{ failure() && runner.os == 'Windows' }}
-        shell: pwsh
-        run: |
-          (Get-Command notepad -All).Source
-          Get-AppxPackage *Notepad* | Format-List Name,Version,Status
-          Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\notepad.exe' -ErrorAction SilentlyContinue | Format-List
-          Set-Content $env:RUNNER_TEMP\probe.txt before
-          foreach ($exe in 'notepad.exe', "$env:SystemRoot\System32\notepad.exe") {
-            $p = Start-Process $exe "$env:RUNNER_TEMP\probe.txt" -PassThru; Start-Sleep 5
-            "$exe exited: $($p.HasExited) $($p.ExitCode)"
-            Get-Process | Where-Object MainWindowTitle | Format-Table Id,Name,MainWindowTitle
-            Get-Process *notepad* -ErrorAction SilentlyContinue | Stop-Process -Force
-          }
-          & target/debug/desktop/agent-desktop.exe launch notepad --arg "$env:RUNNER_TEMP\probe.txt"
-          & target/debug/desktop/agent-desktop.exe list-windows
-
       # The tool finds and closes windows through the window manager.
       - name: Run the live tests (Linux)
         if: runner.os == 'Linux'
