@@ -1,0 +1,406 @@
+//! What the chat says, in plain words.
+
+use std::path::Path;
+
+use made_chat::{
+    Access, ChatError, Choice, Cover, Effect, FileChangeKind, Incomplete, ItemState, Lasts,
+    OptionKind, Permission, Reason, Subject, Task, TaskKind, TaskState, Tool, ToolUse,
+};
+
+use super::escape::{one_line, path, readable, reveal};
+
+/// The line of a tool call: what is done, and to what.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct Phrase {
+    pub(super) verb: &'static str,
+    pub(super) object: String,
+    /// The object is a command or a path.
+    pub(super) code: bool,
+    /// How it ended, when that is not the usual way.
+    pub(super) end: String,
+}
+
+pub(super) fn tool(tool: &Tool, state: ItemState, folder: &Path) -> Phrase {
+    let running = state == ItemState::Running;
+    let refused = state == ItemState::Refused;
+    // What was refused did not happen.
+    let say = |now: &'static str, done: &'static str, not: &'static str| {
+        if running {
+            now
+        } else if refused {
+            not
+        } else {
+            done
+        }
+    };
+    let files = |paths: &[made_chat::FilePath]| match paths {
+        [] => "files".to_owned(),
+        [one] => path(one, folder),
+        many => format!("{} files", many.len()),
+    };
+    let (verb, object, code) = match &tool.what {
+        ToolUse::Command { command, .. } => {
+            // As much of it as one line may hold.
+            let end = command
+                .char_indices()
+                .nth(900)
+                .map_or(command.len(), |(at, _)| at);
+            let shown = reveal(&command[..end]).text;
+            (say("Running", "Ran", "Run"), one_line(&shown, 300), true)
+        }
+        ToolUse::Read(file) => (say("Reading", "Read", "Read"), path(file, folder), true),
+        ToolUse::Edit(paths) => {
+            let kind = match tool.changes.as_slice() {
+                [only] => Some(&only.kind),
+                _ => None,
+            };
+            let verb = match kind {
+                Some(FileChangeKind::Added) => say("Creating", "Created", "Create"),
+                Some(FileChangeKind::Deleted) => say("Deleting", "Deleted", "Delete"),
+                Some(FileChangeKind::Moved { .. }) => say("Moving", "Moved", "Move"),
+                _ => say("Editing", "Edited", "Edit"),
+            };
+            let object = if let (Some(FileChangeKind::Moved { from }), [only]) =
+                (kind, tool.changes.as_slice())
+            {
+                format!("{} to {}", path(from, folder), path(&only.path, folder))
+            } else if paths.is_empty() {
+                let changed: Vec<_> = tool.changes.iter().map(|c| c.path.clone()).collect();
+                files(&changed)
+            } else {
+                files(paths)
+            };
+            (verb, object, true)
+        }
+        ToolUse::List(place) => (say("Listing", "Listed", "List"), path(place, folder), true),
+        ToolUse::Search { pattern, place } => {
+            let mut object = one_line(pattern, 200);
+            if let Some(place) = place.as_ref().filter(|place| ***place != *folder) {
+                object.push_str(" in ");
+                object.push_str(&path(place, folder));
+            }
+            (
+                say("Searching for", "Searched for", "Search for"),
+                object,
+                true,
+            )
+        }
+        ToolUse::WebSearch(query) => (
+            say(
+                "Searching the web for",
+                "Searched the web for",
+                "Search the web for",
+            ),
+            one_line(query, 200),
+            false,
+        ),
+        ToolUse::Fetch(address) => (
+            say("Opening", "Opened", "Open"),
+            one_line(address, 300),
+            true,
+        ),
+        ToolUse::Delegate(task) => (
+            say("Subagent at work:", "Subagent:", "Start a subagent:"),
+            one_line(task, 200),
+            false,
+        ),
+        ToolUse::Skill(name) => (
+            say("Using the skill", "Used the skill", "Use the skill"),
+            one_line(name, 120),
+            true,
+        ),
+        ToolUse::Other(name) => (say("Using", "Used", "Use"), one_line(name, 120), true),
+    };
+    let end = match (state, tool.exit_code) {
+        (ItemState::Failed, Some(code)) if code != 0 => format!("failed, exit code {code}"),
+        (ItemState::Failed, _) => "failed".to_owned(),
+        (ItemState::Refused, _) => "refused".to_owned(),
+        (ItemState::Interrupted, _) => "interrupted".to_owned(),
+        (ItemState::Done, Some(code)) if code != 0 => format!("exit code {code}"),
+        _ => String::new(),
+    };
+    Phrase {
+        verb,
+        object,
+        code,
+        end,
+    }
+}
+
+/// Time as `8 s`, `3 min` or `2 h 5 min`, and seconds until it reads
+/// differently.
+pub(super) fn elapsed(seconds: u64) -> (String, u64) {
+    if seconds < 60 {
+        (format!("{seconds} s"), 1)
+    } else if seconds < 3600 {
+        (format!("{} min", seconds / 60), 60 - seconds % 60)
+    } else {
+        let minutes = seconds % 3600 / 60;
+        let hours = seconds / 3600;
+        let words = if minutes == 0 {
+            format!("{hours} h")
+        } else {
+            format!("{hours} h {minutes} min")
+        };
+        (words, 60 - seconds % 60)
+    }
+}
+
+pub(super) fn task_kind(task: &Task) -> &'static str {
+    match task.kind {
+        TaskKind::Subagent => "Subagent",
+        TaskKind::Command(_) => "Command",
+    }
+}
+
+pub(super) fn task_name(task: &Task) -> String {
+    let name = one_line(&task.description, 200);
+    match &task.kind {
+        TaskKind::Command(command) if name.is_empty() => one_line(command, 200),
+        _ if name.is_empty() => task_kind(task).to_owned(),
+        _ => name,
+    }
+}
+
+pub(super) fn task_state(state: TaskState) -> &'static str {
+    match state {
+        TaskState::Running => "running",
+        TaskState::Done => "done",
+        TaskState::Failed => "failed",
+        TaskState::Stopped => "stopped",
+        TaskState::Lost => "connection lost",
+    }
+}
+
+pub(super) fn option_name(kind: OptionKind) -> &'static str {
+    match kind {
+        OptionKind::Model => "Model",
+        OptionKind::Effort => "Effort",
+        OptionKind::Mode => "Mode",
+        OptionKind::Permission => "Permissions",
+    }
+}
+
+/// What went wrong, and whether it helps to try again or to use the terminal.
+pub(super) struct Trouble {
+    pub(super) title: String,
+    pub(super) text: String,
+    /// The agent's own words.
+    pub(super) detail: Option<String>,
+    pub(super) again: Option<&'static str>,
+    pub(super) terminal: bool,
+}
+
+pub(super) fn trouble(agent: &str, error: &ChatError) -> Trouble {
+    let (title, text, again, terminal) = match error.reason() {
+        Reason::TooOld { needed, installed } => (
+            format!("{agent} is too old for the chat"),
+            format!(
+                "Version {} is installed. The chat needs {needed} or later.",
+                one_line(installed, 40)
+            ),
+            Some("Try again"),
+            true,
+        ),
+        Reason::SignedOut => (
+            format!("{agent} is not signed in"),
+            "Sign in through the terminal, then come back to the chat.".to_owned(),
+            Some("Try again"),
+            true,
+        ),
+        Reason::InUse => (
+            "The conversation is open elsewhere".to_owned(),
+            "Close it there, then try again.".to_owned(),
+            Some("Try again"),
+            true,
+        ),
+        Reason::NotFound => (
+            "The conversation was not found".to_owned(),
+            format!("{agent} no longer has it."),
+            Some("Try again"),
+            true,
+        ),
+        Reason::NotStarted => (
+            format!("{agent} did not start"),
+            String::new(),
+            Some("Try again"),
+            true,
+        ),
+        Reason::Protocol => (
+            format!("{agent} answered in a way the chat does not understand"),
+            String::new(),
+            Some("Reconnect"),
+            true,
+        ),
+        Reason::Ended | Reason::Refused | Reason::Withdrawn => (
+            format!("{agent} has stopped"),
+            "The conversation is kept.".to_owned(),
+            Some("Reconnect"),
+            false,
+        ),
+    };
+    Trouble {
+        title,
+        text,
+        detail: error.detail().map(|detail| readable(detail)),
+        again,
+        terminal,
+    }
+}
+
+/// One line for something that the agent did not take.
+pub(super) fn refusal(error: &ChatError) -> String {
+    match error.detail() {
+        Some(detail) if !detail.trim().is_empty() => one_line(detail, 240),
+        _ => {
+            let words = error.to_string();
+            let mut characters = words.chars();
+            characters.next().map_or_else(String::new, |first| {
+                first.to_uppercase().collect::<String>() + characters.as_str() + "."
+            })
+        }
+    }
+}
+
+pub(super) fn incomplete(why: Incomplete) -> &'static str {
+    match why {
+        Incomplete::Missing => "What is asked for did not arrive, so it cannot be allowed here.",
+        Incomplete::Cut => "Part of what is asked for is missing, so it cannot be allowed here.",
+        Incomplete::TooLarge => {
+            "What is asked for is too large to show completely, so it cannot be allowed here."
+        }
+    }
+}
+
+/// The question that a permission asks.
+pub(super) fn permission(asked: &Permission) -> &'static str {
+    match asked.subjects.as_slice() {
+        [Subject::Command { .. }] => "Run this command?",
+        [Subject::Changes(changes)] if changes.len() == 1 => match changes[0].kind {
+            FileChangeKind::Added => "Create this file?",
+            FileChangeKind::Deleted => "Delete this file?",
+            FileChangeKind::Moved { .. } => "Move this file?",
+            FileChangeKind::Modified => "Change this file?",
+        },
+        [Subject::Changes(_)] => "Change these files?",
+        [Subject::Files {
+            access: Access::Read,
+            ..
+        }] => "Allow reading?",
+        [Subject::Files {
+            access: Access::Write,
+            ..
+        }] => "Allow writing?",
+        [Subject::Address(_)] => "Open this address?",
+        [Subject::Tool { .. }] => "Use this tool?",
+        _ => "Allow this?",
+    }
+}
+
+/// The words of a choice: what its button says, and what it covers, for how
+/// long and where that is kept.
+pub(super) fn choice(choice: &Choice, plan: bool) -> (String, Vec<String>) {
+    let mut details = Vec::new();
+    let mode = choice.covers.iter().find_map(|cover| match cover {
+        Cover::Mode { name, .. } => Some(reveal(name).text),
+        _ => None,
+    });
+    let label = match (choice.effect, choice.lasts) {
+        (Effect::Allow, _) if plan => match &mode {
+            Some(mode) => format!("Approve, and change to {mode}"),
+            None => "Approve".to_owned(),
+        },
+        (Effect::Allow, Lasts::Once) => "Allow once".to_owned(),
+        (Effect::Allow, Lasts::Conversation) => "Allow in this conversation".to_owned(),
+        (Effect::Allow, Lasts::Always) => "Always allow".to_owned(),
+        (Effect::Refuse, _) if plan => "Keep planning".to_owned(),
+        (Effect::Refuse, Lasts::Once) => "Refuse".to_owned(),
+        (Effect::Refuse, Lasts::Conversation) => "Refuse in this conversation".to_owned(),
+        (Effect::Refuse, Lasts::Always) => "Always refuse".to_owned(),
+        (Effect::RefuseAndStop, _) => "Refuse and stop the answer".to_owned(),
+    };
+    for cover in &choice.covers {
+        details.push(match cover {
+            Cover::Rule(rule) => format!("Everything that matches {}", reveal(rule).text),
+            Cover::Folder(folder) => {
+                format!("Everything in {}", reveal(&folder.to_string_lossy()).text)
+            }
+            Cover::Host(host) => format!("Everything from {}", reveal(host).text),
+            Cover::Mode {
+                name,
+                skips_approvals: true,
+            } => format!(
+                "Changes to {}: commands run without asking",
+                reveal(name).text
+            ),
+            Cover::Mode { .. } if plan => continue,
+            Cover::Mode { name, .. } => format!("Changes to {}", reveal(name).text),
+        });
+    }
+    if choice.covers.is_empty() && choice.lasts != Lasts::Once {
+        details.push("The agent did not say what else this covers".to_owned());
+    }
+    if let Some(stored) = &choice.stored {
+        details.push(format!("Kept in {}", reveal(stored).text));
+    } else if choice.lasts == Lasts::Always {
+        details.push("Kept until you remove it".to_owned());
+    }
+    if let Some(words) = &choice.label {
+        details.push(format!("The agent calls it \"{}\"", reveal(words).text));
+    }
+    (label, details)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use made_chat::Text;
+
+    #[test]
+    fn a_call_says_what_is_done_and_to_what() {
+        let folder = Path::new("/work");
+        let command = Tool::new(ToolUse::Command {
+            command: "cargo test".into(),
+            directory: None,
+        });
+        let words = tool(&command, ItemState::Running, folder);
+        assert_eq!(
+            (words.verb, words.object.as_str()),
+            ("Running", "cargo test")
+        );
+        let mut failed = command.clone();
+        failed.exit_code = Some(2);
+        let words = tool(&failed, ItemState::Failed, folder);
+        assert_eq!(
+            (words.verb, words.end.as_str()),
+            ("Ran", "failed, exit code 2")
+        );
+        let words = tool(&command, ItemState::Refused, folder);
+        assert_eq!((words.verb, words.end.as_str()), ("Run", "refused"));
+        let read = Tool::new(ToolUse::Read("/work/src/main.rs".into()));
+        assert_eq!(tool(&read, ItemState::Done, folder).object, "src/main.rs");
+    }
+
+    #[test]
+    fn a_lasting_choice_says_for_how_long_what_and_where() {
+        let mut lasting = Choice::new("x", Effect::Allow, Lasts::Always);
+        lasting.covers = vec![Cover::Rule("npm run test:*".into())];
+        lasting.stored = Some(Text::from("your user settings"));
+        let (label, details) = choice(&lasting, false);
+        assert_eq!(label, "Always allow");
+        assert_eq!(
+            details,
+            [
+                "Everything that matches npm run test:*",
+                "Kept in your user settings"
+            ]
+        );
+    }
+
+    #[test]
+    fn time_reads_in_the_largest_unit_that_moves() {
+        assert_eq!(elapsed(8), ("8 s".into(), 1));
+        assert_eq!(elapsed(185), ("3 min".into(), 55));
+        assert_eq!(elapsed(7500), ("2 h 5 min".into(), 60));
+    }
+}

@@ -40,6 +40,7 @@ use super::{
     PARSER_POOL,
 };
 use crate::metrics::ACTIVE_REPAINT_INTERVAL;
+use crate::rendered_images::ImageSource;
 use crate::theme;
 
 /// The most text parsed in the frame itself, by [`MarkdownStream::weight`]: for
@@ -269,6 +270,12 @@ impl Document {
         self.failed
     }
 
+    /// As if a worker had failed.
+    #[cfg(test)]
+    pub(crate) fn fail(&mut self) {
+        self.failed = true;
+    }
+
     /// What was done for it so far. While a worker has the text, its part is as
     /// of before.
     #[must_use]
@@ -293,6 +300,12 @@ impl Document {
     #[must_use]
     pub fn hits(&self) -> &[Hit] {
         &self.page.hits
+    }
+
+    /// The images that the text names, in order. None of them is loaded or
+    /// shown here.
+    pub(crate) fn images(&self) -> &[Arc<ImageSource>] {
+        &self.rows.flow().images
     }
 
     // ── Keyboard and selection ──────────────────────────────────────────────
@@ -570,6 +583,7 @@ impl Document {
         page.age_copied();
         let focus_id = page.focus_id();
         let surface = ui.interact(outer, focus_id, Sense::click_and_drag());
+        surface.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Document, true, "Text"));
         let pressed = ui.input(|input| input.pointer.any_pressed()) && surface.contains_pointer();
         if pressed && params.interactive {
             ui.memory_mut(|memory| memory.request_focus(focus_id));
