@@ -56,6 +56,7 @@ One branch, `feat/chat-view`, and one pull request, on which the user tries the 
 - [x] 3.4 The design the user approved on 2026-12-27: message field, menus, lists, requests, subagents and commands, images, steps, calls, states, with the explorer's icons (CV-04 to CV-10). (path: crates/made-app/src/chat_view/, theme.rs) (executor: builder, tier: standard)
 - [x] 3.5 Connections: context in use, and taking back, restoring and branching with each agent's functions (CV-06, CV-16). (path: crates/made-chat/) (executor: builder, tier: standard, effort: raised, can lose the user's work)
 - [ ] 3.6 After 3.4 and 3.5: their view, cards for video, sound and PDF, copying an answer, searching the conversation, references to attached images in the text (CV-05), and the panel of artifacts in the design the user approved on 2026-12-28 (CV-04, CV-06, CV-10, CV-16, CV-17). (path: crates/made-app/src/chat_view/, workbench/chat.rs) (executor: builder, tier: standard)
+- [ ] 3.7 After 3.6: list of models with groups, filter, marks of the makers, context and prices as the agent tells them (CV-06), asked for by the user on 2026-12-28. (path: crates/made-chat/src/*/options.rs, settings.rs, crates/made-app/src/chat_view/options.rs, assets) (executor: builder, tier: standard)
 
 ## Checkpoint
 - [ ] verify Answer as it is produced; Reading while it works; Long command; Hidden characters; Incomplete request; Request while typing; Long answer; Idle chat, with the fake connection

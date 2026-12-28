@@ -168,7 +168,17 @@ While the agent works, a message MUST be queued, shown as waiting, and be remova
 
 ### Requirement: Model, effort and mode (CV-06)
 
-Beside the message field the chat MUST show the model in use and, where the agent has them, its effort and its working mode, such as planning or its permission mode, and MUST let the user change each to a value that the agent offers. A change MUST apply to this conversation from the next message at the latest. When the agent can only change it as the default for later conversations too, the control MUST say so before the change. A refused change MUST show the reason and keep the earlier value. Where the agent tells how much of the model's context is in use, the chat MUST show it beside the message field, in words on request, and MUST show nothing otherwise. A mode in which the agent runs commands without asking MUST be chosen only by the user, MUST ask for a confirmation that says what it allows, and MUST stay marked in words beside the message field while it is in use, also when the user's own configuration started the conversation in it.
+Beside the message field the chat MUST show the model in use and, where the agent has them, its effort and its working mode, such as planning or its permission mode, and MUST let the user change each to a value that the agent offers. A change MUST apply to this conversation from the next message at the latest. When the agent can only change it as the default for later conversations too, the control MUST say so before the change. A refused change MUST show the reason and keep the earlier value. A model MUST show the mark of who makes it, as far as the agent tells or the model's own identifier says, and a neutral mark otherwise; it MUST NOT show the agent's mark in its place. Where the agent offers models of several providers, they MUST be grouped by provider under the name the agent gives it, in the agent's order. A long list MUST have a filter that takes the typing at once, matches the names of models and providers, and keeps the groups; a short list MUST NOT show one. The size of the context and the prices MUST be shown where the agent tells them, with their unit, and MUST NOT come from anywhere else. Where the agent tells how much of the model's context is in use, the chat MUST show it beside the message field, in words on request, and MUST show nothing otherwise. A mode in which the agent runs commands without asking MUST be chosen only by the user, MUST ask for a confirmation that says what it allows, and MUST stay marked in words beside the message field while it is in use, also when the user's own configuration started the conversation in it.
+
+#### Scenario: Many providers
+- Given OpenCode with models of three providers, of which two offer the same model
+- When the user opens the list and types a part of its name
+- Then it appears once under each of the two providers, with the mark of its maker, its context and its price where OpenCode tells them
+
+#### Scenario: Another maker's model
+- Given Antigravity, which offers Gemini and Claude models
+- When the user opens the list
+- Then each has the mark of its maker, and none that of Antigravity
 
 #### Scenario: Change model
 - Given a conversation with one of the five agents that offers two models
