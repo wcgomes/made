@@ -20,26 +20,27 @@ use super::options::chosen;
 use super::{kit, ChatIntent};
 use crate::theme::{self, paint_line_icon, LineIcon};
 
-pub(super) const WIDTH: f32 = 356.0;
+pub(super) const WIDTH: f32 = 372.0;
 /// More models than this have a filter.
 const SHORT: usize = 10;
 /// Most of a long list that shows at once.
 const LIST: f32 = 380.0;
-const GAP: f32 = 2.0;
-const HEAD: f32 = 31.0;
-/// A row of a long list, with something below the name and without.
-const ROW: f32 = 52.0;
-const LOW_ROW: f32 = 42.0;
-const NOTE: f32 = 36.0;
+const GAP: f32 = 1.0;
+const HEAD: f32 = 26.0;
+const ROW: f32 = 32.0;
+const NOTE: f32 = 31.0;
 const FILTER: f32 = 40.0;
 /// Where the name of a model begins in its row.
-const NAME: f32 = 49.0;
+const NAME: f32 = 36.0;
 const PAD: f32 = 10.0;
-/// Room for the sign of the model in use, and for the badge of a free one.
-const SIGN: f32 = 24.0;
-const BADGE: f32 = 50.0;
+/// Room for the sign of the model in use, which every row leaves free.
+const SIGN: f32 = 25.0;
+/// Between two columns of a row.
+const APART: f32 = 10.0;
+/// A description with less room than this is left out.
+const LEAST: f32 = 48.0;
 /// Rows that a page key moves by.
-const PAGE: usize = 6;
+const PAGE: usize = 10;
 
 pub(super) fn is_long(values: &[OptionValue]) -> bool {
     values.len() > SHORT
@@ -65,7 +66,6 @@ struct Line {
 struct MadeFor {
     query: String,
     current: Option<ValueId>,
-    width: f32,
 }
 
 /// The open list.
@@ -76,6 +76,8 @@ pub(super) struct Models {
     /// What `lines` was made of.
     values: Vec<OptionValue>,
     made_for: Option<MadeFor>,
+    /// How wide the column of the prices is.
+    prices: f32,
     /// The line that the keyboard is on while it writes into the filter.
     marked: usize,
     reveal: Reveal,
@@ -131,16 +133,24 @@ impl Models {
             picked = self.show_filter(ui, id.with("filter"), option, opened, cx);
         }
         let by_key = picked.is_some();
-        self.arrange(ui, option, long);
-        let priced = self.lines.iter().any(|line| match line.what {
-            What::Model(at) => {
-                matches!(option.values[at].model.price, Some(Price::Tokens { .. }))
-            }
-            What::Provider { .. } => false,
-        });
+        self.arrange(ui, option);
+        let shows = |told: fn(&OptionValue) -> bool| {
+            self.lines.iter().any(|line| match line.what {
+                What::Model(at) => told(&option.values[at]),
+                What::Provider { .. } => false,
+            })
+        };
+        let sized = shows(|value| value.model.context.is_some());
+        let priced = shows(|value| matches!(value.model.price, Some(Price::Tokens { .. })));
+        let about = match (sized, priced) {
+            (true, true) => "Context in tokens · US$ per million tokens, in / out",
+            (true, false) => "Context in tokens",
+            (false, true) => "US$ per million tokens, in / out",
+            (false, false) => "",
+        };
         let used = ui.cursor().top() - ui.min_rect().top();
         let mut rest = most - 14.0 - used;
-        if priced {
+        if !about.is_empty() {
             rest -= NOTE;
         }
         if long {
@@ -149,8 +159,8 @@ impl Models {
         picked = self
             .show_lines(ui, id, option, rest.max(60.0), opened, cx)
             .or(picked);
-        if priced {
-            show_note(ui, "Prices in US$ per million tokens");
+        if !about.is_empty() {
+            show_note(ui, about);
         }
 
         let pressed = |keys: &[Key]| {
@@ -311,12 +321,10 @@ impl Models {
     }
 
     /// Finds the lines that show, when something changed.
-    fn arrange(&mut self, ui: &Ui, option: &AgentOption, long: bool) {
-        let width = ui.available_width();
+    fn arrange(&mut self, ui: &Ui, option: &AgentOption) {
         let made_for = MadeFor {
             query: self.query.clone(),
             current: option.current.clone(),
-            width,
         };
         let known = self.made_for.as_ref();
         if known == Some(&made_for) && self.values == option.values {
@@ -333,6 +341,8 @@ impl Models {
         }
         self.made_for = Some(made_for);
         self.lines.clear();
+        let prices = self.values.iter().filter_map(|value| price(ui, value));
+        self.prices = prices.map(|price| price.size().x).fold(0.0, f32::max);
 
         let mut groups: Vec<(Option<&ProviderId>, Vec<usize>)> = Vec::new();
         for (at, value) in self.values.iter().enumerate() {
@@ -376,10 +386,7 @@ impl Models {
                 add(HEAD, What::Provider { of, count });
             }
             for at in rows {
-                let value = &self.values[at];
-                let current = option.current.as_ref() == Some(&value.id);
-                let height = row_height(ui, value, current, width, long);
-                add(height, What::Model(at));
+                add(ROW, What::Model(at));
             }
         }
         let mut lines = self.lines.iter();
@@ -519,6 +526,7 @@ impl Models {
                             current: option.current.as_ref() == Some(&value.id),
                             marked: long && at == self.marked,
                             long,
+                            prices: self.prices,
                             query: &self.query,
                         };
                         let id = id.with(index);
@@ -550,23 +558,23 @@ fn show_note(ui: &mut Ui, words: &str) {
     let at = egui::pos2(rect.left() + PAD, rect.center().y + 2.5);
     let color = theme::TEXT_TERTIARY;
     let room = rect.width() - 2.0 * PAD;
-    kit::text(ui, at, words, kit::font(12.0), color, room);
+    kit::text(ui, at, words, kit::font(11.5), color, room);
 }
 
 fn show_provider(ui: &Ui, rect: Rect, provider: &Provider, count: usize, query: &str) {
     let center = rect.bottom() - 12.0;
-    let at = egui::pos2(rect.left() + PAD + 7.0, center);
+    let at = egui::pos2(rect.left() + PAD + 6.5, center);
     let known = [Some(&provider.id), provider.known_as.as_ref()];
     let mut known = known.into_iter().flatten();
     let art = known.find_map(|id| provider_art(id.as_str()));
-    paint_art(ui, at, 14.0, art, Some(theme::TEXT_SECONDARY));
+    paint_art(ui, at, 13.0, art, Some(theme::TEXT_SECONDARY));
     let right = egui::pos2(rect.right() - PAD, center);
     let color = theme::TEXT_TERTIARY;
     let end = kit::text_before(ui, right, &count.to_string(), kit::font(12.0), color);
-    let left = rect.left() + PAD + 21.0;
+    let left = rect.left() + PAD + 20.0;
     let name = one_line(&provider.name, 80);
-    let plain = TextFormat::simple(kit::bold(12.0), theme::TEXT_SECONDARY);
-    let typed = TextFormat::simple(kit::bold(12.0), theme::ACCENT);
+    let plain = TextFormat::simple(kit::bold(11.5), theme::TEXT_SECONDARY);
+    let typed = TextFormat::simple(kit::bold(11.5), theme::ACCENT);
     let galley = lay_out(ui, &name, query, plain, typed, end - 8.0 - left);
     let at = egui::pos2(left, center - galley.size().y / 2.0);
     ui.painter().galley(at, galley, theme::TEXT_SECONDARY);
@@ -579,6 +587,7 @@ struct Row<'a> {
     current: bool,
     marked: bool,
     long: bool,
+    prices: f32,
     query: &'a str,
 }
 
@@ -600,8 +609,7 @@ impl Row<'_> {
             }
         }
         let name = one_line(&self.value.name, 80);
-        let details = details(self.value, self.long);
-        let radius = CornerRadius::same(9);
+        let radius = CornerRadius::same(8);
         if self.marked || response.has_focus() || !self.long && self.current {
             ui.painter().rect_filled(rect, radius, kit::MARKED);
         } else if response.hovered() {
@@ -610,48 +618,68 @@ impl Row<'_> {
         }
 
         let center = rect.center().y;
-        let slot = Rect::from_center_size(
-            egui::pos2(rect.left() + PAD + 14.0, center),
-            Vec2::splat(28.0),
-        );
-        let ground = Color32::from_white_alpha(15);
-        ui.painter()
-            .rect_filled(slot, CornerRadius::same(8), ground);
-        maker_mark(ui, slot.center(), 18.0, self.value.model.maker);
+        let mark = egui::pos2(rect.left() + PAD + 8.0, center);
+        maker_mark(ui, mark, 16.0, self.value.model.maker);
 
         let mut right = rect.right() - PAD;
         if self.current {
-            let at = egui::pos2(right - 8.0, center);
-            paint_line_icon(ui.painter(), at, 16.0, LineIcon::Check, theme::ACCENT);
-            right -= SIGN;
+            let at = egui::pos2(right - 7.5, center);
+            paint_line_icon(ui.painter(), at, 15.0, LineIcon::Check, theme::ACCENT);
         }
-        if self.value.model.price == Some(Price::Free) {
-            right = paint_free(ui, egui::pos2(right, center)) - 8.0;
+        right -= SIGN;
+        let middle = |galley: &egui::Galley| center - galley.size().y / 2.0;
+        if let Some(price) = price(ui, self.value) {
+            let at = egui::pos2(right - price.size().x, middle(&price));
+            if self.value.model.price == Some(Price::Free) {
+                let ground = theme::ACCENT.gamma_multiply(0.13);
+                let badge = Rect::from_min_size(at, price.size());
+                let badge = badge.expand2(egui::vec2(FREE, 1.0));
+                let badge = badge.translate(egui::vec2(-FREE, 0.0));
+                let corners = CornerRadius::same(5);
+                ui.painter().rect_filled(badge, corners, ground);
+                let at = at - egui::vec2(FREE, 0.0);
+                ui.painter().galley(at, price, theme::ACCENT);
+            } else {
+                ui.painter().galley(at, price, theme::TEXT_TERTIARY);
+            }
+            right -= self.prices + APART;
+        }
+        if let Some(size) = self.value.model.context {
+            let at = egui::pos2(right, center);
+            let color = theme::TEXT_TERTIARY;
+            right = kit::text_before(ui, at, &tokens(size), kit::font(12.0), color) - APART;
         }
 
         let left = rect.left() + NAME;
         let room = (right - left).max(20.0);
-        let plain = TextFormat::simple(kit::font(14.0), theme::TEXT_PRIMARY);
-        let typed = TextFormat::simple(kit::bold(14.0), theme::ACCENT);
+        let font = if self.current {
+            kit::bold(13.5)
+        } else {
+            kit::font(13.5)
+        };
+        let plain = TextFormat::simple(font, theme::TEXT_PRIMARY);
+        let typed = TextFormat::simple(kit::bold(13.5), theme::ACCENT);
         let label = lay_out(ui, &name, self.query, plain, typed, room);
-        let color = theme::TEXT_TERTIARY;
-        let lower = (!details.is_empty()).then(|| {
-            let font = kit::font(12.5);
-            if self.long {
-                let job = theme::ellipsized_job(details.as_str(), font, color, room);
-                ui.painter().layout_job(job)
-            } else {
-                ui.painter().layout(details.clone(), font, color, room)
-            }
-        });
-        let cut = label.elided || lower.as_ref().is_some_and(|lower| lower.elided);
-        let words = label.size().y + lower.as_ref().map_or(0.0, |lower| lower.size().y + 2.0);
-        let at = egui::pos2(left, center - words / 2.0);
-        let next = at + egui::vec2(0.0, label.size().y + 2.0);
+        let mut cut = label.elided;
+        let next = left + label.size().x + APART;
+        let at = egui::pos2(left, middle(&label));
         ui.painter().galley(at, label, theme::TEXT_PRIMARY);
-        if let Some(lower) = lower {
-            ui.painter().galley(next, lower, color);
+        let about = self.value.description.as_ref();
+        let about = about.map_or(String::new(), |text| one_line(text, 160));
+        if !about.is_empty() {
+            let color = theme::TEXT_TERTIARY;
+            let room = right - next;
+            if room < LEAST {
+                cut = true;
+            } else {
+                let job = theme::ellipsized_job(about.as_str(), kit::font(12.5), color, room);
+                let about = ui.painter().layout_job(job);
+                cut |= about.elided;
+                let at = egui::pos2(next, middle(&about));
+                ui.painter().galley(at, about, color);
+            }
         }
+        let details = details(self.value);
         if response.has_focus() {
             theme::paint_inside_focus_ring(ui.painter(), rect, radius);
         }
@@ -679,51 +707,31 @@ impl Row<'_> {
     }
 }
 
-fn paint_free(ui: &Ui, right: Pos2) -> f32 {
-    let font = kit::bold(11.0);
-    let galley = ui
-        .painter()
-        .layout_no_wrap("Free".to_owned(), font, theme::ACCENT);
-    let size = galley.size() + egui::vec2(14.0, 4.0);
-    let at = egui::pos2(right.x - size.x, right.y - size.y / 2.0);
-    let ground = theme::ACCENT.gamma_multiply(0.13);
-    let rect = Rect::from_min_size(at, size);
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(6), ground);
-    let words = at + egui::vec2(7.0, 2.0);
-    ui.painter().galley(words, galley, theme::ACCENT);
-    at.x
+/// Room on each side of the word in the badge of a free model.
+const FREE: f32 = 6.0;
+
+/// What a model costs, as its row says it.
+fn price(ui: &Ui, value: &OptionValue) -> Option<Arc<egui::Galley>> {
+    let (words, font, color) = match value.model.price? {
+        Price::Free => ("Free".to_owned(), kit::bold(10.5), theme::ACCENT),
+        Price::Tokens {
+            input,
+            output,
+            from,
+        } => {
+            let from = if from { "from " } else { "" };
+            let words = format!("{from}{} / {}", dollars(input), dollars(output));
+            (words, kit::font(12.0), theme::TEXT_TERTIARY)
+        }
+    };
+    Some(ui.painter().layout_no_wrap(words, font, color))
 }
 
-fn row_height(ui: &Ui, value: &OptionValue, current: bool, width: f32, long: bool) -> f32 {
-    let details = details(value, long);
-    if details.is_empty() {
-        return LOW_ROW;
-    }
-    if long {
-        return ROW;
-    }
-    let mut room = width - NAME - PAD;
-    if current {
-        room -= SIGN;
-    }
-    if value.model.price == Some(Price::Free) {
-        room -= BADGE;
-    }
-    let font = kit::font(12.5);
-    let lines = ui.painter().layout(details, font, HINT, room);
-    (lines.size().y + 37.0).max(ROW)
-}
-
-/// What stands below the name: only what the agent told.
-fn details(value: &OptionValue, long: bool) -> String {
+/// All that the agent told about a model, in words.
+fn details(value: &OptionValue) -> String {
     let mut parts = Vec::new();
     if let Some(text) = &value.description {
-        let text = if long {
-            one_line(text, 160)
-        } else {
-            readable(text).trim().to_owned()
-        };
+        let text = readable(text).trim().to_owned();
         if !text.is_empty() {
             parts.push(text);
         }

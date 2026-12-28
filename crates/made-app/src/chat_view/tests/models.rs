@@ -212,7 +212,10 @@ fn marks(bench: &Bench) -> Vec<String> {
 #[test]
 fn a_model_of_two_providers_is_found_under_each() {
     let mut bench = opened(opencode());
-    assert!(bench.has("OpenCode Zen") && bench.has("Prices in US$ per million tokens"));
+    assert!(
+        bench.has("OpenCode Zen")
+            && bench.has("Context in tokens · US$ per million tokens, in / out")
+    );
     // It has the keyboard at once, and shows the model in use.
     assert_eq!(bench.focused_name(), "Filter models");
     assert!(bench.has("Claude Opus 5.6"));
@@ -369,7 +372,7 @@ fn the_model_in_use_is_in_sight_and_the_keys_reach_every_other() {
 #[test]
 fn the_list_stands_on_its_control_while_it_shrinks() {
     let mut bench = opened(opencode());
-    let end = |bench: &Bench| bench.at("Prices in US$").bottom();
+    let end = |bench: &Bench| bench.at("Context in tokens").bottom();
     let before = end(&bench);
     for letter in "sonnet".chars() {
         bench.frame(vec![egui::Event::Text(letter.to_string())]);

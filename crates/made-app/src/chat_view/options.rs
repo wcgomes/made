@@ -157,7 +157,7 @@ impl Options {
             }
             return;
         }
-        if option.kind != OptionKind::Model || !models::is_long(&option.values) {
+        if option.kind != OptionKind::Model {
             let (head, _) =
                 ui.allocate_exact_size(egui::vec2(ui.available_width(), 27.0), Sense::hover());
             let at = egui::pos2(head.left() + 10.0, head.center().y + 1.0);
