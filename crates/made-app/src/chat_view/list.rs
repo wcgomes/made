@@ -775,6 +775,11 @@ impl Thread {
         self.offset + heights(self.rows.range(anchor..)) + BOTTOM - screen
     }
 
+    /// The item that holds the place on screen, and where it is.
+    pub(super) fn place_now(&self) -> (usize, f32) {
+        (self.anchor, self.offset)
+    }
+
     /// Draws the list into `rect`.
     pub(super) fn show(
         &mut self,

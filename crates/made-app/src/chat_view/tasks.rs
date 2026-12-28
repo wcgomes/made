@@ -28,6 +28,16 @@ const PILL: f32 = 30.0;
 /// Widest name in a pill.
 const NAME: f32 = 200.0;
 const BAR: f32 = 52.0;
+/// What the view of a task leaves to the cards above the message field.
+const BESIDE_CARDS: f32 = 400.0;
+/// Least height of the steps of a subagent.
+const STEPS: f32 = 40.0;
+/// From the end of the steps to what the subagent reported.
+const RESULT_HEAD: f32 = 34.0;
+/// Least room for a task's prompt or command: some lines can be read.
+const BOX: f32 = 66.0;
+/// Least height of the output of a command.
+const OUTPUT: f32 = 60.0;
 
 fn state(state: TaskState) -> ItemState {
     match state {
@@ -304,15 +314,16 @@ impl Default for Strip {
 }
 
 impl Strip {
-    /// Draws one line, and more when the user opened it. Returns whether the
-    /// user goes to the steps.
+    /// Draws one line, and more when the user opened it. `opened` is the task
+    /// in view, with the height of the chat. Returns whether the user goes to
+    /// the steps.
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
         base: Id,
         now: Option<&Now>,
         thread: &Thread,
-        opened: Option<&TaskId>,
+        opened: Option<(&TaskId, f32)>,
         cx: &mut Cx<'_>,
     ) -> bool {
         let tasks = cx.conversation.tasks();
@@ -342,7 +353,7 @@ impl Strip {
             }
         }
         for task in &failed {
-            if self.open || opened == Some(&task.id) {
+            if self.open || opened.is_some_and(|(id, _)| *id == task.id) {
                 self.seen.insert(task.id.clone());
             }
         }
@@ -424,10 +435,12 @@ impl Strip {
         let finished = beside.iter().rev().copied();
         let finished = finished.filter(|task| task.state != TaskState::Running);
         let cards: Vec<&Task> = running.iter().copied().chain(finished).collect();
+        let most = CARDS * (CARD + CARD_GAP);
+        let most = opened.map_or(most, |(_, tall)| (tall - BESIDE_CARDS).clamp(CARD, most));
         egui::ScrollArea::vertical()
             .id_salt(base.with("tasks"))
             .auto_shrink([false, true])
-            .max_height(CARDS * (CARD + CARD_GAP))
+            .max_height(most)
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = CARD_GAP;
                 for task in cards {
@@ -693,28 +706,107 @@ impl OpenTask {
             egui::pos2(left + width, rect.bottom()),
         );
         let back = show_bar(ui, column, rect, base, task, cx);
-        let mut top = rect.top() + BAR + 16.0;
-        if let Some(prompt) = &mut self.prompt {
-            let most = (rect.height() * 0.2).clamp(40.0, 120.0);
-            let whole = prompt.lay_out(ui, width);
-            // Words of the conversation have no ground; many of them scroll.
-            if whole <= most {
-                let at = egui::pos2(left, top);
-                super::item::paint_block(ui, prompt, at, base.with("prompt"), cx);
-                top += whole + 6.0;
-            } else {
-                let height = lines_height(ui, prompt, width, most);
-                let place = Rect::from_min_size(egui::pos2(left, top), egui::vec2(width, height));
-                paint_lines(ui, prompt, place, base.with("prompt"), "Task", false, cx);
-                top += height + 8.0;
+        let body = rect.with_min_y((rect.top() + BAR).min(rect.bottom()));
+        let tall = rect.height();
+        let least = self.least(ui, width, tall, task);
+        if least <= tall {
+            self.show_parts(ui, rect, tall, base, task, cx);
+            return back;
+        }
+        // For lack of room the parts scroll together, the steps with a line
+        // more.
+        let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(body));
+        inner.set_clip_rect(ui.clip_rect().intersect(body));
+        egui::ScrollArea::vertical()
+            .id_salt(base.with("parts"))
+            .min_scrolled_height(0.0)
+            .auto_shrink([false, false])
+            .show(&mut inner, |ui| {
+                scroll_by_keyboard(ui, body, base.with("parts-keys"), "Details", cx);
+                let at = ui.max_rect().min;
+                let size = egui::vec2(rect.width(), least + STEPS - BAR);
+                ui.allocate_space(size);
+                let whole = Rect::from_min_size(at, size);
+                let whole = whole.with_min_y(whole.top() - BAR);
+                self.show_parts(ui, whole, tall, base, task, cx);
+            });
+        back
+    }
+
+    /// Height of the task's prompt in a view `tall`, and whether it stands in
+    /// a box that scrolls.
+    fn prompt_height(&mut self, ui: &Ui, width: f32, tall: f32) -> (f32, bool) {
+        let Some(prompt) = &mut self.prompt else {
+            return (0.0, false);
+        };
+        let most = (tall * 0.2).clamp(BOX, 120.0);
+        let whole = prompt.lay_out(ui, width);
+        if whole <= most {
+            (whole + 6.0, false)
+        } else {
+            (lines_height(ui, prompt, width, most) + 8.0, true)
+        }
+    }
+
+    fn command_height(&mut self, ui: &Ui, width: f32, tall: f32) -> f32 {
+        let most = (tall * 0.3).clamp(BOX, 200.0);
+        let command = self.command.as_mut();
+        command.map_or(0.0, |command| lines_height(ui, command, width, most) + 8.0)
+    }
+
+    fn result_height(&self, tall: f32) -> f32 {
+        self.result_height.clamp(24.0, (tall * 0.4).max(60.0))
+    }
+
+    /// The height that the parts of a view `tall` need to stand apart.
+    fn least(&mut self, ui: &Ui, width: f32, tall: f32, task: &Task) -> f32 {
+        let above = BAR + 16.0 + self.prompt_height(ui, width, tall).0;
+        above
+            + match &task.kind {
+                TaskKind::Subagent if self.result.is_some() => {
+                    STEPS + RESULT_HEAD + self.result_height(tall) + 8.0
+                }
+                TaskKind::Subagent => STEPS,
+                TaskKind::Command(_) => self.command_height(ui, width, tall) + OUTPUT + 12.0,
             }
+    }
+
+    /// Draws all but the bar at the top of `rect`, each with its share of a
+    /// view `tall`. Where `rect` is higher than that, they scroll together.
+    fn show_parts(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        tall: f32,
+        base: Id,
+        task: &Task,
+        cx: &mut Cx<'_>,
+    ) {
+        let width = (rect.width() - 2.0 * SIDE).clamp(80.0, COLUMN).round();
+        let left = (rect.center().x - width / 2.0).round();
+        let column = Rect::from_min_max(
+            egui::pos2(left, rect.top()),
+            egui::pos2(left + width, rect.bottom()),
+        );
+        let mut top = rect.top() + BAR + 16.0;
+        let (height, boxed) = self.prompt_height(ui, width, tall);
+        if let Some(prompt) = &mut self.prompt {
+            let at = egui::pos2(left, top);
+            // Words of the conversation have no ground; many of them scroll.
+            if boxed {
+                let place = Rect::from_min_size(at, egui::vec2(width, height - 8.0));
+                paint_lines(ui, prompt, place, base.with("prompt"), "Task", false, cx);
+            } else {
+                super::item::paint_block(ui, prompt, at, base.with("prompt"), cx);
+            }
+            top += height;
         }
         match &task.kind {
             TaskKind::Subagent => {
-                let bottom = self.show_result(ui, column, base, cx);
+                let bottom = self.show_result(ui, column, tall, base, cx);
                 let place = Rect::from_min_max(
                     egui::pos2(rect.left(), top),
-                    egui::pos2(rect.right(), bottom.max(top + 40.0)),
+                    egui::pos2(rect.right(), bottom.max(top + STEPS)),
                 );
                 let items = cx.conversation.items(Some(&task.id));
                 if items.is_empty() {
@@ -738,20 +830,24 @@ impl OpenTask {
                 if task.kind == TaskKind::Subagent {
                     cx.busy = color(task);
                 }
+                let before = self.thread.place_now();
                 self.thread.show(ui, place, id, &source, cx);
+                if rect.height() > tall && self.thread.place_now() != before {
+                    // Only what the steps leave of the wheel moves the rest.
+                    ui.input_mut(|input| input.smooth_scroll_delta.y = 0.0);
+                }
                 cx.busy = theme::ACCENT;
             }
             TaskKind::Command(_) => {
+                let height = self.command_height(ui, width, tall);
                 if let Some(command) = &mut self.command {
-                    let most = (rect.height() * 0.3).clamp(40.0, 200.0);
-                    let height = lines_height(ui, command, width, most);
-                    let place =
-                        Rect::from_min_size(egui::pos2(left, top), egui::vec2(width, height));
+                    let size = egui::vec2(width, height - 8.0);
+                    let place = Rect::from_min_size(egui::pos2(left, top), size);
                     let id = base.with("command");
                     paint_lines(ui, command, place, id, "Command", false, cx);
-                    top += height + 8.0;
+                    top += height;
                 }
-                let most = (rect.bottom() - 12.0 - top).max(60.0);
+                let most = (rect.bottom() - 12.0 - top).max(OUTPUT);
                 if self.output.rows() == 0 && self.output.text().is_empty() {
                     let font = kit::font(13.5);
                     let align = egui::Align2::LEFT_TOP;
@@ -767,17 +863,22 @@ impl OpenTask {
                 }
             }
         }
-        back
     }
 
     /// Draws what a subagent reported at the bottom of `column`. Returns where
     /// that begins.
-    fn show_result(&mut self, ui: &mut Ui, column: Rect, base: Id, cx: &mut Cx<'_>) -> f32 {
+    fn show_result(
+        &mut self,
+        ui: &mut Ui,
+        column: Rect,
+        tall: f32,
+        base: Id,
+        cx: &mut Cx<'_>,
+    ) -> f32 {
+        let height = self.result_height(tall);
         let Some(result) = &mut self.result else {
             return column.bottom();
         };
-        let most = (column.height() * 0.4).max(60.0);
-        let height = self.result_height.clamp(24.0, most);
         let place = Rect::from_min_max(
             egui::pos2(column.left(), column.bottom() - height - 8.0),
             egui::pos2(column.right(), column.bottom() - 8.0),
@@ -795,6 +896,7 @@ impl OpenTask {
         let whole = &mut self.result_height;
         egui::ScrollArea::vertical()
             .id_salt(base.with("result"))
+            .min_scrolled_height(0.0)
             .auto_shrink([false, false])
             .show(&mut inner, |ui| {
                 let id = base.with("result-keys");
@@ -806,10 +908,10 @@ impl OpenTask {
                 ui.allocate_space(egui::vec2(place.width(), *whole));
                 result.paint(ui, at, base.with("result"), true, cx);
             });
-        if (self.result_height.clamp(24.0, most) - height).abs() > 0.5 {
+        if (self.result_height(tall) - height).abs() > 0.5 {
             ui.ctx().request_discard("a result was laid out");
         }
-        title - 12.0
+        place.top() - RESULT_HEAD
     }
 }
 

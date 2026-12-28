@@ -2506,6 +2506,7 @@ pub(super) fn paint_lines(
     if block.height() > inner.height() + 0.5 {
         cx.boxes.push(rect);
         egui::ScrollArea::vertical()
+            .min_scrolled_height(0.0)
             .id_salt(id.with("scroll"))
             .auto_shrink([false, false])
             .stick_to_bottom(follow)
