@@ -5,8 +5,10 @@
 //! when one of those ends, and takes the permission mode as an argument or a
 //! notification. It does not say which permission mode the user configured.
 
+use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc::Sender;
+use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
@@ -17,9 +19,10 @@ use super::{
     Role, Started,
 };
 use crate::{
-    Answer, ChatError, Choice, CommandKind, Connection, Effect, Event, ImageLimits, Incomplete,
-    Lasts, NoticeKind, Open, OptionKind, OptionValue, PlanApproval, Question, QuestionOption,
-    Questions, Reply, RequestKind, TaskKind, TaskState, Text, ToolUse, Waker, Written,
+    Answer, Branching, ChatError, Choice, CommandKind, Connection, Effect, EscapeTwice, Event,
+    FileRule, Function, ImageLimits, Incomplete, Lasts, NoticeKind, Open, OptionKind, OptionValue,
+    OwnCommand, OwnFunctions, PlanApproval, Question, QuestionOption, Questions, Reply,
+    RequestKind, TakingBack, TaskKind, TaskState, Text, ToolUse, Waker, Written,
 };
 
 /// The oldest version whose messages the connection was made for.
@@ -47,6 +50,25 @@ const PERMISSIONS: [(&str, &str, Option<&str>, bool); 5] = [
     ("acceptEdits", "Accept edits", None, false),
     ("dontAsk", "Do not ask", None, false),
 ];
+
+const OWN: [OwnCommand; 2] = [
+    OwnCommand {
+        function: Function::TakeBack,
+        name: "rewind",
+        aliases: &["undo"],
+        takes_name: false,
+    },
+    // What may follow it, a separate working copy or a first task, is only in
+    // its own interface.
+    OwnCommand {
+        function: Function::Branch,
+        name: "fork",
+        aliases: &[],
+        takes_name: false,
+    },
+];
+
+const ESCAPE_TWICE: Duration = Duration::from_millis(800);
 
 const APPROVE: &str = "approve";
 const REVISE: &str = "revise";
@@ -405,6 +427,71 @@ impl Agent for Grok {
 
     fn turn<'a>(&self, params: &'a Value) -> Option<&'a str> {
         about(params, "promptId").as_str()
+    }
+
+    fn own(&self, _hello: &Value) -> OwnFunctions {
+        OwnFunctions {
+            commands: &OWN,
+            escape_twice: Some(EscapeTwice {
+                within: Some(ESCAPE_TWICE),
+            }),
+            take_back: Some(TakingBack {
+                chosen: true,
+                files: FileRule::Stay,
+                restorable: false,
+                returns_unsent: false,
+                ends_commands: false,
+            }),
+            branch: Some(Branching {
+                before_message: false,
+            }),
+            only_there: vec!["tree".into()],
+        }
+    }
+
+    fn points(&self, session: &str) -> Option<(&'static str, Value)> {
+        Some(("_x.ai/rewind/points", json!({ "sessionId": session })))
+    }
+
+    /// Without `force` the program only says what it would do, and its own
+    /// default also puts files back, which its interface never does.
+    fn rewind(&self, session: &str, number: u64) -> Option<(&'static str, Value)> {
+        let params = json!({
+            "sessionId": session,
+            "targetPromptIndex": number,
+            "force": true,
+            "mode": "conversation_only",
+        });
+        Some(("_x.ai/rewind/execute", params))
+    }
+
+    fn fork(&self, session: &str, folder: &Path) -> (&'static str, Value) {
+        let params = json!({
+            "sourceSessionId": session,
+            "sourceCwd": folder,
+            "newCwd": folder,
+            "sessionKind": "fork",
+        });
+        ("_x.ai/session/fork", params)
+    }
+
+    fn forked<'a>(&self, answer: &'a Value) -> Option<&'a str> {
+        string(answer, "newSessionId")
+    }
+
+    fn used(&self, params: &Value) -> Option<u64> {
+        about(params, "totalTokens").as_u64()
+    }
+
+    fn sizes(&self, opened: &Value) -> Vec<(String, u64)> {
+        let models = opened.get("models").unwrap_or(&Value::Null);
+        list(models, "availableModels")
+            .iter()
+            .filter_map(|model| {
+                let size = about(model, "totalContextTokens").as_u64()?;
+                Some((string(model, "modelId")?.to_owned(), size))
+            })
+            .collect()
     }
 
     fn title<'a>(&self, loaded: &'a Value) -> Option<&'a str> {

@@ -9,8 +9,8 @@ use super::requests::Response;
 use super::session::{refused, Ours, Phase, Purpose, Sent, Session};
 use super::settings::{COMPACT, REVIEW};
 use crate::{
-    Action, Answer, ChatError, Event, Item, ItemKind, ItemState, OptionKind, Prompt, PromptId,
-    Reason, Reply, RequestId, UserMessage, ValueId,
+    Action, Answer, ChatError, Event, Function, Item, ItemKind, ItemState, OptionKind, Prompt,
+    PromptId, Reason, Reply, RequestId, Rewound, Scope, UserMessage, ValueId,
 };
 
 /// What Codex's own interface sends when the user accepts a plan.
@@ -40,6 +40,19 @@ impl Session {
                     self.follow(&task);
                 }
             }
+            Action::ListPoints => self.list_points(),
+            Action::Preview { point } => self.preview(point),
+            Action::TakeBack { point, .. } => self.take_back(point),
+            Action::Restore => {
+                let error = Reason::Refused.into();
+                let scope = Scope::Conversation;
+                self.emit(Event::Rewound(Rewound::refused(
+                    Function::Restore,
+                    scope,
+                    error,
+                )));
+            }
+            Action::Branch { name, .. } => self.branch(name),
         }
     }
 

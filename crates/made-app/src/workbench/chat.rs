@@ -532,6 +532,7 @@ impl Workbench {
                 folder,
                 environment,
                 conversation: wanted.as_deref().map(ConversationId::from),
+                branch: None,
                 options: chat.keep.clone(),
             },
             sender,
@@ -2183,6 +2184,7 @@ impl Workbench {
             folder: folder.to_path_buf(),
             environment: Vec::new(),
             conversation: None,
+            branch: None,
             options: Vec::new(),
         };
         let connection = agent.open(open, sender, Arc::new(|_| {})).unwrap();

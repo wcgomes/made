@@ -28,7 +28,7 @@ fn accept(listener: &UnixListener) -> Peer {
     Peer::Server(Box::new(tungstenite::accept(stream).unwrap()))
 }
 
-fn joined(conversation: Option<&str>) -> (Chat, UnixListener) {
+pub fn joined(conversation: Option<&str>) -> (Chat, UnixListener) {
     let home = tempfile::tempdir().unwrap();
     let listener = listen(home.path());
     // A program would connect here.

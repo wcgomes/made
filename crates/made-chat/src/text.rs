@@ -4,6 +4,14 @@ use std::fmt;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+/// A time as the agents write it into stored conversations.
+pub(crate) fn moment(text: &str) -> Option<SystemTime> {
+    let time = text.parse::<jiff::Timestamp>().ok()?;
+    let since = u64::try_from(time.as_millisecond()).ok()?;
+    Some(SystemTime::UNIX_EPOCH + Duration::from_millis(since))
+}
 
 /// Text of a conversation. `Debug` prints its length only.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -137,6 +145,8 @@ identifier!(
     QuestionId,
     /// An option of a question.
     OptionId,
+    /// A message to go back to or to branch at.
+    PointId,
     /// A value of a model, effort or mode.
     ValueId,
     /// A command or skill the agent reported.

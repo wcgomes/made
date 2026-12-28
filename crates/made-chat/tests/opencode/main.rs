@@ -1,6 +1,7 @@
 //! The connection to OpenCode against a scripted service.
 
 mod real;
+mod rewind;
 mod server;
 
 use std::time::Duration;
@@ -1451,6 +1452,7 @@ fn open_at(state: &tempfile::TempDir, program: &str) -> Open {
             ("XDG_CONFIG_HOME".into(), state.path().join("config").into()),
         ],
         conversation: None,
+        branch: None,
         options: Vec::new(),
     }
 }

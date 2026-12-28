@@ -21,6 +21,7 @@ fn main() {
     let start = serde_json::json!({
         "arguments": std::env::args().skip(1).collect::<Vec<_>>(),
         "folder": std::env::current_dir().unwrap(),
+        "checkpoints": std::env::var("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING").ok(),
     });
     writeln!(test, "{start}").unwrap();
 

@@ -102,6 +102,16 @@ impl Offer {
         (Some(known.unwrap_or(&id).into()), effort.map(Text::from))
     }
 
+    /// The size of a model's context, in tokens.
+    pub(super) fn context(&self, model: &Value) -> Option<u64> {
+        let model = model_id(model)?;
+        let known = self
+            .models
+            .iter()
+            .find(|known| model_id(known).as_deref() == Some(&model))?;
+        known["limit"]["context"].as_u64().filter(|size| *size > 0)
+    }
+
     fn efforts(&self, model: &Value) -> Vec<&str> {
         let known = model_id(model).and_then(|id| self.known_model(&id));
         let variants = known.and_then(|known| known["variants"].as_array());

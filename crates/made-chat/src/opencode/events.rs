@@ -130,7 +130,12 @@ impl Worker {
             }
             "session.compaction.started"
             | "session.compaction.ended"
-            | "session.compaction.failed" => self.catch_up(session, Some("compaction"))?,
+            | "session.compaction.failed" => {
+                if main && kind == "session.compaction.ended" {
+                    self.find_usage(&[]);
+                }
+                self.catch_up(session, Some("compaction"))?;
+            }
             "session.skill.activated" => self.catch_up(session, Some("skill"))?,
             "session.shell.started" | "session.shell.ended" => {
                 self.catch_up(session, Some("shell"))?;
@@ -208,6 +213,11 @@ impl Worker {
                     talk.seen.insert(message.to_owned());
                     talk.last = message.to_owned();
                 }
+            }
+            "session.step.ended" if self.session.as_deref() == Some(session) => {
+                let model = self.talks.get(session).map(|talk| talk.model.clone());
+                self.usage = Some((model.unwrap_or_default(), data["tokens"].clone()));
+                self.tell_context();
             }
             "session.step.failed" => {
                 if let Some(item) = content::failure(message, &data["error"]) {
@@ -417,10 +427,13 @@ impl Worker {
     }
 
     fn reverted(&mut self, session: &str, revert: &Value) -> Step {
-        self.revert = str_of(revert, "messageID").map(str::to_owned);
-        self.load(session)?;
-        let active = self.active()?;
-        self.find_tasks(session, &active)
+        let to = str_of(revert, "messageID").map(str::to_owned);
+        if self.echoes.first() == Some(&to) {
+            self.echoes.remove(0);
+            return Ok(());
+        }
+        self.set_revert(revert);
+        self.reload(session)
     }
 
     /// Everything that a run left open has ended with it.

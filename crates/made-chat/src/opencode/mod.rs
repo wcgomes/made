@@ -15,6 +15,7 @@ mod ask;
 mod content;
 mod events;
 mod http;
+mod rewind;
 mod service;
 mod settings;
 mod stream;

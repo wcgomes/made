@@ -5,15 +5,16 @@
 //! an answer that ends after it, and a plan is a file that the agent asks
 //! about in its answer.
 
+use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc::Sender;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::{calls, flag, is_settled, list, string, text_block, Agent, Output, Role};
 use crate::{
-    ChatError, CommandKind, Connection, Event, ImageLimits, Open, Question, QuestionOption, Text,
-    ToolUse, Waker, Written,
+    Branching, ChatError, CommandKind, Connection, Event, Function, ImageLimits, Open, OwnCommand,
+    OwnFunctions, Question, QuestionOption, Text, ToolUse, Waker, Written,
 };
 
 /// The oldest version whose messages the connection was made for.
@@ -31,6 +32,17 @@ const COMMANDS: [&str; 11] = [
     "goal", "compact", "schedule", "browser", "plan", "grill-me", "teamwork", "learn", "boost",
     "swarm", "usage",
 ];
+
+const OWN: [OwnCommand; 1] = [OwnCommand {
+    function: Function::Branch,
+    name: "fork",
+    aliases: &["branch"],
+    takes_name: false,
+}];
+
+/// Taking back works in the terminal only, and so does branching in a version
+/// without a request for it.
+const ONLY_THERE: [&str; 4] = ["rewind", "undo", "fork", "branch"];
 
 /// Nothing to see, but the message no longer begins with `/`: the program
 /// looks past blanks and empty parts for a command.
@@ -164,6 +176,42 @@ impl Agent for Antigravity {
             CommandKind::Skill
         })
     }
+
+    /// Copying is the only one of them that the program lets a client use.
+    fn own(&self, hello: &Value) -> OwnFunctions {
+        if !session_can(hello, "fork") {
+            return OwnFunctions {
+                only_there: ONLY_THERE.map(Text::from).to_vec(),
+                ..OwnFunctions::default()
+            };
+        }
+        OwnFunctions {
+            commands: &OWN,
+            escape_twice: None,
+            take_back: None,
+            branch: Some(Branching {
+                before_message: false,
+            }),
+            only_there: ONLY_THERE[..2].iter().map(|name| (*name).into()).collect(),
+        }
+    }
+
+    fn fork(&self, session: &str, folder: &Path) -> (&'static str, Value) {
+        let params = json!({ "sessionId": session, "cwd": folder, "mcpServers": [] });
+        ("session/fork", params)
+    }
+
+    fn closes_branch(&self, hello: &Value) -> bool {
+        session_can(hello, "close")
+    }
+}
+
+/// Whether the program has this request for sessions.
+fn session_can(hello: &Value, what: &str) -> bool {
+    let capabilities = hello.get("agentCapabilities");
+    capabilities
+        .and_then(|all| all.get("sessionCapabilities")?.get(what))
+        .is_some_and(|can| !can.is_null())
 }
 
 /// The questions of a call. A form with fields follows, except in the history.

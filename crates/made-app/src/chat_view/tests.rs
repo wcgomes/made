@@ -450,6 +450,7 @@ fn open() -> Open {
         folder: PathBuf::from(FOLDER),
         environment: Vec::new(),
         conversation: None,
+        branch: None,
         options: Vec::new(),
     }
 }
@@ -462,6 +463,7 @@ fn capabilities() -> Capabilities {
             media_types: &["image/png", "image/jpeg"],
         }),
         prompt_during_answer: true,
+        own: made_chat::OwnFunctions::default(),
     }
 }
 

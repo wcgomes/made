@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use made_platform::AgentChild;
+use made_platform::{AgentChild, AgentPipes};
 
 use crate::wire::{Message, MessageReader};
 use crate::{Action, ChatError, Connection, Reason};
@@ -35,9 +35,17 @@ pub(crate) enum Input {
 
 /// The engine's side of the agent's process.
 pub(crate) struct Process {
-    child: Arc<Mutex<AgentChild>>,
+    child: Arc<Mutex<Held>>,
     lines: Option<Sender<Vec<u8>>>,
     errors: Arc<Mutex<Vec<u8>>>,
+    inputs: Sender<Input>,
+}
+
+/// The agent's process, which its engine may replace.
+struct Held {
+    child: AgentChild,
+    /// The connection is closed: nothing may start any more.
+    closed: bool,
 }
 
 /// Starts `command` and gives its process to `engine`, which runs on a thread
@@ -61,11 +69,27 @@ pub(crate) fn launch(
 ) -> Result<(Process, Box<dyn Connection>), ChatError> {
     let failed = |_| ChatError::from(Reason::NotStarted);
     let (child, pipes) = AgentChild::spawn(command).map_err(failed)?;
-    let child = Arc::new(Mutex::new(child));
+    let closed = false;
+    let child = Arc::new(Mutex::new(Held { child, closed }));
+    let (lines, errors) = attend(pipes, inputs.clone())?;
+    let process = Process {
+        child: child.clone(),
+        lines: Some(lines),
+        errors,
+        inputs: inputs.clone(),
+    };
+    let connection = ProcessConnection {
+        inputs,
+        child,
+        closed: false,
+    };
+    Ok((process, Box::new(connection)))
+}
+
+/// Starts the threads that move the bytes of one process.
+fn attend(pipes: AgentPipes, messages: Sender<Input>) -> Result<Attended, ChatError> {
     let errors = Arc::new(Mutex::new(Vec::new()));
     let (lines, to_write) = channel::<Vec<u8>>();
-
-    let messages = inputs.clone();
     start("made-chat-read", move || {
         let mut reader = MessageReader::new(BufReader::with_capacity(64 * 1024, pipes.output));
         while let Ok(Some(message)) = reader.read() {
@@ -99,18 +123,11 @@ pub(crate) fn launch(
             }
         }
     })?;
-    let process = Process {
-        child: child.clone(),
-        lines: Some(lines),
-        errors,
-    };
-    let connection = ProcessConnection {
-        inputs,
-        child,
-        closed: false,
-    };
-    Ok((process, Box::new(connection)))
+    Ok((lines, errors))
 }
+
+/// What is to be written, and what was read of the errors.
+type Attended = (Sender<Vec<u8>>, Arc<Mutex<Vec<u8>>>);
 
 pub(crate) fn start(name: &str, run: impl FnOnce() + Send + 'static) -> Result<(), ChatError> {
     thread::Builder::new()
@@ -125,6 +142,22 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Process {
+    /// Starts `command` in the place of an agent that has ended. The engine
+    /// and the connection keep what they have.
+    pub(crate) fn replace(&mut self, command: &mut Command) -> Result<(), ChatError> {
+        let mut held = lock(&self.child);
+        if held.closed {
+            return Err(Reason::Ended.into());
+        }
+        let failed = |_| ChatError::from(Reason::NotStarted);
+        let (child, pipes) = AgentChild::spawn(command).map_err(failed)?;
+        held.child = child;
+        let (lines, errors) = attend(pipes, self.inputs.clone())?;
+        self.lines = Some(lines);
+        self.errors = errors;
+        Ok(())
+    }
+
     /// Hands over one message without waiting. False when input was closed.
     pub(crate) fn write(&self, message: &serde_json::Value) -> bool {
         let mut line = message.to_string().into_bytes();
@@ -142,14 +175,14 @@ impl Process {
     /// Notes what the agent has started, see [`AgentChild::remember`]. For
     /// moments at which it starts or ends something.
     pub(crate) fn remember(&self) {
-        lock(&self.child).remember();
+        lock(&self.child).child.remember();
     }
 
     /// Waits for the exit of an agent that closed its output.
     pub(crate) fn exit(&self, limit: Duration) -> Option<ExitStatus> {
         let deadline = Instant::now() + limit;
         loop {
-            if let Ok(Some(status)) = lock(&self.child).try_wait() {
+            if let Ok(Some(status)) = lock(&self.child).child.try_wait() {
                 return Some(status);
             }
             if Instant::now() >= deadline {
@@ -166,13 +199,13 @@ impl Process {
 
     /// Ends whatever is left of the agent and of what it started.
     pub(crate) fn end(&self) {
-        lock(&self.child).end();
+        lock(&self.child).child.end();
     }
 }
 
 struct ProcessConnection {
     inputs: Sender<Input>,
-    child: Arc<Mutex<AgentChild>>,
+    child: Arc<Mutex<Held>>,
     closed: bool,
 }
 
@@ -192,7 +225,8 @@ impl Connection for ProcessConnection {
         let mut asked = false;
         let mut looked = None;
         loop {
-            let mut child = lock(&self.child);
+            let mut held = lock(&self.child);
+            let child = &mut held.child;
             if !matches!(child.try_wait(), Ok(None)) || began.elapsed() >= limit * 4 / 5 {
                 break;
             }
@@ -204,18 +238,25 @@ impl Connection for ProcessConnection {
                 child.terminate();
                 asked = true;
             }
-            drop(child);
+            drop(held);
             thread::sleep(Duration::from_millis(5));
         }
-        lock(&self.child).end();
+        end(&self.child);
     }
+}
+
+/// For good: nothing takes its place.
+fn end(held: &Mutex<Held>) {
+    let mut held = lock(held);
+    held.closed = true;
+    held.child.end();
 }
 
 impl Drop for ProcessConnection {
     fn drop(&mut self) {
         if !self.closed {
             let _ = self.inputs.send(Input::Close);
-            lock(&self.child).end();
+            end(&self.child);
         }
     }
 }

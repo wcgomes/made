@@ -2,6 +2,8 @@
 //! program that says what the test wants. No content here comes from a real
 //! conversation.
 
+mod rewind;
+
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -47,6 +49,7 @@ fn open_with(home: &Path, change: impl FnOnce(&mut Open)) -> (Open, TcpListener)
         folder: home.join("work"),
         environment: vec![("MADE_TEST_PORT".into(), port.to_string().into())],
         conversation: None,
+        branch: None,
         options: Vec::new(),
     };
     std::fs::create_dir_all(&open.folder).unwrap();
@@ -121,7 +124,11 @@ impl Chat {
         assert_eq!(*offered, json!({ "elicitation": { "form": {} } }));
         let hello = match self.agent {
             Grok => json!({ "protocolVersion": 1, "_meta": { "agentVersion": version } }),
-            Antigravity => json!({ "protocolVersion": 1, "agentInfo": { "version": version } }),
+            Antigravity => json!({
+                "protocolVersion": 1, "agentInfo": { "version": version },
+                "agentCapabilities": { "sessionCapabilities": {
+                    "resume": {}, "close": {}, "load": {}, "list": {}, "fork": {} } },
+            }),
         };
         self.respond(&asked, hello);
         if version.starts_with('0') {
@@ -134,6 +141,11 @@ impl Chat {
         let mut body = json!({ "configOptions": options(self.agent, "big", "low", "default") });
         if asked["method"] == "session/new" {
             body["sessionId"] = ID.into();
+        }
+        if self.agent == Grok {
+            let model = |id: &str, size: u64| json!({ "modelId": id, "name": id, "_meta": { "totalContextTokens": size } });
+            body["models"] = json!({ "currentModelId": "big",
+                "availableModels": [model("big", 256_000), model("small", 64_000)] });
         }
         self.respond(asked, body);
         self.idle(Outcome::None);

@@ -105,6 +105,7 @@ impl Chat {
             folder: folder.to_owned(),
             environment: Vec::new(),
             conversation,
+            branch: None,
             options,
         };
         let connect = match agent {

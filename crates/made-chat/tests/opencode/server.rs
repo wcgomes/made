@@ -34,6 +34,8 @@ pub struct State {
     /// Messages of each session, oldest first.
     pub messages: HashMap<String, Vec<Value>>,
     pub session: Value,
+    /// The files that change back when messages are taken back.
+    pub changes: Vec<Value>,
     pub active: Vec<String>,
     pub models: Vec<Value>,
     pub permissions: Vec<Value>,
@@ -199,6 +201,17 @@ impl Server {
                     data(json!({ "id": id, "type": "user", "payload": payload }))
                 }
                 ("POST", "interrupt") => (200, json!({ "interrupted": true })),
+                ("POST", "revert/stage") => {
+                    let mut revert = json!({ "snapshot": "abc", "files": state.changes });
+                    revert["messageID"] = asked.body["messageID"].clone();
+                    state.session["revert"] = revert.clone();
+                    data(revert)
+                }
+                ("DELETE", "revert") => {
+                    state.session["revert"] = Value::Null;
+                    (204, Value::Null)
+                }
+                ("POST", "fork") => data(json!({ "id": "ses_2", "parentID": null })),
                 _ => (204, Value::Null),
             };
         }
@@ -365,6 +378,7 @@ impl User {
                 ("XDG_CONFIG_HOME".into(), state.path().join("config").into()),
             ],
             conversation: conversation.map(Into::into),
+            branch: None,
             options,
         };
         (state, open)

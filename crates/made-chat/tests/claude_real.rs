@@ -80,6 +80,7 @@ impl Chat {
             folder: folder.to_owned(),
             environment: Vec::new(),
             conversation,
+            branch: None,
             options: vec![
                 (OptionKind::Model, "haiku".into()),
                 (OptionKind::Effort, "low".into()),

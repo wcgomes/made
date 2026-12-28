@@ -97,6 +97,7 @@ impl Chat {
             folder,
             environment: vec![("CODEX_HOME".into(), home.join("no-server").into())],
             conversation,
+            branch: None,
             options,
         };
         let (sender, events) = channel();

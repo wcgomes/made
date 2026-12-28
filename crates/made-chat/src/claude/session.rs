@@ -9,22 +9,23 @@ use std::time::{Duration, SystemTime};
 use base64::prelude::{Engine as _, BASE64_STANDARD};
 use serde_json::{json, Value};
 
-use super::options::{Catalog, Settings};
+use super::options::{Catalog, Settings, BYPASS};
 use super::requests::{self, Asked};
 use super::tools::{announced, asked_effort, called, finish, flag, list, string, Ending};
 use super::transcript::{
     first_field, last_field, level, model_of, said, task_state, Files, Page, Pages,
 };
-use super::{is_supported, new_id, NEEDED};
+use super::{is_supported, mode, new_id, option, NEEDED};
 use crate::process::{Input, Process};
 use crate::wire::Message;
 use crate::{
-    Action, Activity, AgentOption, Answer, AnswerText, Capabilities, ChatError, Command,
-    ConversationId, Event, ImageLimits, ImageSource, Item, ItemId, ItemKind, ItemState, Notice,
-    NoticeKind, Opened, OptionKind, Outcome, Outlet, Output, Prompt, PromptId, Reason, Request,
-    RequestId, RequestKind, Task, TaskId, TaskKind, TaskState, Text, Thinking, ToolUse, Unknown,
-    UserMessage, ValueId,
+    Action, Activity, AgentOption, Answer, AnswerText, BranchOf, Capabilities, ChatError, Command,
+    ContextUse, ConversationId, Event, Function, ImageLimits, ImageSource, Item, ItemId, ItemKind,
+    ItemState, Notice, NoticeKind, Open, Opened, OptionKind, Outcome, Outlet, Output, PointId,
+    Prompt, PromptId, Reason, Request, RequestId, RequestKind, Rewound, Scope, Task, TaskId,
+    TaskKind, TaskState, Text, Thinking, ToolUse, Unknown, UserMessage, ValueId,
 };
+use rewind::{Rewinding, Unproven};
 
 /// Anthropic takes 5 MB of Base64 for one image and 32 MB for one request.
 const IMAGES: ImageLimits = ImageLimits {
@@ -36,29 +37,39 @@ const IMAGES: ImageLimits = ImageLimits {
 /// How often the output of a background command is asked for while it is open.
 const OUTPUT_EVERY: Duration = Duration::from_secs(1);
 
+mod rewind;
+
+pub(super) use rewind::which;
+
 /// What a session begins with.
 pub(super) struct Start {
     pub id: String,
     pub resumed: bool,
+    /// The original, for a branch that is not there yet.
+    pub branch: Option<BranchOf>,
+    /// The last entry that counts, when it is not the last one stored.
+    pub cut: Option<String>,
     /// Where Claude Code keeps its data.
     pub data: Option<PathBuf>,
-    pub model: Option<String>,
-    pub bypass: bool,
-    pub folder: PathBuf,
+    pub open: Open,
 }
 
 /// Runs until the program ends or the connection is closed.
 pub(super) fn run(start: Start, outlet: Outlet, process: Process, inbox: Receiver<Input>) {
     let mut session = Session {
         settings: Settings {
-            chosen: start.model.clone(),
-            bypass: start.bypass,
+            chosen: option(&start.open, OptionKind::Model).map(str::to_owned),
+            bypass: mode(&start.open) == Some(BYPASS),
             ..Settings::default()
         },
-        directory: start.folder.clone(),
+        directory: start.open.folder.clone(),
+        branch: start.branch.clone(),
+        cut: start.cut.clone(),
         start,
         outlet,
         process,
+        inbox,
+        reads: true,
         phase: Phase::Opening(Vec::new()),
         files: None,
         pages: None,
@@ -84,16 +95,14 @@ pub(super) fn run(start: Start, outlet: Outlet, process: Process, inbox: Receive
         outcome: Outcome::None,
         told: false,
         turn: 0,
+        rewinding: None,
+        unproven: None,
+        context: None,
     };
-    session.ask(
-        json!({ "subtype": "initialize", "hooks": {} }),
-        Ours::Initialize,
-    );
-    session.ask(json!({ "subtype": "get_settings" }), Ours::Settings(None));
-    let mut reads = true;
+    session.greet();
     while !matches!(session.phase, Phase::Over) {
         let input = if session.polls() {
-            match inbox.recv_timeout(OUTPUT_EVERY) {
+            match session.inbox.recv_timeout(OUTPUT_EVERY) {
                 Err(RecvTimeoutError::Timeout) => {
                     session.poll();
                     continue;
@@ -101,19 +110,22 @@ pub(super) fn run(start: Start, outlet: Outlet, process: Process, inbox: Receive
                 input => input.ok(),
             }
         } else {
-            inbox.recv().ok()
+            session.inbox.recv().ok()
         };
         match input {
             Some(Input::Message(message)) => session.message(message),
             Some(Input::Action(action)) => session.action(action),
             Some(Input::Ended) => {
-                reads = false;
+                session.reads = false;
                 session.ended();
             }
             Some(Input::Close) | None => session.close(),
         }
     }
-    drop(session);
+    let (inbox, mut reads) = {
+        let session = session;
+        (session.inbox, session.reads)
+    };
     // The program may still write while it ends, and a pipe that nobody reads
     // would disturb it.
     while reads {
@@ -141,6 +153,12 @@ enum Ours {
     Output {
         task: TaskId,
     },
+    Preview(PointId),
+    /// To put files back, or only to hear whether that can be done.
+    Files {
+        tries: bool,
+    },
+    Context,
     /// The effect shows elsewhere.
     Other,
 }
@@ -169,9 +187,15 @@ struct Session {
     start: Start,
     outlet: Outlet,
     process: Process,
+    inbox: Receiver<Input>,
+    /// The process has not closed its output yet.
+    reads: bool,
     phase: Phase,
     directory: PathBuf,
 
+    /// See [`Start`].
+    branch: Option<BranchOf>,
+    cut: Option<String>,
     files: Option<Files>,
     pages: Option<Pages>,
     /// The effort that a call asks for the subagent it starts.
@@ -211,6 +235,10 @@ struct Session {
     /// The error of this answer has its item.
     told: bool,
     turn: u64,
+
+    rewinding: Option<Rewinding>,
+    unproven: Option<Unproven>,
+    context: Option<ContextUse>,
 }
 
 impl Session {
@@ -228,6 +256,12 @@ impl Session {
         let text = text.into();
         let notice = ItemKind::Notice(Notice { kind, text });
         self.put(Item::new(id, notice, ItemState::Done));
+    }
+
+    fn greet(&mut self) {
+        let hello = json!({ "subtype": "initialize", "hooks": {} });
+        self.ask(hello, Ours::Initialize);
+        self.ask(json!({ "subtype": "get_settings" }), Ours::Settings(None));
     }
 
     /// Asks the program for something; its answer comes with the identifier.
@@ -259,6 +293,9 @@ impl Session {
     }
 
     fn fail(&mut self, error: ChatError) {
+        if self.turns_back(&error) {
+            return;
+        }
         self.emit(Event::Activity(Activity::Ended(error)));
         self.phase = Phase::Over;
         self.process.close_input();
@@ -509,6 +546,9 @@ impl Session {
             }
             Ours::Set { option, value } => self.option_set(option, value, error, &body),
             Ours::Output { task } => self.task_output(&task, &body),
+            Ours::Preview(point) => self.previewed(point, error, &body),
+            Ours::Files { tries } => self.files_told(tries, error, &body),
+            Ours::Context => self.context_told(error, &body),
             Ours::Other => {}
         }
     }
@@ -530,19 +570,27 @@ impl Session {
         let Phase::Opening(early) = std::mem::replace(&mut self.phase, Phase::Open) else {
             return;
         };
-        self.emit(Event::Opened(Opened {
-            conversation: Some(self.start.id.as_str().into()),
-            version: Some(version.into()),
-            capabilities: Capabilities {
-                images: Some(IMAGES),
-                prompt_during_answer: true,
-            },
-        }));
+        let is_again = self.rewinding.is_some();
+        if is_again {
+            self.forget();
+        } else {
+            self.emit(Event::Opened(Opened {
+                conversation: Some(self.start.id.as_str().into()),
+                version: Some(version.into()),
+                capabilities: Capabilities {
+                    images: Some(IMAGES),
+                    prompt_during_answer: true,
+                    own: rewind::own(),
+                },
+            }));
+        }
         self.settings.set_models(list(body, "models"));
         self.settings.mode = string(body, "current_permission_mode").map(str::to_owned);
-        self.settings.bypass |= self.settings.mode.as_deref() == Some(super::options::BYPASS);
+        self.settings.bypass |= self.settings.mode.as_deref() == Some(BYPASS);
         self.catalog.set_commands(list(body, "commands"));
-        if self.start.resumed {
+        if is_again {
+            self.history();
+        } else if self.start.resumed {
             self.emit(Event::Activity(Activity::Loading));
             self.history();
         }
@@ -559,9 +607,12 @@ impl Session {
                 self.say(request);
             }
         }
-        if !self.working {
+        if is_again {
+            self.started_again();
+        } else if !self.working {
             self.emit(Event::Activity(Activity::Idle(Outcome::None)));
         }
+        self.ask_context();
     }
 
     /// The parts of an answer as they are written.
@@ -867,7 +918,11 @@ impl Session {
         for id in ended {
             self.request_ended(&id);
         }
+        if !self.has_cut() {
+            return;
+        }
         self.emit(Event::Activity(Activity::Idle(self.outcome)));
+        self.ask_context();
     }
 
     fn work(&mut self) {
@@ -898,6 +953,8 @@ impl Session {
             "conversation_reset" => {
                 if let Some(id) = string(message, "new_conversation_id") {
                     self.identity(id);
+                    self.branch = None;
+                    self.cut = None;
                     self.pages = None;
                     self.subagents.clear();
                     self.stored.clear();
@@ -1286,12 +1343,25 @@ impl Session {
             }
             Action::LoadOlder { parent } => self.older(parent),
             Action::Follow { task, open } => self.follow(task, open),
+            Action::ListPoints => self.list_points(),
+            Action::Preview { point } => self.preview(point),
+            Action::TakeBack { point, scope } => self.take_back(point, scope),
+            // The program has no function for it.
+            Action::Restore => self.emit(Event::Rewound(Rewound::refused(
+                Function::Restore,
+                Scope::Both,
+                Reason::Refused.into(),
+            ))),
+            Action::Branch { before, name } => self.branch(before, name),
         }
     }
 
     fn prompt(&mut self, id: PromptId, prompt: Prompt) -> Result<(), ChatError> {
         if !matches!(self.phase, Phase::Open) {
             return Err(Reason::NotStarted.into());
+        }
+        if self.rewinding.is_some() {
+            return Err(Reason::Refused.into());
         }
         let mut content = Vec::new();
         for image in &prompt.images {
@@ -1321,6 +1391,9 @@ impl Session {
         if !self.process.write(&message) {
             return Err(Reason::Ended.into());
         }
+        // From here on the stored conversation goes on from there itself.
+        self.expect_cut(&uuid);
+        self.cut = None;
         let user = ItemKind::User(UserMessage {
             text: prompt.text,
             command: prompt.command,
@@ -1353,7 +1426,7 @@ impl Session {
                     name.chars()
                         .all(|c| c.is_alphanumeric() || "/\\._-+:".contains(c))
                 };
-                if !reads(named) || self.start.folder.join(named) != mention.path.as_path() {
+                if !reads(named) || self.start.open.folder.join(named) != mention.path.as_path() {
                     text.replace_range(mention.at.clone(), &format!("@\"{path}\""));
                 }
             }
@@ -1417,6 +1490,11 @@ impl Session {
 
     fn set_option(&mut self, option: OptionKind, value: &ValueId) {
         let value = value.as_str();
+        if self.rewinding.is_some() {
+            // The program may be about to start again.
+            let error = Reason::Refused.into();
+            return self.emit(Event::OptionRefused { option, error });
+        }
         let request = match option {
             OptionKind::Model => json!({ "subtype": "set_model", "model": value }),
             OptionKind::Effort => json!({
@@ -1444,6 +1522,7 @@ impl Session {
             let error = ChatError::with_detail(Reason::Refused, error);
             return self.emit(Event::OptionRefused { option, error });
         }
+        self.keep_option(option, &value);
         let mut wanted = None;
         match option {
             OptionKind::Model => self.settings.chosen = Some(value),
@@ -1470,14 +1549,27 @@ impl Session {
     fn files(&mut self) -> Option<&Files> {
         if self.files.is_none() {
             let data = self.start.data.as_deref()?;
-            self.files = Files::find(data, &self.start.folder, &self.start.id);
+            let folder = &self.start.open.folder;
+            self.files = Files::find(data, folder, &self.start.id).or_else(|| {
+                let original = self.branch.as_ref()?.conversation.as_str();
+                Files::find(data, folder, original)
+            });
         }
         self.files.as_ref()
     }
 
     fn history(&mut self) {
-        self.pages = self.files().and_then(Files::conversation);
-        let page = self.page(None);
+        let cut = self.cut.clone();
+        self.pages = self
+            .files()
+            .and_then(|files| files.conversation(cut.as_deref()));
+        let mut page = self.page(None);
+        let lacks = |pages: &Pages| cut.as_deref().is_some_and(|cut| pages.lacks(cut));
+        if self.pages.as_ref().is_some_and(lacks) {
+            // What it has goes on after what counts.
+            self.pages = None;
+            page = self.page(None);
+        }
         self.emit(Event::History {
             parent: None,
             items: page.items,
@@ -1494,6 +1586,7 @@ impl Session {
         let mut page = Page {
             items: Vec::new(),
             tasks: Vec::new(),
+            prompts: Vec::new(),
             more: false,
         };
         let pages = match parent {

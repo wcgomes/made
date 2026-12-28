@@ -22,7 +22,7 @@ mod options;
 mod requests;
 mod session;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::Sender;
 
@@ -30,7 +30,8 @@ use serde_json::{json, Value};
 
 use crate::{
     ChatError, CommandKind, Connection, Event, ImageLimits, Lasts, NoticeKind, Open, OptionKind,
-    OptionValue, Outlet, Question, Reply, RequestKind, TaskKind, TaskState, Text, ToolUse, Waker,
+    OptionValue, Outlet, OwnFunctions, Question, Reply, RequestKind, TaskKind, TaskState, Text,
+    ToolUse, Waker,
 };
 
 /// What one agent adds to the protocol or does differently.
@@ -153,6 +154,46 @@ trait Agent: Send {
         _task: &str,
     ) -> Option<(&'static str, Value)> {
         None
+    }
+
+    /// What it offers beside the conversation, from the answer to
+    /// `initialize`.
+    fn own(&self, hello: &Value) -> OwnFunctions;
+
+    /// The request for the messages that can be taken back.
+    fn points(&self, _session: &str) -> Option<(&'static str, Value)> {
+        None
+    }
+
+    /// The request that takes back the message with this number and all later
+    /// ones, and leaves files as they are.
+    fn rewind(&self, _session: &str, _number: u64) -> Option<(&'static str, Value)> {
+        None
+    }
+
+    /// The request that copies the conversation.
+    fn fork(&self, session: &str, folder: &Path) -> (&'static str, Value);
+
+    /// The new conversation in the answer to [`Agent::fork`].
+    fn forked<'a>(&self, answer: &'a Value) -> Option<&'a str> {
+        string(answer, "sessionId")
+    }
+
+    /// Whether the agent also opens the copy in this process and can close it.
+    fn closes_branch(&self, _hello: &Value) -> bool {
+        false
+    }
+
+    /// The tokens in use that come with an update, where the protocol's own
+    /// message does not say it.
+    fn used(&self, _params: &Value) -> Option<u64> {
+        None
+    }
+
+    /// The size of the context of each model, from the answer that opened the
+    /// session.
+    fn sizes(&self, _opened: &Value) -> Vec<(String, u64)> {
+        Vec::new()
     }
 }
 

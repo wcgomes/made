@@ -15,13 +15,14 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use made_platform::Platform as _;
 use serde::Deserialize;
 use serde_json::Value;
 
 use super::tools::{asked_effort, called, finish, flag, image, list, string, Ending};
+use crate::text::moment;
 use crate::wire::MAX_MESSAGE;
 use crate::{
     AnswerText, CommandId, Item, ItemKind, ItemState, Notice, NoticeKind, Output, Task, TaskId,
@@ -142,8 +143,41 @@ impl Files {
             })
     }
 
-    pub(super) fn conversation(&self) -> Option<Pages> {
-        Pages::new(self.open(&self.transcript)?, false)
+    /// Up to the entry `until`, or whole.
+    pub(super) fn conversation(&self, until: Option<&str>) -> Option<Pages> {
+        let mut pages = Pages::new(self.open(&self.transcript)?, false)?;
+        if let Some(until) = until {
+            pages.wanted = Wanted::Uuid(until.to_owned());
+        }
+        Some(pages)
+    }
+
+    /// The last messages of the user up to the entry `until`.
+    pub(super) fn prompts(&self, until: Option<&str>, most: usize) -> Option<Prompts> {
+        let mut pages = self.conversation(until)?;
+        let mut found = Vec::new();
+        let mut more = true;
+        // One more says that there is something before the others.
+        while more && found.len() <= most {
+            let page = pages.next(self, None);
+            found.extend(page.prompts);
+            more = page.more;
+        }
+        if found.len() > most {
+            found.truncate(most);
+            more = true;
+        } else if let Some(first) = found.last_mut() {
+            // Nothing that could be kept comes before it.
+            first.until = None;
+        }
+        for prompt in &mut found {
+            if prompt.until == pages.missing {
+                prompt.until = None;
+            }
+        }
+        found.reverse();
+        let prompts = found;
+        Some(Prompts { prompts, more })
     }
 
     pub(super) fn subagent(&self, agent: &str) -> Option<Pages> {
@@ -266,7 +300,25 @@ pub(super) struct Page {
     pub items: Vec<Item>,
     /// The tasks that the calls among them started.
     pub tasks: Vec<Task>,
+    /// The messages of the user among them, the newest first.
+    pub prompts: Vec<Prompt>,
     pub more: bool,
+}
+
+/// The messages of the user, oldest first.
+#[derive(Default)]
+pub(super) struct Prompts {
+    pub prompts: Vec<Prompt>,
+    pub more: bool,
+}
+
+pub(super) struct Prompt {
+    pub item: Item,
+    /// The entry before it, when the program can go back to it.
+    pub until: Option<String>,
+    pub sent: Option<SystemTime>,
+    /// It began an answer, so the program noted the files.
+    pub begins: bool,
 }
 
 /// The page being made.
@@ -275,9 +327,20 @@ struct Taken<'a> {
     parent: Option<&'a TaskId>,
     items: VecDeque<Item>,
     tasks: Vec<Task>,
+    prompts: Vec<Prompt>,
 }
 
 impl Taken<'_> {
+    fn add_prompt(&mut self, item: Item, head: &Head, begins: bool, is_chained: bool) {
+        self.prompts.push(Prompt {
+            item: item.clone(),
+            until: head.parent_uuid.clone().filter(|_| is_chained),
+            sent: head.timestamp.as_deref().and_then(moment),
+            begins,
+        });
+        self.add(item);
+    }
+
     fn add(&mut self, item: Item) {
         self.items.push_front(match self.parent {
             Some(task) => item.of(task.clone()),
@@ -311,6 +374,8 @@ pub(super) struct Pages {
     /// All lines of a subagent's file are marked as beside the conversation.
     subagent: bool,
     wanted: Wanted,
+    /// The parent that the file does not have.
+    missing: Option<String>,
     /// Where the line before the wanted one was.
     from: u64,
     results: HashMap<String, Finished>,
@@ -335,6 +400,7 @@ impl Pages {
             lines,
             subagent,
             wanted: Wanted::Last,
+            missing: None,
             results: HashMap::new(),
             aside: HashMap::new(),
             ended: HashMap::new(),
@@ -343,6 +409,11 @@ impl Pages {
             named: None,
             titled: None,
         })
+    }
+
+    /// Whether the file turned out not to have this entry.
+    pub(super) fn lacks(&self, entry: &str) -> bool {
+        self.missing.as_deref() == Some(entry)
     }
 
     /// The title, as far as the lines taken so far or the beginning of the
@@ -381,14 +452,16 @@ impl Pages {
             parent,
             items: VecDeque::new(),
             tasks: Vec::new(),
+            prompts: Vec::new(),
         };
         loop {
             if matches!(self.wanted, Wanted::None) {
                 break;
             }
             let Ok(Some(line)) = self.lines.previous() else {
-                if matches!(self.wanted, Wanted::Uuid(_)) {
+                if let Wanted::Uuid(uuid) = &self.wanted {
                     // The parent is not in this file.
+                    self.missing = Some(uuid.clone());
                     self.wanted = Wanted::Any;
                     self.lines.end = self.from;
                     continue;
@@ -410,6 +483,7 @@ impl Pages {
         Page {
             items: taken.items.into(),
             tasks: taken.tasks,
+            prompts: taken.prompts,
             more: !matches!(self.wanted, Wanted::None),
         }
     }
@@ -477,6 +551,8 @@ impl Pages {
             }
             return false;
         }
+        // Without a chain nobody knows what the program would go back to.
+        let is_chained = !matches!(self.wanted, Wanted::Any);
         self.advance(&head);
         match head.kind.as_str() {
             "assistant" => {
@@ -494,7 +570,11 @@ impl Pages {
                     return false;
                 };
                 let is_prompt = matches!(item.kind, ItemKind::User(_));
-                taken.add(item);
+                if is_prompt {
+                    taken.add_prompt(item, &head, true, is_chained);
+                } else {
+                    taken.add(item);
+                }
                 is_prompt
             }
             "attachment" => {
@@ -519,9 +599,10 @@ impl Pages {
                 };
                 let id = string(attachment, "source_uuid")
                     .map(str::to_owned)
-                    .or(head.uuid)
+                    .or_else(|| head.uuid.clone())
                     .unwrap_or_default();
-                taken.add(Item::new(id, message, ItemState::Done));
+                let item = Item::new(id, message, ItemState::Done);
+                taken.add_prompt(item, &head, false, is_chained);
                 true
             }
             "system" => {
@@ -816,7 +897,7 @@ impl Pages {
             task.effort = about.effort.or_else(|| asked(asked_effort(input)));
         }
         task.prompt = string(input, "prompt").map(Text::from);
-        task.started = when.as_deref().and_then(time);
+        task.started = when.as_deref().and_then(moment);
         task.state = state;
         if let (TaskState::Lost, Some((state, report))) = (state, self.ended.get(id)) {
             task.state = *state;
@@ -921,12 +1002,6 @@ fn between<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
     let (_, rest) = text.split_once(&format!("<{tag}>"))?;
     let end = rest.find(&format!("</{tag}>")).unwrap_or(rest.len());
     Some(&rest[..end])
-}
-
-pub(super) fn time(text: &str) -> Option<SystemTime> {
-    let time = text.parse::<jiff::Timestamp>().ok()?;
-    let since = u64::try_from(time.as_millisecond()).ok()?;
-    Some(SystemTime::UNIX_EPOCH + Duration::from_millis(since))
 }
 
 /// A string field in a part of a JSON text. Inside a string its quotes would
