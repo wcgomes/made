@@ -193,7 +193,7 @@ fn a_list_of_five_hundred_models_opens_and_filters_within_a_frame() {
         repeat: false,
         modifiers: Modifiers::NONE,
     };
-    for round in 0..60 {
+    for round in 1..=60 {
         let at = bench.place("Model: ");
         bench.frame(vec![egui::Event::PointerMoved(at)]);
         for pressed in [true, false] {

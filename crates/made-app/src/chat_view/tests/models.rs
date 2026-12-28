@@ -98,7 +98,7 @@ pub(super) fn opencode() -> Told {
 
 fn made(id: &str, name: &str, details: &str, maker: Maker, context: Option<u64>) -> OptionValue {
     let mut value = OptionValue::new(id, name);
-    value.description = Some(details.into()).filter(|_| !details.is_empty());
+    value.description = (!details.is_empty()).then(|| details.into());
     value.model.maker = Some(maker);
     value.model.context = context;
     value

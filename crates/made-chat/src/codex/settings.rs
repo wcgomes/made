@@ -435,3 +435,27 @@ impl Catalog {
         commands
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Maker, ModelFacts};
+
+    #[test]
+    fn a_model_tells_its_maker_and_nothing_else() {
+        let mut settings = Settings {
+            model: Some("local/unknown".into()),
+            ..Settings::default()
+        };
+        let model = json!({ "model": "gpt-6-sol", "displayName": "GPT-6 Sol", "hidden": false,
+            "defaultReasoningEffort": "low", "supportedReasoningEfforts": [] });
+        settings.set_models(&[model]);
+        let options = settings.options();
+        let facts: Vec<_> = options[0].values.iter().map(|value| &value.model).collect();
+        let openai = ModelFacts {
+            maker: Some(Maker::OpenAi),
+            ..ModelFacts::default()
+        };
+        assert_eq!(facts, [&openai, &ModelFacts::default()]);
+    }
+}
