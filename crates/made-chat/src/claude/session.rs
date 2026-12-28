@@ -82,6 +82,7 @@ pub(super) fn run(start: Start, outlet: Outlet, process: Process, inbox: Receive
         commands: Vec::new(),
         requests: HashMap::new(),
         each: false,
+        leaves_out: false,
         told_left_out: false,
         message: String::new(),
         texts: Vec::new(),
@@ -226,6 +227,8 @@ struct Session {
     requests: HashMap<String, Asked>,
     /// A question may be left open.
     each: bool,
+    /// The program leaves out rules of the project, and that was told.
+    leaves_out: bool,
     told_left_out: bool,
 
     /// The answer whose parts arrive.
@@ -571,6 +574,7 @@ impl Session {
                 if let Some(error) = error {
                     return self.fail(ChatError::with_detail(Reason::Protocol, error));
                 }
+                self.look_for_left_out();
                 self.opened(&body, list(&response, "pending_permission_requests"));
             }
             Ours::Settings(wanted) => {
@@ -1105,14 +1109,19 @@ impl Session {
 
     /// Without its interface the program leaves out the allow rules of a
     /// project that it was not told to trust, and says so only among its
-    /// errors.
+    /// errors, of which only the end is kept.
+    fn look_for_left_out(&mut self) {
+        self.leaves_out = self.leaves_out
+            || self.process.errors().lines().any(|line| {
+                line.starts_with("Ignoring ")
+                    && line.contains("permissions.allow")
+                    && line.contains("not been trusted")
+            });
+    }
+
     fn tell_left_out(&mut self) {
-        let is_told = |line: &str| {
-            line.starts_with("Ignoring ")
-                && line.contains("permissions.allow")
-                && line.contains("not been trusted")
-        };
-        if self.told_left_out || !self.process.errors().lines().any(is_told) {
+        self.look_for_left_out();
+        if self.told_left_out || !self.leaves_out {
             return;
         }
         self.told_left_out = true;

@@ -488,10 +488,33 @@ pub(super) fn changes(files: &Value, folder: &Path) -> Vec<FileChange> {
                 },
                 diff: str_of(file, "patch")
                     .filter(|patch| !patch.is_empty())
+                    .map(|patch| without_name(patch, str_of(file, "file").unwrap_or_default()))
                     .map_or(Diff::Unknown, |patch| Diff::Patch(patch.into())),
             })
         })
         .collect()
+}
+
+/// A patch without the lines before its first change that only repeat the name
+/// of its file.
+fn without_name<'a>(patch: &'a str, file: &str) -> &'a str {
+    let Some((head, _)) = patch.split_once("\n@@ ") else {
+        return patch;
+    };
+    let repeats = |line: &str| {
+        let name = ["Index: ", "--- ", "+++ "]
+            .iter()
+            .find_map(|start| line.strip_prefix(start));
+        match name {
+            Some(name) => name.split('\t').next() == Some(file),
+            None => line.bytes().all(|byte| byte == b'='),
+        }
+    };
+    if head.lines().all(repeats) {
+        &patch[head.len() + 1..]
+    } else {
+        patch
+    }
 }
 
 /// What an editing call is about to do, or did without reporting it.

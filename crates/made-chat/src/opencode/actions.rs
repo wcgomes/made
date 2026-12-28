@@ -450,10 +450,24 @@ impl Worker {
         }
         // A command that has run may have its message in line already. With
         // more messages than commands one is of another window, and stays.
-        let is_clear = self.strange.len() <= self.commands_due.len();
-        while is_clear && !self.strange.is_empty() {
-            let (_, command) = self.commands_due.remove(0);
-            self.end_command(command)?;
+        let without = |id: &PromptId| {
+            let mut sent = self.sent.iter();
+            sent.any(|sent| sent.prompt == *id && sent.message.is_none())
+        };
+        let commands: Vec<PromptId> = self
+            .commands_due
+            .iter()
+            .map(|(_, id)| *id)
+            .filter(without)
+            .collect();
+        if self.strange.len() <= commands.len() {
+            for command in commands {
+                if self.strange.is_empty() {
+                    break;
+                }
+                self.commands_due.retain(|(_, id)| *id != command);
+                self.end_command(command)?;
+            }
         }
         let waiting: Vec<String> = self
             .sent

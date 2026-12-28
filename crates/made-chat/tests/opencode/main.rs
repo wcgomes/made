@@ -1098,6 +1098,81 @@ fn a_stop_takes_back_a_command_but_no_message_of_another_window() {
 }
 
 #[test]
+fn a_stop_with_a_command_that_has_its_message_keeps_the_chat_alive() {
+    for own in [true, false] {
+        let server = Server::new();
+        let mut user = fresh(&server);
+        let run = |user: &mut User, text: &str| {
+            user.write(Prompt {
+                text: text.into(),
+                command: Some("command:review".into()),
+                ..Prompt::default()
+            });
+        };
+        let path = format!("/api/session/{SESSION}/command");
+        let arrives = |id: &str, text: &str| {
+            let stored = message(id, text);
+            server.says(
+                "session.inbox.enqueued",
+                json!({ "inboxID": id, "item": { "type": "user", "payload": stored } }),
+            );
+        };
+        user.say("Begin");
+        server.says("session.execution.started", json!({}));
+        user.until("work", |user| {
+            *user.conversation.activity() == Activity::Working
+        });
+        user.settle();
+        run(&mut user, "alpha");
+        server.wait_for("POST", &path);
+        user.settle();
+        arrives("msg_a", "Review alpha");
+        run(&mut user, "123");
+        user.settle();
+        arrives("msg_8", "Fix the parser");
+        if !own {
+            arrives("msg_9", "Something else");
+        }
+        user.settle();
+        user.act(Action::Stop);
+        server.wait_for("DELETE", &format!("/api/session/{SESSION}/inbox/msg_a"));
+        user.settle();
+        let inbox = |id: &str| format!("/api/session/{SESSION}/inbox/{id}");
+        assert_eq!(
+            server.asked("DELETE", &inbox("msg_8")).len(),
+            usize::from(own)
+        );
+        assert!(server.asked("DELETE", &inbox("msg_9")).is_empty());
+        // The chat still hears the service.
+        server.says("session.renamed", json!({ "title": "Alive" }));
+        user.until("the new title", |user| {
+            user.count(|event| matches!(event, Event::Title(_))) > 0
+        });
+    }
+}
+
+#[test]
+fn the_name_of_a_file_is_not_repeated_in_its_difference() {
+    let server = Server::new();
+    let mut user = working(&server);
+    begin_call(&server, "edit", json!({ "path": "a.rs" }));
+    let patch = "Index: a.rs\n=====\n--- a.rs\n+++ a.rs\n@@ -1 +1 @@\n-1\n+2\n";
+    server.says(
+        "permission.asked",
+        json!({
+            "id": "per_1", "action": "edit", "resources": ["a.rs"],
+            "source": { "type": "tool", "messageID": "m2", "id": "c1" },
+            "metadata": { "files": [{ "file": "a.rs", "patch": patch, "status": "modified" }] },
+        }),
+    );
+    let shown = permission(&mut user);
+    let [Subject::Changes(changes)] = &shown.subjects[..] else {
+        panic!("{:?}", shown.subjects);
+    };
+    assert_eq!(changes[0].diff, Diff::Patch("@@ -1 +1 @@\n-1\n+2\n".into()));
+}
+
+#[test]
 fn a_patch_with_two_changes_of_one_file_names_the_right_one_as_moved() {
     for (first, status) in [("Delete", "deleted"), ("Update", "modified")] {
         let server = Server::new();
