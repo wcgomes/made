@@ -211,8 +211,13 @@ impl Rewind {
         }
     }
 
-    pub(super) fn tell(&mut self, rewound: &Rewound) {
-        self.told = Some(told(rewound));
+    pub(super) fn tell(&mut self, rewound: &Rewound, conversation: &Conversation) {
+        let rule = conversation.capabilities().own.take_back;
+        let left_out: &[NotCovered] = match rule.map(|back| back.files) {
+            Some(FileRule::Chosen(rule) | FileRule::Always(rule)) => rule.not_covered,
+            _ => &[],
+        };
+        self.told = Some(told(rewound, left_out));
     }
 
     pub(super) fn branch_failed(&mut self, error: &ChatError) {
@@ -1148,8 +1153,8 @@ fn show_names(ui: &mut Ui, names: &[FilePath], cx: &Cx<'_>) {
     });
 }
 
-/// What the agent did, part by part.
-fn told(rewound: &Rewound) -> Told {
+/// What the agent did, part by part. It never puts back `left_out`.
+fn told(rewound: &Rewound, left_out: &[NotCovered]) -> Told {
     let back = rewound.function == Function::Restore;
     let failed = rewound.error.is_some();
     let parts = [rewound.conversation, rewound.files];
@@ -1201,7 +1206,12 @@ fn told(rewound: &Rewound) -> Told {
             format!("{files} {what}: {}{more}.", names.join(", "))
         }
         Part::Unchanged if failed => "No file was changed.".to_owned(),
-        Part::Unchanged => "No file had to change.".to_owned(),
+        // Whether there was something to change, nothing tells.
+        Part::Unchanged if back || left_out.is_empty() => "No file was changed.".to_owned(),
+        Part::Unchanged => {
+            let kinds = not_covered(left_out);
+            format!("No file was put back. The agent never puts back {kinds}.")
+        }
         Part::NotAsked => "Your files stay as they are.".to_owned(),
         Part::Unknown => "The agent did not say which files changed.".to_owned(),
     };

@@ -59,6 +59,13 @@ struct Found {
     path: Option<PathBuf>,
 }
 
+impl Found {
+    /// The label without what may follow it.
+    fn name(&self) -> &str {
+        self.label.split(' ').next().unwrap_or_default()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Group {
     Commands,
@@ -850,9 +857,12 @@ impl Composer {
                 if key(Key::ArrowUp) {
                     self.row = (self.row + count - 1) % count;
                 }
-                if key(Key::Enter) || key(Key::Tab) {
-                    let row = self.row;
-                    self.pick(ui, field, &found[row], cx);
+                let row = &found[self.row];
+                // Nothing is left to complete: Enter sends it, as in the
+                // agent's own interface.
+                let whole = row.path.is_none() && row.name() == self.text.trim_end();
+                if (!whole && key(Key::Enter)) || key(Key::Tab) {
+                    self.pick(ui, field, row, cx);
                     return;
                 }
             }
@@ -1104,10 +1114,7 @@ impl Composer {
                 }
                 self.name(path, cx.folder)
             }
-            None => {
-                let end = found.label.find(' ').unwrap_or(found.label.len());
-                found.label[..end].to_owned()
-            }
+            None => found.name().to_owned(),
         };
         if !self.text[word.at.end..].starts_with(' ') {
             text.push(' ');

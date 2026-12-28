@@ -190,6 +190,19 @@ const LAST: Action = Action::TakeBack {
     scope: Scope::Both,
 };
 
+#[test]
+fn files_that_the_agent_did_not_put_back_are_told() {
+    let mut bench = with_own(opencode());
+    run(&mut bench, "/undo");
+    let mut nothing = rewound(Function::TakeBack, "Rename the module");
+    nothing.files = Part::Unchanged;
+    nothing.changed.clear();
+    bench.say(Event::Rewound(nothing));
+    bench.frames(3);
+    assert!(bench.has("No file was put back. The agent never puts back files outside"));
+    assert!(bench.has("Git project"));
+}
+
 /// *Take back with files*.
 #[test]
 fn files_go_back_only_after_the_user_read_what_happens() {
@@ -197,7 +210,7 @@ fn files_go_back_only_after_the_user_read_what_happens() {
     bench.write("/undo");
     bench.frames(2);
     assert!(bench.has("/undo") && bench.has("Go back to before one of your messages"));
-    bench.key(Key::Enter);
+    // One Enter is enough for a command that is written whole.
     bench.key(Key::Enter);
     bench.frames(3);
     assert_eq!(bench.taken(), [Action::ListPoints]);

@@ -650,7 +650,7 @@ impl ChatView {
     /// the conversation comes into the field, before what is written there; one
     /// that is in it again leaves the field, unless it was changed.
     pub fn rewound(&mut self, rewound: Rewound, conversation: &Conversation) {
-        self.rewind.tell(&rewound);
+        self.rewind.tell(&rewound, conversation);
         let Some(message) = rewound.message else {
             return;
         };
