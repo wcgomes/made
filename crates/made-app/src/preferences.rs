@@ -2,9 +2,10 @@
 //!
 //! They are whether automatic update checks run, the mode in which agent tabs
 //! open, and the folders that the user trusts in the chat. Beside them stand
-//! the identifiers of conversations begun in the chat. They live in private,
-//! user-writable app data beside the SSH server registry, never in the install
-//! directory, so installing or updating Made never resets them.
+//! the identifiers of conversations begun in the chat, and of the originals of
+//! branches made there. They live in private, user-writable app data beside
+//! the SSH server registry, never in the install directory, so installing or
+//! updating Made never resets them.
 //!
 //! Each choice is read by itself. A missing file means a new install (checks
 //! on, no mode, no folder); of an unreadable or corrupt file the same holds,
@@ -13,7 +14,9 @@
 
 use std::path::{Path, PathBuf};
 
+use made_chat::BranchOf;
 use made_remote::sessions::Conversation;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::folder_trust::{Reach, TrustedFolder};
@@ -31,6 +34,17 @@ const TRUSTED: &str = "chat_trusted_folders";
 const CHATS: &str = "chat_conversations";
 /// Most conversations kept, the latest: five times what the list shows.
 const MAX_CHATS: usize = 1000;
+const BRANCHES: &str = "chat_branches";
+const MAX_BRANCHES: usize = 200;
+
+/// Where a branch comes from, for an agent that makes it only when it opens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StoredBranch {
+    branch: Conversation,
+    original: String,
+    until: Option<String>,
+    name: Option<String>,
+}
 
 /// The loaded update preference.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,6 +189,55 @@ impl PreferenceStore {
         let kept = serde_json::to_value(kept).map_err(|_| FAILED.to_owned())?;
         self.change(|document| {
             document.insert(CHATS.to_owned(), kept);
+        })
+        .map_err(|()| FAILED.to_owned())
+    }
+
+    /// The original of each branch that was opened in a tab, latest last.
+    pub(crate) fn chat_branches(&self) -> Vec<(Conversation, BranchOf)> {
+        self.stored_branches()
+            .into_iter()
+            .map(|stored| {
+                let of = BranchOf {
+                    conversation: stored.original.into(),
+                    until: stored.until.map(Into::into),
+                    name: stored.name.map(Into::into),
+                };
+                (stored.branch, of)
+            })
+            .collect()
+    }
+
+    fn stored_branches(&self) -> Vec<StoredBranch> {
+        let Ok(Some(document)) = self.read() else {
+            return Vec::new();
+        };
+        let entries = document.get(BRANCHES).and_then(Value::as_array);
+        let entries = entries.into_iter().flatten();
+        entries
+            .filter_map(|entry| serde_json::from_value(entry.clone()).ok())
+            .collect()
+    }
+
+    /// Keep where `branch` comes from.
+    pub(crate) fn add_chat_branch(
+        &self,
+        branch: &Conversation,
+        of: &BranchOf,
+    ) -> Result<(), String> {
+        const FAILED: &str = "the origin of the branch could not be saved";
+        let mut kept = self.stored_branches();
+        kept.retain(|known| known.branch != *branch);
+        kept.push(StoredBranch {
+            branch: branch.clone(),
+            original: of.conversation.as_str().to_owned(),
+            until: of.until.as_ref().map(|until| until.to_string()),
+            name: of.name.as_ref().map(|name| name.to_string()),
+        });
+        kept.drain(..kept.len().saturating_sub(MAX_BRANCHES));
+        let kept = serde_json::to_value(kept).map_err(|_| FAILED.to_owned())?;
+        self.change(|document| {
+            document.insert(BRANCHES.to_owned(), kept);
         })
         .map_err(|()| FAILED.to_owned())
     }

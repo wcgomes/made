@@ -12526,7 +12526,8 @@ mod tests {
         assert!(panel.bench.browser().feedback.is_none());
         assert_eq!(panel.bench.browser().layout(), BrowserLayout::Split);
         panel.idle();
-        let expected = "Please fix:\nComments on https://example.com/ (the numbers are in the \
+        let expected =
+            "Please fix: [Image #1]\nComments on https://example.com/ (the numbers are in the \
                         image):\n1. too low";
         let field = panel.bench.chat_view().field_id();
         assert!(panel.ctx.memory(|memory| memory.has_focus(field)));
@@ -12535,7 +12536,7 @@ mod tests {
         let [made_chat::Image {
             source: made_chat::ImageSource::Data { media_type, bytes },
             ..
-        }] = images
+        }] = &images[..]
         else {
             panic!("{images:?}");
         };
@@ -12575,8 +12576,9 @@ mod tests {
             panel.add();
             assert_eq!(panel.comments(), ["here"], "{why}");
             assert!(text_rect(&panel.idle(), why).is_some(), "{why}");
-            assert_eq!(panel.bench.chat_view().draft().0, "");
-            assert_eq!(panel.bench.chat_view().image_count(), before);
+            let (text, images) = panel.bench.chat_view().draft();
+            assert_eq!(images.len(), before);
+            assert!(!text.contains("Comments"), "{text}");
         }
 
         // The agent ended.

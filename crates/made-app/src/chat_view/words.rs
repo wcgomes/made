@@ -10,7 +10,8 @@ use made_chat::{
 };
 
 use super::escape::{one_line, path, readable, reveal};
-use crate::theme::LineIcon;
+use crate::browser::PageKind;
+use crate::theme::{self, LineIcon};
 
 /// The line of a tool call: what is done, and to what.
 #[derive(Clone)]
@@ -361,6 +362,46 @@ pub(super) fn trouble(agent: &str, error: &ChatError) -> Trouble {
         detail: error.detail().map(|detail| readable(detail)),
         again,
         terminal,
+    }
+}
+
+/// How large a file is.
+pub(super) fn size(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    if bytes < KB {
+        return format!("{bytes} B");
+    }
+    match bytes {
+        // More than this would read as 1024 KB.
+        ..=1_048_063 => format!("{} KB", (bytes + KB / 2) / KB),
+        _ => theme::format_bytes(bytes),
+    }
+}
+
+/// What a file for the browser is.
+pub(super) fn page(kind: PageKind) -> &'static str {
+    match kind {
+        PageKind::Page => "Page",
+        PageKind::Video => "Video",
+        PageKind::Sound => "Sound",
+        PageKind::Pdf => "PDF",
+    }
+}
+
+/// A number of tokens, as short as it can be told.
+pub(super) fn tokens(count: u64) -> String {
+    let short = |count: f64, unit: &str| {
+        let rounded = if count < 10.0 {
+            format!("{count:.1}")
+        } else {
+            format!("{count:.0}")
+        };
+        format!("{}{unit}", rounded.trim_end_matches(".0"))
+    };
+    match count {
+        0..1_000 => count.to_string(),
+        1_000..999_500 => short(count as f64 / 1e3, "K"),
+        _ => short(count as f64 / 1e6, "M"),
     }
 }
 

@@ -42,9 +42,9 @@ mod tasks;
 mod view;
 mod viewport;
 
-pub(crate) use address::is_page;
 pub use address::normalize_address;
 use address::{opened_again, page_address};
+pub(crate) use address::{page_kind, PageKind};
 #[cfg(test)]
 pub(crate) use feedback::tests::two_elements;
 use feedback::{Elements, Feedback};
@@ -659,7 +659,7 @@ impl PaneBrowser {
         Ok(())
     }
 
-    /// Open the HTML page `path` of `folder` beside the agent, which nothing
+    /// Open the page or other file `path` of `folder` beside the agent, which nothing
     /// but the user's own choice in the conversation does. `Err` tells why not.
     pub(crate) fn open_page(&mut self, path: &Path, folder: &Path) -> Result<(), &'static str> {
         const NONE: &str = "There is no browser for the page";

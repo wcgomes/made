@@ -7801,8 +7801,10 @@ impl Workbench {
         let tab_card = self.tab_card();
         let other_content = self.other_content_ui(&mut body_ui, body_rect);
         let mut terminal = self.terminal.take();
-        let browser_button = self.browser_button_rect(card_rect);
-        let mode_switch = self.mode_switch_rect(card_rect);
+        // A panel of the chat may have the place of the controls too.
+        let covered = other_content && self.chat_is_filled();
+        let browser_button = self.browser_button_rect(card_rect).filter(|_| !covered);
+        let mode_switch = self.mode_switch_rect(card_rect).filter(|_| !covered);
         if let Some(terminal) = terminal.as_mut() {
             let covered = url_card.is_some() || file_prompt_open || tab_card.is_some();
             terminal.set_pointer_exclusion(if covered {
@@ -7859,6 +7861,9 @@ impl Workbench {
         self.terminal = terminal;
 
         self.switch_motion_ui(ui, body_rect, layout.card_radius);
+        if !covered {
+            self.artifacts_button_ui(ui, card_rect);
+        }
         if let Some(rect) = mode_switch {
             self.mode_switch_ui(ui, rect);
         }

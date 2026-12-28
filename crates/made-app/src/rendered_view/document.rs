@@ -29,11 +29,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, EventFilter, Id, Key, Modifiers, Pos2, Rangef, Rect, Sense, Ui};
+use made_explorer::markup::links::{FileRef, TargetKind};
 use made_explorer::markup::stream::{Change, MarkdownStream};
 
 use super::coloring::Coloring;
-use super::flow::Growing;
-use super::page::{Area, DocumentStyle, Jump, Page, Placed, View};
+use super::flow::{Action, Growing};
+use super::page::{Area, DocumentStyle, Jump, Page, Placed, Selection, TextPos, View};
 use super::pool::Pool;
 use super::{
     Hit, LinkActivation, RenderStats, RenderedOutput, RenderedParams, BODY_SIZE, FRAME_TEXT,
@@ -160,6 +161,8 @@ pub struct Document {
     coloring: Coloring,
     /// Fragment of a link to go to when the text is back.
     anchor: Option<String>,
+    /// The row to bring on screen, and in how many frames that was tried.
+    found: Option<(u32, u8)>,
     /// What is laid out, and where the screen starts in the document.
     placed: Vec<Placed>,
     top: f64,
@@ -196,6 +199,13 @@ impl Drop for Document {
     }
 }
 
+/// `text` in small letters, one for each of its own, so that places in one are
+/// places in the other.
+pub(crate) fn folded(text: &str) -> String {
+    let small = |letter: char| letter.to_lowercase().next().unwrap_or(letter);
+    text.chars().map(small).collect()
+}
+
 /// Drops `what` away from this thread.
 fn retire(what: impl Send + 'static) {
     // Without a thread it is dropped here, with the closure.
@@ -227,6 +237,7 @@ impl Document {
             page,
             coloring: Coloring::new(serial),
             anchor: None,
+            found: None,
             placed: Vec::new(),
             top: 0.0,
             width: 0.0,
@@ -234,6 +245,18 @@ impl Document {
             laid: None,
             built: 0,
         }
+    }
+
+    /// The document of a text that is complete, to look into it without showing
+    /// it. The whole text is parsed here.
+    pub(crate) fn read(text: &str) -> Self {
+        let mut document = Self::new();
+        document.append(text);
+        let change = document.stream.as_mut().and_then(MarkdownStream::update);
+        if let Some(change) = change {
+            document.build(change, None);
+        }
+        document
     }
 
     /// Draws it as the file view draws a file, to compare the two.
@@ -322,6 +345,80 @@ impl Document {
             let source = flow.images.get(slot.image as usize)?;
             Some((source.as_ref(), slot.alt.as_str()))
         })
+    }
+
+    /// The files that its links lead to, in order.
+    pub(crate) fn files(&self) -> impl Iterator<Item = &FileRef> {
+        let targets = self.rows.flow().targets.iter();
+        targets.filter_map(|target| match &target.action {
+            Action::Link(link) => match &link.kind {
+                TargetKind::File(file) => Some(file),
+                _ => None,
+            },
+            _ => None,
+        })
+    }
+
+    // ── Looking for words ───────────────────────────────────────────────────
+
+    /// Calls `each` with every text that it shows, and where it is.
+    fn texts(&self, each: &mut dyn FnMut(TextPos, &str)) {
+        let flow = self.rows.flow();
+        for (index, row) in flow.rows.iter().enumerate() {
+            let mut part = 0;
+            self.page
+                .row_texts(flow, row, &mut part, "", &mut |part, _, text| {
+                    let start = TextPos {
+                        row: index as u32,
+                        part,
+                        at: 0,
+                    };
+                    each(start, text);
+                });
+        }
+    }
+
+    /// Its text as it is shown, [`folded`], each piece in lines of its own.
+    pub(crate) fn words(&self) -> String {
+        let mut words = String::new();
+        self.texts(&mut |_, text| {
+            words.push_str(&folded(text));
+            words.push('\n');
+        });
+        words
+    }
+
+    /// Selects the place number `nth` of `what`, which is [`folded`] and one
+    /// line, and brings it on screen. Returns whether there is one.
+    pub(crate) fn find(&mut self, what: &str, nth: usize) -> bool {
+        let mut left = nth;
+        let mut found = None;
+        self.texts(&mut |start, text| {
+            if found.is_some() {
+                return;
+            }
+            let text = folded(text);
+            match text.match_indices(what).nth(left) {
+                Some((at, _)) => {
+                    let from = text[..at].chars().count();
+                    found = Some((start, from));
+                }
+                None => left -= text.matches(what).count(),
+            }
+        });
+        let Some((start, from)) = found else {
+            return false;
+        };
+        let flow = self.rows.flow();
+        let details = flow.rows[start.row as usize].details;
+        self.page.open_to(flow, details);
+        let place = |at| TextPos { at, ..start };
+        self.page.selection = Some(Selection {
+            anchor: place(from),
+            head: place(from + what.chars().count()),
+        });
+        self.found = Some((start.row, 0));
+        true
     }
 
     // ── Keyboard and selection ──────────────────────────────────────────────
@@ -687,6 +784,18 @@ impl Document {
             return Some(Reveal {
                 range: Rangef::new(top, top + extent),
                 to_top: true,
+            });
+        }
+        if let Some((row, tries)) = self.found.take() {
+            let top = page.heights.top(row as usize) as f32;
+            let extent = page.heights.extents.get(row as usize)?;
+            if tries < REVEAL_TRIES {
+                self.found = Some((row, tries + 1));
+                ui.ctx().request_repaint();
+            }
+            return Some(Reveal {
+                range: Rangef::new(top - REVEAL_MARGIN, top + extent + REVEAL_MARGIN),
+                to_top: false,
             });
         }
         let (target, tries) = page.reveal.take()?;

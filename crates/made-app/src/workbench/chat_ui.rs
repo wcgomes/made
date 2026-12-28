@@ -114,6 +114,28 @@ impl Workbench {
         }
     }
 
+    /// A panel of the chat has the place of all of it.
+    pub(crate) fn chat_is_filled(&self) -> bool {
+        self.live_chat().is_some_and(|view| view.is_filled())
+    }
+
+    /// The control of the artifacts, left of the switch.
+    pub(crate) fn artifacts_button_ui(&mut self, ui: &Ui, card: Rect) {
+        let controls = self
+            .mode_switch_rect(card)
+            .or(self.browser_button_rect(card));
+        let id = tab_mode_action_id(self.pane_id(), "artifacts");
+        let Some(width) = self.live_chat().and_then(|view| view.artifacts_width(ui)) else {
+            return;
+        };
+        let Some(beside) = controls else { return };
+        let size = egui::vec2(width, beside.height());
+        let at = egui::pos2(beside.left() - 2.0 - width, beside.top());
+        if at.x > card.left() {
+            self.show_artifacts(ui, Rect::from_min_size(at, size), id);
+        }
+    }
+
     /// The question, failure or state of the tab over its content.
     pub(crate) fn tab_card_ui(&mut self, ui: &mut Ui, body: Rect, layout: &Layout) {
         let shown_id = tab_mode_action_id(self.pane_id(), "card");

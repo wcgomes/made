@@ -9,7 +9,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use made_chat::Connection;
+use made_chat::{BranchOf, Connection, OptionKind, UserMessage, ValueId};
 use made_remote::sessions::{records_chat_as_run, Conversation};
 
 use crate::folder_trust::{Coverage, TrustedFolder};
@@ -73,6 +73,10 @@ struct State {
     trusted: Vec<TrustedFolder>,
     /// Begun in the chat since Made started, as far as the list needs them.
     begun: HashSet<Key>,
+    /// The originals of the branches that were made since Made started.
+    branches: HashMap<Key, BranchOf>,
+    /// Branches whose tab is about to open.
+    arriving: HashMap<Key, NewBranch>,
     /// The conversations each tab has open.
     open: HashMap<String, Vec<Key>>,
     /// Those whose processes are still ending.
@@ -82,6 +86,15 @@ struct State {
     /// What the last chat with each agent showed about all of them: the
     /// version, or in fixed words why there can be none.
     known: HashMap<&'static str, Result<String, String>>,
+}
+
+/// How the chat of a new branch begins.
+#[derive(Default)]
+pub(crate) struct NewBranch {
+    /// Those of the chat that it comes from.
+    pub(crate) options: Vec<(OptionKind, ValueId)>,
+    /// The message before which it begins, for the message field.
+    pub(crate) message: Option<UserMessage>,
 }
 
 /// Whether a conversation may be opened in a tab.
@@ -128,6 +141,8 @@ impl TabModes {
                 mode,
                 trusted,
                 begun: HashSet::new(),
+                branches: HashMap::new(),
+                arriving: HashMap::new(),
                 open: HashMap::new(),
                 ending: Vec::new(),
                 closing: 0,
@@ -204,6 +219,43 @@ impl TabModes {
                 .flat_map(PreferenceStore::chat_conversations),
         );
         begun
+    }
+
+    /// Keeps where a branch comes from: its agent needs it whenever the branch
+    /// opens before it has a message. An error says that it holds only until
+    /// Made ends.
+    pub(crate) fn note_branch(&self, key: &Key, of: BranchOf) -> Result<(), String> {
+        let stored = match &self.0.store {
+            Some(store) => store.add_chat_branch(key, &of),
+            None => Ok(()),
+        };
+        self.state().branches.insert(key.clone(), of);
+        stored
+    }
+
+    /// The original of [`Self::note_branch`], also from an earlier run of
+    /// Made. Reads a file.
+    pub(crate) fn branch_of(&self, key: &Key) -> Option<BranchOf> {
+        if let Some(of) = self.state().branches.get(key) {
+            return Some(of.clone());
+        }
+        let stored = self.0.store.as_ref()?.chat_branches();
+        let mut stored = stored.into_iter().rev();
+        stored.find(|(known, _)| known == key).map(|(_, of)| of)
+    }
+
+    /// The next tab that opens `key` is the one of a new branch.
+    pub(crate) fn expect_branch(&self, key: Key, branch: NewBranch) {
+        self.state().arriving.insert(key, branch);
+    }
+
+    /// Whether `key` is a new branch, which opens in the chat.
+    pub(crate) fn is_arriving(&self, key: &Key) -> bool {
+        self.state().arriving.contains_key(key)
+    }
+
+    pub(crate) fn take_arriving(&self, key: &Key) -> Option<NewBranch> {
+        self.state().arriving.remove(key)
     }
 
     pub(crate) fn note_chat(&self, agent: &'static str, state: Result<String, String>) {

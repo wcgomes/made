@@ -11,7 +11,7 @@ use egui_kittest::wgpu::{create_render_state, default_wgpu_setup, WgpuTestRender
 use egui_kittest::Harness;
 use made_chat::{
     Choice, Cover, Effect, Lasts, OptionKind, OptionValue, Permission, PlanApproval, Question,
-    QuestionOption, Questions, Reason, Request, RequestKind, Subject, Task, TaskKind, Text,
+    QuestionOption, Questions, Reason, Request, RequestKind, Scope, Subject, Task, TaskKind, Text,
     Written,
 };
 
@@ -646,6 +646,67 @@ fn scene(name: &str, bench: &mut Bench) {
             bench.key_with(Key::Enter, Modifiers::SHIFT);
             bench.write("The second one is cut off.");
         }
+        "references" => {
+            bench.enter();
+            bench.write("Compare ");
+            for name in ["before.png", "after.png"] {
+                let mut image = picture(300, 200);
+                image.name = Some(name.into());
+                bench.view.attach_image(image);
+                bench.frames(3);
+                bench.write(if name == "before.png" {
+                    "with "
+                } else {
+                    "and say what moved. The title in "
+                });
+            }
+            bench.settle();
+            let chip = bench.at("Image #2").center();
+            bench.frame(vec![egui::Event::PointerMoved(chip)]);
+            bench.frames(2);
+        }
+        "context" => {
+            bench.wait(1.0);
+            bench.say(Event::Context(Some(made_chat::ContextUse {
+                used: 148_000,
+                total: 200_000,
+            })));
+            bench.frames(2);
+            bench.press("74% of the context");
+        }
+        name if name.starts_with("back-") => taking_back(name, bench),
+        name if name.starts_with("artifacts") => artifacts(name, bench),
+        "find" | "find-short" => {
+            let more = name == "find-short";
+            let mut items = vec![user("old", "And the parser?")];
+            items.extend(bench.chat.items(None).iter().cloned());
+            bench.say(Event::History {
+                parent: None,
+                items,
+                more,
+            });
+            bench.key_with(Key::F, Modifiers::COMMAND);
+            bench.frames(2);
+            bench.write("parser");
+            bench.settle();
+            bench.key(Key::Enter);
+        }
+        "failed" => {
+            for event in tasks() {
+                bench.say(event);
+            }
+            bench.frames(2);
+            let mut task = Task::new(
+                "t4",
+                TaskKind::Command("cargo watch -x test".into()),
+                "Tests",
+            );
+            task.background = true;
+            bench.say(Event::Task(task.clone()));
+            bench.frames(2);
+            task.state = made_chat::TaskState::Failed;
+            bench.say(Event::Task(task));
+        }
         "options" => {
             bench.wait(1.0);
             bench.press("Permissions: Ask first");
@@ -714,6 +775,122 @@ fn scene(name: &str, bench: &mut Bench) {
     }
 }
 
+/// The panel of artifacts and the cards of its files.
+fn artifacts(name: &str, bench: &mut Bench) {
+    let folder = std::env::temp_dir().join("made-chat-pictures");
+    std::fs::create_dir_all(&folder).unwrap();
+    for (file, size) in [("report.html", 9), ("summary.pdf", 240), ("demo.mp4", 3174)] {
+        std::fs::write(folder.join(file), vec![b'x'; size * 1024]).unwrap();
+    }
+    if name == "artifacts-gone" {
+        std::fs::remove_file(folder.join("summary.pdf")).unwrap();
+    }
+    bench.folder = folder.clone();
+    bench.say(Event::Activity(Activity::Working));
+    bench.say(Event::Item(user("ua", "Compare the two versions")));
+    let mut shot = Tool::new(ToolUse::Other("screenshot".into()));
+    let sizes = [
+        ("flow.png", 300, 500),
+        ("timings.png", 420, 200),
+        ("after.png", 480, 300),
+    ];
+    for (name, width, height) in sizes {
+        let mut image = picture(width, height);
+        image.name = Some(name.into());
+        shot.images.push(image);
+    }
+    bench.say(Event::Item(call("shot", shot, ItemState::Done)));
+    let page = folder.join("report.html");
+    let change = edit(page.to_str().unwrap(), "", "<p>1</p>");
+    bench.say(Event::Item(call("page", change, ItemState::Done)));
+    let text = "The new version draws each frame in a third of the time. The \
+                [summary](summary.pdf) has the numbers, and the [film](demo.mp4) shows both.\n\n\
+                ![online](https://example.org/chart.png)";
+    bench.say(Event::Item(answer("told", text, ItemState::Done)));
+    bench.settle_text();
+    if name != "artifacts-new" {
+        bench.say(Event::Activity(Activity::Idle(Outcome::Completed)));
+    }
+    if name == "artifacts-older" {
+        bench.say(Event::History {
+            parent: None,
+            items: bench.chat.items(None).iter().cloned().collect(),
+            more: true,
+        });
+    }
+    if matches!(name, "artifacts-cards" | "artifacts-new") {
+        return;
+    }
+    bench.press("Artifacts, 7");
+    bench.settle();
+    if name == "artifacts" {
+        bench.key(Key::Tab);
+        bench.key(Key::Tab);
+    }
+}
+
+/// The states of taking back and of branching.
+fn taking_back(name: &str, bench: &mut Bench) {
+    let own = match name {
+        "back-done" | "back-losing" | "back-branch" => rewinding::opencode(),
+        "back-stay" | "back-escape" => rewinding::codex(),
+        "back-only-there" => made_chat::OwnFunctions {
+            only_there: vec!["rewind".into()],
+            ..made_chat::OwnFunctions::default()
+        },
+        _ => rewinding::claude(),
+    };
+    rewinding::give(bench, own);
+    bench.enter();
+    let only: &[Scope] = &[Scope::Files];
+    let list = rewinding::points([only, rewinding::ALL, rewinding::ALL]);
+    match name {
+        "back-commands" => bench.write("/"),
+        "back-escape" => bench.key(Key::Escape),
+        "back-only-there" => rewinding::run(bench, "/rewind"),
+        "back-list" => {
+            rewinding::run(bench, "/rewind");
+            bench.say(list);
+        }
+        "back-branch" => {
+            rewinding::run(bench, "/fork");
+            bench.say(list);
+        }
+        "back-stay" => {
+            bench.key(Key::Escape);
+            bench.key(Key::Escape);
+            bench.say(rewinding::points([&[Scope::Conversation]; 3]));
+            bench.frames(3);
+            bench.key(Key::Enter);
+        }
+        "back-confirm" => {
+            rewinding::run(bench, "/rewind");
+            bench.say(list);
+            bench.frames(3);
+            bench.key(Key::ArrowUp);
+            bench.key(Key::Enter);
+            let files = ["/work/project/src/parser.rs", "/work/project/src/view.rs"];
+            bench.say(rewinding::preview("p2", &files));
+        }
+        "back-told" => {
+            let rewound = made_chat::Rewound {
+                skipped: 1,
+                ..rewinding::rewound(made_chat::Function::TakeBack, "Fix the last block")
+            };
+            bench.view.rewound(rewound, &bench.chat);
+        }
+        _ => {
+            bench.say(Event::Restorable(true));
+            let rewound = rewinding::rewound(made_chat::Function::TakeBack, "Rename the module");
+            bench.view.rewound(rewound, &bench.chat);
+            if name == "back-losing" {
+                bench.frames(3);
+                bench.press("Bring back");
+            }
+        }
+    }
+}
+
 pub(super) fn tasks() -> Vec<Event> {
     let now = SystemTime::now();
     let ago = |seconds| now.checked_sub(Duration::from_secs(seconds));
@@ -743,7 +920,27 @@ pub(super) fn tasks() -> Vec<Event> {
     ]
 }
 
-const SCENES: [&str; 42] = [
+const SCENES: [&str; 62] = [
+    "artifacts",
+    "artifacts-older",
+    "artifacts-gone",
+    "artifacts-cards",
+    "artifacts-new",
+    "find",
+    "find-short",
+    "failed",
+    "references",
+    "context",
+    "back-commands",
+    "back-escape",
+    "back-only-there",
+    "back-list",
+    "back-branch",
+    "back-stay",
+    "back-confirm",
+    "back-told",
+    "back-done",
+    "back-losing",
     "whole",
     "agents",
     "agents-shown",
@@ -796,6 +993,12 @@ fn render(name: &str, size: egui::Vec2, state: RenderState, folder: &Path) {
     scene(name, &mut bench);
     bench.settle();
     bench.wait(1.0);
+    if name == "artifacts-new" {
+        let mut shot = Tool::new(ToolUse::Other("screenshot".into()));
+        shot.images = vec![picture(420, 240)];
+        bench.say(Event::Item(call("new", shot, ItemState::Done)));
+        bench.frames(1);
+    }
     let Bench {
         view,
         chat,
@@ -803,11 +1006,11 @@ fn render(name: &str, size: egui::Vec2, state: RenderState, folder: &Path) {
         files_for,
         ctx,
         time,
+        folder: folder_of_work,
         ..
     } = bench;
     let mut view = view;
     let memory = ctx.memory(|memory| memory.clone());
-    let folder_of_work = PathBuf::from(FOLDER);
     // Images belong to the context that they were drawn in.
     view.images = super::super::images::Images::new(view.serial);
     let mut first = true;
@@ -836,8 +1039,21 @@ fn render(name: &str, size: egui::Vec2, state: RenderState, folder: &Path) {
                 browser: true,
                 mark: Some(crate::integrations::CLAUDE_CODE.descriptor().mark),
                 branch: Some("feat/chat-view"),
+                image_form: "Image #",
             };
             view.show(&mut ui, &chat, &context);
+            show_top(&mut view, &ui, true);
+            if !view.is_filled() {
+                let corner = rect.right_top();
+                let icons = [
+                    (18.0, theme::LineIcon::Globe),
+                    (44.0, theme::LineIcon::Prompt),
+                ];
+                for (left, icon) in icons {
+                    let at = corner + egui::vec2(-left, 18.0);
+                    theme::paint_line_icon(ui.painter(), at, 15.0, icon, theme::TEXT_SECONDARY);
+                }
+            }
         });
     for step in 0..60 {
         // The clock of the bench goes on: motions and waits compare with it.

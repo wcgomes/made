@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use made_chat::{
-    Action, Activity, ChatError, Connection, Conversation, ConversationId, Event, Image,
+    Action, Activity, Branch, ChatError, Connection, Conversation, ConversationId, Event, Image,
     ImageSource, Open, OptionKind, Prompt, PromptId, QueuedState, Reason, TaskKind, TaskState,
     ValueId, Wake,
 };
@@ -38,7 +38,7 @@ use crate::integrations::{
 use crate::rendered_images::ImageService;
 use crate::sanitize::sanitize_display;
 use crate::session_map::SessionActivity;
-use crate::tab_mode::{Claim, Ended, Key, TabMode, TabModes};
+use crate::tab_mode::{Claim, Ended, Key, NewBranch, TabMode, TabModes};
 use crate::terminal_view::TerminalPane;
 use crate::tui::{ResumeSession, TerminalTarget};
 
@@ -79,6 +79,8 @@ pub(crate) struct Modes {
     /// Counts the switches, for the motion of each.
     pub(super) serial: u64,
     close_ready: bool,
+    /// A branch that waits for a tab, with the folder that it works in.
+    branched: Option<(ResumeSession, PathBuf)>,
 }
 
 struct KeptName {
@@ -192,6 +194,8 @@ struct Chat {
     wanted: Option<String>,
     /// The agent has the conversation, so that it can be opened again.
     begun: bool,
+    /// It is a branch that its agent makes with the first message.
+    unmade: bool,
     /// Where the program runs.
     folder: PathBuf,
     /// For the next connection.
@@ -295,6 +299,7 @@ impl Modes {
             replies: Vec::new(),
             serial: 0,
             close_ready: false,
+            branched: None,
         }
     }
 
@@ -392,8 +397,16 @@ impl Workbench {
 
     /// Open the chat of a new tab.
     pub(super) fn start_chat(&mut self) {
-        let id = self.resume.as_ref().map(|session| session.id.clone());
-        self.begin_chat(id, Vec::new());
+        let session = self.resume.as_ref();
+        let key = session.map(|session| (session.program, session.id.clone()));
+        let branch = key
+            .as_ref()
+            .and_then(|key| self.modes.shared.take_arriving(key));
+        let branch = branch.unwrap_or_default();
+        self.begin_chat(key.map(|key| key.1), branch.options);
+        if let (Some(message), Some(chat)) = (branch.message, self.modes.chat.as_mut()) {
+            chat.view.bring_back(message);
+        }
     }
 
     /// Show conversation `id` in the chat, or a new one.
@@ -486,6 +499,7 @@ impl Workbench {
             .chat
             .as_ref()
             .and_then(|chat| chat.wanted.clone());
+        let mut branch = None;
         if let Some(id) = &wanted {
             if !valid_session_id(id) {
                 return self.fail_chat(Reason::NotFound.into());
@@ -501,7 +515,14 @@ impl Workbench {
                     return;
                 }
             }
+            branch = self.modes.shared.branch_of(&key);
         }
+        // The agent has stored nothing of it before its first message.
+        let unmade = branch.is_some()
+            && decl.recorded.is_some_and(|recorded| {
+                let id = wanted.as_deref().unwrap_or_default();
+                (recorded.length)(&folder, id).is_none()
+            });
         let path = std::env::var_os("PATH").unwrap_or_default();
         let found =
             made_platform::find_executable_on_path(OsStr::new(tui.descriptor().program), &path);
@@ -523,6 +544,7 @@ impl Workbench {
         let Some(chat) = self.modes.chat.as_mut() else {
             return;
         };
+        chat.unmade = unmade;
         chat.folder.clone_from(&folder);
         let (sender, events) = mpsc::channel();
         let opened = (decl.open)(
@@ -532,7 +554,7 @@ impl Workbench {
                 folder,
                 environment,
                 conversation: wanted.as_deref().map(ConversationId::from),
-                branch: None,
+                branch,
                 options: chat.keep.clone(),
             },
             sender,
@@ -593,6 +615,7 @@ impl Workbench {
     /// what this one has open. Whether the tab showed something new.
     pub(super) fn tick_modes(&mut self, ctx: &egui::Context, now: Instant) -> bool {
         let active = self.take_chat_events(now);
+        self.take_chat_changes();
         self.take_chat_files();
         self.step_modes(ctx, now);
         self.send_waiting_messages();
@@ -631,7 +654,10 @@ impl Workbench {
         }
         let before = chat.id();
         for event in taken {
-            chat.begun |= matches!(event, Event::PromptAccepted(..));
+            if matches!(event, Event::PromptAccepted(..)) {
+                chat.begun = true;
+                chat.unmade = false;
+            }
             chat.conversation.apply(event);
         }
         let named = chat.id() != before;
@@ -660,6 +686,63 @@ impl Workbench {
             self.sync_browser();
         }
         self.visible && self.terminal_on_screen()
+    }
+
+    /// Take what became of taking messages back and of a branch.
+    fn take_chat_changes(&mut self) {
+        let Some(chat) = self.modes.chat.as_mut() else {
+            return;
+        };
+        if let Some(rewound) = chat.conversation.take_rewound() {
+            chat.view.rewound(rewound, &chat.conversation);
+        }
+        match chat.conversation.take_branched() {
+            Some(Ok(branch)) => self.keep_branch(branch),
+            Some(Err(error)) => chat.view.branch_failed(&error),
+            None => {}
+        }
+    }
+
+    /// Prepare a tab for `branch`, with the options of this chat.
+    fn keep_branch(&mut self, branch: Branch) {
+        let (Some((_, program, _)), Some(chat)) = (self.chat_entry(), self.modes.chat.as_mut())
+        else {
+            return;
+        };
+        let id = branch.conversation.as_str().to_owned();
+        if !valid_session_id(&id) {
+            return chat.view.branch_failed(&Reason::Protocol.into());
+        }
+        let key = (program, id.clone());
+        let folder = match chat.conversation.directory() {
+            Some(folder) => folder.to_path_buf(),
+            None => chat.folder.clone(),
+        };
+        let new = NewBranch {
+            options: chat.options_in_use(),
+            message: branch.message,
+        };
+        let shared = &self.modes.shared;
+        let kept = [
+            shared.note_begun(key.clone()),
+            branch.of.map_or(Ok(()), |of| shared.note_branch(&key, of)),
+        ];
+        for note in kept.into_iter().filter_map(Result::err) {
+            self.diag.log_mut().record(LogLevel::Warn, note);
+        }
+        shared.expect_branch(key, new);
+        let session = ResumeSession {
+            program,
+            id,
+            attach: None,
+        };
+        self.modes.branched = Some((session, folder));
+        self.wake.wake();
+    }
+
+    /// The branch that was made of this chat and has no tab yet.
+    pub(crate) fn take_branch(&mut self) -> Option<(ResumeSession, PathBuf)> {
+        self.modes.branched.take()
     }
 
     /// Remember for diagnostics what an ending says about every chat with the
@@ -888,6 +971,11 @@ impl Workbench {
                 let Some(chat) = chat.filter(|chat| chat.begun) else {
                     return Ok(None);
                 };
+                if chat.unmade {
+                    return Err(format!(
+                        "{label} makes this branch with its first message. Send one, then switch."
+                    ));
+                }
                 chat.id()
                     .filter(|id| valid_session_id(id))
                     .ok_or_else(|| format!("{label} has not named this conversation yet."))?
@@ -1714,6 +1802,12 @@ impl Workbench {
             ChatIntent::StopTask(id) => conversation.stop_task(&id),
             ChatIntent::FollowTask { task, open } => Some(Action::Follow { task, open }),
             ChatIntent::LoadOlder { parent } => conversation.load_older(parent.as_ref()),
+            ChatIntent::ListPoints => conversation.list_points(),
+            ChatIntent::Preview(point) => conversation.preview(&point),
+            ChatIntent::TakeBack { point, scope } => conversation.take_back(&point, scope),
+            ChatIntent::TakeBackLast => conversation.take_back_last(),
+            ChatIntent::Restore => conversation.restore(),
+            ChatIntent::Branch { before, name } => conversation.branch(before.as_ref(), name),
             _ => None,
         };
         if let Some(action) = action {
@@ -1727,8 +1821,11 @@ impl Workbench {
         }
         if self.agent_works() || !self.switch_costs().is_empty() {
             self.request_switch();
-        } else if self.switched_conversation().is_ok() {
-            self.switch(false);
+        } else {
+            match self.switched_conversation() {
+                Ok(_) => self.switch(false),
+                Err(reason) => self.set_notice(reason),
+            }
         }
     }
 
@@ -2082,6 +2179,11 @@ impl Workbench {
             TerminalTarget::Tui(entry) => Some(entry.descriptor().mark),
             _ => None,
         };
+        // As each agent writes it in its own interface.
+        let image_form = match self.chat_entry() {
+            Some((_, SessionProgram::OpenCode, _)) => "Image ",
+            _ => "Image #",
+        };
         let branch = self.branch_of(&folder.to_string_lossy());
         let Some(chat) = self.modes.chat.as_mut() else {
             return;
@@ -2098,10 +2200,28 @@ impl Workbench {
                 browser,
                 mark,
                 branch: branch.as_deref(),
+                image_form,
             },
         );
         if active {
             self.modes.intents.extend(intents);
+        }
+    }
+
+    /// The view of the conversation that the tab shows and that goes on.
+    pub(super) fn live_chat(&self) -> Option<&ChatView> {
+        let live = matches!(self.content(), super::Content::Chat { live: true });
+        self.modes
+            .chat
+            .as_ref()
+            .filter(|_| live)
+            .map(|chat| &chat.view)
+    }
+
+    pub(super) fn show_artifacts(&mut self, ui: &egui::Ui, rect: egui::Rect, id: egui::Id) {
+        let active = self.visible && self.modes.ask.is_none();
+        if let Some(chat) = self.modes.chat.as_mut() {
+            chat.view.show_artifacts(ui, rect, id, active);
         }
     }
 

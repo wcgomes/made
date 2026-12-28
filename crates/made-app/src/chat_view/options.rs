@@ -94,14 +94,7 @@ impl Options {
                 .align_alternatives(&[RectAlign::TOP_END, RectAlign::BOTTOM_START])
                 .gap(8.0)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                .frame(
-                    egui::Frame::new()
-                        .fill(kit::MENU)
-                        .stroke(Stroke::new(1.0, kit::MENU_LINE))
-                        .corner_radius(CornerRadius::same(14))
-                        .inner_margin(Margin::same(6))
-                        .shadow(theme::SHADOW_MENU),
-                )
+                .frame(kit::menu_frame().inner_margin(Margin::same(6)))
                 .show(|ui| {
                     let screen = ui.ctx().content_rect();
                     ui.set_width(WIDTH.min(screen.width() - 32.0));

@@ -10,15 +10,18 @@ use eframe::egui::{
     Sense, Shape, Stroke, StrokeKind, TextFormat, Ui,
 };
 use made_chat::{
-    Activity, CommandKind, Conversation, Image, ImageSource, Mention, Prompt, Queued, QueuedState,
+    Activity, CommandKind, ContextUse, Conversation, Function, Image, ImageSource, Mention, Prompt,
+    Queued, QueuedState, Typed, UserMessage,
 };
 
 use super::escape::one_line;
 use super::images::Look;
 use super::item::{row_button, Cx};
 use super::kit::{self, icon_button};
+use super::numbered::{self, Attachments, Marks};
 use super::options::Options;
 use super::request::note;
+use super::rewind::Wants;
 use super::{words, ChatIntent};
 use crate::theme::{self, paint_line_icon, LineIcon};
 
@@ -106,10 +109,21 @@ struct Named {
 
 #[derive(Default)]
 pub(super) struct Composer {
+    /// Each attached image is one character in it.
     text: String,
-    images: Vec<Image>,
+    images: Attachments,
+    /// What the agent calls an image, before its number.
+    form: &'static str,
+    /// The image that the pointer or the keyboard is on.
+    lit: Option<char>,
+    /// The last text that was cut, as others get it and as it was here.
+    cut: Option<(String, String)>,
     named: Vec<Named>,
     inserts: Vec<Insert>,
+    /// Messages that come back into the field with the next frame.
+    returned: Vec<UserMessage>,
+    /// Where the field was drawn last.
+    card: Option<Rect>,
     wants_focus: bool,
     /// An input method holds letters that are not part of the text yet.
     composing: bool,
@@ -128,6 +142,7 @@ enum Insert {
     /// In lines of its own.
     Lines(String),
     File(PathBuf),
+    Image(Image),
 }
 
 /// What the tab gives the field.
@@ -135,6 +150,7 @@ pub(super) struct Given<'a> {
     pub(super) agent: &'static str,
     pub(super) files: &'a [PathBuf],
     pub(super) files_for: &'a str,
+    pub(super) form: &'static str,
 }
 
 impl Composer {
@@ -147,7 +163,9 @@ impl Composer {
     }
 
     pub(super) fn image_count(&self) -> usize {
-        self.images.len()
+        let waiting = self.inserts.iter();
+        let waiting = waiting.filter(|insert| matches!(insert, Insert::Image(_)));
+        self.images.of(&self.text).count() + waiting.count()
     }
 
     pub(super) fn insert_file(&mut self, path: PathBuf) {
@@ -155,7 +173,7 @@ impl Composer {
     }
 
     pub(super) fn attach(&mut self, image: Image) {
-        self.images.push(image);
+        self.inserts.push(Insert::Image(image));
         self.wants_focus = true;
     }
 
@@ -164,7 +182,11 @@ impl Composer {
     }
 
     pub(super) fn has_draft(&self) -> bool {
-        !self.text.trim().is_empty() || !self.images.is_empty() || !self.inserts.is_empty()
+        !self.text.trim().is_empty() || !self.inserts.is_empty() || !self.returned.is_empty()
+    }
+
+    pub(super) fn card(&self) -> Option<Rect> {
+        self.card
     }
 
     /// A list is open, which Escape closes.
@@ -176,14 +198,20 @@ impl Composer {
         self.composing
     }
 
-    #[cfg(test)]
-    pub(super) fn text(&self) -> &str {
-        &self.text
+    /// The text as the agent gets it.
+    fn written(&self) -> String {
+        self.images.written(&self.text, self.form)
     }
 
     #[cfg(test)]
-    pub(super) fn draft(&self) -> (&str, &[Image]) {
-        (&self.text, &self.images)
+    pub(super) fn text(&self) -> String {
+        self.written()
+    }
+
+    #[cfg(test)]
+    pub(super) fn draft(&self) -> (String, Vec<Image>) {
+        let images = self.images.of(&self.text);
+        (self.written(), images.map(|(_, one)| one.clone()).collect())
     }
 
     /// Draws the waiting messages and the field into `ui`. The text is at most
@@ -196,7 +224,12 @@ impl Composer {
         given: &Given<'_>,
         cx: &mut Cx<'_>,
     ) {
-        self.check_images(cx.conversation);
+        self.form = given.form;
+        for message in std::mem::take(&mut self.returned) {
+            self.put_back(ui, field, &message, cx.conversation);
+        }
+        self.insert(ui, field, cx.folder);
+        self.check_images(ui, field, cx.conversation);
         let focused = ui.memory(|memory| memory.has_focus(field));
         let line = if focused {
             theme::ACCENT.gamma_multiply(0.5)
@@ -235,6 +268,7 @@ impl Composer {
             });
         let card = Rect::from_min_max(top, egui::pos2(top.x + width, ui.cursor().top()));
         ui.painter().set(ground, kit::card(card, line));
+        self.card = Some(card);
         if !cx.conversation.queue().is_empty() {
             let part = kit::card_part(card, waiting, false);
             ui.painter().set(strip, part);
@@ -263,7 +297,9 @@ impl Composer {
             let name = command_name(cx.conversation, command);
             text = format!("/{name} {text}");
         }
-        if !prompt.images.is_empty() {
+        // The text tells of them where it refers to them.
+        let told = prompt.text.contains(&numbered::label(self.form, 1));
+        if !prompt.images.is_empty() && !told {
             let count = prompt.images.len();
             let images = if count == 1 { "image" } else { "images" };
             text = format!("{text} [{count} {images}]").trim_start().to_owned();
@@ -301,7 +337,13 @@ impl Composer {
                 }
             }
             if control(LineIcon::Pen, "Edit", "edit", cx) {
-                self.take_back(prompt, cx.conversation);
+                self.returned.push(UserMessage {
+                    text: prompt.text.clone(),
+                    command: prompt.command.clone(),
+                    mentions: prompt.mentions.clone(),
+                    images: prompt.images.clone(),
+                });
+                ui.ctx().request_repaint();
                 cx.intents.push(ChatIntent::RemoveQueued(queued.id()));
             }
         }
@@ -327,20 +369,49 @@ impl Composer {
         kit::text(ui, at, &text, kit::font(13.5), theme::TEXT_SECONDARY, room);
     }
 
-    /// Puts a message that was not sent back into the field.
-    fn take_back(&mut self, prompt: &Prompt, conversation: &Conversation) {
-        let mut text = String::new();
-        if let Some(command) = &prompt.command {
-            text = format!("/{} ", command_name(conversation, command));
+    /// A message that was taken back, in the field again.
+    pub(super) fn bring_back(&mut self, message: UserMessage) {
+        self.returned.push(message);
+    }
+
+    /// Takes a message out that is in the conversation again, unless it was
+    /// changed here.
+    pub(super) fn leave(&mut self, message: &UserMessage, conversation: &Conversation) {
+        let command = message.command.as_ref();
+        let command = command.map(|command| command_name(conversation, command));
+        let text = with_command(command, &message.text);
+        if self.written().trim() == text.trim() {
+            self.clear();
         }
-        text.push_str(&prompt.text);
-        if !self.text.trim().is_empty() {
-            text.push('\n');
-            text.push_str(&self.text);
+    }
+
+    /// Puts a message that is not in the conversation back into the field,
+    /// before what is there.
+    fn put_back(&mut self, ui: &Ui, field: Id, message: &UserMessage, conversation: &Conversation) {
+        let text = message.text.as_str();
+        let (read, whole) = self.images.read(text, &message.images, self.form);
+        let command = message.command.as_ref();
+        let command = command.map(|command| command_name(conversation, command));
+        let mut all = with_command(command, &read);
+        if self.text.trim().is_empty() {
+            self.text = all;
+            self.set_cursor(ui, field, self.text.len());
+        } else {
+            all.push('\n');
+            let more = all.chars().count();
+            self.text.insert_str(0, &all);
+            // Who is writing goes on in the same place.
+            if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), field) {
+                if let Some(mut cursor) = state.cursor.char_range() {
+                    cursor.primary.index.0 += more;
+                    cursor.secondary.index.0 += more;
+                    state.cursor.set_char_range(Some(cursor));
+                    egui::TextEdit::store_state(ui.ctx(), field, state);
+                }
+            }
         }
-        self.text = text;
-        for mention in &prompt.mentions {
-            if let Some(token) = prompt.text.get(mention.at.clone()) {
+        for mention in &message.mentions {
+            if let Some(token) = text.get(mention.at.clone()) {
                 self.named.push(Named {
                     token: token.to_owned(),
                     path: mention.path.to_path_buf(),
@@ -348,12 +419,62 @@ impl Composer {
                 });
             }
         }
-        self.images.extend(prompt.images.iter().cloned());
+        if !whole {
+            let words = "An image of the message is not here any more.";
+            self.note = Some(words.to_owned());
+        }
         self.wants_focus = true;
     }
 
+    fn clear(&mut self) {
+        self.text.clear();
+        self.images.clear();
+        self.named.clear();
+        self.note = None;
+        self.list = None;
+        self.closed = None;
+    }
+
+    /// Takes the character for an image out of the text, with the space that
+    /// it needed.
+    fn remove_image(&mut self, ui: &Ui, field: Id, mark: char) {
+        // One that is not taken does not come back.
+        if self.is_shown(mark) {
+            remember(ui, field, &self.text);
+        }
+        while let Some(at) = self.text.find(mark) {
+            let mut range = at..at + mark.len_utf8();
+            let before = self.text[..at].chars().next_back();
+            let after = self.text[range.end..].chars().next();
+            if after == Some(' ') && before.is_none_or(char::is_whitespace) {
+                range.end += 1;
+            } else if after.is_none() && before == Some(' ') {
+                range.start -= 1;
+            }
+            let from = self.text[..range.start].chars().count();
+            let gone = self.text[range.clone()].chars().count();
+            self.text.replace_range(range, "");
+            let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), field) else {
+                continue;
+            };
+            if let Some(mut cursor) = state.cursor.char_range() {
+                for end in [&mut cursor.primary, &mut cursor.secondary] {
+                    if end.index.0 > from {
+                        end.index.0 = end.index.0.saturating_sub(gone).max(from);
+                    }
+                }
+                state.cursor.set_char_range(Some(cursor));
+                egui::TextEdit::store_state(ui.ctx(), field, state);
+            }
+        }
+    }
+
     /// Keeps the images within what the agent takes.
-    fn check_images(&mut self, conversation: &Conversation) {
+    fn check_images(&mut self, ui: &Ui, field: Id, conversation: &Conversation) {
+        // Undoing can bring back the place of one that was sent.
+        while let Some(mark) = self.images.lost(&self.text) {
+            self.remove_image(ui, field, mark);
+        }
         if self.images.is_empty() {
             return;
         }
@@ -362,42 +483,53 @@ impl Composer {
             return;
         }
         let Some(limits) = &conversation.capabilities().images else {
-            self.images.clear();
+            let marks: Vec<char> = self.images.of(&self.text).map(|(mark, _)| mark).collect();
+            for mark in marks {
+                self.images.forget(mark);
+                self.remove_image(ui, field, mark);
+            }
             self.note = Some("This agent takes no images.".to_owned());
             return;
         };
-        let before = self.images.len();
         let mut why = None;
-        self.images.retain(|image| match &image.source {
-            ImageSource::Data { media_type, bytes } => {
+        let mut taken = 0;
+        let mut gone = Vec::new();
+        for (mark, image) in self.images.of(&self.text) {
+            if let ImageSource::Data { media_type, bytes } = &image.source {
                 if bytes.len() > limits.bytes {
                     let most = theme::format_bytes(limits.bytes as u64);
                     why = Some(format!("The image is larger than {most}."));
-                    return false;
+                    gone.push(mark);
+                    continue;
                 }
-                let known = limits.media_types.iter();
-                let known = known.copied().any(|known| known == media_type.as_str());
-                if !known {
+                if !limits.media_types.contains(&media_type.as_str()) {
                     why = Some("The agent does not take this kind of image.".to_owned());
+                    gone.push(mark);
+                    continue;
                 }
-                known
             }
-            _ => true,
-        });
-        if self.images.len() > limits.per_prompt {
-            self.images.truncate(limits.per_prompt);
-            why = Some(format!(
-                "A message takes at most {} images.",
-                limits.per_prompt
-            ));
+            taken += 1;
+            if taken > limits.per_prompt {
+                let most = limits.per_prompt;
+                why = Some(format!("A message takes at most {most} images."));
+                gone.push(mark);
+            }
         }
-        if self.images.len() != before {
+        for mark in gone {
+            self.images.forget(mark);
+            self.remove_image(ui, field, mark);
+        }
+        if why.is_some() {
             self.note = why;
         }
     }
 
     fn show_images(&mut self, ui: &mut Ui, field: Id, cx: &mut Cx<'_>) {
-        if self.images.is_empty() {
+        // The keyboard may still be on the control of one that is gone.
+        let pointed = self.images.pointed(ui);
+        let mut lit = None;
+        if self.images.of(&self.text).next().is_none() {
+            self.lit = None;
             return;
         }
         let mut gone = None;
@@ -411,8 +543,8 @@ impl Composer {
         place.show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
-                for (index, image) in self.images.iter().enumerate() {
-                    let (rect, _) =
+                for (index, (mark, image)) in self.images.of(&self.text).enumerate() {
+                    let (rect, thumb) =
                         ui.allocate_exact_size(egui::Vec2::splat(THUMB), Sense::hover());
                     let radius = CornerRadius::same(10);
                     ui.painter().rect_filled(rect, radius, kit::CODE);
@@ -441,22 +573,33 @@ impl Composer {
                         }
                         Look::Waiting => {}
                     }
-                    let stroke = Stroke::new(1.0, Color32::from_white_alpha(20));
+                    let id = field.with(("image", mark));
+                    let focused = ui.memory(|memory| memory.has_focus(id));
+                    if thumb.contains_pointer() || focused || pointed == Some(mark) {
+                        lit = Some(mark);
+                    }
+                    let stroke = if lit == Some(mark) {
+                        Stroke::new(2.0, theme::INFO)
+                    } else {
+                        Stroke::new(1.0, Color32::from_white_alpha(20))
+                    };
                     ui.painter()
                         .rect_stroke(rect, radius, stroke, StrokeKind::Inside);
-                    let id = field.with(("image", index));
+                    numbered::paint_number(ui, rect, index + 1);
                     let name = image.name.as_ref().map(|name| one_line(name, 60));
-                    let name =
-                        name.map_or("the image".to_owned(), |name| format!("the image {name}"));
-                    if remove_button(ui, rect, id, &format!("Remove {name}"), cx) {
-                        gone = Some(index);
+                    let name = name.map_or(String::new(), |name| format!(", {name}"));
+                    let name = format!("Remove image {}{name}", index + 1);
+                    if remove_button(ui, rect, id, &name, cx) {
+                        gone = Some(mark);
                     }
                 }
             })
         });
         ui.add_space(12.0);
-        if let Some(index) = gone {
-            self.images.remove(index);
+        self.lit = lit;
+        if let Some(mark) = gone {
+            // Undoing brings both back.
+            self.remove_image(ui, field, mark);
             self.wants_focus = true;
         }
     }
@@ -469,7 +612,6 @@ impl Composer {
         given: &Given<'_>,
         cx: &mut Cx<'_>,
     ) {
-        self.insert(ui, field, cx.folder);
         let focused = cx.active && ui.memory(|memory| memory.has_focus(field));
         let before = self.text.len();
         if focused {
@@ -492,10 +634,15 @@ impl Composer {
         let hint_text = egui::RichText::new(&hint).font(font.clone()).color(HINT);
         // What was found at the last look, as the text may change in this one.
         let typed = self.list.clone();
-        let named = &self.named;
+        let shown = self.images.of(&self.text).count();
+        let was = (shown > 0).then(|| self.text.clone());
+        let (named, images, form) = (&self.named, &self.images, self.form);
         let row = 23.0;
         let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, width: f32| {
-            let mut job = lay_out_text(text.as_str(), named, typed.as_ref(), &font, row);
+            let mut plain = TextFormat::simple(font.clone(), theme::TEXT_PRIMARY);
+            plain.line_height = Some(row);
+            let marks = images.measure(ui, text.as_str(), form, &plain);
+            let mut job = lay_out_text(text.as_str(), named, &marks, typed.as_ref(), plain);
             job.wrap.max_width = width;
             ui.fonts_mut(|fonts| fonts.layout_job(job))
         };
@@ -524,15 +671,26 @@ impl Composer {
                     .event_filter(filter)
                     .show(ui);
                 let text = self.text.as_str();
-                paint_named(ui, under, text, &self.named, &output);
-                output
+                let mut grounds = paint_named(ui, text, &self.named, &output);
+                let (marks, places) = images.paint(ui, text, form, self.lit, &output);
+                grounds.extend(marks);
+                ui.painter().set(under, Shape::Vec(grounds));
+                (output, places)
             })
             .inner;
+        let (output, places) = output;
+        self.images.places = places;
+        if let Some(was) = was.filter(|_| self.images.of(&self.text).count() < shown) {
+            // One step back brings an image, however soon it went.
+            remember(ui, field, &was);
+        }
         cx.stop(field);
+        self.give_words(ui);
         let response = &output.response.response;
+        let written = self.written();
         response.widget_info(|| egui::WidgetInfo {
             label: Some(hint.clone()),
-            ..egui::WidgetInfo::text_edit(true, "", self.text.as_str(), "")
+            ..egui::WidgetInfo::text_edit(true, "", written.as_str(), "")
         });
         if response.changed() || self.text.len() != before {
             self.note = None;
@@ -544,6 +702,28 @@ impl Composer {
         let cursor = output.cursor_range.filter(|range| range.is_empty());
         let cursor = cursor.filter(|_| response.has_focus());
         self.find_word(cursor.map(|range| range.primary.index.0), cx);
+    }
+
+    /// What was copied or cut has the words for its images, not the characters
+    /// that stand for them here.
+    fn give_words(&mut self, ui: &Ui) {
+        if self.images.is_empty() {
+            return;
+        }
+        ui.output_mut(|output| {
+            for command in &mut output.commands {
+                let egui::OutputCommand::CopyText(text) = command else {
+                    continue;
+                };
+                // Those that were cut are not in the text any more. Their
+                // numbers are the ones that they had.
+                let whole = format!("{}{text}", self.text);
+                let words = self.images.written_among(text, &whole, self.form);
+                if words != *text {
+                    self.cut = Some((words.clone(), std::mem::replace(text, words)));
+                }
+            }
+        });
     }
 
     /// Writes into the text what was put into the field from outside.
@@ -559,9 +739,22 @@ impl Composer {
             range.start.0.min(count)..range.end.0.min(count)
         });
         let mut at = byte(&self.text, range.start)..byte(&self.text, range.end);
-        for insert in std::mem::take(&mut self.inserts) {
+        self.note = None;
+        let mut inserts = std::mem::take(&mut self.inserts).into_iter().peekable();
+        while let Some(insert) = inserts.next() {
             let text = match insert {
-                Insert::Text(text) => text.replace("\r\n", "\n").replace('\r', "\n"),
+                Insert::Text(text) => {
+                    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+                    match &self.cut {
+                        // What was cut here and is put back has its images.
+                        Some((words, own))
+                            if *words == text && !own.chars().any(|mark| self.is_shown(mark)) =>
+                        {
+                            own.clone()
+                        }
+                        _ => text,
+                    }
+                }
                 Insert::Lines(mut text) => {
                     let (before, after) = (&self.text[..at.start], &self.text[at.end..]);
                     if !before.is_empty() && !before.ends_with('\n') {
@@ -581,6 +774,22 @@ impl Composer {
                     text.push(' ');
                     text
                 }
+                Insert::Image(image) => {
+                    let mut text = String::new();
+                    let before = self.text[..at.start].chars().next_back();
+                    if before.is_some_and(|letter| !letter.is_whitespace()) {
+                        text.push(' ');
+                    }
+                    text.push(self.images.add(image));
+                    // Who goes on writing needs no space first.
+                    let after = self.text[at.end..].chars().next();
+                    if inserts.peek().is_none()
+                        && after.is_none_or(|letter| !letter.is_whitespace())
+                    {
+                        text.push(' ');
+                    }
+                    text
+                }
             };
             self.text.replace_range(at.clone(), &text);
             let end = at.start + text.len();
@@ -588,6 +797,11 @@ impl Composer {
         }
         self.set_cursor(ui, field, at.start);
         self.wants_focus = true;
+    }
+
+    /// Whether `mark` stands for an image that the text has.
+    fn is_shown(&self, mark: char) -> bool {
+        self.images.of(&self.text).any(|(known, _)| known == mark)
     }
 
     /// The words that stand for a file in the text.
@@ -819,9 +1033,29 @@ impl Composer {
                 })
                 .collect();
         }
+        let own = conversation.own_commands().filter_map(|own| {
+            // Under another of its names only when that is what was typed.
+            let names = std::iter::once(&own.name).chain(own.aliases);
+            let name = names.copied().find(|name| name.starts_with(&query))?;
+            let hint = if own.takes_name { " [name]" } else { "" };
+            let label = format!("/{name}{hint}");
+            Some(Found {
+                group: Group::Commands,
+                typed: 0..query.len() + 1,
+                label,
+                details: own_details(conversation, own.function).to_owned(),
+                path: None,
+            })
+        });
+        let mut all: Vec<Found> = own.collect();
+        let is_own = |name: &str| {
+            let mut own = conversation.own_commands();
+            own.any(|own| own.name == name || own.aliases.contains(&name))
+        };
         let mut found: Vec<((bool, usize), &made_chat::Command)> = conversation
             .commands()
             .iter()
+            .filter(|command| !is_own(command.name.trim_start_matches('/')))
             .filter_map(|command| {
                 let name = command.name.trim_start_matches('/').to_lowercase();
                 let skill = command.kind == CommandKind::Skill;
@@ -830,29 +1064,28 @@ impl Composer {
             .collect();
         found.sort_by_key(|(rank, _)| *rank);
         let found = found.into_iter().take(MOST_FOUND);
-        found
-            .map(|(_, command)| {
-                let name = command.name.trim_start_matches('/');
-                let hint = command.hint.as_ref().map_or("", |hint| hint.as_str());
-                let label = one_line(format!("/{name} {hint}").trim_end(), 120);
-                let mut typed = typed_part(&label, &query);
-                if typed.start <= 1 {
-                    // With the mark that opened the list.
-                    typed.start = 0;
-                    typed.end = typed.end.max(1);
-                }
-                Found {
-                    group: match command.kind {
-                        CommandKind::Command => Group::Commands,
-                        CommandKind::Skill => Group::Skills,
-                    },
-                    label,
-                    typed,
-                    details: one_line(&command.description, 300),
-                    path: None,
-                }
-            })
-            .collect()
+        all.extend(found.map(|(_, command)| {
+            let name = command.name.trim_start_matches('/');
+            let hint = command.hint.as_ref().map_or("", |hint| hint.as_str());
+            let label = one_line(format!("/{name} {hint}").trim_end(), 120);
+            let mut typed = typed_part(&label, &query);
+            if typed.start <= 1 {
+                // With the mark that opened the list.
+                typed.start = 0;
+                typed.end = typed.end.max(1);
+            }
+            Found {
+                group: match command.kind {
+                    CommandKind::Command => Group::Commands,
+                    CommandKind::Skill => Group::Skills,
+                },
+                label,
+                typed,
+                details: one_line(&command.description, 300),
+                path: None,
+            }
+        }));
+        all
     }
 
     fn pick(&mut self, ui: &Ui, field: Id, found: &Found, cx: &mut Cx<'_>) {
@@ -885,7 +1118,7 @@ impl Composer {
 
     /// Whether there is something to send, and the agent may take it.
     fn can_send(&self, conversation: &Conversation) -> bool {
-        let any = !self.text.trim().is_empty() || !self.images.is_empty();
+        let any = !self.text.trim().is_empty();
         any && !matches!(conversation.activity(), Activity::Ended(_))
     }
 
@@ -893,20 +1126,33 @@ impl Composer {
         if !self.can_send(cx.conversation) {
             return;
         }
+        match cx.conversation.typed(&self.written()) {
+            Typed::Own { function, name } => {
+                if may_change(cx.conversation) {
+                    self.clear();
+                    cx.wants = Some(Wants::Own(function, name));
+                } else {
+                    self.note = Some("This works when the agent has finished.".to_owned());
+                }
+                return;
+            }
+            Typed::OnlyThere => {
+                let typed = self.written().trim().to_owned();
+                cx.wants = Some(Wants::OnlyThere(typed));
+                return;
+            }
+            Typed::Message => {}
+        }
         let prompt = self.prompt(cx.conversation);
-        self.text.clear();
-        self.images.clear();
-        self.named.clear();
-        self.note = None;
-        self.list = None;
-        self.closed = None;
+        self.clear();
         cx.intents.push(ChatIntent::Send(prompt));
     }
 
     /// The message as it is in the field.
     fn prompt(&mut self, conversation: &Conversation) -> Prompt {
         // It goes exactly as it was written, unless it names a command.
-        let mut text = self.text.as_str();
+        let written = self.written();
+        let mut text = written.as_str();
         let mut command = None;
         if let Some(rest) = text.strip_prefix('/') {
             let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
@@ -923,7 +1169,7 @@ impl Composer {
             text: text.into(),
             command,
             mentions,
-            images: std::mem::take(&mut self.images),
+            images: self.images.take(&self.text),
         }
     }
 
@@ -934,7 +1180,12 @@ impl Composer {
         let sends = can_send || !working;
         let count = f32::from(u8::from(working) + u8::from(sends));
         let width = ui.available_width();
-        let right = count * (BUTTON + 6.0);
+        let context = cx
+            .conversation
+            .context()
+            .filter(|context| context.total > 0);
+        let room = if context.is_some() { BUTTON } else { 0.0 };
+        let right = count * (BUTTON + 6.0) + room;
         let top = ui.cursor().top();
         let start = ui.max_rect().left();
         let place = Rect::from_min_size(
@@ -977,6 +1228,9 @@ impl Composer {
                 cx.intents.push(ChatIntent::Stop);
             }
         }
+        if let Some(context) = context {
+            show_context(ui, place(), field.with("context"), context, cx);
+        }
     }
 
     /// What opens the list of files at the cursor.
@@ -1012,12 +1266,17 @@ impl Composer {
         let empty = match kind {
             _ if waiting => "Searching…",
             Kind::File => "No file matches",
-            Kind::Command if cx.conversation.commands().is_empty() => "No commands",
+            Kind::Command
+                if cx.conversation.commands().is_empty()
+                    && cx.conversation.own_commands().next().is_none() =>
+            {
+                "No commands"
+            }
             Kind::Command => "No command matches",
         };
         self.row = self.row.min(found.len().saturating_sub(1));
-        let screen = ui.ctx().content_rect();
-        let above = anchor.top() - screen.top() - 12.0;
+        // The controls of the tab in the corner stay free.
+        let above = anchor.top() - cx.corner - 12.0;
         let rows = list_height(&found).clamp(40.0, LIST);
         let rows = rows.min((above - 12.0 - LIST_FOOT).max(40.0));
         let height = rows + 12.0 + LIST_FOOT;
@@ -1207,12 +1466,10 @@ fn mentions(text: &str, named: &[Named]) -> Vec<Mention> {
 fn lay_out_text(
     text: &str,
     named: &[Named],
+    marks: &Marks,
     typed: Option<&Word>,
-    font: &egui::FontId,
-    row: f32,
+    plain: TextFormat,
 ) -> egui::text::LayoutJob {
-    let mut plain = TextFormat::simple(font.clone(), theme::TEXT_PRIMARY);
-    plain.line_height = Some(row);
     let mut file = plain.clone();
     file.color = theme::INFO;
     // The icon of the file stands there.
@@ -1222,7 +1479,7 @@ fn lay_out_text(
     let mut at = 0;
     for mention in mentions(text, named) {
         let range = mention.at;
-        job.append(&text[at..range.start], 0.0, plain.clone());
+        marks.append(&mut job, &text[at..range.start], 0.0, &plain);
         job.append(&text[range.start..range.start + 1], 4.0, sign.clone());
         job.append(&text[range.start + 1..range.end], 7.0, file.clone());
         at = range.end;
@@ -1237,11 +1494,11 @@ fn lay_out_text(
     });
     match word {
         Some(word) => {
-            job.append(&text[at..word.start], after, plain.clone());
+            marks.append(&mut job, &text[at..word.start], after, &plain);
             job.append(&text[word.clone()], 0.0, file);
-            job.append(&text[word.end..], 0.0, plain);
+            marks.append(&mut job, &text[word.end..], 0.0, &plain);
         }
-        None => job.append(&text[at..], after, plain),
+        None => marks.append(&mut job, &text[at..], after, &plain),
     }
     job
 }
@@ -1253,14 +1510,10 @@ const AFTER_FILE: f32 = 7.0;
 /// icons.
 fn paint_named(
     ui: &Ui,
-    under: egui::layers::ShapeIdx,
     text: &str,
     named: &[Named],
     output: &egui::text_edit::TextEditOutput,
-) {
-    if named.is_empty() {
-        return;
-    }
+) -> Vec<Shape> {
     let mut grounds = Vec::new();
     let galley = &output.galley;
     let place = |at: usize| {
@@ -1298,7 +1551,47 @@ fn paint_named(
         let path = &text[mention.at.start + 1..mention.at.end];
         kit::file_icon(ui, at, 14.0, path);
     }
-    ui.painter().set(under, Shape::Vec(grounds));
+    grounds
+}
+
+/// Keeps `text` as a step that undoing goes back to.
+fn remember(ui: &Ui, field: Id, text: &str) {
+    let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), field) else {
+        return;
+    };
+    let end = CCursorRange::one(CCursor::new(text.chars().count()));
+    let cursor = state.cursor.char_range().unwrap_or(end);
+    let mut undoer = state.undoer();
+    undoer.add_undo(&(cursor, text.to_owned()));
+    state.set_undoer(undoer);
+    egui::TextEdit::store_state(ui.ctx(), field, state);
+}
+
+fn with_command(command: Option<String>, text: &str) -> String {
+    match command {
+        Some(command) => format!("/{command} {text}"),
+        None => text.to_owned(),
+    }
+}
+
+/// Whether the agent can take messages back or copy the conversation now.
+pub(super) fn may_change(conversation: &Conversation) -> bool {
+    matches!(conversation.activity(), Activity::Idle(_))
+        && !conversation.is_working()
+        && conversation.changing().is_none()
+}
+
+/// What an own command of the agent does, in the list.
+fn own_details(conversation: &Conversation, function: Function) -> &'static str {
+    let own = &conversation.capabilities().own;
+    match function {
+        Function::TakeBack if own.take_back.is_some_and(|back| back.chosen) => {
+            "Go back to before one of your messages"
+        }
+        Function::TakeBack => "Take back your last message and what came after it",
+        Function::Restore => "Bring back the messages that were taken back",
+        Function::Branch => "Continue in a copy of this conversation, in a new tab",
+    }
 }
 
 fn command_name(conversation: &Conversation, id: &made_chat::CommandId) -> String {
@@ -1391,3 +1684,72 @@ fn square_button(
 }
 
 const STOP: Color32 = Color32::from_rgb(0x2F, 0x36, 0x42);
+
+/// How much of the model's context is in use: a ring that fills, and the words
+/// for who asks.
+fn show_context(ui: &mut Ui, rect: Rect, id: Id, context: ContextUse, cx: &mut Cx<'_>) {
+    let share = (context.used as f64 / context.total as f64).clamp(0.0, 1.0) as f32;
+    let percent = (share * 100.0).round() as u32;
+    let (used, total) = (words::tokens(context.used), words::tokens(context.total));
+    let told = format!("{percent}% of the context is in use: {used} of {total} tokens");
+    let rect = Rect::from_center_size(rect.center(), egui::Vec2::splat(28.0));
+    let (response, pressed) = row_button(ui, rect, id, &told, cx);
+    let menu = id.with("menu");
+    let open = egui::Popup::is_id_open(ui.ctx(), menu);
+    let lit = response.hovered() || response.has_focus() || open;
+    if lit {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(9), kit::SOFT);
+    }
+    let color = match percent {
+        95.. => theme::ERROR,
+        80.. => theme::WARNING,
+        _ if lit => theme::TEXT_PRIMARY,
+        _ => theme::TEXT_TERTIARY,
+    };
+    let (center, radius) = (rect.center(), 6.5);
+    ui.painter()
+        .circle_stroke(center, radius, Stroke::new(2.0, kit::UNLIT));
+    let steps = (share * 48.0).ceil().max(1.0) as usize;
+    let points = (0..=steps)
+        .map(|step| {
+            let turn = share * step as f32 / steps as f32;
+            let angle = std::f32::consts::TAU * (turn - 0.25);
+            center + radius * egui::Vec2::angled(angle)
+        })
+        .collect();
+    ui.painter()
+        .add(Shape::line(points, Stroke::new(2.0, color)));
+    if response.has_focus() {
+        theme::paint_inside_focus_ring(ui.painter(), rect, CornerRadius::same(9));
+    }
+    egui::Popup::menu(&response)
+        .id(menu)
+        .open_memory(pressed.then_some(egui::SetOpenCommand::Toggle))
+        .align(egui::RectAlign::TOP_END)
+        .gap(8.0)
+        .frame(kit::menu_frame().inner_margin(Margin::symmetric(14, 12)))
+        .show(|ui| {
+            ui.set_width(240.0);
+            ui.spacing_mut().item_spacing.y = 5.0;
+            let title = egui::RichText::new(format!("Context: {percent}%"))
+                .font(kit::bold(13.5))
+                .color(theme::TEXT_PRIMARY);
+            ui.add(egui::Label::new(title).selectable(false));
+            let words = format!("{used} of {total} tokens are in use.");
+            note(ui, &words, theme::TEXT_SECONDARY);
+        });
+    if !open {
+        response.on_hover_text(told);
+    }
+}
+
+#[cfg(test)]
+impl Composer {
+    /// The number of the image that is marked in the text and above it.
+    pub(super) fn lit_number(&self) -> Option<usize> {
+        let lit = self.lit?;
+        let mut images = self.images.of(&self.text);
+        images.position(|(mark, _)| mark == lit).map(|at| at + 1)
+    }
+}

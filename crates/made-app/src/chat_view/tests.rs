@@ -18,10 +18,13 @@ use made_chat::{
 use super::{ChatContext, ChatIntent, ChatView};
 use crate::theme;
 
+mod artifacts;
 mod asked;
 mod costs;
 mod pictures;
 mod reading;
+mod references;
+mod rewinding;
 mod writing;
 
 const FOLDER: &str = "/work/project";
@@ -40,7 +43,8 @@ fn texts(output: &egui::FullOutput) -> Vec<Painted> {
         match shape {
             Shape::Vec(shapes) => shapes.iter().for_each(|shape| visit(shape, clip, found)),
             Shape::Text(text) => {
-                let rect = Rect::from_min_size(text.pos, text.galley.size());
+                // Text at the right of its place begins left of its position.
+                let rect = text.galley.rect.translate(text.pos.to_vec2());
                 if clip.intersects(rect) {
                     found.push(Painted {
                         text: text.galley.job.text.clone(),
@@ -68,6 +72,18 @@ struct Control {
     rect: Rect,
 }
 
+/// Draws the control that the tab draws over the chat, left of the switch and
+/// the globe.
+fn show_top(view: &mut ChatView, ui: &egui::Ui, active: bool) {
+    let Some(width) = view.artifacts_width(ui).filter(|_| !view.is_filled()) else {
+        return;
+    };
+    let corner = ui.max_rect().right_top();
+    let at = corner + egui::vec2(-58.0 - width, 6.0);
+    let rect = Rect::from_min_size(at, egui::vec2(width, 24.0));
+    view.show_artifacts(ui, rect, Id::unique("artifacts"), active);
+}
+
 /// The tab around one chat.
 struct Bench {
     ctx: egui::Context,
@@ -83,6 +99,10 @@ struct Bench {
     files_for: String,
     browser: bool,
     active: bool,
+    /// Where the agent works.
+    folder: PathBuf,
+    /// What the agent calls an image in a text.
+    form: &'static str,
     /// Everything the user wanted, in order.
     intents: Vec<ChatIntent>,
     texts: Vec<Painted>,
@@ -123,6 +143,8 @@ impl Bench {
             files_for: String::new(),
             browser: true,
             active: true,
+            folder: FOLDER.into(),
+            form: "Image #",
             intents: Vec::new(),
             texts: Vec::new(),
             triangles: false,
@@ -169,6 +191,9 @@ impl Bench {
         while let Ok(event) = self.events.try_recv() {
             self.chat.apply(event);
         }
+        if let Some(rewound) = self.chat.take_rewound() {
+            self.view.rewound(rewound, &self.chat);
+        }
     }
 
     fn frames(&mut self, count: usize) {
@@ -193,7 +218,7 @@ impl Bench {
             focused: true,
             ..raw
         };
-        let folder = PathBuf::from(FOLDER);
+        let folder = self.folder.clone();
         let mut intents = Vec::new();
         let output = self.ctx.run_ui(raw, |ui| {
             theme::track_focus_visible(ui.ctx());
@@ -208,8 +233,10 @@ impl Bench {
                 browser: self.browser,
                 mark: None,
                 branch: None,
+                image_form: self.form,
             };
             intents.extend(self.view.show(&mut ui, &self.chat, &context));
+            show_top(&mut self.view, &ui, self.active);
         });
         self.read(output);
         for intent in intents {
@@ -280,6 +307,12 @@ impl Bench {
             ChatIntent::StopTask(id) => self.chat.stop_task(&id),
             ChatIntent::FollowTask { task, open } => Some(Action::Follow { task, open }),
             ChatIntent::LoadOlder { parent } => self.chat.load_older(parent.as_ref()),
+            ChatIntent::ListPoints => self.chat.list_points(),
+            ChatIntent::Preview(point) => self.chat.preview(&point),
+            ChatIntent::TakeBack { point, scope } => self.chat.take_back(&point, scope),
+            ChatIntent::TakeBackLast => self.chat.take_back_last(),
+            ChatIntent::Restore => self.chat.restore(),
+            ChatIntent::Branch { before, name } => self.chat.branch(before.as_ref(), name),
             _ => None,
         };
         if let Some(action) = action {
@@ -433,6 +466,19 @@ impl Bench {
     /// The actions that reached the agent since the start.
     fn taken(&self) -> Vec<Action> {
         self.agent.taken()
+    }
+
+    /// The same while the keyboard is in the field, whose cursor blinks.
+    #[track_caller]
+    fn assert_idle_beside_the_cursor(&mut self) {
+        let field = self.view.field_id();
+        let held = self.holds(field);
+        self.ctx.memory_mut(|memory| memory.surrender_focus(field));
+        self.assert_idle();
+        if held {
+            self.ctx.memory_mut(|memory| memory.request_focus(field));
+            self.frames(2);
+        }
     }
 
     /// Whether the view leaves the window alone.

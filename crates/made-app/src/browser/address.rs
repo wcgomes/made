@@ -41,7 +41,7 @@ pub fn normalize_address(text: &str) -> Option<String> {
     }
 }
 
-/// The address of the HTML page `path`, which must be a regular file inside
+/// The address of `path`, a file that the browser shows, which must be a regular file inside
 /// `folder` once links are followed. The user opens one from the conversation;
 /// the address field takes none.
 pub(super) fn page_address(path: &Path, folder: &Path) -> Result<String, &'static str> {
@@ -51,18 +51,32 @@ pub(super) fn page_address(path: &Path, folder: &Path) -> Result<String, &'stati
     if !path.starts_with(&folder) {
         return Err("The page is outside the agent's folder");
     }
-    if !is_page(&path) {
-        return Err("The file is no HTML page");
+    if page_kind(&path).is_none() {
+        return Err("The browser does not show files of this kind");
     }
     // Opening it tells more than its metadata, and never waits for a pipe.
     made_platform::open_regular_nonblocking(&path).map_err(|_| UNREADABLE)?;
     file_address(&path).ok_or("The page has no address for a browser")
 }
 
-/// Whether the name says HTML.
-pub(crate) fn is_page(path: &Path) -> bool {
-    path.extension().is_some_and(|extension| {
-        extension.eq_ignore_ascii_case("html") || extension.eq_ignore_ascii_case("htm")
+/// What the browser shows of a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PageKind {
+    Page,
+    Video,
+    Sound,
+    Pdf,
+}
+
+/// The kind of a file that the browser shows, by its name.
+pub(crate) fn page_kind(path: &Path) -> Option<PageKind> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match extension.as_str() {
+        "html" | "htm" => PageKind::Page,
+        "mp4" | "m4v" | "webm" | "mov" | "ogv" => PageKind::Video,
+        "mp3" | "wav" | "m4a" | "aac" | "ogg" | "oga" | "opus" | "flac" => PageKind::Sound,
+        "pdf" => PageKind::Pdf,
+        _ => return None,
     })
 }
 
@@ -136,7 +150,7 @@ mod tests {
         assert_eq!(opened_again(&address), Some(address));
         for (path, why) in [
             ("gone.html", "missing"),
-            ("notes.txt", "no HTML page"),
+            ("notes.txt", "files of this kind"),
             ("../secret.html", "outside"),
         ] {
             let refused = page_address(&folder.join(path), &folder).unwrap_err();

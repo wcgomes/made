@@ -135,6 +135,15 @@ pub(super) fn paint_menu(painter: &egui::Painter, rect: Rect) {
     painter.rect(rect, radius, MENU, line, StrokeKind::Inside);
 }
 
+/// The same as a frame around what is in it.
+pub(super) fn menu_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(MENU)
+        .stroke(Stroke::new(1.0, MENU_LINE))
+        .corner_radius(CornerRadius::same(14))
+        .shadow(theme::SHADOW_MENU)
+}
+
 /// A mark on a ground of its own color.
 pub(super) fn tile(ui: &Ui, rect: Rect, icon: LineIcon, color: Color32) {
     let radius = CornerRadius::from(rect.height() * 0.29);
