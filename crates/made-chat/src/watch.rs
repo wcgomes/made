@@ -208,23 +208,29 @@ pub(crate) fn refused(server: ServerId, error: &ChatError) -> Event {
     Event::ServerRefused { server, error }
 }
 
+/// The words of which a failure may be told. Any other could be a command, an
+/// address or a key.
+const PLAIN: &str = "a an and are auth authentication authorization authorize authorized be been \
+    by cancelled cannot client close closed code config configuration connect connected connecting \
+    connection could did disabled directory disconnected does due during enabled ended error exist exited \
+    expired fail failed failure file for forbidden found from handshake handshaking has host http in initialization \
+    initialize initializing internal invalid is it list lost mcp method network no not of on or \
+    os out params process program protocol reached refused rejected request required reset response server servers \
+    session signal sign start started starting startup status stopped such supported terminated \
+    the time timed timeout to tools transport unable unauthorized unavailable unexpected unknown \
+    unreachable unsupported was while with within";
+
 /// What the agent says about a failure of `server`, or nothing when that may
-/// hold more than plain words: an address with a key in it, a path, or the
-/// command that starts the server is not for the screen.
+/// hold more than plain words.
 fn said(text: &Text, server: &ServerId) -> Text {
-    let words = text.trim().replace(server.as_str(), "");
+    let name: Vec<_> = server.as_str().split_whitespace().collect();
     let is_plain = |word: &str| {
         let word = word.trim_matches(|sign: char| ".,:;!?()'\"`".contains(sign));
         let is_number = word.len() <= 5 && word.bytes().all(|sign| sign.is_ascii_digit());
-        let is_word = word.chars().count() <= 20
-            && word
-                .chars()
-                .all(|sign| sign.is_alphabetic() || "'-".contains(sign));
-        let tells_program = ["spawn", "command", "exec"];
-        let word_is = word.to_lowercase();
-        (is_number || is_word) && !tells_program.contains(&word_is.as_str())
+        let is_known = |known: &str| known.eq_ignore_ascii_case(word);
+        is_number || name.contains(&word) || PLAIN.split_whitespace().any(is_known)
     };
-    if words.split_whitespace().all(is_plain) {
+    if text.split_whitespace().all(is_plain) {
         cut(&text.trim().into(), ERROR)
     } else {
         Text::default()
@@ -319,10 +325,10 @@ mod tests {
             .map(|number| Server::new(format!("s{number}"), ServerState::Failed))
             .collect();
         servers[0].name = "é".repeat(5000).into();
-        servers[1].error = Some("é é ".repeat(5000).into());
+        servers[1].error = Some("no ".repeat(5000).into());
         servers[2].id = "s3".into();
         let mut watch = Watch::default();
-        watch.reason("s4".into(), Some("Why".into()));
+        watch.reason("s4".into(), Some("Connection closed".into()));
         let events = watch.listed(Some(Servers::new(servers, None)));
         let [Event::Servers(Servers { list, .. })] = &events[..] else {
             panic!("{events:?}");
@@ -332,7 +338,7 @@ mod tests {
         let error = |at: usize| list[at].error.as_ref();
         assert_eq!(error(1).unwrap().chars().count(), ERROR);
         assert_eq!(list[3].id.as_str(), "s4", "each has its own name");
-        assert_eq!(error(3).unwrap().as_str(), "Why");
+        assert_eq!(error(3).unwrap().as_str(), "Connection closed");
     }
 
     #[test]
@@ -344,6 +350,8 @@ mod tests {
             "Server not found: my-server2",
             "server 'my-server2' not found in config",
             "HTTP 401 (Unauthorized)",
+            "No such file or directory (os error 2)",
+            "handshaking with MCP server failed: connection closed: initialize response",
         ] {
             assert_eq!(said(plain), plain);
         }
@@ -352,6 +360,9 @@ mod tests {
             "connect to mcp.example.test failed",
             "spawn npx ENOENT",
             "command not found: npx",
+            "npx: not found",
+            "getaddrinfo ENOTFOUND intranet",
+            "Invalid key MARKER",
             "No such file: /home/me/server",
             "Bad key sk-MARKER123",
             "TOKEN=MARKER is not valid",

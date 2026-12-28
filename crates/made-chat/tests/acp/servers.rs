@@ -180,13 +180,13 @@ fn grok_says_when_one_changed() {
         }));
     };
     says(&mut chat, "another", "Other");
-    says(&mut chat, ID, "No such program");
+    says(&mut chat, ID, "Connection closed");
     chat.say(json!({ "jsonrpc": "2.0", "method": "_x.ai/mcp_initialized",
         "params": { "sessionId": ID } }));
     chat.tell_servers(json!([session("a", true, "unavailable")]));
     chat.until(|chat| chat.servers().unwrap().list[0].state == ServerState::Failed);
     let error = chat.server("a").error.as_ref().unwrap();
-    assert_eq!(error.as_str(), "No such program");
+    assert_eq!(error.as_str(), "Connection closed");
     chat.ask("Go");
     assert!(chat.servers.is_none(), "one question for all of it");
     let list = chat.conversation.list_servers().unwrap();
