@@ -555,6 +555,50 @@ mod tracker {
     }
 
     #[test]
+    fn a_record_without_a_directory_changes_the_status_and_not_the_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let table = Table::with(&[(10, 1), (20, 10)]);
+        let (mut tracker, path) = shell_tab(temp.path(), &table);
+        let now = Instant::now();
+        tracker.tick(now, true);
+        let pids = [99, 20, 10];
+        append(
+            &path,
+            &record("s", "/work/a", "UserPromptSubmit", "working", &pids),
+        );
+        append(
+            &path,
+            &record("s", "", "PermissionRequest", "attention", &pids),
+        );
+        tracker.tick(now + Duration::from_millis(200), true);
+        let state = state(&mut tracker);
+        assert_eq!(state.sessions[0].activity, ClaudeActivity::Attention);
+        assert_eq!(cwd(&state, 0), "/work/a");
+    }
+
+    #[test]
+    fn a_record_without_a_directory_from_a_live_hook_shell_keeps_the_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        // The hook shell 21 is still alive when its record is read.
+        let table = Table::with(&[(10, 1), (20, 10), (21, 20)]);
+        let (mut tracker, path) = shell_tab(temp.path(), &table);
+        let now = Instant::now();
+        tracker.tick(now, true);
+        append(
+            &path,
+            &record("s", "/work/a", "UserPromptSubmit", "working", &[99, 20, 10]),
+        );
+        append(
+            &path,
+            &record("s", "", "PermissionRequest", "attention", &[21, 20, 10]),
+        );
+        tracker.tick(now + Duration::from_millis(200), true);
+        let state = state(&mut tracker);
+        assert_eq!(state.sessions.len(), 1);
+        assert_eq!(cwd(&state, 0), "/work/a");
+    }
+
+    #[test]
     fn foreign_tmux_exited_and_other_tab_processes_are_not_claimed() {
         let temp = tempfile::tempdir().unwrap();
         // Tab A's shell 10; tab B's shell 40 with Claude Code 41; a tmux server

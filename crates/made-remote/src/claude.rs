@@ -833,11 +833,18 @@ impl OwnedSessions {
                 if self.sessions.len() >= made_bridge::state::MAX_SESSIONS {
                     return;
                 }
+                // A record caught while its hook shell lives anchors there,
+                // beside the session it belongs to, and may name no directory.
+                let known = self
+                    .sessions
+                    .iter()
+                    .find(|session| session.id == record.session_id)
+                    .and_then(|session| session.cwd.clone());
                 self.sessions.push(Session {
                     anchor,
                     chain: Vec::new(),
                     id: record.session_id.clone(),
-                    cwd: None,
+                    cwd: known,
                     hook_moved_at: None,
                     hook: ClaudeActivity::Idle,
                     title: String::new(),

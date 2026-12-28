@@ -82,8 +82,12 @@ where
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Input {
     pub session_id: String,
+    /// Empty for an event inside a subagent: it carries the session's id with
+    /// the subagent's directory, which may be a worktree of its own.
     pub cwd: String,
     pub event: String,
+    /// What a session start came from. Decides the status, never recorded.
+    pub source: String,
     pub notification: String,
     /// Sanitized and capped; empty when the event carries no title.
     pub title: String,
@@ -97,10 +101,16 @@ impl Input {
         if session_id.is_empty() {
             session_id = fallback_session.unwrap_or("").to_string();
         }
+        let in_subagent = !text_of(event, &["agent_id", "agentId"]).is_empty();
         Self {
             session_id,
-            cwd: text_of(event, &["cwd"]),
+            cwd: if in_subagent {
+                String::new()
+            } else {
+                text_of(event, &["cwd"])
+            },
             event: text_of(event, &["hook_event_name", "hookEventName"]),
+            source: text_of(event, &["source"]),
             notification: text_of(event, &["notification_type", "notificationType"]),
             title: sanitize_title(&text_of(event, &["session_title", "sessionTitle"])),
         }
@@ -111,6 +121,10 @@ impl Input {
 /// status, and `None` means the event is not recorded.
 pub fn status_of(input: &Input) -> Option<&'static str> {
     match input.event.as_str() {
+        // Compacting starts no session and moves none. Claude Code reports it
+        // under the session's id for a subagent's context too, with the
+        // subagent's directory.
+        "SessionStart" if input.source == "compact" => None,
         "SessionStart" | "Stop" => Some("idle"),
         "UserPromptSubmit" => Some("working"),
         "PermissionRequest" => Some("attention"),
@@ -316,6 +330,7 @@ mod tests {
                 session_id: "s".into(),
                 cwd: "/w".into(),
                 event: "Notification".into(),
+                source: String::new(),
                 notification: "idle_prompt".into(),
                 title: String::new(),
             }

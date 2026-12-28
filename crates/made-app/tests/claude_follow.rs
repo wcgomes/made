@@ -761,6 +761,21 @@ fn the_directory_is_the_cwd_of_the_latest_owned_record_of_any_event() {
     assert_eq!(tab.directory().as_deref(), Some("/elsewhere"));
 }
 
+/// The hook leaves the directory out for an event inside a subagent.
+#[test]
+fn a_record_without_a_directory_changes_the_status_and_not_the_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = spool(&temp);
+    let mut reader = SpoolReader::new(&path);
+    let tree = shell_tree();
+    let mut tab = ClaudeTab::new(ROOT, false);
+    append(&path, &line("s", "/work", "UserPromptSubmit", "working"));
+    append(&path, &line("s", "", "PermissionRequest", "attention"));
+    tab.ingest(reader.poll(), tree.parent());
+    assert_eq!(tab.dots(), vec![ClaudeActivity::Attention]);
+    assert_eq!(tab.directory().as_deref(), Some("/work"));
+}
+
 #[test]
 fn with_two_sessions_the_most_recently_active_one_supplies_the_directory() {
     let tree = Tree::new(&[(ROOT, 50), (CLAUDE, ROOT), (210, ROOT)]);

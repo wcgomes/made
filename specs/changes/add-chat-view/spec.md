@@ -538,6 +538,94 @@ Claude Code MUST be an integrated-TUI catalog entry after Grok. Detecting it MUS
 - When the user types `claude` in that shell and does not choose the Claude Code button
 - Then Made does not launch Claude Code on its own, the typed claude starts normally with Made's session-only plugin loaded, and the shell remains a valid way to start Claude Code
 
+### Requirement: Claude Code session events
+
+<!-- specs/claude-code-session-follow.md -->
+The shipped plugin's hook MUST run asynchronously for these Claude Code events: session start, session end, prompt submission, turn stop, turn stop failure, permission request, notification, and working-directory change. The hook MUST be a native executable built for the local client target it ships with, MUST run on macOS arm64 and Linux glibc x64, and SHOULD run on Windows x64; where Claude Code on Windows cannot run the hook, Windows MUST fail open with session-status hooks reported unavailable. Running the hook MUST NOT require an interpreter, language runtime or separately installed package. The hook MUST NOT delay, block, deny or alter any prompt, tool, permission or session, MUST write nothing to standard output, and MUST exit successfully for every input and every failure. For each event it MUST append at most one record to the spool of the Made tab whose environment started that Claude Code, and MUST write nothing when it cannot identify that spool. A session start whose source is the compaction of a context starts no session and moves none, and Claude Code reports it under the session's id for the context of a subagent too, with the subagent's directory: the hook MUST write no record for it. An event inside a subagent MUST be recorded with an empty working directory, and a record with an empty working directory MUST NOT change the directory of the session. A record MUST carry only the time, the Claude Code session id, the working directory that event reports, the event kind, the notification type, the derived status, the session title when the event carries one, and the process ancestry needed by `Claude Code session ownership and liveness`; it MUST NOT carry prompt text, tool names, tool inputs or outputs, notification message text, transcript paths or contents, model output, environment values, or any other payload field. The derived status MUST be: session start is idle, except for a compaction as above; prompt submission is working; permission request is attention; a permission-prompt notification is attention; an idle-prompt notification is idle; turn stop is idle; turn stop failure is error; working-directory change keeps the session's current status; session end ends the session. A session title carried by an event, such as the first prompt submission after the user renames the session, is untrusted and MUST be sanitized by replacing control characters and newlines with spaces and removing bidirectional and format control characters and truncated to at most 120 characters before it is recorded. Each spool MUST be in Made's private per-user application directory and readable and writable only by the current user (directory mode 0700 and file mode 0600 on POSIX), MUST NOT follow a symlink, MUST stay at or below 1 MiB, and MUST NOT receive a record larger than 4 KiB. A full, missing or unwritable spool MUST NOT block or fail Claude Code, and reaching the size bound MUST NOT stop later events from being applied. Made MUST apply only records appended after the tab started, MUST ignore malformed, truncated or oversized records without moving the explorer or changing presentation, MUST delete a tab's spool when the tab closes, MUST never apply a spool owned by another Made instance or an earlier run, and MUST remove a leftover spool only when the Made instance that owns it is no longer running, leaving every concurrently running instance's spools intact.
+
+#### Scenario: Prompt submission is recorded without the prompt
+
+- Given Claude Code with Made's plugin is running in a local tab
+- When the user submits a prompt containing a unique marker string
+- Then the tab's spool gains one record with status working and the session id and directory, and the marker string appears in no spool, log, diagnostics row or copied diagnostics report
+
+#### Scenario: Permission request and notifications
+
+- Given a Claude Code session is working in a local tab and the status protocol is unavailable
+- When Claude Code requests a permission, later raises a permission-prompt notification, and later an idle-prompt notification
+- Then the session's dot becomes attention on the request without waiting for the notification, stays attention on the permission-prompt notification, and becomes idle on the idle-prompt notification
+
+#### Scenario: Turn stop and stop failure
+
+- Given a Claude Code session is working in a local tab and the status protocol is unavailable
+- When the turn stops, and in another turn the stop fails
+- Then the dot is idle after the stop and attention after the failure
+
+#### Scenario: Hook never blocks Claude Code
+
+- Given the tab's spool is unwritable, its size bound is reached, or the hook receives malformed input
+- When Claude Code fires any registered event
+- Then Claude Code continues without delay, denial or visible error, the hook writes nothing to standard output and exits successfully, and later events are applied once the spool is writable again
+
+#### Scenario: Spool is private and bounded
+
+- Given Made is running on a POSIX system with Claude Code sessions in two tabs
+- When the spools are inspected after many events
+- Then each spool is in Made's private per-user directory with directory mode 0700 and file mode 0600, no spool exceeds 1 MiB, no record exceeds 4 KiB, and no symlinked spool path was written
+
+#### Scenario: Stale, malformed and earlier records are ignored
+
+- Given a tab's spool contains records written before the tab started, a truncated record and a malformed record, spools remain from an earlier Made run that has exited, and a second Made instance is running with its own spools
+- When Made ingests the spool and starts up
+- Then none of those records moves the explorer or changes presentation, the exited run's spools are removed without being applied, and the second instance's spools are neither applied nor removed
+
+#### Scenario: Closing the tab removes its spool
+
+- Given a local tab with a Claude Code spool
+- When the user closes the tab
+- Then that tab's spool is deleted and other tabs' spools are unchanged
+
+#### Scenario: Compacting a subagent's context moves nothing
+
+- Given a live owned Claude Code session is working in a local tab, and one of its subagents works in a worktree of its own
+- When the context of the subagent is compacted, and later the context of the session itself
+- Then the spool gains no record, the explorer stays on the session's directory, and the hook-derived status stays working
+
+#### Scenario: A subagent asks for permission in its own worktree
+
+- Given a live owned Claude Code session in a local tab, and one of its subagents works in a worktree of its own
+- When the subagent requests a permission
+- Then the hook-derived status becomes attention and the explorer stays on the session's directory
+
+### Requirement: Claude Code session ownership and liveness
+
+<!-- specs/claude-code-session-follow.md -->
+A Claude Code session MUST belong to a tab only when the Claude Code process that ran its hook is that tab's terminal process or a descendant of it within 32 parent hops, determined from live process ancestry when Made ingests the record. Records whose Claude Code process is outside the tab, has already exited at first ingestion, or cannot be resolved MUST be ignored. Each live owned Claude Code process MUST have at most one current session: a session start with a new session id from the same process, after a clear, resume or fork, MUST replace that process's previous session without leaving a second dot. A session MUST stop being live when its session end is recorded or when its Claude Code process exits, and Made MUST check owned processes for exit about once a second. Separate Claude Code processes in one tab MUST remain separate sessions.
+
+#### Scenario: Claude Code in another tab is not claimed
+
+- Given tab A is a plain shell and the user runs `claude` in tab B
+- When tab B's Claude Code starts, receives prompts and changes directory
+- Then tab A's label, dots and explorer root never change, and only tab B follows its own session
+
+#### Scenario: Claude Code outside Made is not claimed
+
+- Given a Claude Code process outside every Made tab's process tree whose environment was copied from a Made shell tab, including one started inside a tmux server that runs outside the tab's process tree
+- When that Claude Code fires hook events into the copied tab's spool
+- Then no tab claims the session, and no label, dot or explorer root changes
+
+#### Scenario: Clear starts a new session id
+
+- Given a live owned Claude Code session in a tab
+- When the user runs `/clear` and Claude Code starts a new session id from the same process
+- Then the new session replaces the previous one, the tab shows one Claude Code dot rather than two, and the explorer stays on the session directory
+
+#### Scenario: Exit without session end
+
+- Given a live owned Claude Code session whose process is killed before any session end is recorded
+- When Made's liveness check runs
+- Then within about one second the session stops being live and its dot is removed
+
 ### Requirement: Claude Code privacy and observation boundary
 
 <!-- specs/claude-code-session-follow.md -->
