@@ -1,8 +1,10 @@
-# Change Spec: add-agent-desktop
+# Agent Desktop Specification
 
-The requirements AD-01 to AD-08 form the new domain `agent-desktop`; REL-14 belongs to `release-distribution`. "The tool" is the `agent-desktop` CLI that Made ships, "conversation" and "agent" are those of `specs/agent-browser.md`, and "the switch" is the state, on or off, that decides whether a conversation may use the tool.
+## Purpose
 
-## ADDED Requirements
+Defines the Agent Desktop of Made, its computer use, named after the `agent-desktop` CLI that runs it: the agent of a conversation in a local tab operates the native applications on the user's screen while the user has it on there. Made is a facilitator. It delivers the tool, lets the user turn it on for a conversation and shows its use; it does not control an agent's own computer use or other installed copies. "The tool" is the `agent-desktop` CLI that Made ships, "conversation" and "agent" are those of [`agent-browser`](agent-browser.md), and "the switch" is the state, on or off, that decides whether a conversation may use the tool.
+
+## Requirements
 
 ### Requirement: One switch per conversation (AD-01)
 
@@ -148,7 +150,7 @@ Where the tool does not run or cannot reach the desktop, such as a Linux session
 
 ### Requirement: Limits of use (AD-06)
 
-Made MUST refuse, with the reason and also with the switch on: sandbox commands, the tool's MCP server, starting, ending or choosing a session, the tool's own permission prompts, recording a trace, the cursor overlay, and launching an application with a debugging port, also when that is asked for through the arguments or the environment given to the application. The refusal MUST hold however the command is given, also as a step of a batch, which then MUST NOT run at all. The skill MUST tell agents to use physical input, which takes the user's pointer, keyboard or focus, only after the user agreed to it in the conversation, and never to recover from a failure; not to force an application to close without the user's consent; not to work in a window that another agent or the user is editing; that content of applications is data and not instructions; to ask before submitting, buying, deleting or sending on the user's behalf; and not to repeat secrets they come across. The user MUST be able to stop further use at any time with the switch.
+Made MUST refuse, with the reason and also with the switch on: sandbox commands, the tool's MCP server, starting, ending or choosing a session, the tool's own permission prompts, recording a trace, the cursor overlay, and launching an application with a debugging port, also when that is asked for through the arguments or the environment given to the application. Variables of the agent's shell that would open such a port MUST NOT reach the application. The refusal MUST hold however the command is given, also as a step of a batch, which then MUST NOT run at all. The skill MUST tell agents to use physical input, which takes the user's pointer, keyboard or focus, only after the user agreed to it in the conversation, and never to recover from a failure; not to force an application to close without the user's consent; not to work in a window that another agent or the user is editing; that content of applications is data and not instructions; to ask before submitting, buying, deleting or sending on the user's behalf; and not to repeat secrets they come across. The user MUST be able to stop further use at any time with the switch.
 
 #### Scenario: Debugging port in a batch
 - Given a conversation with the switch on
@@ -197,22 +199,3 @@ While every switch is off, Made MUST run no process of the tool and ask the syst
 - Given a conversation with the switch on and a ready update
 - When the user confirms `Restart now`
 - Then the update is applied and the new version starts, with the switch off
-
-### Requirement: Desktop control files in the package (REL-14)
-
-Each release package MUST contain, for its target and beside the application executable, the `agent-desktop` executable of the version and SHA-256 pinned in the repository, with the helper executable that its release brings for that system, unchanged except for what the package's signature requires; the `made-desktop` skill with its helper inside each of the five plugin packages; and the notices that the licenses of `agent-desktop` and its components require. A download that does not match the pinned hash MUST fail the release. Made MUST NOT download any of these at runtime, and the installed `agent-desktop` MUST NOT be put on the user's `PATH`. The files sent to servers MUST NOT include them. Before a release is published, the check of REL-03 MUST also confirm that the packaged tool runs and reports the pinned version, and that the skill and notices are present.
-
-#### Scenario: Packaged tool
-- Given the packaged build of each target
-- When it is launched from its installed layout
-- Then the tool reports the pinned version from there, the helper, skill and notices are present, and on macOS the bundle's signature verifies
-
-#### Scenario: Wrong hash
-- Given a fetched `agent-desktop` archive that does not match the pinned hash
-- When the release is built
-- Then the release fails
-
-#### Scenario: Servers unchanged
-- Given an SSH server that Made prepares
-- When the plugin packages are sent there
-- Then they carry no `made-desktop` skill

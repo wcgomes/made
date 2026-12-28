@@ -152,7 +152,7 @@ Contract: AB-12 in [`agent-browser`](../specs/agent-browser.md).
 - **State:** references in one private folder, one random session for each conversation, removed with its last tab and at quit; a later start removes what a killed Made left. Clipboard commands need no permission and are allowed while the switch is on. Nothing about applications reaches log or diagnostics: only the application's name leaves the helper, and it stays in memory for the tooltip.
 - **Content of applications** is untrusted input for the agent. The skill says so; Made cannot enforce it.
 
-Contract: AD-04, AD-06 and AD-07 in [`add-agent-desktop`](../specs/changes/add-agent-desktop/spec.md).
+Contract: AD-04, AD-06 and AD-07 in [`agent-desktop`](../specs/agent-desktop.md).
 
 ## Private state and lifecycle
 

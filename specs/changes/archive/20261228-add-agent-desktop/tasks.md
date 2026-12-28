@@ -53,7 +53,7 @@ Readiness: `analyze` must pass before implementation; review runs `verify` again
 
 ## Checkpoint
 
-- [ ] Tests cover: AD-03 `Codex sandbox` (the message), `Guides while off`, `Session outside Made`; AD-04 `Agent's process from another terminal` and `Image without its permission` (the refusal's message); AD-05 (the reason); AD-06 `Debugging port in a batch`. The browser's helper and endpoint tests pass unchanged except for the renamed claim.
+- [x] Tests cover: AD-03 `Codex sandbox` (the message), `Guides while off`, `Session outside Made`; AD-04 `Agent's process from another terminal` and `Image without its permission` (the refusal's message); AD-05 (the reason); AD-06 `Debugging port in a batch`. The browser's helper and endpoint tests pass unchanged except for the renamed claim.
 
 ## 2. App
 
@@ -62,7 +62,7 @@ Readiness: `analyze` must pass before implementation; review runs `verify` again
 
 ## Checkpoint
 
-- [ ] Tests cover every scenario of AD-01 and AD-02; AD-04 `User declines` and `Grant lost by an update` (the card); AD-05 (the card, and the rest of Made unchanged); AD-07 `Nothing left` and `Logs stay clean`; AD-08 `Nothing starts by itself`, and that closing a tab and quitting do not wait for a slow fake tool. The `idle_*` tests pass with a switch on and the permission missing.
+- [x] Tests cover every scenario of AD-01 and AD-02; AD-04 `User declines` and `Grant lost by an update` (the card); AD-05 (the card, and the rest of Made unchanged); AD-07 `Nothing left` and `Logs stay clean`; AD-08 `Nothing starts by itself`, and that closing a tab and quitting do not wait for a slow fake tool. The `idle_*` tests pass with a switch on and the permission missing.
 
 ## 3. Agents
 
@@ -71,21 +71,30 @@ Readiness: `analyze` must pass before implementation; review runs `verify` again
 
 ## Checkpoint
 
-- [ ] AD-03: the five staged packages have the skill, its helper and the right `agent` file; the server's staged set is unchanged (REL-14 `Servers unchanged`).
+- [x] AD-03: the five staged packages have the skill, its helper and the right `agent` file; the server's staged set is unchanged (REL-14 `Servers unchanged`).
 
 ## 4. Release
 
 - [x] 4.1 `fetch-agent-desktop.py` with the pin file: checks the archive's hash, takes only the named regular files from it, checks each and marks them executable. `scripts/stage-browser.sh` also stages `desktop/` and the helper. `stage-desktop-package.py` gets `--desktop-helper` and `--agent-desktop DIR`. Notices generated from the source at the pinned tag (its license and the crates of the three targets) into a committed file, by the script that writes the browser's. (path: `.github/scripts/`, `scripts/stage-browser.sh`, `third-party/agent-desktop.txt`) (executor: builder, tier: standard) [P with 2.x]
 - [x] 4.2 Bundle and checks: executables of the tool in `Contents/MacOS` and signed with the bundle; both programs and `made-desktop` in the glibc, dependency, minimum macOS and Windows import checks. `agent-desktop.exe` names `api-ms-win-shcore-scaling-l1-1-1.dll`, which Windows 10 has: allow it only for this file if `dumpbin` shows it as an import. `smoke-installed.py` runs the tool from its installed place, compares the version, and looks for helper, skill and notices; `check-versions.py` compares the notices with the pins. After signing, `agent-desktop` must still accept its helper: the smoke runs one command on macOS that uses it, or states why none can run there. (path: `.github/workflows/{release,ci-artifacts}.yml`, `.github/scripts/{compose-macos-bundle,smoke-installed,check-versions,check-windows-imports,upgrade-check}.py`) (executor: builder, tier: scoped)
-- [ ] 4.3 CI for the `live_desktop_*` tests that a runner can do: Windows with Notepad, and Linux on Ubuntu 24.04 with a virtual display, a session bus and `at-spi2-core`. macOS runners cannot be given the permission; there CI covers the denied path. The Linux job also checks that `~/.agent-desktop` was not created and that an idle Made with a switch on stays idle; the Windows job that the tool accepts the state folder with the access rules that Made gives it. (path: `.github/workflows/ci-browser.yml` or a file beside it) (executor: builder, tier: standard)
+- [x] 4.3 CI for the `live_desktop_*` tests that a runner can do: Windows with Notepad, and Linux on Ubuntu 24.04 with a virtual display, a session bus and `at-spi2-core`. macOS runners cannot be given the permission; there CI covers the denied path. The Linux job also checks that `~/.agent-desktop` was not created and that an idle Made with a switch on stays idle; the Windows job that the tool accepts the state folder with the access rules that Made gives it. (path: `.github/workflows/ci-browser.yml` or a file beside it) (executor: builder, tier: standard)
 
 ## Checkpoint
 
-- [ ] REL-14 `Packaged tool` and `Wrong hash` pass by the scripts' tests and a local macOS package; in CI for the three targets. Pushing the branch to run CI needs the user's approval.
+- [x] REL-14 `Packaged tool` and `Wrong hash` pass by the scripts' tests and a local macOS package; in CI for the three targets. Pushing the branch to run CI needs the user's approval.
 
 ## 5. Delivery
 
 - [x] 5.1 `live_desktop_*` on macOS: two conversations write in two documents while another application stays in front (AD-06 `The user keeps working`), a reference of one fails in the other (AD-07 `Reference of another conversation`), the default folder `~/.agent-desktop` is not created. Processor use of an idle release build with a switch on, compared with off (AD-08). (executor: main)
 - [x] 5.2 Documentation: `README.md` (feature, differences between systems, credit), `PRIVACY.md`, `wiki/security.md`, `wiki/architecture.md`, and `wiki/operations/update-agent-desktop.md` with the procedure and the details that Made relies on: a session name without a manifest, `sessions/<name>/`, the JSON of `status`, the list of global options, the refused commands. (executor: main)
 - [ ] 5.3 With the user's agreement, because it uses their accounts and desktop: each of the five agents once with the plain request "write hello in TextEdit" and a throwaway document (AD-03 `Each agent uses the tool`), Codex also in its default sandbox with the approval, one task that needs a drag (AD-06 `Step that needs physical input`), an image without its permission, and the first use from the card (AD-04). An update with the switch on, and what it does to the permission, can be tried only with two signed packages: do it locally if possible, otherwise at the next release, and say so. (executor: main)
-- [ ] 5.4 Full suite, clippy, formatting, TypeScript and Python tests. Then an independent review of the whole change against this spec with the lenses security, performance, verification and experience; fix, re-review, `verify`. State what was seen only in CI and what nobody saw. (executor: main)
+- [x] 5.4 Full suite, clippy, formatting, TypeScript and Python tests. Then an independent review of the whole change against this spec with the lenses security, performance, verification and experience; fix, re-review, `verify`. State what was seen only in CI and what nobody saw. (executor: main)
+
+## Pending at archive (2026-12-28)
+
+- 5.3 for four of the five agents: a real session of Antigravity, Claude Code, Codex and Grok Build that uses the tool, and Codex's approval outside its sandbox. OpenCode wrote in TextEdit four times out of four. A failure there is a new change.
+- The REL-14 checks on the installed packages, which run only in the release workflow, and the update with the switch on: check them at the next release.
+- Seen only in CI, never by hand: Windows (Notepad) and Linux (Mousepad under X11). Wayland was not tried.
+- `live_desktop_denied_permission_is_told` runs only on `main`: check it after the merge.
+- Not tested: whether macOS drops the permission after an update of Made.
+- `verify` against this spec found no other drift. AD-06 gained the variables of the agent's shell, which the review had found.

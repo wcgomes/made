@@ -81,7 +81,7 @@ Panels have no separator lines; cards and gaps do the grouping. The Explorer is 
 
 ## Agent Desktop control
 
-- A computer button left of the globe, or in its place while that one is hidden, turns the agent's computer use on for the conversation on screen. Tabs opened for an agent always have it, a shell tab only while an agent in it names its conversation, SSH tabs never. Contract: AD-01 and AD-02 in [`add-agent-desktop`](../../specs/changes/add-agent-desktop/spec.md).
+- A computer button left of the globe, or in its place while that one is hidden, turns the agent's computer use on for the conversation on screen. Tabs opened for an agent always have it, a shell tab only while an agent in it names its conversation, SSH tabs never. Contract: AD-01 and AD-02 in [`agent-desktop`](../../specs/agent-desktop.md).
 - Dimmed is off, a steady dot on, a pulsing dot in use, and a triangle in `WARNING` means that the permission is missing or that it cannot work here; the tooltip says which, and names the application that the last command named.
 - The card about a missing permission lies over the terminal and takes the pointer and the keyboard there: it starts on the harmless button, Tab stays in it and Escape answers. It leaves the keyboard to another field that has it.
 - Systems differ. macOS needs the Accessibility permission (Device Control and Data Access from macOS 27 on). Linux needs the desktop's accessibility service, `at-spi2-core`, and on Wayland actions that take the pointer or keyboard may not be available. Windows needs nothing. What an application offers to accessibility tools limits what works in it.
