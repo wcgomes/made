@@ -35,6 +35,7 @@ use crate::integrations::{
     contributed_environment, ChatDecl, ChatProcess, FollowKind, IntegrationRef, LaunchCtx,
     PermissionScope, Presentation, Slots, TabInit,
 };
+use crate::rendered_images::ImageService;
 use crate::sanitize::sanitize_display;
 use crate::session_map::SessionActivity;
 use crate::tab_mode::{Claim, Ended, Key, TabMode, TabModes};
@@ -202,7 +203,10 @@ struct Chat {
     finder: Option<Finder>,
     files: Vec<PathBuf>,
     files_for: String,
-    pasted: Option<Receiver<Result<Image, &'static str>>>,
+    /// Images that are being read for the message.
+    pasted: Vec<Receiver<Result<Image, &'static str>>>,
+    /// Images on their way from other servers, by address.
+    loading: Vec<(String, Receiver<Option<Vec<u8>>>)>,
 }
 
 #[derive(Default)]
@@ -624,10 +628,12 @@ impl Workbench {
         if taken.len() == MAX_EVENTS {
             self.wake.wake();
         }
+        let before = chat.id();
         for event in taken {
             chat.begun |= matches!(event, Event::PromptAccepted(..));
             chat.conversation.apply(event);
         }
+        let named = chat.id() != before;
         self.last_activity = now;
         let ended = match chat.conversation.activity() {
             Activity::Ended(error) => Some(error.clone()),
@@ -648,6 +654,10 @@ impl Workbench {
         }
         self.keep_session();
         self.follow_chat();
+        if named {
+            // The agent's first command may come before the next frame.
+            self.sync_browser();
+        }
         self.visible && self.terminal_on_screen()
     }
 
@@ -1669,18 +1679,12 @@ impl Workbench {
             ChatIntent::Paste => return self.paste_into_chat(),
             ChatIntent::OpenLink(url) => return self.offer_terminal_link(&url),
             ChatIntent::OpenFile { path, line } => return self.open_chat_file(&path, line),
-            ChatIntent::OpenPage(_) => {
-                return self.set_notice("Pages from the chat open in a later version.")
+            ChatIntent::OpenPage(path) => return self.open_chat_page(path),
+            ChatIntent::LoadImage(address) => {
+                return self
+                    .load_chat_image(address, |address| ImageService::shared().load_once(address))
             }
-            ChatIntent::LoadImage(_) => {
-                return self.set_notice("Images from the web load in a later version.")
-            }
-            ChatIntent::OpenImage(image) => {
-                return match image.source {
-                    ImageSource::File(path) => self.open_chat_file(path.as_path(), None),
-                    _ => self.set_notice("Only an image that is a file opens on its own."),
-                }
-            }
+            ChatIntent::OpenImage(image) => return self.open_chat_image(image),
             ChatIntent::AttachFiles(paths) => return self.attach_to_chat(paths),
             ChatIntent::FindFiles(query) => return self.find_chat_files(query),
             _ => {}
@@ -1811,6 +1815,92 @@ impl Workbench {
         self.wake.wake();
     }
 
+    /// Show an image of the conversation large, over the chat.
+    fn open_chat_image(&mut self, image: Image) {
+        if let ImageSource::File(path) = &image.source {
+            return self.open_chat_file(path.as_path(), None);
+        }
+        let Some(explorer) = self.explorer.as_mut() else {
+            return self.set_notice("The file view is not available in this tab.");
+        };
+        explorer.open_image(image);
+        self.wake.wake();
+    }
+
+    /// Open a page that the agent wrote in the tab's browser, beside the chat.
+    fn open_chat_page(&mut self, path: PathBuf) {
+        let Some(folder) = self.chat_directory().map(Path::to_path_buf) else {
+            return;
+        };
+        // The browser of this conversation, also when it has just begun.
+        self.sync_browser();
+        let opened = self.browser.open_page(&folder.join(&path), &folder);
+        if let (Err(why), Some(chat)) = (opened, self.modes.chat.as_mut()) {
+            chat.view.page_failed(path, why);
+        }
+        self.wake.wake();
+    }
+
+    /// Load the image at `address`, which the user asked for, on a thread.
+    pub(super) fn load_chat_image(
+        &mut self,
+        address: String,
+        load: impl FnOnce(&str) -> Option<Vec<u8>> + Send + 'static,
+    ) {
+        let wake = self.wake.clone();
+        let Some(chat) = self.modes.chat.as_mut() else {
+            return;
+        };
+        let (sender, loaded) = mpsc::channel();
+        chat.loading.push((address.clone(), loaded));
+        // Without a thread the channel ends, which says that it failed.
+        let _ = std::thread::Builder::new()
+            .name("made-chat-load".to_owned())
+            .spawn(move || {
+                let _ = sender.send(load(&address));
+                wake.wake();
+            });
+    }
+
+    /// Whether the message field is there for the comments on a page, and it is
+    /// known whether it takes their image.
+    pub(crate) fn chat_takes_comments(&self) -> bool {
+        let chat = self.modes.chat.as_ref();
+        self.modes.mode == TabMode::Chat
+            && self.modes.step.is_none()
+            && chat.is_some_and(|chat| {
+                matches!(chat.link, Link::Open { .. }) && chat.conversation.version().is_some()
+            })
+    }
+
+    /// Put the picture of a page and what the user wrote on it into the
+    /// message, or neither.
+    pub(crate) fn put_comments(&mut self, png: Vec<u8>, text: &str) -> Result<(), String> {
+        let label = self.agent_label();
+        let chat = self.modes.chat.as_mut().ok_or("There is no chat.")?;
+        let limits = chat.conversation.capabilities().images.as_ref();
+        let limits = limits.ok_or_else(|| format!("{label} takes no images here."))?;
+        if !limits.media_types.contains(&"image/png") {
+            return Err(format!("{label} does not take this kind of image."));
+        }
+        if png.len() > limits.bytes {
+            return Err(format!("The image is too large for {label}."));
+        }
+        if chat.view.image_count() >= limits.per_prompt {
+            let most = limits.per_prompt;
+            return Err(format!("A message takes at most {most} images."));
+        }
+        chat.view.attach_image(Image {
+            source: ImageSource::Data {
+                media_type: "image/png".into(),
+                bytes: png.into(),
+            },
+            name: None,
+        });
+        chat.view.insert_lines(text);
+        Ok(())
+    }
+
     fn find_chat_files(&mut self, query: String) {
         let Some(folder) = self.chat_directory().map(Path::to_path_buf) else {
             return;
@@ -1831,7 +1921,7 @@ impl Workbench {
         }
     }
 
-    /// Take what the file search and a pasted image have ready.
+    /// Take what the file search has ready, and the images that arrived.
     fn take_chat_files(&mut self) {
         let Some(chat) = self.modes.chat.as_mut() else {
             return;
@@ -1841,14 +1931,24 @@ impl Workbench {
             chat.files_for = found.query;
         }
         let mut notice = None;
-        while let Some(pasted) = chat.pasted.as_ref().map(Receiver::try_recv) {
-            match pasted {
-                Ok(Ok(image)) => chat.view.attach_image(image),
+        let view = &mut chat.view;
+        chat.pasted.retain(|pasted| loop {
+            match pasted.try_recv() {
+                Ok(Ok(image)) => view.attach_image(image),
                 Ok(Err(reason)) => notice = Some(reason),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => chat.pasted = None,
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Disconnected) => return false,
             }
-        }
+        });
+        chat.loading.retain(|(address, loaded)| {
+            let bytes = match loaded.try_recv() {
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Disconnected) => None,
+                Ok(bytes) => bytes,
+            };
+            view.image_loaded(address, bytes.map(Into::into));
+            false
+        });
         if let Some(notice) = notice {
             self.set_notice(notice);
         }
@@ -1877,7 +1977,7 @@ impl Workbench {
             return;
         };
         let (sender, pasted) = mpsc::channel();
-        chat.pasted = Some(pasted);
+        chat.pasted.push(pasted);
         let _ = std::thread::Builder::new()
             .name("made-chat-attach".to_owned())
             .spawn(move || {
@@ -1940,7 +2040,7 @@ impl Workbench {
             return self.set_notice(format!("{label} takes no images here."));
         }
         let (sender, pasted) = mpsc::channel();
-        chat.pasted = Some(pasted);
+        chat.pasted.push(pasted);
         let _ = std::thread::Builder::new()
             .name("made-chat-paste".to_owned())
             .spawn(move || {
@@ -1970,6 +2070,7 @@ impl Workbench {
             .chat_directory()
             .map(Path::to_path_buf)
             .unwrap_or_default();
+        let browser = self.browser.is_available();
         let Some(chat) = self.modes.chat.as_mut() else {
             return;
         };
@@ -1982,7 +2083,7 @@ impl Workbench {
                 files: &chat.files,
                 files_for: &chat.files_for,
                 folder: &folder,
-                browser: false,
+                browser,
             },
         );
         if active {
@@ -2056,6 +2157,55 @@ fn capitalized(text: &str) -> String {
 }
 
 #[cfg(test)]
+impl Workbench {
+    /// Make this a tab in chat mode, with a scripted agent that works in
+    /// `folder`, which the user trusts, and takes `images`.
+    pub(super) fn pretend_chat(
+        &mut self,
+        folder: &Path,
+        conversation: Option<&str>,
+        images: Option<made_chat::ImageLimits>,
+    ) -> made_chat::fake::FakeAgent {
+        if let Ok(Some(coverage)) = self.modes.shared.untrusted(folder) {
+            self.modes.shared.trust(&coverage).unwrap();
+        }
+        let agent = made_chat::fake::FakeAgent::silent();
+        let (sender, events) = mpsc::channel();
+        let open = Open {
+            program: "agent".into(),
+            arguments: Vec::new(),
+            folder: folder.to_path_buf(),
+            environment: Vec::new(),
+            conversation: None,
+            options: Vec::new(),
+        };
+        let connection = agent.open(open, sender, Arc::new(|_| {})).unwrap();
+        agent.say(Event::Opened(made_chat::Opened {
+            conversation: conversation.map(Into::into),
+            version: Some("1".into()),
+            capabilities: made_chat::Capabilities {
+                images,
+                ..Default::default()
+            },
+        }));
+        agent.say(Event::Activity(Activity::Idle(made_chat::Outcome::None)));
+        self.terminal = None;
+        self.modes.mode = TabMode::Chat;
+        self.modes.chat = Some(Box::new(Chat {
+            folder: folder.to_path_buf(),
+            link: Link::Open { connection, events },
+            ..Chat::default()
+        }));
+        self.take_chat_events(Instant::now());
+        agent
+    }
+
+    pub(super) fn chat_view(&mut self) -> &mut ChatView {
+        &mut self.modes.chat.as_mut().unwrap().view
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use made_chat::{Capabilities, ImageLimits, Opened};
     use made_platform::{ClipboardImage, PlatformError};
@@ -2108,7 +2258,7 @@ mod tests {
 
     fn pasted(tab: &mut Workbench) -> Result<Image, &'static str> {
         let chat = tab.modes.chat.as_mut().unwrap();
-        let pasted = chat.pasted.take().expect("an image on its way");
+        let pasted = chat.pasted.pop().expect("an image on its way");
         pasted.recv_timeout(Duration::from_secs(10)).unwrap()
     }
 
@@ -2135,11 +2285,26 @@ mod tests {
 
         takes_images(&mut tab, None);
         tab.paste_from(&mut Copied(None, picture()));
-        assert!(tab.modes.chat.as_ref().unwrap().pasted.is_none());
+        assert!(tab.modes.chat.as_ref().unwrap().pasted.is_empty());
         assert!(tab.notice().unwrap().contains("takes no images"));
 
         tab.paste_from(&mut Copied(None, None));
         assert!(tab.notice().unwrap().contains("no readable text or image"));
+    }
+
+    #[test]
+    fn several_images_on_their_way_all_arrive() {
+        let mut tab = chat_tab(Path::new("/"));
+        for _ in 0..2 {
+            tab.paste_from(&mut Copied(None, picture()));
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !tab.modes.chat.as_ref().unwrap().pasted.is_empty() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+            tab.take_chat_files();
+        }
+        assert_eq!(tab.chat_view().image_count(), 2);
     }
 
     #[test]

@@ -37,6 +37,8 @@ pub enum Intent {
     OpenFile(PathBuf),
     /// Replace the file view with the diff of a changed file.
     OpenDiff(DiffTarget),
+    /// Replace the file view with an image that is no file.
+    OpenImage(made_chat::Image),
     /// Reload the file from disk.
     Refresh,
     /// Close the workspace tab.

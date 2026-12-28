@@ -4,6 +4,12 @@ pub mod diagnostics;
 pub(crate) mod launch;
 pub(crate) mod tab;
 
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Sender;
+
+use made_chat::opencode::Instruction;
+use made_chat::{ChatError, Connection, Event, Open, Waker};
+use made_platform::Platform as _;
 use made_remote::sessions::SessionProgram;
 
 use super::{
@@ -44,7 +50,7 @@ impl Integration for OpenCode {
     /// asks by the agent's rules whichever window shows it.
     fn chat(&self) -> Option<ChatDecl> {
         Some(ChatDecl {
-            open: made_chat::opencode::open,
+            open: open_chat,
             process: ChatProcess::Shared,
             options: &[],
             permission: PermissionScope::Conversation,
@@ -106,6 +112,43 @@ impl Integration for OpenCode {
     }
 }
 
+/// The name of the instruction, which Made's plugin gives it too.
+const BROWSER_ENTRY: &str = "made-browser";
+
+/// Open the chat with what the plugin tells the agent from OpenCode's own
+/// interface, which does not run then: when to use the browser, and where the
+/// skill is.
+fn open_chat(
+    open: Open,
+    events: Sender<Event>,
+    waker: Waker,
+) -> Result<Box<dyn Connection>, ChatError> {
+    let instruction = browser_skill().map(|skill| Instruction {
+        key: BROWSER_ENTRY,
+        text: browser_instruction(&skill),
+    });
+    made_chat::opencode::open_instructed(open, instruction, events, waker)
+}
+
+/// The skill in the plugin package of this build, if it has the browser.
+fn browser_skill() -> Option<PathBuf> {
+    let paths = made_platform::host_platform().app_paths().ok()?;
+    let package = paths.plugin_package_dir("opencode-made")?;
+    let skill = package.join("skills").join("made-browser").join("SKILL.md");
+    skill.is_file().then_some(skill)
+}
+
+/// The words of `browserInstruction` in the plugin.
+fn browser_instruction(skill: &Path) -> String {
+    let skill = serde_json::Value::from(skill.to_string_lossy());
+    format!(
+        "While this conversation is open in Made, a terminal app, it has a real browser beside it, \
+         which the user sees and can use too. To open, look at, test or debug a web page, or when \
+         the user speaks of the browser, first read {skill} and use the program it describes. \
+         OpenCode's own `browser` skill and `tools.browser` need its desktop app instead."
+    )
+}
+
 /// Whether OpenCode is active in a workspace tab.
 ///
 /// A connected bridge covers both a directly launched TUI and a shell where
@@ -130,6 +173,26 @@ pub fn hold_label(model: &mut AppModel, id: WorkspaceId) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both give it under the same name: other words would only take turns.
+    #[test]
+    fn the_chat_tells_the_agent_of_the_browser_as_the_plugin_does() {
+        let plugin = include_str!("../../../../../plugins/opencode-made/src/integration.ts");
+        assert!(plugin.contains(&format!("BROWSER_ENTRY = \"{BROWSER_ENTRY}\"")));
+        let start = plugin.find("export function browserInstruction").unwrap();
+        let body = &plugin[start..];
+        let body = &body[body.find("return (").unwrap() + 8..body.find(");").unwrap()];
+        let words: String = body
+            .lines()
+            .map(|line| line.trim().trim_end_matches(" +"))
+            .filter(|line| !line.is_empty())
+            .map(|line| &line[1..line.len() - 1])
+            .collect();
+        let skill = r#"/a "b"/SKILL.md"#;
+        let written = serde_json::to_string(skill).unwrap();
+        let words = words.replace("${JSON.stringify(skill)}", &written);
+        assert_eq!(browser_instruction(Path::new(skill)), words);
+    }
 
     #[test]
     fn workspace_tab_icon_follows_connection_or_a_live_direct_tui() {

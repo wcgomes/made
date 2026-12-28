@@ -92,3 +92,64 @@ fn a_message_over_the_limit_keeps_its_ends_and_the_next_one_arrives() {
     assert!(start.len() + end.len() <= 8 * 1024);
     assert_eq!(next, b"next");
 }
+
+fn with_image(id: &str, size: usize) -> Item {
+    let mut message = UserMessage::default();
+    message.images.push(Image {
+        source: ImageSource::Data {
+            media_type: "image/png".into(),
+            bytes: vec![0; size].into(),
+        },
+        name: None,
+    });
+    Item::new(id, ItemKind::User(message), ItemState::Done)
+}
+
+#[test]
+fn the_oldest_images_of_a_conversation_leave_when_there_are_too_many() {
+    let part = MAX_IMAGES / 4;
+    let mut chat = Conversation::new();
+    let has = |chat: &Conversation, id: &str| match &chat.item(&id.into()).unwrap().kind {
+        ItemKind::User(message) => match &message.images[0].source {
+            ImageSource::Data { bytes, .. } => {
+                assert_eq!(bytes.len(), part);
+                true
+            }
+            source => {
+                assert_eq!(*source, ImageSource::Missing);
+                false
+            }
+        },
+        _ => unreachable!(),
+    };
+    chat.apply(Event::History {
+        parent: None,
+        items: ["a", "b", "c"].map(|id| with_image(id, part)).into(),
+        more: true,
+    });
+    let before = chat.item(&"a".into()).unwrap().revision();
+    chat.apply(Event::Item(with_image("d", part)));
+    assert!(has(&chat, "a"));
+    // The same again adds nothing.
+    chat.apply(Event::Item(with_image("d", part)));
+    assert!(has(&chat, "a"));
+    let change = chat.apply(Event::Item(with_image("e", part)));
+    let changed: Vec<&str> = change.items.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(changed, ["e", "a"]);
+    assert!(!has(&chat, "a") && has(&chat, "b"));
+    assert_ne!(chat.item(&"a".into()).unwrap().revision(), before);
+    // Older ones do not take the place of newer ones.
+    chat.apply(Event::Older {
+        parent: None,
+        items: ["x", "y"].map(|id| with_image(id, part)).into(),
+        more: false,
+    });
+    assert!(!has(&chat, "x") && !has(&chat, "y") && has(&chat, "b") && has(&chat, "e"));
+    // Those that left with their list count no more.
+    chat.apply(Event::History {
+        parent: None,
+        items: ["1", "2", "3", "4"].map(|id| with_image(id, part)).into(),
+        more: false,
+    });
+    assert!(["1", "2", "3", "4"].iter().all(|id| has(&chat, id)));
+}

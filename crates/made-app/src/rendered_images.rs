@@ -402,6 +402,14 @@ fn recognize(bytes: &[u8]) -> Option<Content> {
     Some(Content::Raster(raster))
 }
 
+/// The kind of the image in `bytes`, for a view of its own.
+pub(crate) fn image_kind(bytes: &[u8]) -> Option<MediaKind> {
+    Some(match recognize(bytes)? {
+        Content::Raster(format) => MediaKind::Image(format),
+        Content::Svg => MediaKind::Svg,
+    })
+}
+
 /// Whether `bytes` are XML text whose first element is `svg`.
 fn is_svg(bytes: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(bytes) else {
@@ -835,6 +843,15 @@ impl ImageService {
     pub fn allow_remote() {
         // A second call changes nothing.
         let _ = Self::shared().fetch.set(Arc::new(PlatformFetch));
+    }
+
+    /// The image at `url` that the user asked for, with the rules and limits of
+    /// any other but kept nowhere here. Waits for the network.
+    pub(crate) fn load_once(&self, url: &str) -> Option<Vec<u8>> {
+        let sent = url.split_once('#').map_or(url, |(sent, _)| sent);
+        image_fetch::check_url(sent).ok()?;
+        let bytes = self.fetch.get()?.fetch(sent, FETCH_SHARE).result.ok()?;
+        (bytes.len() <= MAX_BODY_BYTES && recognize(&bytes).is_some()).then_some(bytes)
     }
 
     /// Bytes in the session cache.
@@ -2065,6 +2082,43 @@ mod tests {
             budget: Mutex::default(),
             served: AtomicU64::new(0),
         })
+    }
+
+    #[test]
+    fn one_image_loads_with_the_rules_of_the_others_and_is_not_kept() {
+        struct Answers(Mutex<Vec<(String, u64)>>);
+        impl Fetch for Answers {
+            fn fetch(&self, url: &str, budget: u64) -> Fetched {
+                locked(&self.0).push((url.to_owned(), budget));
+                let result = match url.rsplit('/').next() {
+                    Some("a.png") => Ok(b"\x89PNG\r\n\x1a\n".to_vec()),
+                    Some("page") => Ok(b"<html></html>".to_vec()),
+                    Some("huge.bmp") => Ok([b"BM".as_slice(), &vec![0; MAX_BODY_BYTES]].concat()),
+                    _ => Err(FetchError::BudgetExceeded),
+                };
+                Fetched {
+                    downloaded: 0,
+                    result,
+                }
+            }
+        }
+        let answers = Arc::new(Answers(Mutex::default()));
+        let service = ImageService::new(Arc::clone(&answers) as Arc<dyn Fetch>);
+        assert!(service
+            .load_once("https://example.org/a.png#part")
+            .is_some());
+        for refused in ["page", "huge.bmp", "other"] {
+            let url = format!("https://example.org/{refused}");
+            assert_eq!(service.load_once(&url), None, "{refused}");
+        }
+        assert_eq!(service.load_once("file:///etc/a.png"), None);
+        let asked = locked(&answers.0);
+        assert_eq!(asked.len(), 4);
+        assert_eq!(
+            asked[0],
+            ("https://example.org/a.png".to_owned(), FETCH_SHARE)
+        );
+        assert_eq!(service.cached_bytes(), 0);
     }
 
     #[test]

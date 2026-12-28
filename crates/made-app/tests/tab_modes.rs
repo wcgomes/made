@@ -32,14 +32,14 @@ use made_app::session_map::SessionActivity;
 use made_app::tab_mode::{TabMode, TabModes};
 use made_app::tui::ResumeSession;
 use made_app::ui::workspace_tab_summaries;
-use made_app::workbench::{tab_mode_action_id, Reply};
+use made_app::workbench::{tab_mode_action_id, LeftSurface, Reply};
 use made_app::workspace::{LaunchPlan, WorkspaceLaunch, WorkspaceSource};
 use made_app::{TerminalTarget, Workbench};
 use made_chat::fake::FakeAgent;
 use made_chat::{
     Action, Activity, AgentOption, Answer, AnswerText, Capabilities, ChatError, Choice, Connection,
-    Effect, Event, Item, ItemKind, ItemState, Lasts, Open, Opened, OptionKind, OptionValue,
-    Outcome, Prompt, Reason, Request, RequestKind, Task, TaskKind, Waker,
+    Effect, Event, Image, ImageSource, Item, ItemKind, ItemState, Lasts, Open, Opened, OptionKind,
+    OptionValue, Outcome, Prompt, Reason, Request, RequestKind, Task, TaskKind, Waker,
 };
 use made_remote::sessions::SessionProgram;
 
@@ -1139,8 +1139,34 @@ fn the_tab_carries_out_what_the_user_does_in_the_chat() {
     });
     it.act(id, ChatIntent::OpenLink("https://example.com/".to_owned()));
     assert!(it.tab(id).url_card().is_some());
-    it.act(id, ChatIntent::OpenPage("page.html".into()));
-    assert!(it.tab(id).notice().unwrap().contains("later version"));
+    // An image that is no file opens over the chat too.
+    let bitmap = {
+        let mut file = b"BM".to_vec();
+        file.extend(58_u32.to_le_bytes());
+        file.extend([0; 4]);
+        file.extend(54_u32.to_le_bytes());
+        file.extend(40_u32.to_le_bytes());
+        file.extend([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 24, 0]);
+        file.resize(58, 0);
+        file
+    };
+    it.act(
+        id,
+        ChatIntent::OpenImage(Image {
+            source: ImageSource::Data {
+                media_type: "image/bmp".into(),
+                bytes: bitmap.into(),
+            },
+            name: Some("screen.bmp".into()),
+        }),
+    );
+    it.wait(|it| {
+        it.app
+            .explorer(id)
+            .media()
+            .is_some_and(|it| !it.is_loading())
+    });
+    assert_eq!(it.tab(id).left_surface(), LeftSurface::Preview);
 }
 
 // ---- CV-11 ----

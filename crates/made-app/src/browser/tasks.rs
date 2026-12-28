@@ -205,7 +205,7 @@ impl TaskRunner {
         };
         self.end_failed();
         Some(done.map(|()| {
-            let address = normalize_address(&lock(&self.shared.page).url);
+            let address = opened_again(&lock(&self.shared.page).url);
             Task::Open(address.unwrap_or_else(|| "about:blank".to_owned()))
         }))
     }

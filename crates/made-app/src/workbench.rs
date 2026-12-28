@@ -12496,6 +12496,281 @@ mod tests {
         assert_eq!(panel.comments(), [""]);
     }
 
+    fn chat_images() -> made_chat::ImageLimits {
+        made_chat::ImageLimits {
+            bytes: 1 << 20,
+            per_prompt: 1,
+            media_types: &["image/png"],
+        }
+    }
+
+    #[test]
+    fn comments_go_into_the_field_of_the_chat_and_are_not_sent() {
+        use crate::browser::BrowserLayout;
+        if crate::isolated_home::isolated(
+            "workbench::tests::comments_go_into_the_field_of_the_chat_and_are_not_sent",
+        ) {
+            return;
+        }
+        let mut panel = Commenting::new(BrowserLayout::Full);
+        let folder = panel._temp.path().to_path_buf();
+        let agent = panel
+            .bench
+            .pretend_chat(&folder, Some("one"), Some(chat_images()));
+        panel.bench.chat_view().insert_text("Please fix:");
+        assert_eq!(panel.add(), "", "nothing is marked");
+        assert_eq!(panel.bench.chat_view().image_count(), 0);
+        panel.click_page(10.0, 10.0);
+        panel.write("too low");
+        assert_eq!(panel.add(), "");
+
+        // The panel moves beside the chat, whose field has the keyboard.
+        assert!(panel.bench.browser().feedback.is_none());
+        assert_eq!(panel.bench.browser().layout(), BrowserLayout::Split);
+        panel.idle();
+        let expected = "Please fix:\nComments on https://example.com/ (the numbers are in the \
+                        image):\n1. too low";
+        let field = panel.bench.chat_view().field_id();
+        assert!(panel.ctx.memory(|memory| memory.has_focus(field)));
+        let (text, images) = panel.bench.chat_view().draft();
+        assert_eq!(text, expected);
+        let [made_chat::Image {
+            source: made_chat::ImageSource::Data { media_type, bytes },
+            ..
+        }] = images
+        else {
+            panic!("{images:?}");
+        };
+        assert_eq!(media_type.as_str(), "image/png");
+        assert!(bytes.starts_with(b"\x89PNG"));
+        // Typing goes on after it. Nothing was sent, and no file was made.
+        panel.write(" now");
+        let (text, _) = panel.bench.chat_view().draft();
+        assert_eq!(text, format!("{expected} now"));
+        assert!(agent.taken().is_empty());
+        assert_eq!(panel.bench.chat_sent_at(), None, "not an Enter");
+        let temp = panel.bench.paths.as_ref().unwrap().temp_dir.clone();
+        assert!(!temp.join("clipboard-images").exists());
+        let report = panel.bench.sanitized_diagnostics_text();
+        for secret in ["too low", "Please fix", "example.com"] {
+            assert!(!report.contains(secret), "{secret} in {report}");
+        }
+
+        // Nothing is lost when the message does not take the image.
+        let tiny = made_chat::ImageLimits {
+            bytes: 8,
+            ..chat_images()
+        };
+        for (limits, why) in [
+            (Some(chat_images()), "takes at most 1 images"),
+            (Some(tiny), "too large"),
+            (None, "takes no images"),
+        ] {
+            let mut panel = Commenting::new(BrowserLayout::Split);
+            let _agent = panel.bench.pretend_chat(&folder, Some("one"), limits);
+            if why.contains("at most") {
+                panel.bench.chat_view().attach_image(images_of_one_pixel());
+            }
+            panel.click_page(10.0, 10.0);
+            panel.write("here");
+            let before = panel.bench.chat_view().image_count();
+            panel.add();
+            assert_eq!(panel.comments(), ["here"], "{why}");
+            assert!(text_rect(&panel.idle(), why).is_some(), "{why}");
+            assert_eq!(panel.bench.chat_view().draft().0, "");
+            assert_eq!(panel.bench.chat_view().image_count(), before);
+        }
+
+        // The agent ended.
+        let mut panel = Commenting::new(BrowserLayout::Split);
+        let agent = panel
+            .bench
+            .pretend_chat(&folder, Some("one"), Some(chat_images()));
+        panel.click_page(10.0, 10.0);
+        agent.say(made_chat::Event::Activity(made_chat::Activity::Ended(
+            made_chat::Reason::Ended.into(),
+        )));
+        panel.bench.tick(&panel.ctx.clone());
+        panel.add();
+        let feedback = panel.bench.browser().feedback.as_ref().unwrap();
+        assert!(feedback.problem.is_none(), "the button is disabled");
+        assert_eq!(panel.comments(), [""]);
+        assert_eq!(panel.bench.chat_view().image_count(), 0);
+    }
+
+    fn images_of_one_pixel() -> made_chat::Image {
+        let png = made_platform::ClipboardImage::new(1, 1, vec![255; 4]).unwrap();
+        made_chat::Image {
+            source: made_chat::ImageSource::Data {
+                media_type: "image/png".into(),
+                bytes: png.to_png().unwrap().into(),
+            },
+            name: None,
+        }
+    }
+
+    #[test]
+    fn a_page_and_an_image_open_from_the_conversation_when_the_user_asks() {
+        use crate::browser::BrowserLayout;
+        if crate::isolated_home::isolated(
+            "workbench::tests::a_page_and_an_image_open_from_the_conversation_when_the_user_asks",
+        ) {
+            return;
+        }
+        let (temp, mut bench, writes) = browser_workbench();
+        let folder = temp.path().join("work");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("report.html"), "<script>1</script>").unwrap();
+        std::fs::write(temp.path().join("other.html"), "<p>").unwrap();
+        bench.terminal_target = TerminalTarget::Tui(crate::integrations::CLAUDE_CODE);
+        let agent = bench.pretend_chat(&folder, Some("one"), None);
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut panel = Commenting {
+            _temp: temp,
+            ctx,
+            bench,
+            writes,
+            size: egui::vec2(1000.0, 600.0),
+        };
+        let wrote = |path: &str| {
+            let mut tool = made_chat::Tool::new(made_chat::ToolUse::Edit(vec![path.into()]));
+            tool.changes = vec![made_chat::FileChange {
+                path: path.into(),
+                kind: made_chat::FileChangeKind::Added,
+                diff: made_chat::Diff::Unknown,
+            }];
+            made_chat::Event::Item(made_chat::Item::new(
+                path,
+                made_chat::ItemKind::Tool(Box::new(tool)),
+                made_chat::ItemState::Done,
+            ))
+        };
+        let show = |panel: &mut Commenting, event| {
+            agent.say(event);
+            panel.bench.tick(&panel.ctx.clone());
+            for _ in 0..4 {
+                panel.idle();
+            }
+        };
+        // One outside of the agent's folder says so in its place.
+        show(&mut panel, wrote("../other.html"));
+        panel.press_text("Open page");
+        assert_eq!(panel.bench.browser().layout(), BrowserLayout::Hidden);
+        assert!(text_rect(&panel.idle(), "outside the agent's folder").is_some());
+        show(
+            &mut panel,
+            made_chat::Event::History {
+                parent: None,
+                items: Vec::new(),
+                more: false,
+            },
+        );
+        show(&mut panel, wrote("report.html"));
+        assert!(
+            !panel.bench.browser().page().busy,
+            "nothing opens by itself"
+        );
+        panel.press_text("Open page");
+        assert_eq!(panel.bench.browser().layout(), BrowserLayout::Split);
+        assert_eq!(panel.bench.left_surface(), LeftSurface::Terminal);
+        // There is no program behind it here, so it keeps what failed to open.
+        let started = Instant::now();
+        while panel.bench.browser().page().url.is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let url = panel.bench.browser().page().url;
+        assert!(url.starts_with("file:///") && url.ends_with("/work/report.html"));
+        let (pool, tab) = panel.bench.browser().joined().unwrap();
+        assert_eq!(pool.shown(*tab).unwrap().id, "one");
+        panel.press("terminal");
+
+        // An image on another server is asked for once, and tests reach none.
+        let address = "https://example.org/shot.png";
+        let answer = made_chat::AnswerText {
+            text: format!("![shot]({address})").as_str().into(),
+            images: Vec::new(),
+        };
+        show(
+            &mut panel,
+            made_chat::Event::Item(made_chat::Item::new(
+                "answer",
+                made_chat::ItemKind::Answer(answer),
+                made_chat::ItemState::Done,
+            )),
+        );
+        assert!(text_rect(&panel.idle(), "Image from example.org").is_some());
+        let wait = |panel: &mut Commenting, done: &dyn Fn(&egui::FullOutput) -> bool| {
+            let started = Instant::now();
+            loop {
+                panel.bench.tick(&panel.ctx.clone());
+                if done(&panel.idle()) {
+                    return;
+                }
+                assert!(started.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        panel.press_text("Load image");
+        wait(&mut panel, &|output| {
+            text_rect(output, "cannot be shown").is_some()
+        });
+        let made_chat::ImageSource::Data { bytes, .. } = images_of_one_pixel().source else {
+            unreachable!()
+        };
+        panel
+            .bench
+            .load_chat_image(address.to_owned(), move |asked| {
+                assert_eq!(asked, address);
+                Some(bytes.to_vec())
+            });
+        wait(&mut panel, &|output| {
+            text_rect(output, "cannot be shown").is_none()
+                && text_rect(output, "Image from").is_none()
+        });
+    }
+
+    /// The conversation of a chat has the browser of its tab, whichever agent
+    /// it is with, and a command of another one reaches nothing.
+    #[test]
+    fn an_agent_in_the_chat_reaches_the_browser_of_its_tab() {
+        use crate::browser::{Conversation, Known};
+        if crate::isolated_home::isolated(
+            "workbench::tests::an_agent_in_the_chat_reaches_the_browser_of_its_tab",
+        ) {
+            return;
+        }
+        let mut chats = 0;
+        for entry in crate::integrations::PRODUCT.iter().copied() {
+            let (temp, mut bench, _writes) = browser_workbench();
+            bench.terminal_target = TerminalTarget::Tui(entry);
+            let agent = bench.pretend_chat(temp.path(), None, None);
+            bench.sync_browser();
+            let talk = |id: &str| Conversation {
+                agent: entry.descriptor().key,
+                id: id.to_owned(),
+            };
+            let (pool, tab) = bench.browser().joined().cloned().unwrap();
+            assert_eq!(pool.shown(tab), None);
+            agent.say(made_chat::Event::Identity("mine".into()));
+            bench.tick(&egui::Context::default());
+            // Some agents' stores are asked for its parent first, and then
+            // wake the tab.
+            let started = Instant::now();
+            while pool.shown(tab) != Some(talk("mine")) {
+                assert!(started.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(5));
+                bench.sync_browser();
+            }
+            let known = |id: &str| pool.known(&talk(id), &[], Instant::now());
+            assert_ne!(known("mine"), Known::No);
+            assert_eq!(known("another"), Known::No);
+            chats += 1;
+        }
+        assert_eq!(chats, 5);
+    }
+
     #[test]
     fn a_shell_tab_shows_the_browser_icon_only_while_something_waits_there() {
         use crate::browser::{PageState, Pretend, Setup};
@@ -12621,6 +12896,19 @@ mod tests {
             workbench.sync_browser();
             assert_eq!(on_screen(&workbench), Some(talk("first")));
         }
+
+        // A message of the chat counts as one, also before the agent names it.
+        let (temp, mut workbench, _writes) = browser_workbench();
+        workbench.terminal_target = TerminalTarget::Tui(crate::integrations::CODEX);
+        let agent = workbench.pretend_chat(temp.path(), None, None);
+        workbench.carry_out(crate::chat_view::ChatIntent::Send(made_chat::Prompt {
+            text: "open the page".into(),
+            ..Default::default()
+        }));
+        assert_eq!(agent.taken().len(), 1);
+        workbench.sync_browser();
+        begin_turn("in-the-chat");
+        assert_ne!(known(&workbench, "in-the-chat"), Known::No);
     }
 
     #[test]

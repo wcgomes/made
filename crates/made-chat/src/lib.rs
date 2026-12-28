@@ -61,6 +61,7 @@ pub use item::{
     Notice, NoticeKind, Plan, PlanStep, QuestionRecord, StepState, Thinking, Tool, ToolUse,
     Unknown, UserMessage,
 };
+pub use items::MAX_IMAGES;
 pub use options::{AgentOption, Command, CommandKind, OptionKind, OptionValue};
 pub use output::{Output, MAX_OUTPUT};
 pub use prompt::{Mention, Prompt, PromptId, Queued, QueuedState};

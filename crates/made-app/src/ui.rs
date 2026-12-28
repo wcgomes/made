@@ -8905,6 +8905,7 @@ fn file_prompt_reason(intent: &Intent) -> &'static str {
     match intent {
         Intent::Close => "before closing it",
         Intent::OpenFile(_) | Intent::OpenDiff(_) => "before opening another file",
+        Intent::OpenImage(_) => "before opening an image",
         Intent::Refresh => "before reloading it from disk",
         Intent::CloseTab => "before closing this workspace",
     }

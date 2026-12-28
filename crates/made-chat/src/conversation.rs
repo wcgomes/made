@@ -393,6 +393,7 @@ impl Conversation {
                     self.older.clear();
                 }
                 self.items.replace(parent.as_ref(), items);
+                change.items.extend(self.items.limit_images());
                 self.set_older(parent.clone(), if more { Older::Yes } else { Older::No });
                 change.lists.push(ListChange {
                     parent,
@@ -405,13 +406,17 @@ impl Conversation {
                 more,
             } => {
                 let added = self.items.prepend(parent.as_ref(), items);
+                change.items.extend(self.items.limit_images());
                 self.set_older(parent.clone(), if more { Older::Yes } else { Older::No });
                 change.lists.push(ListChange {
                     parent,
                     what: ListWhat::Older(added),
                 });
             }
-            Event::Item(item) => change.items.extend(self.items.put(item)),
+            Event::Item(item) => {
+                change.items.extend(self.items.put(item));
+                change.items.extend(self.items.limit_images());
+            }
             Event::Append { id, text } => change.items.extend(self.items.append(&id, &text)),
             Event::ItemState { id, state } => {
                 change.items.extend(self.items.set_state(&id, state));

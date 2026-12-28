@@ -672,6 +672,8 @@ impl RemoteFileView {
             Intent::Refresh => Outcome::Reload,
             Intent::CloseTab => Outcome::CloseTab,
             Intent::OpenDiff(target) => Outcome::Diff(target),
+            // Only a local conversation has one.
+            Intent::OpenImage(_) => Outcome::None,
         }
     }
 

@@ -18,6 +18,7 @@ mod words;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -127,6 +128,8 @@ pub struct ChatView {
     /// The tasks that are open, one from within the other.
     tasks: Vec<OpenTask>,
     images: Images,
+    /// Why a page that the user wanted to open did not.
+    pages: HashMap<PathBuf, &'static str>,
     /// The part of the conversation whose text is selected.
     owner: Option<Id>,
     /// When new text was drawn last.
@@ -149,6 +152,7 @@ impl Default for ChatView {
             strip: Strip::default(),
             tasks: Vec::new(),
             images: Images::new(serial),
+            pages: HashMap::new(),
             owner: None,
             fed: f64::NEG_INFINITY,
             dock: 0.0,
@@ -188,6 +192,7 @@ impl ChatView {
             folder: context.folder,
             browser: context.browser,
             images: &mut self.images,
+            pages: &mut self.pages,
             intents: &mut intents,
             serial: self.serial,
             now,
@@ -433,10 +438,30 @@ impl ChatView {
         self.composer.attach(image);
     }
 
+    /// Puts lines of text into the message field at the cursor.
+    pub(crate) fn insert_lines(&mut self, text: &str) {
+        self.composer.insert_lines(text);
+    }
+
+    /// How many images the message has.
+    pub(crate) fn image_count(&self) -> usize {
+        self.composer.image_count()
+    }
+
+    /// Says in the place of the page `path` why it did not open.
+    pub(crate) fn page_failed(&mut self, path: PathBuf, why: &'static str) {
+        self.pages.insert(path, why);
+    }
+
     /// Brings the image that [`ChatIntent::LoadImage`] asked for; `None` when
     /// it could not be loaded.
     pub fn image_loaded(&mut self, address: &str, bytes: Option<Arc<[u8]>>) {
         self.images.arrived(address, bytes);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn draft(&self) -> (&str, &[Image]) {
+        self.composer.draft()
     }
 
     /// Typed text or attachments that closing the chat would lose.

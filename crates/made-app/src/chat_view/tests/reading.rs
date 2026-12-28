@@ -451,6 +451,25 @@ fn a_page_offers_the_browser_only_when_there_is_one() {
 }
 
 #[test]
+fn a_page_that_does_not_open_says_why_in_its_place() {
+    let mut bench = Bench::with(vec![call(
+        "c",
+        edit("/work/project/report.html", "", "<p>1</p>"),
+        ItemState::Done,
+    )]);
+    let path = PathBuf::from("/work/project/report.html");
+    bench.view.page_failed(path, "The page is missing");
+    bench.frames(2);
+    let line = bench.at("The page is missing");
+    let button = bench.control("Open source").unwrap().rect;
+    assert!(line.left() > button.right() && line.center().y - button.center().y < 4.0);
+    // Another try takes it back.
+    bench.press("Open page");
+    bench.frames(2);
+    assert!(!bench.has("The page is missing"));
+}
+
+#[test]
 fn a_subagent_opens_and_leads_back_to_the_same_place() {
     let mut bench = Bench::with(long(40));
     for event in tasks() {

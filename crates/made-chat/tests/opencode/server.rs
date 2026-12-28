@@ -9,6 +9,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use made_chat::opencode::{open_instructed, Instruction};
 use made_chat::*;
 use serde_json::{json, Value};
 
@@ -345,6 +346,15 @@ impl User {
         conversation: Option<&str>,
         options: Vec<(OptionKind, ValueId)>,
     ) -> Self {
+        let (state, open) = Self::opening(server, conversation, options);
+        Self::from(open, state)
+    }
+
+    fn opening(
+        server: &Server,
+        conversation: Option<&str>,
+        options: Vec<(OptionKind, ValueId)>,
+    ) -> (tempfile::TempDir, Open) {
         let (state, _) = service_file(&server.url, "2.6.7");
         let open = Open {
             program: "no-such-program".into(),
@@ -357,13 +367,31 @@ impl User {
             conversation: conversation.map(Into::into),
             options,
         };
-        Self::from(open, state)
+        (state, open)
+    }
+
+    /// Opens a conversation whose agent gets `instruction`.
+    pub fn instructing(
+        server: &Server,
+        conversation: Option<&str>,
+        instruction: Instruction,
+    ) -> Self {
+        let (state, open) = Self::opening(server, conversation, Vec::new());
+        Self::from_instructed(open, state, Some(instruction))
     }
 
     pub fn from(open: Open, state: tempfile::TempDir) -> Self {
+        Self::from_instructed(open, state, None)
+    }
+
+    fn from_instructed(
+        open: Open,
+        state: tempfile::TempDir,
+        instruction: Option<Instruction>,
+    ) -> Self {
         let (sender, events) = channel();
         let waker: Waker = Arc::new(|_| {});
-        let connection = made_chat::opencode::open(open, sender, waker).unwrap();
+        let connection = open_instructed(open, instruction, sender, waker).unwrap();
         Self {
             conversation: Conversation::new(),
             connection: Some(connection),

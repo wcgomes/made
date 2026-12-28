@@ -1,6 +1,8 @@
 //! What the user points at on a frozen page: its elements, the marks with their
 //! comments, and the picture and text that go into the agent's message.
 
+use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -218,7 +220,15 @@ pub(crate) struct Feedback {
     pub(crate) focus_cancel: bool,
     pub(crate) problem: Option<String>,
     /// The picture is being saved.
-    pub(crate) saving: Option<std::sync::mpsc::Receiver<Result<std::path::PathBuf, String>>>,
+    pub(crate) saving: Option<Saving>,
+}
+
+/// The picture on its way to the message.
+pub(crate) enum Saving {
+    /// To a file, whose path the terminal gets.
+    File(Receiver<Result<PathBuf, String>>),
+    /// To memory, for the chat: a PNG.
+    Memory(Receiver<Result<Vec<u8>, String>>),
 }
 
 impl Feedback {
