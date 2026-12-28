@@ -1,6 +1,6 @@
 //! What the conversation shows, and that nothing moves that is being read.
 
-use made_chat::{ItemId, Reason};
+use made_chat::{ItemId, Plan, PlanStep, Reason, StepState, Task, TaskKind, TaskState};
 
 use super::pictures::{commands, tasks};
 use super::*;
@@ -42,13 +42,15 @@ fn every_kind_of_item_shows_in_order() {
         unknown("x", "hologram"),
         user("u2", "Thanks"),
     ]);
+    bench.size.y = 1000.0;
+    bench.frames(3);
     let order = [
         "Look at this",
         "Thought",
         "src/main.rs",
         "It begins",
         "Write a test for empty input",
-        "Error: The answer was cut off",
+        "The answer was cut off",
         "Not shown: hologram",
         "Thanks",
     ];
@@ -287,12 +289,7 @@ fn a_failed_call_shows_its_error_and_each_state_has_words() {
         answer("a", "I begin", ItemState::Interrupted),
     ]);
     assert!(bench.has("No rule to make target"));
-    for words in [
-        "failed, exit code 2",
-        "refused",
-        "interrupted",
-        "Interrupted",
-    ] {
+    for words in ["exit code 2", "refused", "interrupted", "Interrupted"] {
         assert!(bench.has(words), "{words}");
     }
 }
@@ -324,7 +321,7 @@ fn a_changed_file_opens_as_a_difference_and_in_made() {
         edit("/work/project/src/a.rs", "one\ntwo\n", "one\n2\n"),
         ItemState::Done,
     )]);
-    assert!(bench.has("src/a.rs") && bench.has("+1") && bench.has("-1"));
+    assert!(bench.has("src/a.rs") && bench.has("+1") && bench.has("\u{2212}1"));
     bench.press("Edited src/a.rs");
     bench.settle();
     assert!(bench.has("two") && bench.has("2"));
@@ -405,7 +402,7 @@ fn an_image_opens_large_and_one_from_elsewhere_loads_only_when_asked() {
         matches!(opened, Some(ChatIntent::OpenImage(_))),
         "{opened:?}"
     );
-    assert!(bench.intents.is_empty() && bench.has("Image from example.org"));
+    assert!(bench.intents.is_empty() && bench.has("From example.org") && bench.has("shot"));
     bench.press("Load image");
     let address = "https://example.org/shot.png";
     assert_eq!(bench.intents, [ChatIntent::LoadImage(address.into())]);
@@ -435,7 +432,7 @@ fn a_page_offers_the_browser_only_when_there_is_one() {
         )]
     };
     let mut bench = Bench::with(items());
-    bench.press("Open page");
+    bench.press("Open beside chat");
     bench.press("Open source");
     let path = PathBuf::from("/work/project/report.html");
     assert_eq!(
@@ -447,7 +444,7 @@ fn a_page_offers_the_browser_only_when_there_is_one() {
     );
     bench.browser = false;
     bench.frames(2);
-    assert!(bench.control("Open page").is_none() && bench.control("Open source").is_some());
+    assert!(bench.control("Open beside chat").is_none() && bench.control("Open source").is_some());
 }
 
 #[test]
@@ -462,9 +459,9 @@ fn a_page_that_does_not_open_says_why_in_its_place() {
     bench.frames(2);
     let line = bench.at("The page is missing");
     let button = bench.control("Open source").unwrap().rect;
-    assert!(line.left() > button.right() && line.center().y - button.center().y < 4.0);
+    assert!(line.right() < button.left() && (line.center().y - button.center().y).abs() < 14.0);
     // Another try takes it back.
-    bench.press("Open page");
+    bench.press("Open beside chat");
     bench.frames(2);
     assert!(!bench.has("The page is missing"));
 }
@@ -520,9 +517,10 @@ fn a_background_command_shows_its_output_and_stops_where_it_can() {
     assert!(bench.has("stopped") && bench.control("Stop").is_none());
     // It stays readable.
     bench.press("Back to the conversation");
-    bench.press("2 finished tasks");
+    assert!(bench.has("1 in background"));
+    bench.press("Show details");
     bench.settle_text();
-    assert!(bench.has("Development server"));
+    assert!(bench.has("npm run dev") && bench.has("stopped"));
 }
 
 #[test]
@@ -533,7 +531,7 @@ fn the_states_of_a_connection_are_distinct() {
     bench.frames(2);
     assert!(bench.has("Loading the conversation"));
     bench.open(Vec::new(), false);
-    assert!(bench.has("What should Agent do?"));
+    assert!(bench.has("What are we building?"));
     bench.say(Event::Activity(Activity::Working));
     bench.say(Event::Item(answer("a", "I begin with", ItemState::Running)));
     bench.settle_text();
@@ -541,7 +539,7 @@ fn the_states_of_a_connection_are_distinct() {
     bench.say(Event::Activity(Activity::Ended(Reason::Ended.into())));
     bench.settle();
     assert!(bench.has("I begin with") && bench.has("Interrupted"));
-    assert!(bench.has("Agent has stopped"));
+    assert!(bench.has("Agent stopped unexpectedly"));
     bench.press("Reconnect");
     assert_eq!(bench.intents, [ChatIntent::Reopen]);
     bench.chat.reopen();
@@ -557,7 +555,7 @@ fn an_old_version_and_a_missing_sign_in_lead_to_the_terminal() {
     };
     for (reason, words) in [
         (old, vec!["1.0.88", "2.1.0"]),
-        (Reason::SignedOut, vec!["not signed in"]),
+        (Reason::SignedOut, vec!["Sign in to"]),
     ] {
         let mut bench = Bench::connecting(FakeAgent::silent());
         bench.say(Event::Activity(Activity::Ended(reason.into())));
@@ -565,7 +563,7 @@ fn an_old_version_and_a_missing_sign_in_lead_to_the_terminal() {
         for words in words {
             assert!(bench.has(words), "{words}");
         }
-        bench.press("Use terminal");
+        bench.press("Open terminal");
         assert_eq!(bench.intents, [ChatIntent::UseTerminal]);
     }
 }
@@ -597,7 +595,7 @@ fn every_control_is_reached_with_tab_and_has_a_name() {
         "Messages",
         "Ran ls",
         "Message Agent",
-        "Add a file or an image",
+        "Add images or files",
         "Model: Large 5",
         "Permissions: Ask first",
     ] {
@@ -662,6 +660,8 @@ fn the_corner_of_the_switch_and_the_globe_stays_free() {
             }
             bench.frames(3);
             if open {
+                // There may be no room for all of them in one line.
+                bench.press("Show details");
                 bench.press("Command: Development server");
             } else {
                 bench.view.thread.scroll(Scroll::Page(-2.0));
@@ -684,4 +684,225 @@ fn the_corner_of_the_switch_and_the_globe_stays_free() {
             }
         }
     }
+}
+
+/// A subagent and the call that started it.
+fn subagent(bench: &mut Bench, id: &str, change: impl FnOnce(&mut Task)) {
+    let mut task = Task::new(id, TaskKind::Subagent, format!("Work of {id}").as_str());
+    task.name = Some(id.into());
+    change(&mut task);
+    bench.say(Event::Task(task));
+    let mut tool = Tool::new(ToolUse::Delegate("A task".into()));
+    tool.task = Some(id.into());
+    let call = call(&format!("call-{id}"), tool, ItemState::Done);
+    bench.say(Event::Item(call));
+}
+
+#[test]
+fn what_the_agent_waits_for_stands_in_the_conversation_and_the_rest_above_the_field() {
+    let mut bench = Bench::with(vec![user("u", "Go")]);
+    subagent(&mut bench, "explorer", |task| {
+        task.model = Some("Haiku".into());
+    });
+    subagent(&mut bench, "builder", |task| task.background = true);
+    bench.say(Event::Task(Task::new(
+        "s",
+        TaskKind::Command("npm run dev".into()),
+        "",
+    )));
+    bench.frames(3);
+    let field = bench.control("Attach").or(bench.control("Add")).unwrap();
+    let field = field.rect.top();
+    let explorer = bench.control("Subagent: explorer").unwrap().rect;
+    let builder = bench.control("Subagent: builder").unwrap().rect;
+    let command = bench.control("Command: npm run dev").unwrap().rect;
+    assert!(explorer.height() > 50.0 && explorer.bottom() < builder.top());
+    assert!(builder.bottom() < field && command.top() == builder.top());
+    assert!(bench.has("Started in the background:") && bench.has("2 in background"));
+    // Nothing is said of a model or an effort that the agent did not tell.
+    let name = |bench: &Bench, of: &str| bench.control(of).unwrap().name.clone();
+    let explorer = name(&bench, "Subagent: explorer");
+    assert!(explorer.contains("explorer, Work of explorer, Haiku, "));
+    let builder = name(&bench, "Subagent: builder");
+    assert!(builder.starts_with("Subagent: builder, Work of builder, "));
+    assert!(!builder.contains("Haiku") && !builder.to_lowercase().contains("effort"));
+    // Done, it stands where it was started.
+    subagent(&mut bench, "builder", |task| {
+        task.background = true;
+        task.state = TaskState::Done;
+    });
+    bench.frames(3);
+    assert!(bench.control("Subagent: builder").unwrap().rect.height() > 50.0);
+    assert!(bench.has("1 in background"));
+}
+
+#[test]
+fn a_subagent_without_a_place_in_the_conversation_stands_above_the_field() {
+    let mut bench = Bench::with(vec![user("u", "Go")]);
+    let task = Task::new("t", TaskKind::Subagent, "Look around");
+    bench.say(Event::Task(task));
+    bench.frames(3);
+    assert!(bench.has("Look around") && bench.has("1 in background"));
+}
+
+#[test]
+fn calls_that_look_stand_together_but_no_failed_or_running_one() {
+    let quiet = super::pictures::quiet;
+    let read = |id: &str, name: &str, state| {
+        let mut item = quiet(id, Some(name));
+        item.state = state;
+        item
+    };
+    let mut items: Vec<Item> = (0..4)
+        .map(|index| quiet(&format!("q{index}"), Some(&format!("f{index}.rs"))))
+        .collect();
+    items.push(quiet("s", None));
+    items.push(read("bad", "bad.rs", ItemState::Failed));
+    items.push(quiet("one", Some("one.rs")));
+    items.push(quiet("two", Some("two.rs")));
+    items.push(read("now", "now.rs", ItemState::Running));
+    let mut bench = Bench::with(items);
+    assert!(bench.has("Read 4 files, searched once"));
+    assert!(!bench.has("f0.rs") && !bench.has("f3.rs"));
+    // Two are no group, and what failed or runs is never in one.
+    for name in ["bad.rs", "one.rs", "two.rs", "now.rs"] {
+        assert!(bench.has(name), "{name}");
+    }
+    bench.press("Read 4 files, searched once");
+    bench.settle();
+    let group = bench.at("Read 4 files");
+    assert!(bench.has("f0.rs") && bench.has("f3.rs"));
+    assert!(bench.at("f0.rs").top() > group.top());
+    // One more at the end joins its two neighbours when it is done.
+    bench.say(Event::ItemState {
+        id: "now".into(),
+        state: ItemState::Done,
+    });
+    bench.settle();
+    assert!(bench.has("Read 3 files") && !bench.has("one.rs") && bench.has("bad.rs"));
+    bench.press("Read 4 files, searched once");
+    bench.settle();
+    assert!(!bench.has("f0.rs"));
+    bench.assert_idle();
+}
+
+#[test]
+fn a_group_shows_what_is_opened_in_it() {
+    let quiet = super::pictures::quiet;
+    let mut read = quiet("a", Some("a.rs"));
+    let ItemKind::Tool(tool) = &mut read.kind else {
+        unreachable!()
+    };
+    tool.output.push("fn inside() {}\n");
+    let mut items = long(20);
+    items.extend([read, quiet("b", Some("b.rs")), quiet("c", Some("c.rs"))]);
+    items.extend(long(9).into_iter().map(|mut item| {
+        item.id = format!("after-{}", item.id.as_str()).as_str().into();
+        item
+    }));
+    let mut bench = Bench::with(items);
+    bench.view.thread.scroll(Scroll::To(20));
+    bench.settle();
+    let before = bench.at("Read 3 files");
+    bench.press("Read 3 files");
+    bench.settle();
+    assert_eq!(bench.at("Read 3 files"), before, "it opens in its place");
+    bench.press("Read src/a.rs");
+    bench.settle();
+    assert!(bench.has("fn inside() {}"));
+}
+
+fn steps(states: &[StepState]) -> Item {
+    let steps = states.iter().enumerate().map(|(index, state)| PlanStep {
+        text: format!("Part {index}").as_str().into(),
+        state: *state,
+    });
+    let plan = Plan {
+        text: "".into(),
+        steps: steps.collect(),
+    };
+    Item::new("steps", ItemKind::Plan(plan), ItemState::Done)
+}
+
+#[test]
+fn the_step_at_work_stays_in_sight_while_the_agent_works() {
+    use StepState::{Done, Dropped, Open, Running};
+    let mut bench = Bench::with(vec![
+        user("u", "Go"),
+        steps(&[Done, Running, Open, Dropped]),
+    ]);
+    bench.say(Event::Activity(Activity::Working));
+    bench.frames(3);
+    let pill = "Step at work";
+    assert!(bench.has("1 of 3") && bench.control(pill).is_none());
+    for item in long(20) {
+        bench.say(Event::Item(item));
+    }
+    bench.settle();
+    let control = bench.control(pill).unwrap();
+    assert!(control.name.contains("Part 1, 1 of 3 done"));
+    bench.press(pill);
+    bench.settle();
+    // It leads there, and is not needed there.
+    assert!(bench.has("Tasks") && bench.has("Part 0") && bench.control(pill).is_none());
+    bench.key(Key::End);
+    bench.view.thread.scroll(Scroll::End);
+    bench.settle();
+    assert!(bench.control(pill).is_some());
+    bench.say(Event::Activity(Activity::Idle(Outcome::Completed)));
+    bench.settle();
+    assert!(bench.control(pill).is_none(), "nobody works");
+}
+
+#[test]
+fn steps_that_are_all_done_are_one_line_that_opens() {
+    use StepState::{Done, Dropped};
+    let mut bench = Bench::with(vec![user("u", "Go"), steps(&[Done, Done, Dropped])]);
+    assert!(bench.has("2 tasks done") && !bench.has("Part 0"));
+    bench.press("2 tasks done");
+    bench.settle();
+    assert!(bench.has("Part 0") && bench.has("Part 2") && bench.has("2 of 2"));
+}
+
+#[test]
+fn a_failed_command_shows_the_end_of_what_it_said_once() {
+    let mut failed = command("cargo test");
+    failed.exit_code = Some(101);
+    for line in 0..30 {
+        failed.output.push(&format!("line {line}\n"));
+    }
+    failed.output.push("error: test failed\n");
+    let mut bench = Bench::with(vec![call("c", failed, ItemState::Failed)]);
+    assert!(bench.has("error: test failed") && !bench.has("line 3\n"));
+    let count = |bench: &Bench| {
+        let texts = bench.texts.iter();
+        let texts = texts.map(|item| item.text.matches("error: test failed").count());
+        texts.sum::<usize>()
+    };
+    assert_eq!(count(&bench), 1);
+    let name = &bench.control("Ran cargo test").unwrap().name;
+    assert!(name.contains("failed, exit code 101"), "{name}");
+    bench.press("Ran cargo test");
+    bench.settle();
+    assert_eq!(count(&bench), 1);
+}
+
+#[test]
+fn a_code_block_shows_the_file_that_it_names_or_its_language() {
+    let text = "```rust:src/Main.rs\nlet a = 1;\n```\n\n```toml\nb = 2\n```\n\n```\nc\n```\n";
+    let mut bench = Bench::with(vec![answer("a", text, ItemState::Done)]);
+    bench.settle();
+    assert!(bench.at("src/Main.rs").bottom() < bench.at("let a = 1;").top());
+    assert!(bench.at("toml").bottom() < bench.at("b = 2").top());
+}
+
+#[test]
+fn an_image_that_a_text_names_shows_once_with_its_name() {
+    let text = "Before\n\n![The plan](https://example.org/plan.png)\n\nAfter";
+    let mut bench = Bench::with(vec![answer("a", text, ItemState::Done)]);
+    bench.settle();
+    let named = bench.texts.iter();
+    let named = named.filter(|item| item.text.contains("The plan")).count();
+    assert_eq!(named, 1);
+    assert!(bench.at("The plan").top() > bench.at("After").top());
 }

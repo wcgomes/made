@@ -206,6 +206,8 @@ impl Bench {
                 files_for: &self.files_for,
                 folder: &folder,
                 browser: self.browser,
+                mark: None,
+                branch: None,
             };
             intents.extend(self.view.show(&mut ui, &self.chat, &context));
         });

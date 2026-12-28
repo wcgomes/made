@@ -6,25 +6,32 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui::text::{CCursor, CCursorRange};
 use eframe::egui::{
-    self, CornerRadius, EventFilter, FontId, Id, Key, KeyboardShortcut, Margin, Modifiers, Rect,
-    Sense, Stroke, StrokeKind, Ui,
+    self, Color32, CornerRadius, EventFilter, Id, Key, KeyboardShortcut, Margin, Modifiers, Rect,
+    Sense, Shape, Stroke, StrokeKind, TextFormat, Ui,
 };
-use made_chat::{Activity, Conversation, Image, ImageSource, Mention, Prompt, Queued, QueuedState};
+use made_chat::{
+    Activity, CommandKind, Conversation, Image, ImageSource, Mention, Prompt, Queued, QueuedState,
+};
 
 use super::escape::one_line;
 use super::images::Look;
-use super::item::{named, row_button, Cx};
+use super::item::{row_button, Cx};
+use super::kit::{self, icon_button};
 use super::options::Options;
 use super::request::note;
 use super::{words, ChatIntent};
-use crate::theme::{self, IconGlyph};
+use crate::theme::{self, paint_line_icon, LineIcon};
 
-const ROW: f32 = 28.0;
-/// Rows of a list that show at once.
-const ROWS: usize = 8;
+/// Most of a list that shows at once.
+const LIST: f32 = 380.0;
+const LIST_FOOT: f32 = 38.0;
 const MOST_FOUND: usize = 200;
-const THUMB: f32 = 56.0;
-const BUTTON: f32 = 28.0;
+const THUMB: f32 = 64.0;
+const CONTROL: f32 = 30.0;
+const BUTTON: f32 = 32.0;
+const QUEUED: f32 = 42.0;
+/// Color of the words that stand in an empty field.
+const HINT: Color32 = Color32::from_rgb(0x8A, 0x93, 0xA2);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -41,9 +48,53 @@ struct Word {
 
 /// One row of a list.
 struct Found {
+    group: Group,
     label: String,
+    /// The part of the label that was typed.
+    typed: Range<usize>,
     details: String,
     path: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Group {
+    Commands,
+    Skills,
+    Files,
+}
+
+impl Group {
+    fn row(self) -> f32 {
+        match self {
+            Self::Commands | Self::Skills => 52.0,
+            Self::Files => 36.0,
+        }
+    }
+
+    /// The words above the rows, and the room they take.
+    fn head(self) -> Option<&'static str> {
+        match self {
+            Self::Commands => Some("Commands"),
+            Self::Skills => Some("Skills"),
+            Self::Files => None,
+        }
+    }
+}
+
+const GROUP: f32 = 29.0;
+
+/// How high all of `found` is.
+fn list_height(found: &[Found]) -> f32 {
+    let mut height = 0.0;
+    let mut group = None;
+    for item in found {
+        if group != Some(item.group) && item.group.head().is_some() {
+            height += GROUP;
+        }
+        group = Some(item.group);
+        height += item.group.row() + 2.0;
+    }
+    height
 }
 
 /// A file that was put into the text, as it stands there.
@@ -145,54 +196,60 @@ impl Composer {
         given: &Given<'_>,
         cx: &mut Cx<'_>,
     ) {
-        self.show_queue(ui, field, cx);
         self.check_images(cx.conversation);
         let focused = ui.memory(|memory| memory.has_focus(field));
         let line = if focused {
-            theme::BORDER_CONTROL_HOVER
+            theme::ACCENT.gamma_multiply(0.5)
         } else {
-            theme::BORDER_CONTROL
+            kit::LINE
         };
-        let frame = egui::Frame::new()
-            .fill(theme::BG_ELEVATED)
-            .stroke(Stroke::new(1.0, line))
-            .corner_radius(CornerRadius::same(12))
+        let ground = ui.painter().add(Shape::Noop);
+        let strip = ui.painter().add(Shape::Noop);
+        let top = ui.cursor().min;
+        let width = ui.available_width();
+        ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+        for queued in cx.conversation.queue() {
+            let id = field.with(("queued", queued.id().number()));
+            self.show_queued(ui, id, queued, cx);
+        }
+        let waiting = ui.cursor().top();
+        egui::Frame::new()
             .inner_margin(Margin {
-                left: 14,
-                right: 8,
-                top: 10,
-                bottom: 8,
+                left: 10,
+                right: 10,
+                top: 14,
+                bottom: 10,
+            })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                self.show_images(ui, field, cx);
+                egui::Frame::new()
+                    .inner_margin(Margin {
+                        left: 8,
+                        right: 4,
+                        top: 0,
+                        bottom: 12,
+                    })
+                    .show(ui, |ui| self.show_field(ui, field, most, given, cx));
+                self.show_controls(ui, field, cx);
             });
-        let shown = frame.show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-            self.show_images(ui, field, cx);
-            self.show_field(ui, field, most, given, cx);
-            self.show_controls(ui, field, cx);
-        });
+        let card = Rect::from_min_max(top, egui::pos2(top.x + width, ui.cursor().top()));
+        ui.painter().set(ground, kit::card(card, line));
+        if !cx.conversation.queue().is_empty() {
+            let part = kit::card_part(card, waiting, false);
+            ui.painter().set(strip, part);
+        }
         self.options.show_refusals(ui, cx);
-        self.show_list(ui, shown.response.rect, field, given, cx);
+        self.show_list(ui, card, field, given, cx);
         if let Some(words) = &self.note {
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             note(ui, words, theme::WARNING);
         }
     }
 
-    fn show_queue(&mut self, ui: &mut Ui, field: Id, cx: &mut Cx<'_>) {
-        let queue = cx.conversation.queue();
-        if queue.is_empty() {
-            return;
-        }
-        for queued in queue {
-            let id = field.with(("queued", queued.id().number()));
-            self.show_queued(ui, id, queued, cx);
-        }
-        ui.add_space(6.0);
-    }
-
     fn show_queued(&mut self, ui: &mut Ui, id: Id, queued: &Queued, cx: &mut Cx<'_>) {
         let (note, color) = match queued.state() {
-            QueuedState::Waiting => ("Waiting".to_owned(), theme::TEXT_TERTIARY),
+            QueuedState::Waiting => ("Queued".to_owned(), theme::TEXT_TERTIARY),
             QueuedState::Held => ("Not sent".to_owned(), theme::WARNING),
             QueuedState::Sending => ("Sending…".to_owned(), theme::TEXT_TERTIARY),
             QueuedState::Refused(error) => {
@@ -212,11 +269,12 @@ impl Composer {
             text = format!("{text} [{count} {images}]").trim_start().to_owned();
         }
         let width = ui.available_width();
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(width, ROW), Sense::hover());
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(width, QUEUED), Sense::hover());
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::Role::ListItem, true, format!("{note}. {text}"))
         });
-        let mut right = rect.right();
+        let center = rect.center().y;
+        let mut right = rect.right() - 10.0;
         if *queued.state() != QueuedState::Sending {
             let now = matches!(queued.state(), QueuedState::Waiting);
             let may = !now || cx.conversation.capabilities().prompt_during_answer;
@@ -225,64 +283,48 @@ impl Composer {
                     cx.conversation.activity(),
                     Activity::Idle(_) | Activity::Working
                 );
-            let mut control = |glyph, name: &str, part: &str| {
+            let mut control = |icon, name: &str, part: &str, cx: &mut Cx<'_>| {
                 let place = Rect::from_min_size(
-                    egui::pos2(right - 24.0, rect.center().y - 12.0),
-                    egui::Vec2::splat(24.0),
+                    egui::pos2(right - 26.0, center - 13.0),
+                    egui::Vec2::splat(26.0),
                 );
-                right -= 28.0;
-                icon_button(ui, place, id.with(part), glyph, name, cx)
+                right -= 36.0;
+                icon_button(ui, place, id.with(part), icon, name, cx)
             };
-            if control(IconGlyph::Close, "Remove the message", "remove") {
-                cx.intents.push(ChatIntent::RemoveQueued(queued.id()));
-            }
-            // The words of these stand below: an icon alone would not tell.
-            let mut control = |label: &str, part: &str, cx: &mut Cx<'_>| {
-                let id = id.with(part);
-                let width = ui
-                    .painter()
-                    .layout_no_wrap(label.to_owned(), FontId::proportional(11.5), theme::BORDER)
-                    .size()
-                    .x
-                    + 20.0;
-                let at = egui::pos2(right - width, rect.center().y - 12.0);
-                right -= width + 4.0;
-                let place = Rect::from_min_size(at, egui::vec2(width, 24.0));
-                let mut place = ui.new_child(egui::UiBuilder::new().max_rect(place));
-                let gap = theme::BG_CARD;
-                let action = theme::ghost_action(&mut place, id, label, false, 24.0, gap);
-                named(action, label, cx).activated
-            };
-            if control("Edit", "edit", cx) {
-                self.take_back(prompt, cx.conversation);
+            if control(LineIcon::Close, "Remove the message", "remove", cx) {
                 cx.intents.push(ChatIntent::RemoveQueued(queued.id()));
             }
             if may {
                 let label = if now { "Send now" } else { "Send" };
-                if control(label, "send", cx) {
+                if control(LineIcon::Up, label, "send", cx) {
                     cx.intents.push(ChatIntent::SendQueued(queued.id()));
                 }
             }
+            if control(LineIcon::Pen, "Edit", "edit", cx) {
+                self.take_back(prompt, cx.conversation);
+                cx.intents.push(ChatIntent::RemoveQueued(queued.id()));
+            }
         }
-        right -= 8.0;
-        let center = rect.center().y;
-        let left = rect.left() + 14.0;
-        let room = right - left;
-        let font = FontId::proportional(12.5);
-        let primary = theme::TEXT_SECONDARY;
-        let painter = ui.painter();
-        let galley = theme::paint_ellipsized_centered(
-            painter,
-            left,
-            center,
-            text,
-            font.clone(),
-            primary,
-            room * 0.6,
+        let mark = egui::pos2(rect.left() + 23.5, center);
+        paint_line_icon(
+            ui.painter(),
+            mark,
+            15.0,
+            LineIcon::Queue,
+            theme::TEXT_TERTIARY,
         );
-        let from = left + galley.size().x + 10.0;
-        let rest = right - from;
-        theme::paint_ellipsized_centered(painter, from, center, note, font, color, rest);
+        let left = rect.left() + 41.0;
+        // Why it was not sent is worth more room than the message.
+        let share = (right - left) * 0.5;
+        let font = kit::font(12.5);
+        let job = theme::ellipsized_job(note.as_str(), font, color, share);
+        let galley = ui.painter().layout_job(job);
+        right -= galley.size().x;
+        let at = egui::pos2(right, center - galley.size().y / 2.0);
+        ui.painter().galley(at, galley, color);
+        let at = egui::pos2(left, center);
+        let room = right - 12.0 - left;
+        kit::text(ui, at, &text, kit::font(13.5), theme::TEXT_SECONDARY, room);
     }
 
     /// Puts a message that was not sent back into the field.
@@ -359,50 +401,60 @@ impl Composer {
             return;
         }
         let mut gone = None;
-        ui.horizontal_wrapped(|ui| {
-            for (index, image) in self.images.iter().enumerate() {
-                let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(THUMB), Sense::hover());
-                let radius = CornerRadius::same(6);
-                ui.painter().rect_filled(rect, radius, theme::BG_DEEP);
-                match cx.images.look(ui.ctx(), &image.source) {
-                    Look::Shown(texture, size) => {
-                        // The middle of it, in a square.
-                        let share = size / size.min_elem();
-                        let uv = Rect::from_center_size(
-                            egui::pos2(0.5, 0.5),
-                            egui::vec2(1.0 / share.x, 1.0 / share.y),
-                        );
-                        egui::Image::new((texture, rect.size()))
-                            .uv(uv)
-                            .corner_radius(radius)
-                            .paint_at(ui, rect);
+        // The controls to remove them stand out over their corners.
+        ui.add_space(4.0);
+        let margin = Margin {
+            left: 8,
+            ..Margin::ZERO
+        };
+        let place = egui::Frame::new().inner_margin(margin);
+        place.show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
+                for (index, image) in self.images.iter().enumerate() {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::Vec2::splat(THUMB), Sense::hover());
+                    let radius = CornerRadius::same(10);
+                    ui.painter().rect_filled(rect, radius, kit::CODE);
+                    match cx.images.look(ui.ctx(), &image.source) {
+                        Look::Shown(texture, size) => {
+                            // The middle of it, in a square.
+                            let share = size / size.min_elem();
+                            let uv = Rect::from_center_size(
+                                egui::pos2(0.5, 0.5),
+                                egui::vec2(1.0 / share.x, 1.0 / share.y),
+                            );
+                            egui::Image::new((texture, rect.size()))
+                                .uv(uv)
+                                .corner_radius(radius)
+                                .paint_at(ui, rect);
+                        }
+                        Look::Missing | Look::Unasked => {
+                            let icon = LineIcon::Warning;
+                            paint_line_icon(
+                                ui.painter(),
+                                rect.center(),
+                                20.0,
+                                icon,
+                                theme::WARNING,
+                            );
+                        }
+                        Look::Waiting => {}
                     }
-                    Look::Missing | Look::Unasked => {
-                        let slot = Rect::from_center_size(rect.center(), egui::Vec2::splat(16.0));
-                        let glyph = IconGlyph::Warning;
-                        theme::paint_icon(ui.painter(), slot, glyph, theme::WARNING);
+                    let stroke = Stroke::new(1.0, Color32::from_white_alpha(20));
+                    ui.painter()
+                        .rect_stroke(rect, radius, stroke, StrokeKind::Inside);
+                    let id = field.with(("image", index));
+                    let name = image.name.as_ref().map(|name| one_line(name, 60));
+                    let name =
+                        name.map_or("the image".to_owned(), |name| format!("the image {name}"));
+                    if remove_button(ui, rect, id, &format!("Remove {name}"), cx) {
+                        gone = Some(index);
                     }
-                    Look::Waiting => {}
                 }
-                let stroke = Stroke::new(1.0, theme::BORDER);
-                ui.painter()
-                    .rect_stroke(rect, radius, stroke, StrokeKind::Inside);
-                let id = field.with(("image", index));
-                let name = image.name.as_ref().map(|name| one_line(name, 60));
-                let name = name.map_or("the image".to_owned(), |name| format!("the image {name}"));
-                let corner = Rect::from_min_size(
-                    egui::pos2(rect.right() - 20.0, rect.top()),
-                    egui::Vec2::splat(20.0),
-                );
-                let fill = theme::BG_CARD.gamma_multiply(0.9);
-                ui.painter()
-                    .rect_filled(corner, CornerRadius::same(6), fill);
-                let remove = format!("Remove {name}");
-                if icon_button(ui, corner, id, IconGlyph::Close, &remove, cx) {
-                    gone = Some(index);
-                }
-            }
+            })
         });
+        ui.add_space(12.0);
         if let Some(index) = gone {
             self.images.remove(index);
             self.wants_focus = true;
@@ -429,7 +481,7 @@ impl Composer {
             Activity::Working => "Write the next message".to_owned(),
             _ => format!("Message {}", given.agent),
         };
-        let font = crate::render::document_font(14.0, false, false);
+        let font = kit::font(15.0);
         let filter = EventFilter {
             tab: self.list.is_some(),
             horizontal_arrows: true,
@@ -437,31 +489,43 @@ impl Composer {
             escape: true,
         };
         let line = KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter);
-        let hint_text = egui::RichText::new(&hint)
-            .font(font.clone())
-            .color(theme::TEXT_TERTIARY);
+        let hint_text = egui::RichText::new(&hint).font(font.clone()).color(HINT);
+        // What was found at the last look, as the text may change in this one.
+        let typed = self.list.clone();
+        let named = &self.named;
+        let row = 23.0;
+        let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, width: f32| {
+            let mut job = lay_out_text(text.as_str(), named, typed.as_ref(), &font, row);
+            job.wrap.max_width = width;
+            ui.fonts_mut(|fonts| fonts.layout_job(job))
+        };
         let output = egui::ScrollArea::vertical()
             .id_salt(field.with("scroll"))
             .auto_shrink([false, true])
             .max_height(most)
             .show(ui, |ui| {
-                egui::TextEdit::multiline(&mut self.text)
+                ui.visuals_mut().text_cursor.stroke = Stroke::new(2.0, theme::ACCENT);
+                let under = ui.painter().add(Shape::Noop);
+                let output = egui::TextEdit::multiline(&mut self.text)
                     .id(field)
-                    .font(font)
                     .text_color(theme::TEXT_PRIMARY)
+                    .layouter(&mut layouter)
                     .hint_text(hint_text)
                     .frame(egui::Frame::NONE)
                     .margin(Margin {
                         left: 0,
                         right: 6,
-                        top: 2,
-                        bottom: 2,
+                        top: 0,
+                        bottom: 0,
                     })
                     .desired_rows(1)
                     .desired_width(f32::INFINITY)
                     .return_key(line)
                     .event_filter(filter)
-                    .show(ui)
+                    .show(ui);
+                let text = self.text.as_str();
+                paint_named(ui, under, text, &self.named, &output);
+                output
             })
             .inner;
         cx.stop(field);
@@ -744,20 +808,24 @@ impl Composer {
                     let whole = path.to_string_lossy();
                     let trimmed = whole.trim_end_matches(['/', '\\']);
                     let split = trimmed.rfind(['/', '\\']).map_or(0, |at| at + 1);
+                    let label = one_line(&whole[split..], 160);
                     Found {
-                        label: one_line(&whole[split..], 160),
+                        group: Group::Files,
+                        typed: typed_part(&label, &query),
+                        label,
                         details: one_line(&whole[..split], 200),
                         path: Some(path.clone()),
                     }
                 })
                 .collect();
         }
-        let mut found: Vec<(usize, &made_chat::Command)> = conversation
+        let mut found: Vec<((bool, usize), &made_chat::Command)> = conversation
             .commands()
             .iter()
             .filter_map(|command| {
                 let name = command.name.trim_start_matches('/').to_lowercase();
-                name.find(&query).map(|at| (at.min(1), command))
+                let skill = command.kind == CommandKind::Skill;
+                name.find(&query).map(|at| ((skill, at.min(1)), command))
             })
             .collect();
         found.sort_by_key(|(rank, _)| *rank);
@@ -766,8 +834,20 @@ impl Composer {
             .map(|(_, command)| {
                 let name = command.name.trim_start_matches('/');
                 let hint = command.hint.as_ref().map_or("", |hint| hint.as_str());
+                let label = one_line(format!("/{name} {hint}").trim_end(), 120);
+                let mut typed = typed_part(&label, &query);
+                if typed.start <= 1 {
+                    // With the mark that opened the list.
+                    typed.start = 0;
+                    typed.end = typed.end.max(1);
+                }
                 Found {
-                    label: one_line(format!("/{name} {hint}").trim_end(), 120),
+                    group: match command.kind {
+                        CommandKind::Command => Group::Commands,
+                        CommandKind::Skill => Group::Skills,
+                    },
+                    label,
+                    typed,
                     details: one_line(&command.description, 300),
                     path: None,
                 }
@@ -838,26 +918,7 @@ impl Composer {
                 text = rest[end..].trim_start();
             }
         }
-        let mut mentions = Vec::new();
-        for named in &self.named {
-            for (at, _) in text.match_indices(&named.token) {
-                let end = at + named.token.len();
-                let before = text[..at].chars().next_back();
-                let after = text[end..].chars().next();
-                let apart = before.is_none_or(char::is_whitespace)
-                    && after.is_none_or(|letter| !letter.is_alphanumeric() && letter != '/');
-                if apart {
-                    mentions.push(Mention {
-                        path: named.path.clone().into(),
-                        folder: named.folder,
-                        at: at..end,
-                    });
-                }
-            }
-        }
-        mentions.sort_by_key(|mention| (mention.at.start, std::cmp::Reverse(mention.at.end)));
-        // The longest name counts where one begins another.
-        mentions.dedup_by(|later, earlier| later.at.start < earlier.at.end);
+        let mentions = mentions(text, &self.named);
         Prompt {
             text: text.into(),
             command,
@@ -868,51 +929,51 @@ impl Composer {
 
     fn show_controls(&mut self, ui: &mut Ui, field: Id, cx: &mut Cx<'_>) {
         let working = *cx.conversation.activity() == Activity::Working;
+        let can_send = self.can_send(cx.conversation);
+        // While there is nothing to send, stopping is all there is to do.
+        let sends = can_send || !working;
+        let count = f32::from(u8::from(working) + u8::from(sends));
         let width = ui.available_width();
-        let right = BUTTON + if working { BUTTON + 6.0 } else { 0.0 };
+        let right = count * (BUTTON + 6.0);
         let top = ui.cursor().top();
+        let start = ui.max_rect().left();
         let place = Rect::from_min_size(
-            egui::pos2(ui.max_rect().left() - 6.0, top),
-            egui::vec2(width - right, BUTTON),
+            egui::pos2(start, top + 1.0),
+            egui::vec2(width - right, CONTROL),
         );
         let layout = egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true);
         let mut left = ui.new_child(egui::UiBuilder::new().max_rect(place).layout(layout));
         left.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
+        let (attach, _) = left.allocate_exact_size(egui::Vec2::splat(CONTROL), Sense::hover());
         let id = field.with("attach");
-        let gap = theme::BG_ELEVATED;
-        let label = "Add a file or an image";
-        let attach = theme::icon_action(&mut left, id, IconGlyph::Plus, label, false, 26.0, gap);
-        let attach = named(attach, label, cx);
-        if attach.activated {
+        if icon_button(&left, attach, id, LineIcon::Plus, "Add images or files", cx) {
             self.inserts.push(Insert::Text(self.opening(&left, field)));
             self.closed = None;
         }
         self.options.show(&mut left, field, cx);
-        let height = left.min_rect().height().max(BUTTON);
+        let height = (left.min_rect().height() + 2.0).max(BUTTON);
         ui.allocate_space(egui::vec2(width, height));
-        let bottom = top + height;
-        let mut at = ui.max_rect().left() + width - BUTTON;
-        let can_send = self.can_send(cx.conversation);
-        let place = |at: &mut f32| {
-            let rect =
-                Rect::from_min_size(egui::pos2(*at, bottom - BUTTON), egui::Vec2::splat(BUTTON));
-            *at -= BUTTON + 6.0;
+        let mut at = egui::pos2(start + width - BUTTON, top + height - BUTTON);
+        let mut place = || {
+            let rect = Rect::from_min_size(at, egui::Vec2::splat(BUTTON));
+            at.x -= BUTTON + 6.0;
             rect
         };
-        let rect = place(&mut at);
-        let name = if working {
-            "Send when the answer ends"
-        } else {
-            "Send"
-        };
-        if round_button(ui, rect, field.with("send"), name, can_send, true, cx) {
-            self.send(cx);
-            self.wants_focus = true;
+        if sends {
+            let name = if working {
+                "Send when the answer ends"
+            } else {
+                "Send"
+            };
+            let rect = place();
+            if square_button(ui, rect, field.with("send"), name, can_send, true, cx) {
+                self.send(cx);
+                self.wants_focus = true;
+            }
         }
         if working {
-            let rect = place(&mut at);
             let id = field.with("stop");
-            if round_button(ui, rect, id, "Stop the answer", true, false, cx) {
+            if square_button(ui, place(), id, "Stop the answer", true, false, cx) {
                 cx.intents.push(ChatIntent::Stop);
             }
         }
@@ -955,13 +1016,14 @@ impl Composer {
             Kind::Command => "No command matches",
         };
         self.row = self.row.min(found.len().saturating_sub(1));
-        let rows = found.len().clamp(1, ROWS);
-        let height = rows as f32 * ROW + 8.0;
         let screen = ui.ctx().content_rect();
-        let height = height.min((anchor.top() - screen.top() - 12.0).max(ROW + 8.0));
+        let above = anchor.top() - screen.top() - 12.0;
+        let rows = list_height(&found).clamp(40.0, LIST);
+        let rows = rows.min((above - 12.0 - LIST_FOOT).max(40.0));
+        let height = rows + 12.0 + LIST_FOOT;
         let rect = Rect::from_min_size(
-            egui::pos2(anchor.left(), anchor.top() - height - 6.0),
-            egui::vec2(anchor.width().min(620.0), height),
+            egui::pos2(anchor.left(), anchor.top() - height - 8.0),
+            egui::vec2(anchor.width(), height),
         );
         let mut picked = None;
         egui::Area::new(field.with("list"))
@@ -969,34 +1031,41 @@ impl Composer {
             .fixed_pos(rect.min)
             .constrain(false)
             .show(ui.ctx(), |ui| {
-                ui.set_clip_rect(rect.expand(24.0));
-                let radius = CornerRadius::same(10);
-                let painter = ui.painter();
-                painter.add(theme::SHADOW_POPUP.as_shape(rect, radius));
-                painter.rect_filled(rect, radius, theme::BG_CARD);
-                let stroke = Stroke::new(1.0, theme::BORDER_CONTROL);
-                painter.rect_stroke(rect, radius, stroke, StrokeKind::Inside);
-                let inner = rect.shrink(4.0);
+                ui.set_clip_rect(rect.expand(60.0));
+                kit::paint_menu(ui.painter(), rect);
+                let inner = rect.shrink(6.0);
+                let foot = inner.bottom() - LIST_FOOT + 4.0;
+                let line = Stroke::new(1.0, kit::LINE);
+                ui.painter().hline(inner.x_range(), foot, line);
+                let at = egui::pos2(inner.left() + 10.0, foot + 18.0);
+                let hints = [("↑↓", "move"), ("Tab", "choose"), ("Esc", "close")];
+                kit::keys(ui, at, &hints, 14.0);
+                let inner = inner.with_max_y(inner.top() + rows);
                 if found.is_empty() {
-                    let font = FontId::proportional(12.5);
-                    let color = theme::TEXT_TERTIARY;
                     let at = inner.left_center() + egui::vec2(10.0, 0.0);
-                    let align = egui::Align2::LEFT_CENTER;
-                    painter.text(at, align, empty, font, color);
+                    let color = theme::TEXT_TERTIARY;
+                    kit::text(ui, at, empty, kit::font(13.0), color, inner.width());
                     return;
                 }
                 let mut place = ui.new_child(egui::UiBuilder::new().max_rect(inner));
                 let row = self.row;
                 let place = &mut place;
-                place.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                place.spacing_mut().item_spacing = egui::vec2(0.0, 2.0);
                 place.spacing_mut().scroll.kinetic.rubber_band = false;
                 egui::ScrollArea::vertical()
                     .id_salt("rows")
                     .auto_shrink([false, false])
                     .show(place, |ui| {
+                        let mut group = None;
                         for (index, item) in found.iter().enumerate() {
+                            if let Some(head) =
+                                item.group.head().filter(|_| group != Some(item.group))
+                            {
+                                show_group(ui, head);
+                            }
+                            group = Some(item.group);
                             let id = field.with(("found", index));
-                            if show_found(ui, id, item, index == row, kind) {
+                            if show_found(ui, id, item, index == row) {
                                 picked = Some(index);
                             }
                         }
@@ -1010,17 +1079,25 @@ impl Composer {
     }
 }
 
+fn show_group(ui: &mut Ui, words: &str) {
+    let size = egui::vec2(ui.available_width(), GROUP - 2.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let at = egui::pos2(rect.left() + 10.0, rect.center().y + 1.0);
+    let color = theme::TEXT_TERTIARY;
+    kit::text(ui, at, words, kit::font(12.0), color, rect.width());
+}
+
 /// One row of a list. The keyboard stays in the field, which moves the mark.
-fn show_found(ui: &mut Ui, id: Id, found: &Found, marked: bool, kind: Kind) -> bool {
-    let size = egui::vec2(ui.available_width(), ROW);
+fn show_found(ui: &mut Ui, id: Id, found: &Found, marked: bool) -> bool {
+    let size = egui::vec2(ui.available_width(), found.group.row());
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let response = ui.interact(rect, id, Sense::CLICK);
     let name = format!("{} {}", found.label, found.details);
     let role = egui::Role::MenuItem;
     response.widget_info(|| egui::WidgetInfo::selected(role, true, marked, &name));
-    let radius = CornerRadius::same(6);
+    let radius = CornerRadius::same(9);
     if marked {
-        ui.painter().rect_filled(rect, radius, theme::BG_SELECTED);
+        ui.painter().rect_filled(rect, radius, kit::MARKED);
         let scrolled = ui.data(|data| data.get_temp::<Id>(Id::unique("made-chat-marked")));
         if scrolled != Some(id) {
             let none = egui::style::ScrollAnimation::none();
@@ -1028,31 +1105,200 @@ fn show_found(ui: &mut Ui, id: Id, found: &Found, marked: bool, kind: Kind) -> b
             ui.data_mut(|data| data.insert_temp(Id::unique("made-chat-marked"), id));
         }
     } else if response.hovered() {
-        ui.painter().rect_filled(rect, radius, theme::BG_HOVER);
+        ui.painter()
+            .rect_filled(rect, radius, kit::MARKED.gamma_multiply(0.5));
+    }
+    if !ui.is_rect_visible(rect) {
+        return response.clicked();
     }
     let center = rect.center().y;
     let left = rect.left() + 10.0;
-    let whole = rect.width() - 20.0;
-    let font = if kind == Kind::Command {
-        FontId::monospace(12.0)
-    } else {
-        FontId::proportional(13.0)
+    let color = theme::TEXT_TERTIARY;
+    let label = |font: egui::FontId, strong: egui::FontId, room: f32| {
+        let mut job = egui::text::LayoutJob::default();
+        let primary = TextFormat::simple(font, theme::TEXT_PRIMARY);
+        let typed = TextFormat::simple(strong, theme::ACCENT);
+        let (start, end) = (found.typed.start, found.typed.end);
+        for (part, format) in [
+            (0..start, &primary),
+            (start..end, &typed),
+            (end..found.label.len(), &primary),
+        ] {
+            job.append(&found.label[part], 0.0, format.clone());
+        }
+        job.wrap = egui::text::TextWrapping::truncate_at_width(room);
+        ui.painter().layout_job(job)
     };
-    let label = found.label.as_str();
-    let color = theme::TEXT_PRIMARY;
-    let share = if found.details.is_empty() { 1.0 } else { 0.6 };
-    let painter = ui.painter();
-    let galley =
-        theme::paint_ellipsized_centered(painter, left, center, label, font, color, whole * share);
-    let from = left + galley.size().x + 12.0;
-    let font = FontId::proportional(12.0);
-    let details = found.details.as_str();
-    let rest = rect.right() - 10.0 - from;
-    if rest > 10.0 {
-        let color = theme::TEXT_TERTIARY;
-        theme::paint_ellipsized_centered(painter, from, center, details, font, color, rest);
+    if found.group == Group::Files {
+        let icon = egui::pos2(left + 9.0, center);
+        kit::file_icon(ui, icon, 18.0, &found.label);
+        let left = left + 28.0;
+        let room = rect.right() - 10.0 - left;
+        let galley = label(kit::font(14.0), kit::bold(14.0), room);
+        let end = left + galley.size().x;
+        let at = egui::pos2(left, center - galley.size().y / 2.0);
+        ui.painter().galley(at, galley, theme::TEXT_PRIMARY);
+        let at = egui::pos2(end + 10.0, center);
+        let room = rect.right() - 10.0 - at.x;
+        kit::text(ui, at, &found.details, kit::font(12.5), color, room);
+        return response.clicked();
     }
+    let (icon, tone) = match found.group {
+        Group::Skills => (LineIcon::Spark, theme::VIOLET),
+        _ => (LineIcon::Slash, theme::INFO),
+    };
+    let place = Rect::from_center_size(egui::pos2(left + 14.0, center), egui::Vec2::splat(28.0));
+    kit::tile(ui, place, icon, tone);
+    let left = left + 39.0;
+    let room = rect.right() - 10.0 - left;
+    let galley = label(kit::mono(13.0), kit::mono(13.0), room);
+    let mut first = center;
+    if !found.details.is_empty() {
+        first -= 9.5;
+        let at = egui::pos2(left, center + 9.5);
+        kit::text(ui, at, &found.details, kit::font(12.5), color, room);
+    }
+    let at = egui::pos2(left, first - galley.size().y / 2.0);
+    ui.painter().galley(at, galley, theme::TEXT_PRIMARY);
     response.clicked()
+}
+
+/// Where `query`, in small letters, stands in `label`.
+fn typed_part(label: &str, query: &str) -> Range<usize> {
+    let lower = label.to_lowercase();
+    // The places are those of the label only while no letter changed its size.
+    let same = lower.len() == label.len();
+    let at = lower.find(query).filter(|_| same && !query.is_empty());
+    let range = at.map_or(0..0, |at| at..at + query.len());
+    if label.is_char_boundary(range.start) && label.is_char_boundary(range.end) {
+        range
+    } else {
+        0..0
+    }
+}
+
+/// The files that `text` names, in order.
+fn mentions(text: &str, named: &[Named]) -> Vec<Mention> {
+    let mut mentions = Vec::new();
+    for named in named {
+        for (at, _) in text.match_indices(&named.token) {
+            let end = at + named.token.len();
+            let before = text[..at].chars().next_back();
+            let after = text[end..].chars().next();
+            let apart = before.is_none_or(char::is_whitespace)
+                && after.is_none_or(|letter| !letter.is_alphanumeric() && letter != '/');
+            if apart {
+                mentions.push(Mention {
+                    path: named.path.clone().into(),
+                    folder: named.folder,
+                    at: at..end,
+                });
+            }
+        }
+    }
+    mentions.sort_by_key(|mention| (mention.at.start, std::cmp::Reverse(mention.at.end)));
+    // The longest name counts where one begins another.
+    mentions.dedup_by(|later, earlier| later.at.start < earlier.at.end);
+    mentions
+}
+
+/// The text of the field with the files that it names, and the word that a
+/// list is open for, in their color.
+fn lay_out_text(
+    text: &str,
+    named: &[Named],
+    typed: Option<&Word>,
+    font: &egui::FontId,
+    row: f32,
+) -> egui::text::LayoutJob {
+    let mut plain = TextFormat::simple(font.clone(), theme::TEXT_PRIMARY);
+    plain.line_height = Some(row);
+    let mut file = plain.clone();
+    file.color = theme::INFO;
+    // The icon of the file stands there.
+    let mut sign = plain.clone();
+    sign.color = Color32::TRANSPARENT;
+    let mut job = egui::text::LayoutJob::default();
+    let mut at = 0;
+    for mention in mentions(text, named) {
+        let range = mention.at;
+        job.append(&text[at..range.start], 0.0, plain.clone());
+        job.append(&text[range.start..range.start + 1], 4.0, sign.clone());
+        job.append(&text[range.start + 1..range.end], 7.0, file.clone());
+        at = range.end;
+    }
+    let after = if at > 0 { AFTER_FILE } else { 0.0 };
+    let word = typed.filter(|word| word.kind == Kind::File && word.at.start >= at);
+    let word = word.and_then(|word| {
+        let end = text[word.at.start.min(text.len())..].find(char::is_whitespace);
+        let end = end.map_or(text.len(), |end| word.at.start + end);
+        let word = text.get(word.at.start..end)?;
+        word.starts_with('@').then_some(end - word.len()..end)
+    });
+    match word {
+        Some(word) => {
+            job.append(&text[at..word.start], after, plain.clone());
+            job.append(&text[word.clone()], 0.0, file);
+            job.append(&text[word.end..], 0.0, plain);
+        }
+        None => job.append(&text[at..], after, plain),
+    }
+    job
+}
+
+/// Room between the name of a file and what follows it.
+const AFTER_FILE: f32 = 7.0;
+
+/// Puts the files that the text names on a ground of their own, with their
+/// icons.
+fn paint_named(
+    ui: &Ui,
+    under: egui::layers::ShapeIdx,
+    text: &str,
+    named: &[Named],
+    output: &egui::text_edit::TextEditOutput,
+) {
+    if named.is_empty() {
+        return;
+    }
+    let mut grounds = Vec::new();
+    let galley = &output.galley;
+    let place = |at: usize| {
+        let cursor = CCursor::new(text[..at].chars().count());
+        galley.pos_from_cursor(cursor)
+    };
+    for mention in mentions(text, named) {
+        let (from, to) = (place(mention.at.start), place(mention.at.end));
+        for row in &galley.rows {
+            let row = row.rect();
+            if row.bottom() < from.top() + 1.0 || row.top() > to.bottom() - 1.0 {
+                continue;
+            }
+            let first = row.top() < from.top() + 1.0;
+            let last = row.bottom() > to.bottom() - 1.0;
+            let left = if first { from.left() + 3.0 } else { row.left() };
+            // What follows the name keeps away from it.
+            let end = if mention.at.end < text.len() {
+                to.left() - AFTER_FILE
+            } else {
+                to.left()
+            };
+            let right = if last { end + 5.0 } else { row.right() };
+            let ground = Rect::from_min_max(
+                egui::pos2(left - 3.0, row.top() + 0.5),
+                egui::pos2(right, row.bottom() - 0.5),
+            );
+            grounds.push(Shape::rect_filled(
+                ground.translate(output.galley_pos.to_vec2()),
+                CornerRadius::same(6),
+                theme::INFO.gamma_multiply(0.13),
+            ));
+        }
+        let at = output.galley_pos + egui::vec2(from.left() + 11.0, from.center().y);
+        let path = &text[mention.at.start + 1..mention.at.end];
+        kit::file_icon(ui, at, 14.0, path);
+    }
+    ui.painter().set(under, Shape::Vec(grounds));
 }
 
 fn command_name(conversation: &Conversation, id: &made_chat::CommandId) -> String {
@@ -1076,37 +1322,30 @@ fn is_image(path: &Path) -> bool {
     })
 }
 
-/// A small icon that acts.
-pub(super) fn icon_button(
-    ui: &Ui,
-    rect: Rect,
-    id: Id,
-    glyph: IconGlyph,
-    name: &str,
-    cx: &mut Cx<'_>,
-) -> bool {
+/// The control over the corner of an attached image that takes it away.
+fn remove_button(ui: &Ui, image: Rect, id: Id, name: &str, cx: &mut Cx<'_>) -> bool {
+    let center = egui::pos2(image.right() - 4.0, image.top() + 4.0);
+    let rect = Rect::from_center_size(center, egui::Vec2::splat(20.0));
     let (response, pressed) = row_button(ui, rect, id, name, cx);
     let response = response.on_hover_text(name);
-    let radius = CornerRadius::same(6);
     let lit = response.hovered() || response.has_focus();
-    if lit {
-        ui.painter().rect_filled(rect, radius, theme::BG_HOVER);
-    }
+    let painter = ui.painter();
+    painter.circle_filled(center, 12.0, kit::CARD);
+    painter.circle_filled(center, 10.0, kit::UNLIT);
     let color = if lit {
-        theme::TEXT_PRIMARY
+        theme::ACCENT
     } else {
-        theme::TEXT_TERTIARY
+        theme::TEXT_PRIMARY
     };
-    let slot = Rect::from_center_size(rect.center(), egui::Vec2::splat(14.0));
-    theme::paint_icon(ui.painter(), slot, glyph, color);
+    paint_line_icon(painter, center, 13.0, LineIcon::Close, color);
     if response.has_focus() {
-        theme::paint_inside_focus_ring(ui.painter(), rect, radius);
+        theme::paint_inside_focus_ring(painter, rect.expand(2.0), CornerRadius::same(12));
     }
     pressed
 }
 
-/// The round controls of the field: an arrow up sends, a square stops.
-fn round_button(
+/// The controls at the end of the field: an arrow up sends, a square stops.
+fn square_button(
     ui: &Ui,
     rect: Rect,
     id: Id,
@@ -1121,26 +1360,23 @@ fn round_button(
         Sense::hover()
     };
     let response = ui.interact(rect, id, sense).on_hover_text(name);
-    let radius = CornerRadius::same((rect.height() / 2.0) as u8);
+    let radius = CornerRadius::same(10);
     let (fill, color) = match (send, enabled) {
         (true, true) if response.is_pointer_button_down_on() => {
             (theme::ACCENT_PRESSED, theme::ACCENT_TEXT)
         }
         (true, true) if response.hovered() => (theme::ACCENT_HOVER, theme::ACCENT_TEXT),
         (true, true) => (theme::ACCENT, theme::ACCENT_TEXT),
-        (true, false) => (theme::BG_SELECTED, theme::TEXT_DISABLED),
-        (false, _) if response.hovered() => (theme::BG_SELECTED, theme::TEXT_PRIMARY),
-        (false, _) => (theme::BG_HOVER, theme::TEXT_PRIMARY),
+        (true, false) => (kit::SOFT, theme::TEXT_DISABLED),
+        (false, _) if response.hovered() => (kit::UNLIT, theme::TEXT_PRIMARY),
+        (false, _) => (STOP, theme::TEXT_PRIMARY),
     };
     let painter = ui.painter();
     painter.rect_filled(rect, radius, fill);
     if send {
-        let slot = Rect::from_center_size(rect.center(), egui::Vec2::splat(16.0));
-        theme::paint_icon(painter, slot, IconGlyph::Up, color);
+        paint_line_icon(painter, rect.center(), 17.0, LineIcon::Up, color);
     } else {
-        let stroke = Stroke::new(1.0, theme::BORDER_CONTROL);
-        painter.rect_stroke(rect, radius, stroke, StrokeKind::Inside);
-        let square = Rect::from_center_size(rect.center(), egui::Vec2::splat(9.0));
+        let square = Rect::from_center_size(rect.center(), egui::Vec2::splat(10.0));
         painter.rect_filled(square, CornerRadius::same(2), color);
     }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
@@ -1149,9 +1385,9 @@ fn round_button(
     }
     cx.stop(id);
     if response.has_focus() {
-        theme::paint_focus_ring(ui, rect, radius, theme::BG_ELEVATED);
+        theme::paint_focus_ring(ui, rect, radius, kit::CARD);
     }
-    let pressed =
-        |input: &egui::InputState| input.key_pressed(Key::Enter) || input.key_pressed(Key::Space);
-    response.clicked() || (cx.active && response.has_focus() && ui.input(pressed))
+    response.clicked() || kit::pressed(ui, &response, cx)
 }
+
+const STOP: Color32 = Color32::from_rgb(0x2F, 0x36, 0x42);

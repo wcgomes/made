@@ -6914,7 +6914,17 @@ pub(crate) fn paint_card_header(ui: &Ui, rect: egui::Rect, layout: &theme::Layou
 /// The image keeps the default white tint, so the upstream artwork is drawn
 /// exactly as shipped in every row state.
 pub(crate) fn paint_entry_icon(ui: &Ui, center: egui::Pos2, icon: explorer_icons::IconId) {
-    let rect = egui::Rect::from_center_size(center, egui::Vec2::splat(ENTRY_ICON_SIZE));
+    paint_entry_icon_sized(ui, center, ENTRY_ICON_SIZE, icon);
+}
+
+/// The same `side` points large.
+pub(crate) fn paint_entry_icon_sized(
+    ui: &Ui,
+    center: egui::Pos2,
+    side: f32,
+    icon: explorer_icons::IconId,
+) {
+    let rect = egui::Rect::from_center_size(center, egui::Vec2::splat(side));
     egui::Image::from_bytes(icon.uri(), icon.bytes()).paint_at(ui, rect);
 }
 

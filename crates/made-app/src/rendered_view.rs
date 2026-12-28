@@ -1025,7 +1025,7 @@ fn highlight(flow: &Flow, code: &Code, clock: impl FnMut() -> Duration) -> CodeL
 }
 
 /// The runs of a highlighted line, in colors that are readable here.
-fn line_colors(line: &HighlightedLine) -> Vec<(u32, Color32)> {
+pub(crate) fn line_colors(line: &HighlightedLine) -> Vec<(u32, Color32)> {
     let background = [theme::BG_CARD.r(), theme::BG_CARD.g(), theme::BG_CARD.b()];
     line.spans
         .iter()
@@ -1037,10 +1037,25 @@ fn line_colors(line: &HighlightedLine) -> Vec<(u32, Color32)> {
         .collect()
 }
 
+/// The file that a fenced code block names, as `rust:src/main.rs` or
+/// `src/main.rs`.
+fn file_of(language: &str) -> Option<&str> {
+    let file = language
+        .split_once(':')
+        .map_or(language, |(_, file)| file)
+        .trim_start_matches(':');
+    // Without a folder it may be a language, as `asp.net`.
+    let named = file.contains(['/', '\\']) || (language.contains(':') && file.contains('.'));
+    named.then_some(file)
+}
+
 /// The file extension whose grammar a fenced code block's language names.
 fn language_extension(language: &str) -> Option<String> {
+    if let Some((_, extension)) = file_of(language).and_then(|file| file.rsplit_once('.')) {
+        return language_extension(extension);
+    }
     let name = language
-        .split([',', ' ', '{', '\t'])
+        .split([',', ' ', '{', '\t', ':'])
         .next()?
         .to_ascii_lowercase();
     let mapped = match name.as_str() {
@@ -1095,6 +1110,19 @@ mod tests {
 
     const BLOCKS: usize = 6;
     const LINES: usize = 10;
+
+    #[test]
+    fn a_code_block_may_name_its_file() {
+        assert_eq!(file_of("rust:src/Main.rs"), Some("src/Main.rs"));
+        assert_eq!(file_of("src/main.rs"), Some("src/main.rs"));
+        assert_eq!(file_of("toml:Cargo.toml"), Some("Cargo.toml"));
+        for language in ["rust", "asp.net", "c++", "rust:ignore"] {
+            assert_eq!(file_of(language), None, "{language}");
+        }
+        let extension = |language| language_extension(language);
+        assert_eq!(extension("rust:src/Main.rs").as_deref(), Some("rs"));
+        assert_eq!(extension("web/app.ts").as_deref(), Some("ts"));
+    }
 
     fn flow() -> Flow {
         let block = format!("```rust\n{}```\n\n", "let x = 1;\n".repeat(LINES));

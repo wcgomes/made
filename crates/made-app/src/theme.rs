@@ -106,6 +106,8 @@ pub const ERROR: Color32 = Color32::from_rgb(229, 138, 138);
 pub const ERROR_TINT: Color32 = Color32::from_rgb(48, 39, 45);
 pub const INFO: Color32 = Color32::from_rgb(143, 184, 232);
 pub const INFO_TINT: Color32 = Color32::from_rgb(37, 45, 56);
+pub const VIOLET: Color32 = Color32::from_rgb(0xBB, 0xA2, 0xEA);
+pub const PINK: Color32 = Color32::from_rgb(0xE3, 0x9B, 0xC1);
 pub const FOCUS: Color32 = Color32::from_rgb(0xB8, 0xF0, 0xC9);
 
 pub const SCROLL_TRACK: Color32 = Color32::from_rgb(20, 23, 29);
@@ -133,6 +135,20 @@ pub const SHADOW_POPUP: Shadow = Shadow {
     blur: 18,
     spread: 0,
     color: Color32::from_black_alpha(100),
+};
+/// Under the cards of the chat, which lie on [`BG_CARD`].
+pub const SHADOW_CARD: Shadow = Shadow {
+    offset: [0, 10],
+    blur: 30,
+    spread: 0,
+    color: Color32::from_rgba_unmultiplied_const(0, 0, 0, 72),
+};
+/// Under a menu or a list of the chat.
+pub const SHADOW_MENU: Shadow = Shadow {
+    offset: [0, 16],
+    blur: 40,
+    spread: 0,
+    color: Color32::from_rgba_unmultiplied_const(0, 0, 0, 107),
 };
 pub const SHADOW_TOAST: Shadow = Shadow {
     offset: [0, 4],
@@ -1366,6 +1382,281 @@ pub enum IconGlyph {
     Branch,
     /// Triangle with a mark: part of a list could not be read.
     Warning,
+}
+
+/// Line icons of the chat. Unlike an [`IconGlyph`] they are drawn at the size
+/// that is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LineIcon {
+    /// A prompt without a window around it.
+    Prompt,
+    Plus,
+    Up,
+    Back,
+    ChevronDown,
+    ChevronUp,
+    ChevronRight,
+    Check,
+    Close,
+    Shield,
+    Pen,
+    /// Three lines with their marks: a plan or steps.
+    List,
+    Bolt,
+    Spark,
+    Slash,
+    /// The head of a robot: a subagent.
+    Agent,
+    /// A speech bubble with a question mark.
+    Ask,
+    Clock,
+    Globe,
+    Warning,
+    Layers,
+    Search,
+    /// Lines below each other: what waits.
+    Queue,
+    Brain,
+    Copy,
+    Plug,
+    Image,
+    /// Two arrows that lead apart: show it large.
+    Expand,
+}
+
+/// A stroke of a [`LineIcon`], on a grid of 24 points.
+enum Trace {
+    Line(&'static [(f32, f32)]),
+    Closed(&'static [(f32, f32)]),
+    Curve([(f32, f32); 4]),
+    Circle((f32, f32), f32),
+    /// Left, top, right, bottom and the radius of its corners.
+    Panel([f32; 4], f32),
+    Dot((f32, f32)),
+}
+
+impl LineIcon {
+    fn traces(self) -> &'static [Trace] {
+        use Trace::{Circle, Closed, Curve, Dot, Line, Panel};
+        match self {
+            Self::Prompt => &[
+                Line(&[(5.0, 8.0), (9.0, 12.0), (5.0, 16.0)]),
+                Line(&[(12.0, 16.0), (19.0, 16.0)]),
+            ],
+            Self::Plus => &[
+                Line(&[(12.0, 5.0), (12.0, 19.0)]),
+                Line(&[(5.0, 12.0), (19.0, 12.0)]),
+            ],
+            Self::Up => &[
+                Line(&[(12.0, 19.0), (12.0, 5.0)]),
+                Line(&[(6.0, 11.0), (12.0, 5.0), (18.0, 11.0)]),
+            ],
+            Self::Back => &[
+                Line(&[(19.0, 12.0), (5.0, 12.0)]),
+                Line(&[(11.0, 6.0), (5.0, 12.0), (11.0, 18.0)]),
+            ],
+            Self::ChevronDown => &[Line(&[(7.0, 10.0), (12.0, 15.0), (17.0, 10.0)])],
+            Self::ChevronUp => &[Line(&[(7.0, 14.0), (12.0, 9.0), (17.0, 14.0)])],
+            Self::ChevronRight => &[Line(&[(10.0, 7.0), (15.0, 12.0), (10.0, 17.0)])],
+            Self::Check => &[Line(&[(5.0, 12.5), (9.5, 17.0), (19.0, 7.5)])],
+            Self::Close => &[
+                Line(&[(6.0, 6.0), (18.0, 18.0)]),
+                Line(&[(18.0, 6.0), (6.0, 18.0)]),
+            ],
+            Self::Shield => &[
+                Line(&[
+                    (5.0, 11.0),
+                    (5.0, 6.0),
+                    (12.0, 3.0),
+                    (19.0, 6.0),
+                    (19.0, 11.0),
+                ]),
+                Curve([(19.0, 11.0), (19.0, 16.0), (16.0, 19.0), (12.0, 21.0)]),
+                Curve([(12.0, 21.0), (8.0, 19.0), (5.0, 16.0), (5.0, 11.0)]),
+                Line(&[(12.0, 8.7), (12.0, 12.7)]),
+                Dot((12.0, 15.8)),
+            ],
+            Self::Pen => &[
+                Closed(&[
+                    (4.0, 20.0),
+                    (5.0, 16.0),
+                    (16.0, 5.0),
+                    (19.0, 8.0),
+                    (8.0, 19.0),
+                ]),
+                Line(&[(14.0, 7.0), (17.0, 10.0)]),
+            ],
+            Self::List => &[
+                Line(&[(5.0, 6.0), (7.0, 6.0)]),
+                Line(&[(11.0, 6.0), (19.0, 6.0)]),
+                Line(&[(5.0, 12.0), (7.0, 12.0)]),
+                Line(&[(11.0, 12.0), (19.0, 12.0)]),
+                Line(&[(5.0, 18.0), (7.0, 18.0)]),
+                Line(&[(11.0, 18.0), (19.0, 18.0)]),
+            ],
+            Self::Bolt => &[Closed(&[
+                (13.0, 3.0),
+                (5.0, 14.0),
+                (11.0, 14.0),
+                (10.0, 21.0),
+                (18.0, 10.0),
+                (12.0, 10.0),
+            ])],
+            Self::Spark => &[Closed(&[
+                (12.0, 4.0),
+                (13.8, 10.2),
+                (20.0, 12.0),
+                (13.8, 13.8),
+                (12.0, 20.0),
+                (10.2, 13.8),
+                (4.0, 12.0),
+                (10.2, 10.2),
+            ])],
+            Self::Slash => &[Line(&[(15.0, 5.0), (9.0, 19.0)])],
+            Self::Agent => &[
+                Panel([5.0, 8.0, 19.0, 19.0], 3.5),
+                Line(&[(12.0, 8.0), (12.0, 4.5)]),
+                Line(&[(9.5, 12.6), (9.5, 14.6)]),
+                Line(&[(14.5, 12.6), (14.5, 14.6)]),
+            ],
+            Self::Ask => &[
+                Closed(&[
+                    (5.0, 5.0),
+                    (19.0, 5.0),
+                    (19.0, 16.0),
+                    (12.0, 16.0),
+                    (8.0, 20.0),
+                    (8.0, 16.0),
+                    (5.0, 16.0),
+                ]),
+                Line(&[
+                    (10.2, 9.2),
+                    (10.5, 8.2),
+                    (11.4, 7.5),
+                    (12.6, 7.5),
+                    (13.6, 8.2),
+                    (13.9, 9.2),
+                    (13.3, 10.5),
+                    (12.3, 11.3),
+                    (12.0, 12.3),
+                ]),
+                Dot((12.0, 14.0)),
+            ],
+            Self::Clock => &[
+                Circle((12.0, 12.0), 8.0),
+                Line(&[(12.0, 8.0), (12.0, 12.0), (15.0, 14.0)]),
+            ],
+            Self::Globe => &[
+                Circle((12.0, 12.0), 8.0),
+                Line(&[(4.0, 12.0), (20.0, 12.0)]),
+                Curve([(12.0, 4.0), (17.0, 9.0), (17.0, 15.0), (12.0, 20.0)]),
+                Curve([(12.0, 4.0), (7.0, 9.0), (7.0, 15.0), (12.0, 20.0)]),
+            ],
+            Self::Warning => &[
+                Closed(&[(12.0, 4.0), (21.0, 20.0), (3.0, 20.0)]),
+                Line(&[(12.0, 10.0), (12.0, 14.5)]),
+                Dot((12.0, 17.2)),
+            ],
+            Self::Layers => &[
+                Closed(&[(12.0, 4.0), (20.0, 8.0), (12.0, 12.0), (4.0, 8.0)]),
+                Line(&[(4.0, 12.5), (12.0, 16.5), (20.0, 12.5)]),
+            ],
+            Self::Search => &[
+                Circle((11.0, 11.0), 6.0),
+                Line(&[(16.0, 16.0), (20.0, 20.0)]),
+            ],
+            Self::Queue => &[
+                Line(&[(5.0, 7.0), (19.0, 7.0)]),
+                Line(&[(5.0, 12.0), (19.0, 12.0)]),
+                Line(&[(5.0, 17.0), (13.0, 17.0)]),
+            ],
+            Self::Brain => &[
+                Curve([(12.0, 5.0), (10.6, 2.6), (6.8, 3.4), (6.5, 6.5)]),
+                Curve([(6.5, 6.5), (3.8, 7.2), (3.4, 10.6), (5.0, 12.0)]),
+                Curve([(5.0, 12.0), (3.4, 14.0), (4.6, 17.2), (7.0, 17.5)]),
+                Curve([(7.0, 17.5), (7.4, 20.6), (11.0, 21.4), (12.0, 19.0)]),
+                Line(&[(12.0, 5.0), (12.0, 19.0)]),
+                Curve([(12.0, 5.0), (13.4, 2.6), (17.2, 3.4), (17.5, 6.5)]),
+                Curve([(17.5, 6.5), (20.2, 7.2), (20.6, 10.6), (19.0, 12.0)]),
+                Curve([(19.0, 12.0), (20.6, 14.0), (19.4, 17.2), (17.0, 17.5)]),
+                Curve([(17.0, 17.5), (16.6, 20.6), (13.0, 21.4), (12.0, 19.0)]),
+            ],
+            Self::Copy => &[
+                Panel([8.0, 8.0, 19.0, 19.0], 2.5),
+                Line(&[(5.0, 15.0), (5.0, 7.0), (5.6, 5.6), (7.0, 5.0), (15.0, 5.0)]),
+            ],
+            Self::Plug => &[
+                Line(&[(9.0, 4.0), (9.0, 8.0)]),
+                Line(&[(15.0, 4.0), (15.0, 8.0)]),
+                Line(&[(7.0, 12.0), (7.0, 8.0), (17.0, 8.0), (17.0, 12.0)]),
+                Curve([(7.0, 12.0), (7.0, 14.8), (9.2, 17.0), (12.0, 17.0)]),
+                Curve([(12.0, 17.0), (14.8, 17.0), (17.0, 14.8), (17.0, 12.0)]),
+                Line(&[(12.0, 17.0), (12.0, 20.0)]),
+            ],
+            Self::Image => &[
+                Panel([4.0, 5.0, 20.0, 19.0], 3.0),
+                Line(&[
+                    (5.0, 17.0),
+                    (10.0, 12.0),
+                    (14.0, 16.0),
+                    (16.0, 14.0),
+                    (19.0, 17.0),
+                ]),
+                Circle((15.5, 9.5), 1.2),
+            ],
+            Self::Expand => &[
+                Line(&[(14.0, 5.0), (19.0, 5.0), (19.0, 10.0)]),
+                Line(&[(10.0, 19.0), (5.0, 19.0), (5.0, 14.0)]),
+                Line(&[(19.0, 5.0), (13.0, 11.0)]),
+                Line(&[(5.0, 19.0), (11.0, 13.0)]),
+            ],
+        }
+    }
+}
+
+/// Paints `icon`, `side` points large, around `center`.
+pub(crate) fn paint_line_icon(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    side: f32,
+    icon: LineIcon,
+    color: Color32,
+) {
+    let scale = side / 24.0;
+    // Thinner than this it would fade.
+    let stroke = Stroke::new((1.7 * scale).max(1.1), color);
+    let at = |(x, y): (f32, f32)| center + egui::vec2(x - 12.0, y - 12.0) * scale;
+    for trace in icon.traces() {
+        match trace {
+            Trace::Line(points) => {
+                let points = points.iter().copied().map(at).collect();
+                painter.add(egui::Shape::line(points, stroke));
+            }
+            Trace::Closed(points) => {
+                let points = points.iter().copied().map(at).collect();
+                painter.add(egui::Shape::closed_line(points, stroke));
+            }
+            Trace::Curve(points) => {
+                painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
+                    points.map(at),
+                    false,
+                    Color32::TRANSPARENT,
+                    stroke,
+                ));
+            }
+            Trace::Circle(middle, radius) => {
+                painter.circle_stroke(at(*middle), radius * scale, stroke);
+            }
+            Trace::Panel([left, top, right, bottom], radius) => {
+                let rect = egui::Rect::from_min_max(at((*left, *top)), at((*right, *bottom)));
+                let radius = CornerRadius::from(radius * scale);
+                painter.rect_stroke(rect, radius, stroke, StrokeKind::Middle);
+            }
+            Trace::Dot(middle) => {
+                painter.circle_filled(at(*middle), stroke.width * 0.75, color);
+            }
+        }
+    }
 }
 
 /// Linked-worktree mark beside the worktree name. Not the source-control toggle.

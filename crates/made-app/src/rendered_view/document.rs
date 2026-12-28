@@ -33,7 +33,7 @@ use made_explorer::markup::stream::{Change, MarkdownStream};
 
 use super::coloring::Coloring;
 use super::flow::Growing;
-use super::page::{line_height, Area, Jump, Page, Placed, View};
+use super::page::{Area, DocumentStyle, Jump, Page, Placed, View};
 use super::pool::Pool;
 use super::{
     Hit, LinkActivation, RenderStats, RenderedOutput, RenderedParams, BODY_SIZE, FRAME_TEXT,
@@ -214,6 +214,7 @@ impl Document {
         let serial = NEXT.fetch_add(1, Ordering::Relaxed) | 1 << 63;
         let mut page = Page::new(Id::unique(("made-document", serial)));
         page.growing = Some(Default::default());
+        page.look = DocumentStyle::CHAT;
         Self {
             serial,
             stream: Some(MarkdownStream::new()),
@@ -233,6 +234,17 @@ impl Document {
             laid: None,
             built: 0,
         }
+    }
+
+    /// Draws it as the file view draws a file, to compare the two.
+    #[cfg(test)]
+    pub(super) fn look_as_a_file(&mut self) {
+        self.page.look = DocumentStyle::FILE;
+    }
+
+    /// Shows it as something beside the answer, before it is laid out.
+    pub(crate) fn make_quiet(&mut self) {
+        self.page.look = DocumentStyle::QUIET;
     }
 
     /// Adds `text` at the end. It is only stored: the next
@@ -302,10 +314,14 @@ impl Document {
         &self.page.hits
     }
 
-    /// The images that the text names, in order. None of them is loaded or
-    /// shown here.
-    pub(crate) fn images(&self) -> &[Arc<ImageSource>] {
-        &self.rows.flow().images
+    /// The images that the text names, in order, with what it calls them. None
+    /// of them is loaded or shown here.
+    pub(crate) fn images(&self) -> impl Iterator<Item = (&ImageSource, &str)> {
+        let flow = self.rows.flow();
+        flow.slots.iter().filter_map(|slot| {
+            let source = flow.images.get(slot.image as usize)?;
+            Some((source.as_ref(), slot.alt.as_str()))
+        })
     }
 
     // ── Keyboard and selection ──────────────────────────────────────────────
@@ -565,7 +581,7 @@ impl Document {
     /// About how tall the text is.
     fn guess(&self) -> f32 {
         let characters = (self.width / (BODY_SIZE * 0.5)).max(1.0);
-        (self.bytes as f32 / characters).ceil() * line_height(1.0)
+        (self.bytes as f32 / characters).ceil() * self.page.look.line_height(1.0)
     }
 
     /// Paints what was laid out, with the top left corner of the document at

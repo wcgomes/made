@@ -1,0 +1,619 @@
+//! What every part of the chat is drawn with: its grounds, its letters, its
+//! marks and its buttons.
+
+use std::path::Path;
+
+use eframe::egui::{
+    self, Color32, CornerRadius, FontId, Id, Key, Pos2, Rect, Response, Sense, Shape, Stroke,
+    StrokeKind, Ui, Vec2,
+};
+use made_explorer::tree::EntryKind;
+
+use super::item::Cx;
+use crate::theme::{self, paint_line_icon, LineIcon};
+
+/// The message field and what the agent asks.
+pub(super) const CARD: Color32 = Color32::from_rgb(0x1E, 0x22, 0x2A);
+/// The part of a card that is about it, not its content.
+pub(super) const FOOT: Color32 = Color32::from_rgb(0x1A, 0x1E, 0x25);
+/// What lies in the conversation: a subagent, the steps, a page.
+pub(super) const PANEL: Color32 = theme::BG_ELEVATED;
+/// Code, commands and outputs.
+pub(super) const CODE: Color32 = Color32::from_rgb(0x14, 0x17, 0x1C);
+pub(super) const MENU: Color32 = Color32::from_rgb(0x20, 0x25, 0x2D);
+/// The row of a menu that the keyboard is on.
+pub(super) const MARKED: Color32 = Color32::from_rgb(0x2B, 0x32, 0x3D);
+/// A control that can be pressed.
+pub(super) const SOFT: Color32 = Color32::from_rgb(0x2A, 0x30, 0x3A);
+const SOFT_LIT: Color32 = Color32::from_rgb(0x32, 0x3A, 0x46);
+const SOFT_LINE: Color32 = Color32::from_rgb(0x34, 0x3B, 0x47);
+pub(super) const LINE: Color32 = Color32::from_rgb(0x2C, 0x32, 0x3D);
+pub(super) const MENU_LINE: Color32 = Color32::from_rgb(0x32, 0x39, 0x45);
+/// Between the parts of a card.
+pub(super) const DIVIDER: Color32 = Color32::from_rgb(0x28, 0x2E, 0x38);
+/// What is left of a scale.
+pub(super) const UNLIT: Color32 = Color32::from_rgb(0x3A, 0x41, 0x4D);
+
+pub(super) const CARD_RADIUS: u8 = 16;
+
+pub(super) fn font(size: f32) -> FontId {
+    crate::render::document_font(size, false, false)
+}
+
+pub(super) fn bold(size: f32) -> FontId {
+    crate::render::document_font(size, true, false)
+}
+
+pub(super) fn mono(size: f32) -> FontId {
+    FontId::monospace(size)
+}
+
+/// `color` as a ground for a mark in it.
+pub(super) fn tint(color: Color32) -> Color32 {
+    color.gamma_multiply(0.14)
+}
+
+/// A line of text at `left`, no wider than `room`. Returns where it ends.
+pub(super) fn text(
+    ui: &Ui,
+    left: Pos2,
+    words: &str,
+    font: FontId,
+    color: Color32,
+    room: f32,
+) -> f32 {
+    if words.is_empty() || room < 4.0 {
+        return left.x;
+    }
+    let galley =
+        theme::paint_ellipsized_centered(ui.painter(), left.x, left.y, words, font, color, room);
+    left.x + galley.size().x
+}
+
+/// The same, ending at `right`. Returns where it begins.
+pub(super) fn text_before(ui: &Ui, right: Pos2, words: &str, font: FontId, color: Color32) -> f32 {
+    let galley = ui.painter().layout_no_wrap(words.to_owned(), font, color);
+    let size = galley.size();
+    let at = egui::pos2(right.x - size.x, right.y - size.y / 2.0);
+    ui.painter().galley(at, galley, color);
+    at.x
+}
+
+/// The ground of a card above the conversation, with its shadow and the light
+/// on its upper edge.
+pub(super) fn card(rect: Rect, line: Color32) -> Shape {
+    let radius = CornerRadius::same(CARD_RADIUS);
+    let edge = egui::pos2(rect.left() + f32::from(CARD_RADIUS), rect.top() + 1.5);
+    let light = Stroke::new(1.0, Color32::from_white_alpha(9));
+    let end = egui::pos2(rect.right() - f32::from(CARD_RADIUS), edge.y);
+    Shape::Vec(vec![
+        theme::SHADOW_CARD.as_shape(rect, radius).into(),
+        egui::epaint::RectShape::new(
+            rect,
+            radius,
+            CARD,
+            Stroke::new(1.0, line),
+            StrokeKind::Inside,
+        )
+        .into(),
+        Shape::line_segment([edge, end], light),
+    ])
+}
+
+/// The lower part of a card from `top` on, or its upper part down to there.
+pub(super) fn card_part(rect: Rect, at: f32, lower: bool) -> Shape {
+    let inner = rect.shrink(1.0);
+    let round = CARD_RADIUS - 1;
+    let (part, radius) = if lower {
+        let radius = CornerRadius {
+            sw: round,
+            se: round,
+            ..CornerRadius::ZERO
+        };
+        (inner.with_min_y(at), radius)
+    } else {
+        let radius = CornerRadius {
+            nw: round,
+            ne: round,
+            ..CornerRadius::ZERO
+        };
+        (inner.with_max_y(at), radius)
+    };
+    let line = Stroke::new(1.0, DIVIDER);
+    let ends = [egui::pos2(inner.left(), at), egui::pos2(inner.right(), at)];
+    Shape::Vec(vec![
+        Shape::rect_filled(part, radius, FOOT),
+        Shape::line_segment(ends, line),
+    ])
+}
+
+/// The ground of a menu or a list over the chat.
+pub(super) fn paint_menu(painter: &egui::Painter, rect: Rect) {
+    let radius = CornerRadius::same(14);
+    painter.add(theme::SHADOW_MENU.as_shape(rect, radius));
+    let line = Stroke::new(1.0, MENU_LINE);
+    painter.rect(rect, radius, MENU, line, StrokeKind::Inside);
+}
+
+/// A mark on a ground of its own color.
+pub(super) fn tile(ui: &Ui, rect: Rect, icon: LineIcon, color: Color32) {
+    let radius = CornerRadius::from(rect.height() * 0.29);
+    ui.painter().rect_filled(rect, radius, tint(color));
+    let side = (rect.height() * 0.57).round();
+    paint_line_icon(ui.painter(), rect.center(), side, icon, color);
+}
+
+/// The mark of the agent, as its tabs have it.
+pub(super) fn agent_mark(ui: &Ui, center: Pos2, side: f32, cx: &Cx<'_>) {
+    match cx.mark {
+        Some(mark) => {
+            let slot = Rect::from_center_size(center, Vec2::splat(side));
+            crate::tooltip::paint_mark(ui, slot, mark);
+        }
+        None => {
+            let color = theme::TEXT_SECONDARY;
+            paint_line_icon(ui.painter(), center, side, LineIcon::Prompt, color);
+        }
+    }
+}
+
+/// The icon that the explorer shows for a file or a folder of this name.
+pub(super) fn file_icon(ui: &Ui, center: Pos2, side: f32, path: &str) {
+    let folder = path.ends_with(['/', '\\']);
+    let path = path.trim_end_matches(['/', '\\']);
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let kind = if folder {
+        EntryKind::Directory
+    } else {
+        EntryKind::File
+    };
+    if let Some(icon) = crate::explorer_icons::resolve(name, kind, false) {
+        crate::explorer_view::paint_entry_icon_sized(ui, center, side, icon);
+    }
+}
+
+/// The name of a folder, with the sign that it is one.
+pub(super) fn folder_name(folder: &Path) -> String {
+    let name = folder.file_name().unwrap_or(folder.as_os_str());
+    super::escape::one_line(&name.to_string_lossy(), 80)
+}
+
+/// A color that stays the same for a name.
+pub(super) fn color_of(name: &str) -> Color32 {
+    const COLORS: [Color32; 5] = [
+        theme::VIOLET,
+        theme::SUCCESS,
+        theme::PINK,
+        theme::INFO,
+        Color32::from_rgb(0xD9, 0x93, 0x6F),
+    ];
+    // FNV-1a: the same in every run.
+    let hash = name.bytes().fold(0x811C_9DC5_u32, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    });
+    COLORS[hash as usize % COLORS.len()]
+}
+
+/// How much effort a word of an agent means, of four.
+pub(super) fn effort_level(name: &str) -> Option<usize> {
+    let name = name.trim().to_ascii_lowercase();
+    Some(match name.as_str() {
+        "none" | "off" => 0,
+        "minimal" | "low" => 1,
+        "medium" | "normal" | "default" => 2,
+        "high" => 3,
+        "xhigh" | "extra high" | "max" | "maximum" | "ultra" => 4,
+        _ => return None,
+    })
+}
+
+pub(super) const BARS: Vec2 = egui::vec2(18.0, 14.0);
+
+/// Bars of rising height, `level` of them lit, with their left end at `left`.
+pub(super) fn bars(ui: &Ui, left: Pos2, level: usize, color: Color32) {
+    let bottom = left.y + BARS.y / 2.0;
+    for index in 0..4 {
+        let at = left.x + index as f32 * 5.0;
+        let height = 5.0 + index as f32 * 3.0;
+        let bar = Rect::from_min_max(
+            egui::pos2(at, bottom - height),
+            egui::pos2(at + 3.0, bottom),
+        );
+        let color = if index < level { color } else { UNLIT };
+        ui.painter().rect_filled(bar, CornerRadius::same(1), color);
+    }
+}
+
+/// Parts of a whole in `rect`: done, at work, and left.
+pub(super) fn progress(ui: &Ui, rect: Rect, done: usize, running: bool, all: usize) {
+    let left = Color32::from_rgb(0x2F, 0x36, 0x42);
+    let radius = CornerRadius::from(rect.height() / 2.0);
+    let color = |index: usize| {
+        if index < done {
+            theme::ACCENT
+        } else if running && index == done {
+            theme::ACCENT.gamma_multiply(0.4)
+        } else {
+            left
+        }
+    };
+    let part = (rect.width() + 3.0) / all.max(1) as f32 - 3.0;
+    if part < 3.0 {
+        // Too many to tell apart.
+        ui.painter().rect_filled(rect, radius, left);
+        let share = done as f32 / all.max(1) as f32;
+        let lit = rect.with_max_x(rect.left() + rect.width() * share);
+        ui.painter().rect_filled(lit, radius, theme::ACCENT);
+        return;
+    }
+    for index in 0..all {
+        let at = egui::pos2(rect.left() + index as f32 * (part + 3.0), rect.top());
+        let place = Rect::from_min_size(at, egui::vec2(part, rect.height()));
+        ui.painter().rect_filled(place, radius, color(index));
+    }
+}
+
+/// The dot of what is at work. It pulses unless motion is off.
+pub(super) fn pulse(ui: &Ui, center: Pos2, color: Color32) {
+    // One that nobody sees asks for no frames.
+    if !ui.clip_rect().contains(center) {
+        return;
+    }
+    let share = if super::motion(ui.ctx()) {
+        let busy = crate::ui::busy_dot_color(ui);
+        f32::from(busy.a()) / 255.0
+    } else {
+        1.0
+    };
+    let halo = color.gamma_multiply(0.18 * share);
+    ui.painter().circle_filled(center, 6.5, halo);
+    ui.painter()
+        .circle_filled(center, 3.5, color.gamma_multiply(0.45 + 0.55 * share));
+}
+
+/// A key to press, as it is written on it. Returns where it ends.
+pub(super) fn key(ui: &Ui, left: Pos2, words: &str) -> f32 {
+    let color = theme::TEXT_SECONDARY;
+    let galley = ui
+        .painter()
+        .layout_no_wrap(words.to_owned(), font(11.0), color);
+    let size = galley.size() + egui::vec2(12.0, 4.0);
+    let place = Rect::from_min_size(egui::pos2(left.x, left.y - size.y / 2.0), size);
+    ui.painter()
+        .rect_filled(place, CornerRadius::same(5), MARKED);
+    ui.painter()
+        .galley(place.min + egui::vec2(6.0, 2.0), galley, color);
+    place.right()
+}
+
+/// Keys with what they do, one after the other.
+pub(super) fn keys(ui: &Ui, left: Pos2, hints: &[(&str, &str)], gap: f32) -> f32 {
+    let mut at = left;
+    for (index, (press, does)) in hints.iter().enumerate() {
+        if index > 0 {
+            at.x += gap;
+        }
+        at.x = key(ui, at, press) + 7.0;
+        at.x = text(ui, at, does, font(12.0), theme::TEXT_TERTIARY, 400.0);
+    }
+    at.x
+}
+
+/// The room that `keys` needs.
+pub(super) fn keys_width(ui: &Ui, hints: &[(&str, &str)], gap: f32) -> f32 {
+    let color = theme::TEXT_TERTIARY;
+    let width = |words: &str, size: f32| {
+        let words = words.to_owned();
+        let galley = ui.painter().layout_no_wrap(words, font(size), color);
+        galley.size().x
+    };
+    let all = hints
+        .iter()
+        .map(|(press, does)| width(press, 11.0) + 19.0 + width(does, 12.0) + gap);
+    all.sum::<f32>() - gap
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    /// The usual next step.
+    Main,
+    Soft,
+    Ghost,
+    Danger,
+}
+
+/// A button with words, and what belongs to them in code letters.
+pub(super) struct Button<'a> {
+    pub(super) label: &'a str,
+    pub(super) code: &'a str,
+    pub(super) icon: Option<LineIcon>,
+    pub(super) kind: Kind,
+    /// What a screen reader says.
+    pub(super) name: &'a str,
+    /// It is not to be pressed yet, and says so by being faint.
+    pub(super) waits: bool,
+}
+
+impl<'a> Button<'a> {
+    pub(super) const HEIGHT: f32 = 32.0;
+    const PAD: f32 = 13.0;
+    /// The code of a button is no longer than this; all of it stands below.
+    const CODE: f32 = 220.0;
+
+    pub(super) fn new(label: &'a str, kind: Kind) -> Self {
+        Self {
+            label,
+            code: "",
+            icon: None,
+            kind,
+            name: label,
+            waits: false,
+        }
+    }
+
+    pub(super) fn icon(self, icon: LineIcon) -> Self {
+        Self {
+            icon: Some(icon),
+            ..self
+        }
+    }
+
+    fn colors(&self) -> (Color32, Color32, Color32) {
+        let none = Color32::TRANSPARENT;
+        match self.kind {
+            Kind::Main => (theme::ACCENT, theme::ACCENT, theme::ACCENT_TEXT),
+            Kind::Soft => (SOFT, SOFT_LINE, theme::TEXT_PRIMARY),
+            Kind::Ghost => (none, none, theme::TEXT_SECONDARY),
+            Kind::Danger => (
+                theme::ERROR.gamma_multiply(0.12),
+                theme::ERROR.gamma_multiply(0.25),
+                theme::ERROR,
+            ),
+        }
+    }
+
+    fn galleys(
+        &self,
+        ui: &Ui,
+    ) -> (
+        std::sync::Arc<egui::Galley>,
+        Option<std::sync::Arc<egui::Galley>>,
+    ) {
+        let (_, _, color) = self.colors();
+        let font = if self.kind == Kind::Main {
+            bold(13.0)
+        } else {
+            font(13.0)
+        };
+        let painter = ui.painter();
+        let label = painter.layout_no_wrap(self.label.to_owned(), font, color);
+        let code = (!self.code.is_empty()).then(|| {
+            let color = theme::TEXT_SECONDARY;
+            let job = theme::ellipsized_job(self.code, mono(12.0), color, Self::CODE);
+            painter.layout_job(job)
+        });
+        (label, code)
+    }
+
+    pub(super) fn width(&self, ui: &Ui) -> f32 {
+        let (label, code) = self.galleys(ui);
+        let icon = if self.icon.is_some() { 22.0 } else { 0.0 };
+        let code = code.map_or(0.0, |code| code.size().x + 7.0);
+        (icon + label.size().x + code + 2.0 * Self::PAD).ceil()
+    }
+
+    /// Draws it at `rect`, and returns what the pointer does with it.
+    pub(super) fn paint(&self, ui: &Ui, rect: Rect, id: Id, enabled: bool) -> Response {
+        let sense = if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let response = ui.interact(rect.intersect(ui.clip_rect()), id, sense);
+        let (mut fill, mut line, color) = self.colors();
+        if enabled && !self.waits && response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            match self.kind {
+                Kind::Main => {
+                    fill = theme::ACCENT_HOVER;
+                    line = fill;
+                }
+                Kind::Soft => fill = SOFT_LIT,
+                Kind::Ghost => fill = SOFT,
+                Kind::Danger => fill = theme::ERROR.gamma_multiply(0.2),
+            }
+        }
+        if enabled && response.is_pointer_button_down_on() {
+            match self.kind {
+                Kind::Main => fill = theme::ACCENT_PRESSED,
+                _ => fill = fill.gamma_multiply(0.8),
+            }
+        }
+        let enabled = enabled && !self.waits;
+        let shown = if enabled { 1.0 } else { 0.55 };
+        let painter = ui.painter();
+        let radius = CornerRadius::same(9);
+        painter.rect(
+            rect,
+            radius,
+            fill.gamma_multiply(shown),
+            Stroke::new(1.0, line.gamma_multiply(shown)),
+            StrokeKind::Inside,
+        );
+        let (label, code) = self.galleys(ui);
+        let mut at = egui::pos2(rect.left() + Self::PAD, rect.center().y);
+        if let Some(icon) = self.icon {
+            let place = at + egui::vec2(7.5, 0.0);
+            let color = if self.kind == Kind::Soft {
+                theme::TEXT_SECONDARY
+            } else {
+                color
+            };
+            paint_line_icon(painter, place, 15.0, icon, color.gamma_multiply(shown));
+            at.x += 22.0;
+        }
+        let width = label.size().x;
+        let place = egui::pos2(at.x, at.y - label.size().y / 2.0);
+        painter.galley_with_override_text_color(place, label, color.gamma_multiply(shown));
+        if let Some(code) = code {
+            let place = egui::pos2(at.x + width + 7.0, at.y - code.size().y / 2.0);
+            let color = theme::TEXT_SECONDARY.gamma_multiply(shown);
+            painter.galley_with_override_text_color(place, code, color);
+        }
+        if response.has_focus() {
+            theme::paint_focus_ring(ui, rect, radius, CARD);
+        }
+        let name = self.name;
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
+        response
+    }
+
+    /// Draws it at `rect`. Returns whether it was activated.
+    pub(super) fn press(&self, ui: &Ui, rect: Rect, id: Id, cx: &mut Cx<'_>) -> bool {
+        let response = self.paint(ui, rect, id, true);
+        cx.stop(id);
+        if response.gained_focus() && !response.clicked() {
+            cx.reveal = Some((rect.y_range(), false));
+        }
+        response.clicked() || pressed(ui, &response, cx)
+    }
+
+    /// Draws it into a row. Returns whether it was activated.
+    pub(super) fn show(&self, ui: &mut Ui, id: Id, cx: &mut Cx<'_>) -> bool {
+        let size = egui::vec2(self.width(ui), Self::HEIGHT);
+        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        self.press(ui, rect, id, cx)
+    }
+
+    /// Draws it with its right end at `right`. Returns where it begins and
+    /// whether it was activated.
+    pub(super) fn before(&self, ui: &Ui, right: Pos2, id: Id, cx: &mut Cx<'_>) -> (f32, bool) {
+        let size = egui::vec2(self.width(ui), Self::HEIGHT);
+        let at = egui::pos2(right.x - size.x, right.y - size.y / 2.0);
+        let rect = Rect::from_min_size(at, size);
+        (at.x, self.press(ui, rect, id, cx))
+    }
+}
+
+/// Something that the user should know, with what can be done about it.
+pub(super) struct Notice<'a> {
+    pub(super) icon: LineIcon,
+    pub(super) tone: Color32,
+    pub(super) title: &'a str,
+    pub(super) text: &'a str,
+}
+
+impl Notice<'_> {
+    const PAD: Vec2 = egui::vec2(13.0, 11.0);
+    const TILE: f32 = 34.0;
+    pub(super) const INDENT: f32 = Self::PAD.x + Self::TILE + 13.0;
+
+    fn galleys(&self, ui: &Ui, room: f32) -> [std::sync::Arc<egui::Galley>; 2] {
+        let lay = |words: &str, font, color| {
+            ui.painter()
+                .layout(words.to_owned(), font, color, room.max(40.0))
+        };
+        [
+            lay(self.title, bold(14.0), theme::TEXT_PRIMARY),
+            lay(self.text, font(13.0), theme::TEXT_SECONDARY),
+        ]
+    }
+
+    /// How high it is in `width`, of which `right` is taken by its actions.
+    pub(super) fn height(&self, ui: &Ui, width: f32, right: f32) -> f32 {
+        let room = width - Self::INDENT - Self::PAD.x - right;
+        let [title, text] = self.galleys(ui, room);
+        let mut words = title.size().y;
+        if !self.text.is_empty() {
+            words += 3.0 + text.size().y;
+        }
+        words.max(Self::TILE) + 2.0 * Self::PAD.y
+    }
+
+    pub(super) fn paint_ground(ui: &Ui, rect: Rect, tone: Color32) {
+        let ground = tone.gamma_multiply(0.07);
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(12), ground);
+    }
+
+    pub(super) fn paint(&self, ui: &Ui, rect: Rect, right: f32) {
+        let room = rect.width() - Self::INDENT - Self::PAD.x - right;
+        let [title, text] = self.galleys(ui, room);
+        let slot = Rect::from_center_size(
+            egui::pos2(
+                rect.left() + Self::PAD.x + Self::TILE / 2.0,
+                rect.center().y,
+            ),
+            Vec2::splat(Self::TILE),
+        );
+        tile(ui, slot, self.icon, self.tone);
+        let below = title.size().y + 3.0;
+        let mut words = title.size().y;
+        if !self.text.is_empty() {
+            words = below + text.size().y;
+        }
+        let at = egui::pos2(rect.left() + Self::INDENT, rect.center().y - words / 2.0);
+        ui.painter().galley(at, title, theme::TEXT_PRIMARY);
+        ui.painter()
+            .galley(at + egui::vec2(0.0, below), text, theme::TEXT_SECONDARY);
+    }
+}
+
+/// Whether the keyboard activated what has it.
+pub(super) fn pressed(ui: &Ui, response: &Response, cx: &Cx<'_>) -> bool {
+    let key =
+        |input: &egui::InputState| input.key_pressed(Key::Enter) || input.key_pressed(Key::Space);
+    cx.active && response.has_focus() && ui.input(key)
+}
+
+/// A small icon that acts.
+pub(super) fn icon_button(
+    ui: &Ui,
+    rect: Rect,
+    id: Id,
+    icon: LineIcon,
+    name: &str,
+    cx: &mut Cx<'_>,
+) -> bool {
+    let (response, activated) = super::item::row_button(ui, rect, id, name, cx);
+    let response = response.on_hover_text(name);
+    let radius = CornerRadius::same(9);
+    let lit = response.hovered() || response.has_focus();
+    if lit {
+        ui.painter().rect_filled(rect, radius, SOFT);
+    }
+    let color = if lit {
+        theme::TEXT_PRIMARY
+    } else {
+        theme::TEXT_SECONDARY
+    };
+    let side = (rect.height() * 0.57).round();
+    paint_line_icon(ui.painter(), rect.center(), side, icon, color);
+    if response.has_focus() {
+        theme::paint_inside_focus_ring(ui.painter(), rect, radius);
+    }
+    activated
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_keeps_its_color_and_names_differ() {
+        let names = ["builder", "explorer", "reviewer", "researcher", "planner"];
+        let colors = names.map(color_of);
+        assert_eq!(names.map(color_of), colors);
+        let mut kinds: Vec<_> = colors.iter().map(|color| color.to_array()).collect();
+        kinds.sort_unstable();
+        kinds.dedup();
+        assert!(kinds.len() >= 3, "{colors:?}");
+    }
+
+    #[test]
+    fn only_an_effort_that_is_known_has_a_level() {
+        assert_eq!(effort_level("High"), Some(3));
+        assert_eq!(effort_level("max"), Some(4));
+        assert_eq!(effort_level("turbo"), None);
+    }
+}

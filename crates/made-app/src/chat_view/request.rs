@@ -7,26 +7,36 @@
 
 use std::time::Duration;
 
+use std::sync::mpsc::{Receiver, TryRecvError};
+
 use eframe::egui::{
-    self, CornerRadius, FontId, Id, Key, Margin, PointerButton, Rangef, Rect, Response, Sense,
-    Stroke, StrokeKind, Ui,
+    self, Color32, CornerRadius, Id, Key, Margin, PointerButton, Rangef, Rect, Response, Sense,
+    Shape, Stroke, StrokeKind, Ui,
 };
 use made_chat::{
-    Access, Answer, Choice, Conversation, Diff, Effect, FileChange, FileChangeKind, OptionId,
-    Permission, PlanApproval, Question, Questions, Reply, Request, RequestKind, Subject, Ticket,
-    Written,
+    Access, Answer, Choice, Conversation, Cover, Diff, Effect, FileChange, FileChangeKind, Lasts,
+    OptionId, Permission, PlanApproval, Question, Questions, Reply, Request, RequestKind, Subject,
+    Ticket, Written,
 };
 
 use super::changes;
 use super::escape::{one_line, path, reveal, Shown};
-use super::item::{named, paint_block, scroll_by_keyboard, Cx, Doc};
-use super::text_block::{Style, TextBlock};
+use super::item::{paint_block, scroll_by_keyboard, Cx, Doc};
+use super::kit::{self, Button, Kind};
+use super::text_block::{Colors, Style, TextBlock};
 use super::{words, ChatIntent};
-use crate::theme;
+use crate::theme::{self, paint_line_icon, LineIcon};
 
 /// Time that the controls are on screen before they work.
 const SEEN: f64 = 0.5;
-const PAD: i8 = 14;
+/// Between the edge of the card and what is in it.
+const SIDE: f32 = 16.0;
+/// Room inside the box of what is asked for.
+const BOX: egui::Vec2 = egui::vec2(13.0, 11.0);
+/// The line below it that tells how much is left.
+const MORE: f32 = 19.0;
+/// A path or a folder that is longer stands in the box, complete.
+const BESIDE: usize = 48;
 
 /// Keeps a press or a key from deciding something that was not on screen when
 /// it began.
@@ -57,6 +67,12 @@ impl Gate {
             let left = Duration::from_secs_f64(left.max(0.0) + 0.005);
             ui.ctx().request_repaint_after(left);
         }
+    }
+
+    /// The controls became others, which have to be seen as well.
+    fn again(&mut self, now: f64) {
+        self.since = now;
+        self.open = false;
     }
 
     /// Whether the user activated the control.
@@ -102,22 +118,44 @@ enum Content {
     Plan(Box<Doc>),
 }
 
+/// A part of the line below the title.
+enum Piece {
+    Words(String, Color32),
+    Code(String),
+    File(String),
+    Counts(usize, usize),
+}
+
+/// The top of the card.
+struct Head {
+    icon: LineIcon,
+    tone: Color32,
+    title: String,
+    pieces: Vec<Piece>,
+}
+
 struct Current {
     ticket: Ticket,
+    head: Head,
     content: Option<Content>,
+    /// The colors of the texts that are still looked for, by their place.
+    colors: Vec<Coloring>,
     /// What the agent says about it, as its own words.
     words: Option<TextBlock>,
     replies: Vec<Draft>,
     step: usize,
+    /// The user wants to refuse, and may say why.
+    refusing: bool,
     reason: String,
     sent: bool,
+    /// The user wants to see as much of it as fits.
+    whole: bool,
     /// Height of the content at the last look.
     height: f32,
     /// The part of it that shows at once.
     shown: f32,
-    /// Lines in all when some are below the visible ones, 0 when they are not
-    /// counted.
-    more: Option<usize>,
+    /// How many lines are below the visible ones.
+    more: usize,
 }
 
 #[derive(Default)]
@@ -145,8 +183,16 @@ impl Requests {
     }
 
     /// Draws the first request into `ui`, with its content at most `most`
-    /// high. `tight` saves room where there is little.
-    pub(super) fn show(&mut self, ui: &mut Ui, most: f32, tight: bool, cx: &mut Cx<'_>) {
+    /// high, or `whole` when the user wants to see all of it. `tight` saves
+    /// room where there is little.
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        most: f32,
+        whole: f32,
+        tight: bool,
+        cx: &mut Cx<'_>,
+    ) {
         self.shown = 0.0;
         let requests = cx.conversation.requests();
         let Some(request) = requests.first() else {
@@ -166,44 +212,73 @@ impl Requests {
         let Some(current) = &mut self.current else {
             return;
         };
-        let frame = egui::Frame::new()
-            .fill(theme::BG_ELEVATED)
-            .stroke(Stroke::new(1.0, theme::BORDER_CONTROL))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(PAD, if tight { 8 } else { PAD }));
+        let most = if current.whole { whole } else { most };
         let base = Id::unique(("made-chat-request", cx.serial, ticket));
+        let ground = ui.painter().add(Shape::Noop);
+        let foot = ui.painter().add(Shape::Noop);
+        let top = ui.cursor().min;
+        let width = ui.available_width();
+        ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+        show_head(ui, request, requests.len(), current, tight, cx);
         let gate = &self.gate;
-        let answer = frame
+        let was = (current.refusing, current.step);
+        let mut told = None;
+        egui::Frame::new()
+            .inner_margin(Margin {
+                left: SIDE as i8,
+                right: SIDE as i8,
+                top: 0,
+                bottom: if tight { 8 } else { 14 },
+            })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing = egui::vec2(6.0, if tight { 4.0 } else { 6.0 });
-                show_title(ui, request, requests.len(), current.more, cx);
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, if tight { 6.0 } else { 11.0 });
                 match &request.kind {
                     RequestKind::Permission(asked) => {
-                        let why = asked.incomplete;
-                        current.show_content(ui, base, most, why, cx);
+                        current.show_content(ui, base, most, asked.incomplete, cx);
                         current.show_words(ui, base, cx);
-                        current.show_choices(ui, base, request, why.is_some(), gate, cx)
+                        current.show_reason(ui, base, "Tell the agent why (optional)");
                     }
                     RequestKind::Plan(plan) => {
-                        let why = plan.incomplete;
-                        current.show_content(ui, base, most, why, cx);
-                        current.show_choices(ui, base, request, why.is_some(), gate, cx)
+                        current.show_content(ui, base, most, plan.incomplete, cx);
+                        current.show_reason(ui, base, "What should change? (optional)");
                     }
                     RequestKind::Questions(questions) => {
-                        current.show_questions(ui, base, questions, most, gate, cx)
+                        told = Some(current.show_question(ui, base, questions, most, gate, cx));
                     }
                     RequestKind::Unknown { .. } => {
-                        note(
-                            ui,
-                            "The chat cannot show this request. The terminal can.",
-                            theme::TEXT_SECONDARY,
-                        );
-                        current.show_choices(ui, base, request, true, gate, cx)
+                        let words = "The chat cannot show this request. The terminal can.";
+                        note(ui, words, theme::TEXT_SECONDARY);
                     }
+                }
+            });
+        let edge = ui.cursor().top();
+        let answer = egui::Frame::new()
+            .inner_margin(Margin {
+                left: SIDE as i8,
+                right: 12,
+                top: if tight { 8 } else { 11 },
+                bottom: if tight { 8 } else { 12 },
+            })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let incomplete = match &request.kind {
+                    RequestKind::Permission(asked) => asked.incomplete.is_some(),
+                    RequestKind::Plan(plan) => plan.incomplete.is_some(),
+                    RequestKind::Questions(_) => false,
+                    RequestKind::Unknown { .. } => true,
+                };
+                match (&request.kind, told) {
+                    (RequestKind::Questions(questions), Some(told)) => {
+                        current.show_steps(ui, base, questions, told, gate, cx)
+                    }
+                    _ => current.show_choices(ui, base, request, incomplete, gate, cx),
                 }
             })
             .inner;
+        let card = Rect::from_min_max(top, egui::pos2(top.x + width, ui.cursor().top()));
+        ui.painter().set(ground, kit::card(card, kit::LINE));
+        ui.painter().set(foot, kit::card_part(card, edge, true));
         if let Some(answer) = answer {
             if !current.sent {
                 current.sent = true;
@@ -212,81 +287,120 @@ impl Requests {
                 cx.intents.push(ChatIntent::Answer { ticket, answer });
             }
         }
+        if was != (current.refusing, current.step) {
+            self.gate.again(cx.now);
+            ui.ctx().request_repaint();
+        }
         self.shown = current.shown;
-        ui.add_space(8.0);
+        ui.add_space(10.0);
     }
 }
 
-fn show_title(ui: &mut Ui, request: &Request, count: usize, more: Option<usize>, cx: &Cx<'_>) {
-    let title = match &request.kind {
-        RequestKind::Permission(asked) => words::permission(asked).to_owned(),
-        RequestKind::Plan(_) => "Approve this plan?".to_owned(),
-        RequestKind::Questions(questions) if questions.questions.len() == 1 => {
-            let header = questions.questions[0].header.as_ref();
-            header.map_or("Question".to_owned(), |header| one_line(header, 80))
-        }
-        RequestKind::Questions(_) => "Questions".to_owned(),
-        RequestKind::Unknown { name, .. } => {
-            format!("The agent asks for {}", one_line(name, 80))
-        }
-    };
-    let task = request.task.as_ref().map(|id| {
-        let task = cx.conversation.task(id);
-        task.map_or("a subagent".to_owned(), |task| {
-            format!("the subagent \"{}\"", words::task_name(task))
-        })
-    });
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 20.0), Sense::hover());
-    let center = rect.center().y;
-    let dot = egui::pos2(rect.left() + 4.0, center);
-    ui.painter().circle_filled(dot, 3.5, theme::WARNING);
-    let mut right = rect.right();
-    let more = more.map(|lines| match lines {
-        0 => "There is more below".to_owned(),
-        lines => format!("There is more below: {lines} lines in all"),
-    });
+/// The mark, the question and who asks it.
+fn show_head(
+    ui: &mut Ui,
+    request: &Request,
+    count: usize,
+    current: &Current,
+    tight: bool,
+    cx: &Cx<'_>,
+) {
+    const TILE: f32 = 34.0;
+    let (above, below) = if tight { (8.0, 8.0) } else { (14.0, 12.0) };
+    let head = &current.head;
+    let width = ui.available_width();
+    let left = SIDE + TILE + 12.0;
     let place = (count > 1).then(|| format!("1 of {count}"));
-    for (words, color) in [(place, theme::TEXT_TERTIARY), (more, theme::TEXT_SECONDARY)] {
-        let Some(words) = words else { continue };
-        let font = FontId::proportional(12.0);
-        let galley = ui.painter().layout_no_wrap(words, font, color);
-        right -= galley.size().x;
-        let at = egui::pos2(right, center - galley.size().y / 2.0);
-        ui.painter().galley(at, galley, color);
-        right -= 12.0;
-    }
-    let left = rect.left() + 16.0;
-    let font = FontId::proportional(15.0);
-    let galley = theme::paint_ellipsized_centered(
-        ui.painter(),
-        left,
-        center,
-        title.as_str(),
-        font,
+    let side = if place.is_some() { 60.0 } else { 0.0 };
+    let room = (width - left - SIDE - side).max(40.0);
+    let title = ui.painter().layout(
+        head.title.clone(),
+        kit::bold(15.0),
         theme::TEXT_PRIMARY,
-        right - left,
+        room,
     );
-    if let Some(task) = &task {
-        let from = left + galley.size().x + 10.0;
-        let font = FontId::proportional(12.0);
-        let words = format!("Asked by {task}");
-        let room = right - from;
-        if room > 60.0 {
-            let color = theme::TEXT_TERTIARY;
-            theme::paint_ellipsized_centered(ui.painter(), from, center, words, font, color, room);
+    let task = request.task.as_ref().map(|id| cx.conversation.task(id));
+    let more = !head.pieces.is_empty() || task.is_some();
+    let words = title.size().y + if more { 19.0 } else { 0.0 };
+    let height = words.max(TILE);
+    let size = egui::vec2(width, above + height + below);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    let tile = Rect::from_min_size(rect.min + egui::vec2(SIDE, above), egui::Vec2::splat(TILE));
+    kit::tile(ui, tile, head.icon, head.tone);
+    let middle = tile.center().y;
+    if let Some(place) = &place {
+        let at = egui::pos2(rect.right() - SIDE, middle);
+        kit::text_before(ui, at, place, kit::font(12.5), theme::TEXT_TERTIARY);
+    }
+    let at = egui::pos2(
+        rect.left() + left,
+        rect.top() + above + (height - words) / 2.0,
+    );
+    let mut line = egui::pos2(at.x, at.y + title.size().y + 10.0);
+    ui.painter().galley(at, title, theme::TEXT_PRIMARY);
+    let end = at.x + room;
+    let small = || kit::font(12.5);
+    let quiet = theme::TEXT_TERTIARY;
+    let mut name = head.title.clone();
+    if let Some(task) = task {
+        let who = task.map_or("a subagent".to_owned(), words::task_title);
+        let color = kit::color_of(&who);
+        line.x = kit::text(ui, line, "Asked by", small(), quiet, end - line.x) + 8.0;
+        let mark = egui::pos2(line.x + 7.0, line.y);
+        paint_line_icon(ui.painter(), mark, 14.0, LineIcon::Agent, color);
+        line.x += 21.0;
+        line.x = kit::text(ui, line, &who, kit::bold(12.5), color, end - line.x) + 6.0;
+        name.push_str(&format!(" Asked by the subagent {who}"));
+    }
+    for piece in &head.pieces {
+        let room = end - line.x;
+        match piece {
+            Piece::Words(words, color) => {
+                line.x = kit::text(ui, line, words, small(), *color, room) + 6.0;
+                name.push(' ');
+                name.push_str(words);
+            }
+            Piece::Code(words) => {
+                let color = theme::TEXT_SECONDARY;
+                line.x = kit::text(ui, line, words, kit::mono(12.0), color, room) + 6.0;
+                name.push(' ');
+                name.push_str(words);
+            }
+            Piece::File(path) => {
+                let mark = egui::pos2(line.x + 7.5, line.y);
+                kit::file_icon(ui, mark, 15.0, path);
+                line.x += 21.0;
+                let color = theme::TEXT_SECONDARY;
+                let room = room - 21.0 - 60.0;
+                line.x = kit::text(ui, line, path, kit::mono(12.5), color, room) + 7.0;
+                name.push(' ');
+                name.push_str(path);
+            }
+            Piece::Counts(added, removed) => line.x = paint_counts(ui, line, *added, *removed),
         }
     }
-    let name = match task {
-        Some(task) => format!("{title} Asked by {task}"),
-        None => title,
-    };
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &name));
 }
 
+/// Lines added and removed, from `left` on. Returns where they end.
+pub(super) fn paint_counts(ui: &Ui, left: egui::Pos2, added: usize, removed: usize) -> f32 {
+    let mut at = left;
+    for (sign, count, color) in [
+        ('+', added, theme::SUCCESS),
+        ('\u{2212}', removed, theme::ERROR),
+    ] {
+        if count > 0 || added + removed == 0 {
+            let words = format!("{sign}{count}");
+            at.x = kit::text(ui, at, &words, kit::bold(12.5), color, 80.0) + 7.0;
+        }
+    }
+    at.x
+}
+
 pub(super) fn note(ui: &mut Ui, words: &str, color: egui::Color32) {
-    let font = FontId::proportional(12.5);
-    let words = egui::RichText::new(words).font(font).color(color);
+    let words = egui::RichText::new(words)
+        .font(kit::font(12.5))
+        .color(color);
     ui.add(egui::Label::new(words).wrap().selectable(false));
 }
 
@@ -304,33 +418,134 @@ fn revealed(shown: Shown) -> TextBlock {
     )
 }
 
-/// Everything that a permission asks for, complete.
-fn texts(asked: &Permission, cx: &Cx<'_>) -> Vec<TextBlock> {
+/// Finds the words of a command line that name a program, to tell them from
+/// what they are given. It only helps to read: nothing depends on it.
+fn command_colors(text: &str) -> Colors {
+    let mut colors = Colors::new();
+    let mut quote = None;
+    let mut starts = true;
+    let mut before = ' ';
+    let mut at = 0;
+    while let Some(character) = text[at..].chars().next() {
+        let next = at + character.len_utf8();
+        if let Some(open) = quote {
+            if character == open && before != '\\' {
+                quote = None;
+            }
+        } else if matches!(character, '"' | '\'' | '`') && before != '\\' {
+            quote = Some(character);
+            starts = false;
+        } else if matches!(character, ';' | '|' | '\n')
+            || (character == '&' && !matches!(before, '>' | '<'))
+        {
+            starts = true;
+        } else if starts && !character.is_whitespace() && character != '(' {
+            let rest = &text[at..];
+            let ends = |letter: char| {
+                letter.is_whitespace() || matches!(letter, ';' | '|' | '&' | '(' | ')')
+            };
+            let end = at + rest.find(ends).unwrap_or(rest.len()).max(1);
+            let word = &text[at..end];
+            // A variable that is set comes before the program.
+            if !word.contains('=') {
+                colors.push((at..end, theme::ACCENT));
+                starts = false;
+            }
+            before = 'a';
+            at = end;
+            continue;
+        }
+        before = character;
+        at = next;
+    }
+    colors
+}
+
+/// The block at this place gets its colors when they are found.
+type Coloring = (usize, Receiver<Colors>);
+
+/// The top of the card for a permission, and everything that is asked for,
+/// complete. What the top says completely is not said again.
+fn permission(asked: &Permission, cx: &Cx<'_>) -> (Head, Vec<TextBlock>, Vec<Coloring>) {
     let mut texts = Vec::new();
+    let mut colors = Vec::new();
+    let mut pieces = Vec::new();
+    let mut title = words::permission(asked).to_owned();
+    let (mut icon, mut tone) = (LineIcon::Shield, theme::WARNING);
+    let one = asked.subjects.len() == 1;
     for subject in &asked.subjects {
         match subject {
             Subject::Command { command, directory } => {
-                texts.push(revealed(reveal(command)));
+                (icon, tone) = (LineIcon::Prompt, theme::INFO);
+                let mut block = revealed(reveal(command));
+                let tones = command_colors(block.text());
+                block.color(tones);
+                if block.has_marks() && one {
+                    (icon, tone) = (LineIcon::Warning, theme::WARNING);
+                    title = "Check this command".to_owned();
+                    let words = "It has characters that change how it reads";
+                    pieces.push(Piece::Words(words.to_owned(), theme::WARNING));
+                }
+                texts.push(block);
                 if let Some(at) = directory.as_ref().filter(|at| at.as_path() != cx.folder) {
-                    texts.push(headline(&format!("In {}", path(at, cx.folder))));
+                    let at = path(at, cx.folder);
+                    if one && at.chars().count() <= BESIDE {
+                        pieces.push(Piece::Words("in".to_owned(), theme::TEXT_TERTIARY));
+                        pieces.push(Piece::Code(at));
+                    } else {
+                        texts.push(headline(&format!("In {at}")));
+                    }
                 }
             }
             Subject::Changes(changes) => {
+                (icon, tone) = (LineIcon::Pen, theme::SUCCESS);
+                let alone = one && changes.len() == 1;
                 for change in changes {
-                    change_texts(change, &mut texts, cx);
+                    let name = path(&change.path, cx.folder);
+                    let shown = reveal(&name);
+                    let moved = matches!(change.kind, FileChangeKind::Moved { .. });
+                    if alone && !moved && shown.marks.is_empty() && name.chars().count() <= BESIDE {
+                        pieces.push(Piece::File(name));
+                        if let Some((added, removed)) = changes::counts(&change.diff) {
+                            pieces.push(Piece::Counts(added, removed));
+                        }
+                    } else {
+                        let verb = match &change.kind {
+                            FileChangeKind::Added => "New file".to_owned(),
+                            FileChangeKind::Modified => "Edit".to_owned(),
+                            FileChangeKind::Deleted => "Delete".to_owned(),
+                            FileChangeKind::Moved { from } => {
+                                format!("Move from {}", path(from, cx.folder))
+                            }
+                        };
+                        texts.push(headline(&verb));
+                        texts.push(revealed(shown));
+                    }
+                    change_texts(change, &mut texts, &mut colors);
                 }
             }
             Subject::Files { access, paths } => {
-                texts.push(headline(match access {
-                    Access::Read => "Read",
-                    Access::Write => "Write",
-                }));
+                icon = match access {
+                    Access::Read => LineIcon::Search,
+                    Access::Write => LineIcon::Pen,
+                };
+                tone = theme::SUCCESS;
+                if !one {
+                    texts.push(headline(match access {
+                        Access::Read => "Read",
+                        Access::Write => "Write",
+                    }));
+                }
                 for file in paths {
                     texts.push(revealed(reveal(&file.to_string_lossy())));
                 }
             }
-            Subject::Address(address) => texts.push(revealed(reveal(address))),
+            Subject::Address(address) => {
+                (icon, tone) = (LineIcon::Globe, theme::INFO);
+                texts.push(revealed(reveal(address)));
+            }
             Subject::Tool { name, input } => {
+                (icon, tone) = (LineIcon::Bolt, theme::VIOLET);
                 texts.push(revealed(reveal(name)));
                 if !input.is_empty() {
                     texts.push(headline("With"));
@@ -343,20 +558,25 @@ fn texts(asked: &Permission, cx: &Cx<'_>) -> Vec<TextBlock> {
             }
         }
     }
-    texts
+    if !one {
+        (icon, tone) = (LineIcon::Shield, theme::WARNING);
+    }
+    let head = Head {
+        icon,
+        tone,
+        title,
+        pieces,
+    };
+    (head, texts, colors)
 }
 
-fn change_texts(change: &FileChange, texts: &mut Vec<TextBlock>, cx: &Cx<'_>) {
-    let verb = match &change.kind {
-        FileChangeKind::Added => "New file".to_owned(),
-        FileChangeKind::Modified => "Change".to_owned(),
-        FileChangeKind::Deleted => "Delete".to_owned(),
-        FileChangeKind::Moved { from } => format!("Move from {}", path(from, cx.folder)),
-    };
-    texts.push(headline(&verb));
-    texts.push(revealed(reveal(&path(&change.path, cx.folder))));
+fn change_texts(change: &FileChange, texts: &mut Vec<TextBlock>, colors: &mut Vec<Coloring>) {
     match changes::build(&change.diff) {
-        Some(changed) => texts.push(changed.block),
+        Some(changed) => {
+            let found = changes::color(&changed.block, &change.path);
+            colors.extend(found.map(|found| (texts.len(), found)));
+            texts.push(changed.block);
+        }
         None if change.diff == Diff::Unknown => {
             texts.push(headline("The agent did not say what changes in it."));
         }
@@ -364,41 +584,125 @@ fn change_texts(change: &FileChange, texts: &mut Vec<TextBlock>, cx: &Cx<'_>) {
     }
 }
 
+/// The steps of a plan: the numbered lines outside of its code.
+fn steps(plan: &str) -> usize {
+    let mut code = false;
+    let numbered = |line: &&str| {
+        if line.trim_start().starts_with("```") {
+            code = !code;
+        }
+        let rest = line.trim_start_matches(|letter: char| letter.is_ascii_digit());
+        !code && rest.len() < line.len() && (rest.starts_with(". ") || rest.starts_with(") "))
+    };
+    plan.lines().filter(numbered).count()
+}
+
+/// Where a question stands: above its answers, or with them when it is long.
+fn is_title(question: &str) -> bool {
+    question.chars().count() <= 200 && !question.trim().contains('\n')
+}
+
+/// The top of the card for the question at `step`.
+fn question_head(questions: &Questions, step: usize) -> Head {
+    let count = questions.questions.len();
+    let mut pieces = Vec::new();
+    let mut title = "Questions".to_owned();
+    if let Some(question) = questions.questions.get(step) {
+        let header = question.header.as_ref().map(|header| one_line(header, 80));
+        let text = question.text.trim();
+        if is_title(text) {
+            title = super::escape::readable(text);
+        } else {
+            "A question".clone_into(&mut title);
+        }
+        let mut words = header.unwrap_or_default();
+        if count > 1 {
+            if !words.is_empty() {
+                words.push_str(" \u{b7} ");
+            }
+            words.push_str(&format!("{} of {count}", step + 1));
+        }
+        if question.multiple {
+            if !words.is_empty() {
+                words.push_str(" \u{b7} ");
+            }
+            words.push_str("Choose any number");
+        }
+        if !words.is_empty() {
+            pieces.push(Piece::Words(words, theme::TEXT_TERTIARY));
+        }
+    }
+    Head {
+        icon: LineIcon::Ask,
+        tone: theme::VIOLET,
+        title,
+        pieces,
+    }
+}
+
 impl Current {
     fn new(request: &Request, cx: &Cx<'_>) -> Self {
         let mut words = None;
         let mut replies = Vec::new();
-        let content = match &request.kind {
+        let mut colors = Vec::new();
+        let plain = |icon, tone, title: &str| Head {
+            icon,
+            tone,
+            title: title.to_owned(),
+            pieces: Vec::new(),
+        };
+        let (head, content) = match &request.kind {
             RequestKind::Permission(asked) => {
                 words = asked.reason.as_ref();
-                Some(Content::Texts(texts(asked, cx)))
+                let (head, texts, found) = permission(asked, cx);
+                colors = found;
+                (head, Some(Content::Texts(texts)))
             }
             RequestKind::Plan(PlanApproval { text, .. }) => {
-                (!text.is_empty()).then(|| Content::Plan(Box::new(Doc::of(text))))
+                let mut head = plain(LineIcon::List, theme::VIOLET, "Ready to start?");
+                let what = match steps(text) {
+                    0 => "Plan".to_owned(),
+                    1 => "Plan \u{b7} 1 step".to_owned(),
+                    count => format!("Plan \u{b7} {count} steps"),
+                };
+                head.pieces.push(Piece::Words(what, theme::TEXT_TERTIARY));
+                let doc = (!text.is_empty()).then(|| Content::Plan(Box::new(Doc::of(text))));
+                (head, doc)
             }
             RequestKind::Questions(questions) => {
                 words = questions.text.as_ref();
                 replies.resize_with(questions.questions.len(), Draft::default);
-                None
+                (question_head(questions, 0), None)
             }
-            RequestKind::Unknown { .. } => None,
+            RequestKind::Unknown { name, .. } => {
+                let title = format!("The agent asks for {}", one_line(name, 80));
+                (plain(LineIcon::Ask, theme::WARNING, &title), None)
+            }
         };
         let words = words.filter(|words| !words.trim().is_empty());
         let words = words.map(|words| {
-            let style = Style::small(theme::TEXT_SECONDARY);
+            let style = Style {
+                font: kit::font(13.5),
+                row: 20.0,
+                ..Style::small(theme::TEXT_SECONDARY)
+            };
             TextBlock::revealed(style, reveal(words.trim()))
         });
         Self {
             ticket: request.ticket(),
+            head,
             content,
+            colors,
             words,
             replies,
             step: 0,
+            refusing: false,
             reason: String::new(),
             sent: false,
+            whole: false,
             height: 0.0,
             shown: 0.0,
-            more: None,
+            more: 0,
         }
     }
 
@@ -417,26 +721,47 @@ impl Current {
             }
             return;
         };
-        let margin = egui::vec2(12.0, 8.0);
+        let margin = BOX;
         let width = ui.available_width() - 2.0 * margin.x;
-        let mut lines = 0;
         if let Content::Texts(texts) = content {
+            self.colors
+                .retain(|(index, colors)| match colors.try_recv() {
+                    Ok(found) => {
+                        texts[*index].color(found);
+                        false
+                    }
+                    Err(error) => error == TryRecvError::Empty,
+                });
             self.height = -4.0;
             for text in texts.iter_mut() {
                 self.height += text.lay_out(ui, width) + 4.0;
-                lines += text.rows();
             }
         }
         if self.height > 0.0 || matches!(content, Content::Plan(_)) {
+            // The line that tells of the rest keeps its room at the end.
+            let long = self.height > most;
+            let most = if long { (most - MORE).max(33.0) } else { most };
             let height = self.height.clamp(20.0, most);
-            self.shown = height;
-            let size = egui::vec2(ui.available_width(), height + 2.0 * margin.y);
+            let below = if long { MORE } else { 0.0 };
+            self.shown = height + below;
+            let size = egui::vec2(ui.available_width(), height + below + 2.0 * margin.y);
             let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-            let radius = CornerRadius::same(6);
-            ui.painter().rect_filled(rect, radius, theme::BG_DEEP);
-            let inner = rect.shrink2(egui::vec2(0.0, margin.y));
+            let radius = CornerRadius::same(10);
+            ui.painter().rect_filled(rect, radius, kit::CODE);
+            let mut inner = rect.shrink2(egui::vec2(0.0, margin.y));
+            inner.max.y -= below;
+            if self.more > 0 && long {
+                let at = egui::pos2(rect.left() + margin.x, inner.bottom() + MORE / 2.0 + 1.0);
+                let lines = if self.more == 1 { "line" } else { "lines" };
+                let words = format!("… {} more {lines}", self.more);
+                let color = theme::TEXT_TERTIARY;
+                kit::text(ui, at, &words, kit::mono(12.5), color, width);
+            }
             let mut place = ui.new_child(egui::UiBuilder::new().max_rect(inner));
-            place.set_clip_rect(ui.clip_rect().intersect(rect));
+            place.set_clip_rect(
+                ui.clip_rect()
+                    .intersect(rect.with_max_y(inner.bottom() + 2.0)),
+            );
             let whole = &mut self.height;
             let output = egui::ScrollArea::vertical()
                 .id_salt(base.with("content"))
@@ -467,13 +792,19 @@ impl Current {
                         ui.ctx().request_repaint();
                     }
                 });
-            if (self.height.clamp(20.0, most) - height).abs() > 0.5 {
+            if (self.height > most + below) != long
+                || (self.height.clamp(20.0, most) - height).abs() > 0.5
+            {
                 ui.ctx().request_discard("a plan was laid out");
             }
             let left = output.content_size.y
                 - output.inner_rect.height()
                 - output.state.clamped_offset().y;
-            let more = (left > 1.0).then_some(lines);
+            let more = if left > 1.0 {
+                (left / 19.0).ceil() as usize
+            } else {
+                0
+            };
             if more != self.more {
                 self.more = more;
                 ui.ctx().request_repaint();
@@ -484,19 +815,35 @@ impl Current {
         }
     }
 
+    /// The lines of what is asked for, when not all of them show at once.
+    fn hidden_lines(&self) -> Option<usize> {
+        if self.whole || self.height <= self.shown + 0.5 {
+            return None;
+        }
+        match &self.content {
+            Some(Content::Texts(texts)) => Some(texts.iter().map(TextBlock::lines).sum()),
+            Some(Content::Plan(_)) => Some(0),
+            None => None,
+        }
+    }
+
     /// The agent's words, apart from what it asks for.
     fn show_words(&mut self, ui: &mut Ui, base: Id, cx: &mut Cx<'_>) {
         let Some(words) = &mut self.words else { return };
-        note(ui, "The agent says:", theme::TEXT_TERTIARY);
-        let indent = 10.0;
+        let label = ui.painter().layout_no_wrap(
+            "The agent says".to_owned(),
+            kit::font(12.5),
+            theme::TEXT_TERTIARY,
+        );
+        let indent = label.size().x + 8.0;
         let width = ui.available_width() - indent;
         let whole = words.lay_out(ui, width);
         let most = 5.0 * words.row_height();
         let size = egui::vec2(ui.available_width(), whole.min(most));
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-        let line = Rangef::new(rect.top(), rect.bottom());
-        let stroke = Stroke::new(2.0, theme::BORDER);
-        ui.painter().vline(rect.left() + 1.0, line, stroke);
+        let middle = rect.top() + words.row_height() / 2.0;
+        let at = egui::pos2(rect.left(), middle - label.size().y / 2.0 + 0.5);
+        ui.painter().galley(at, label, theme::TEXT_TERTIARY);
         let mut place = ui.new_child(egui::UiBuilder::new().max_rect(rect));
         place.set_clip_rect(ui.clip_rect().intersect(rect));
         egui::ScrollArea::vertical()
@@ -514,6 +861,13 @@ impl Current {
             });
     }
 
+    /// The field for the reason, once the user wants to refuse.
+    fn show_reason(&mut self, ui: &mut Ui, base: Id, hint: &str) {
+        if self.refusing {
+            field(ui, base.with("reason"), &mut self.reason, hint, false);
+        }
+    }
+
     fn show_choices(
         &mut self,
         ui: &mut Ui,
@@ -524,74 +878,124 @@ impl Current {
         cx: &mut Cx<'_>,
     ) -> Option<Answer> {
         let plan = matches!(request.kind, RequestKind::Plan(_));
-        let choices: Vec<&Choice> = request.choices().collect();
+        let edits = matches!(&request.kind, RequestKind::Permission(asked)
+            if asked.subjects.iter().all(|subject| matches!(subject, Subject::Changes(_))));
+        let choices = request.choices().map(|choice| {
+            let words = ChoiceWords::of(choice, plan, edits);
+            (choice, words)
+        });
+        let (allow, refuse): (Vec<_>, Vec<_>) =
+            choices.partition(|(choice, _)| choice.effect == Effect::Allow);
+        let takes_reason = refuse.iter().any(|(choice, _)| choice.takes_reason);
+        // Refusing takes a second step when there is something to add or to
+        // choose there.
+        let steps = takes_reason || refuse.len() > 1;
+        self.refusing &= steps;
         let mut chosen: Option<&Choice> = None;
-        ui.add_space(2.0);
-        let mut index = 0;
-        while index < choices.len() {
-            // Those that need no explanation stand in one row.
-            let (label, details) = words::choice(choices[index], plan);
-            if details.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    let mut label = label;
-                    loop {
-                        let id = base.with(("choice", choices[index].id.as_str()));
-                        if button(ui, id, &label, &label, gate, cx) {
-                            chosen = Some(choices[index]);
-                        }
-                        index += 1;
-                        let Some(next) = choices.get(index) else {
-                            break;
-                        };
-                        let (words, details) = words::choice(next, plan);
-                        if !details.is_empty() {
-                            break;
-                        }
-                        label = words;
+        let mut details = Vec::new();
+        let mut flow = Flow::new(ui);
+        if self.refusing {
+            for (choice, words) in &refuse {
+                let told = choice.takes_reason && !self.reason.trim().is_empty();
+                let label = if told && !plan && choice.effect == Effect::Refuse {
+                    "Refuse and tell the agent"
+                } else {
+                    words.label.as_str()
+                };
+                let mut button = words.button(label, Kind::Danger);
+                if words.label != label {
+                    button.name = label;
+                }
+                let id = base.with(("choice", choice.id.as_str()));
+                if flow.gated(ui, &button, id, gate, cx) {
+                    chosen = Some(choice);
+                }
+                details.extend(words.line());
+            }
+            let back = Button::new("Back", Kind::Ghost);
+            if flow.gated(ui, &back, base.with("back"), gate, cx) {
+                self.refusing = false;
+            }
+        } else {
+            let main = allow
+                .iter()
+                .position(|(choice, _)| plan || choice.lasts == Lasts::Once);
+            for (index, (choice, words)) in allow.iter().enumerate() {
+                let button = if Some(index) == main {
+                    words.button(&words.label, Kind::Main).icon(LineIcon::Check)
+                } else {
+                    words.button(&words.label, Kind::Soft)
+                };
+                let id = base.with(("choice", choice.id.as_str()));
+                if flow.gated(ui, &button, id, gate, cx) {
+                    chosen = Some(choice);
+                }
+                details.extend(words.line());
+            }
+            if let Some(lines) = self.hidden_lines() {
+                let label = match lines {
+                    0 | 1 => "Read all of it".to_owned(),
+                    lines => format!("Read all {lines} lines"),
+                };
+                let rect = flow.place(Button::new(&label, Kind::Soft).width(ui));
+                if Button::new(&label, Kind::Soft).press(ui, rect, base.with("all"), cx) {
+                    self.whole = true;
+                    let id = base.with("keys");
+                    ui.memory_mut(|memory| memory.request_focus(id));
+                    ui.ctx().request_repaint();
+                }
+            }
+            if terminal {
+                let button = Button::new("Open terminal", Kind::Soft);
+                let rect = flow.place(button.width(ui));
+                if button.press(ui, rect, base.with("terminal"), cx) {
+                    cx.intents.push(ChatIntent::UseTerminal);
+                }
+            }
+            if steps {
+                let label = if plan {
+                    "Keep planning…"
+                } else {
+                    "Refuse…"
+                };
+                let kind = if plan { Kind::Soft } else { Kind::Ghost };
+                flow.at_end = !plan;
+                let button = Button::new(label, kind);
+                if flow.gated(ui, &button, base.with("refuse"), gate, cx) {
+                    self.refusing = true;
+                    if takes_reason {
+                        let id = base.with("reason");
+                        ui.memory_mut(|memory| memory.request_focus(id));
                     }
-                });
-            } else {
-                let id = base.with(("choice", choices[index].id.as_str()));
-                let name = format!("{label}. {}", details.join(". "));
-                ui.horizontal(|ui| {
-                    if button(ui, id, &label, &name, gate, cx) {
-                        chosen = Some(choices[index]);
-                    }
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.add_space(5.0);
-                        for detail in &details {
-                            note(ui, detail, theme::TEXT_TERTIARY);
-                        }
-                    });
-                });
-                index += 1;
+                }
+            } else if let Some((choice, words)) = refuse.first() {
+                let kind = if plan { Kind::Soft } else { Kind::Ghost };
+                flow.at_end = !plan;
+                let button = words.button(&words.label, kind);
+                let id = base.with(("choice", choice.id.as_str()));
+                if flow.gated(ui, &button, id, gate, cx) {
+                    chosen = Some(choice);
+                }
+                details.extend(words.line());
             }
         }
-        let reasons = choices
-            .iter()
-            .any(|choice| choice.takes_reason && choice.effect != Effect::Allow);
-        if reasons {
-            let hint = if plan {
-                "What should change? (optional)"
-            } else {
-                "Why not? (optional, sent when you refuse)"
-            };
-            field(ui, base.with("reason"), &mut self.reason, hint, false);
-        }
-        if terminal && terminal_button(ui, base, cx) {
-            cx.intents.push(ChatIntent::UseTerminal);
+        flow.end(ui);
+        for line in &details {
+            ui.add_space(7.0);
+            note(ui, line, theme::TEXT_TERTIARY);
         }
         let choice = chosen?;
         let reason = self.reason.trim();
-        let told = choice.takes_reason && !reason.is_empty();
+        let told = self.refusing && choice.takes_reason && !reason.is_empty();
         Some(Answer::Choice {
             choice: choice.id.clone(),
             reason: told.then(|| reason.into()),
         })
     }
 
-    fn show_questions(
+    /// Draws the question that the user is at. Returns whether Enter was
+    /// pressed in the own answer, and whether an option has the keyboard.
+    fn show_question(
         &mut self,
         ui: &mut Ui,
         base: Id,
@@ -599,17 +1003,16 @@ impl Current {
         most: f32,
         gate: &Gate,
         cx: &mut Cx<'_>,
-    ) -> Option<Answer> {
+    ) -> (bool, bool) {
         if self.sent {
-            return None;
+            return (false, false);
         }
         let count = questions.questions.len();
         self.step = self.step.min(count.saturating_sub(1));
         if self.step == 0 {
             self.show_words(ui, base, cx);
         }
-        let mut go = false;
-        let mut focused = false;
+        let mut told = (false, false);
         if let Some(question) = questions.questions.get(self.step) {
             let step = self.step;
             let reply = &mut self.replies[step];
@@ -621,11 +1024,27 @@ impl Current {
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let id = base.with(("question", step));
-                    (go, focused) = show_question(ui, id, question, reply, gate, cx);
+                    told = show_question(ui, id, question, reply, gate, cx);
                 });
             self.shown = shown.inner_rect.height();
         }
-        ui.add_space(2.0);
+        told
+    }
+
+    /// Draws the controls below a question.
+    fn show_steps(
+        &mut self,
+        ui: &mut Ui,
+        base: Id,
+        questions: &Questions,
+        (go, focused): (bool, bool),
+        gate: &Gate,
+        cx: &mut Cx<'_>,
+    ) -> Option<Answer> {
+        if self.sent {
+            return None;
+        }
+        let count = questions.questions.len();
         let missing = |question: &Question, reply: &Draft| {
             question.required && reply.selected.is_empty() && reply.written.trim().is_empty()
         };
@@ -636,33 +1055,39 @@ impl Current {
         let ready = here.is_none_or(|(question, reply)| !missing(question, reply));
         let last = self.step + 1 >= count;
         let mut answer = None;
-        ui.horizontal_wrapped(|ui| {
-            if self.step > 0 {
-                let id = base.with("back");
-                if button(ui, id, "Back", "Back", gate, cx) {
-                    self.step -= 1;
-                    return;
-                }
+        let mut flow = Flow::new(ui);
+        let step = self.step;
+        let label = if last { "Answer" } else { "Next" };
+        let next = Button {
+            waits: !ready,
+            ..Button::new(label, Kind::Main)
+        };
+        let next = flow.gated(ui, &next, base.with("next"), gate, cx);
+        if (next || go) && ready {
+            if last {
+                answer = Some(Answer::Replies(self.replies(questions)));
+            } else {
+                self.step += 1;
             }
-            let label = if last { "Answer" } else { "Next" };
-            let next = ui.add_enabled_ui(ready, |ui| {
-                button(ui, base.with("next"), label, label, gate, cx)
-            });
-            if (next.inner || go) && ready {
-                if last {
-                    answer = Some(Answer::Replies(self.replies(questions)));
-                } else {
-                    self.step += 1;
-                }
+        }
+        if step > 0 {
+            let back = Button::new("Back", Kind::Ghost);
+            if flow.gated(ui, &back, base.with("back"), gate, cx) {
+                self.step = step - 1;
             }
-            if questions.can_skip && button(ui, base.with("skip"), "Skip", "Skip", gate, cx) {
+        }
+        if questions.can_skip {
+            flow.at_end = true;
+            let skip = Button::new("Skip", Kind::Ghost);
+            if flow.gated(ui, &skip, base.with("skip"), gate, cx) {
                 answer = Some(Answer::Skip);
             }
-            if count > 1 {
-                let words = format!("{} of {count}", self.step + 1);
-                note(ui, &words, theme::TEXT_TERTIARY);
-            }
-        });
+        }
+        flow.end(ui);
+        if step != self.step {
+            self.head = question_head(questions, self.step);
+            return answer;
+        }
         // Number keys choose while the card has the keyboard.
         let ids = ["back", "next", "skip"].map(|part| base.with(part));
         let holds = ui.memory(|memory| ids.iter().any(|id| memory.has_focus(*id)));
@@ -692,6 +1117,124 @@ impl Current {
                 },
             })
             .collect()
+    }
+}
+
+/// What a choice says on its button and below it.
+struct ChoiceWords {
+    label: String,
+    /// The rule that it is about, in code letters on the button.
+    code: String,
+    details: String,
+    name: String,
+}
+
+impl ChoiceWords {
+    fn of(choice: &Choice, plan: bool, edits: bool) -> Self {
+        let (mut label, mut details) = words::choice(choice, plan);
+        let mut code = String::new();
+        match choice.covers.as_slice() {
+            [Cover::Rule(rule)] if choice.lasts != Lasts::Once => {
+                code = one_line(&reveal(rule).text, 80);
+            }
+            [Cover::Mode {
+                name,
+                skips_approvals: false,
+            }] if edits
+                && choice.effect == Effect::Allow
+                && name.to_lowercase().contains("edit") =>
+            {
+                "Allow all edits".clone_into(&mut label);
+                if choice.lasts == Lasts::Conversation {
+                    details.push("Until the conversation is closed".to_owned());
+                }
+            }
+            _ => {}
+        }
+        let details = details.join(". ");
+        let name = if details.is_empty() {
+            label.clone()
+        } else {
+            format!("{label}. {details}")
+        };
+        Self {
+            label,
+            code,
+            details,
+            name,
+        }
+    }
+
+    fn button<'a>(&'a self, label: &'a str, kind: Kind) -> Button<'a> {
+        Button {
+            code: &self.code,
+            name: &self.name,
+            ..Button::new(label, kind)
+        }
+    }
+
+    /// What it allows, for how long and where that is kept.
+    fn line(&self) -> Option<String> {
+        (!self.details.is_empty()).then(|| format!("{}: {}", self.label, self.details))
+    }
+}
+
+/// Places buttons in rows, one of them at the right end.
+struct Flow {
+    whole: Rect,
+    at: egui::Pos2,
+    /// The next one stands at the right end.
+    at_end: bool,
+}
+
+impl Flow {
+    const GAP: f32 = 6.0;
+
+    fn new(ui: &Ui) -> Self {
+        let whole = ui.available_rect_before_wrap();
+        Self {
+            whole,
+            at: whole.min,
+            at_end: false,
+        }
+    }
+
+    fn place(&mut self, width: f32) -> Rect {
+        if self.at.x > self.whole.left() && self.at.x + width > self.whole.right() {
+            self.at.x = self.whole.left();
+            self.at.y += Button::HEIGHT + Self::GAP;
+        }
+        if std::mem::take(&mut self.at_end) {
+            self.at.x = self.at.x.max(self.whole.right() - width);
+        }
+        let rect = Rect::from_min_size(self.at, egui::vec2(width, Button::HEIGHT));
+        self.at.x = rect.right() + Self::GAP;
+        rect
+    }
+
+    /// Draws a control of a request, which works once it was seen.
+    fn gated(
+        &mut self,
+        ui: &Ui,
+        button: &Button<'_>,
+        id: Id,
+        gate: &Gate,
+        cx: &mut Cx<'_>,
+    ) -> bool {
+        let button = Button {
+            waits: button.waits || !gate.open,
+            icon: button.icon,
+            ..*button
+        };
+        let rect = self.place(button.width(ui));
+        let response = button.paint(ui, rect, id, true);
+        cx.stop(id);
+        gate.lets(ui, &response)
+    }
+
+    fn end(self, ui: &mut Ui) {
+        let height = self.at.y + Button::HEIGHT - self.whole.top();
+        ui.allocate_space(egui::vec2(self.whole.width(), height));
     }
 }
 
@@ -745,17 +1288,15 @@ fn show_question(
     gate: &Gate,
     cx: &mut Cx<'_>,
 ) -> (bool, bool) {
-    let font = FontId::proportional(14.0);
-    let words = super::escape::readable(&question.text);
-    let text = egui::RichText::new(words)
-        .font(font)
-        .color(theme::TEXT_PRIMARY);
-    ui.add(egui::Label::new(text).wrap().selectable(false));
-    if question.multiple {
-        note(ui, "Choose any number", theme::TEXT_TERTIARY);
+    if !is_title(&question.text) {
+        let words = super::escape::readable(&question.text);
+        let text = egui::RichText::new(words)
+            .font(kit::font(14.0))
+            .color(theme::TEXT_PRIMARY);
+        ui.add(egui::Label::new(text).wrap().selectable(false));
     }
     let mut focused = false;
-    ui.spacing_mut().item_spacing.y = 2.0;
+    ui.spacing_mut().item_spacing.y = 6.0;
     for (index, option) in question.options.iter().enumerate() {
         let chosen = reply.selected.contains(&option.id);
         let id = base.with(("option", index));
@@ -774,16 +1315,15 @@ fn show_question(
     }
     let mut go = false;
     if question.written != Written::No {
-        ui.add_space(4.0);
         let hint = match question.written {
             Written::Number => "A number",
             Written::Secret => "Hidden while you type",
             _ if question.options.is_empty() => "Your answer",
-            _ => "Or your own answer",
+            _ => "Something else…",
         };
         let secret = question.written == Written::Secret;
         let id = base.with("written");
-        let response = field(ui, id, &mut reply.written, hint, secret);
+        let response = own_answer(ui, id, &mut reply.written, hint, secret);
         cx.stop(id);
         if response.changed() {
             if question.written == Written::Number {
@@ -814,57 +1354,55 @@ struct OptionRow {
 
 impl OptionRow {
     fn show(&self, ui: &mut Ui, id: Id, gate: &Gate, cx: &mut Cx<'_>) -> Response {
-        let left = 30.0;
+        const PAD: egui::Vec2 = egui::vec2(12.0, 10.0);
+        let left = PAD.x + 30.0;
         let width = ui.available_width();
-        let room = (width - left - 34.0).max(60.0);
-        let font = FontId::proportional(13.5);
-        let label = ui
-            .painter()
-            .layout(self.label.clone(), font, theme::TEXT_PRIMARY, room);
+        let room = (width - left - 44.0).max(60.0);
+        let label = ui.painter().layout(
+            self.label.clone(),
+            kit::font(14.0),
+            theme::TEXT_PRIMARY,
+            room,
+        );
         let details = self.details.as_ref().filter(|text| !text.is_empty());
         let details = details.map(|text| {
-            let font = FontId::proportional(12.0);
             let color = theme::TEXT_TERTIARY;
-            ui.painter().layout(text.clone(), font, color, room)
+            ui.painter()
+                .layout(text.clone(), kit::font(12.5), color, room)
         });
-        let mut height = label.size().y + 10.0;
-        if let Some(details) = &details {
-            height += details.size().y + 1.0;
-        }
+        let words = label.size().y + details.as_ref().map_or(0.0, |it| it.size().y + 3.0);
+        let height = (words + 2.0 * PAD.y).max(42.0);
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
         let response = ui.interact(rect, id, Sense::click());
         cx.stop(id);
         if response.gained_focus() {
             response.scroll_to_me(None);
         }
-        let radius = CornerRadius::same(6);
-        let fill = if self.chosen {
-            Some(theme::BG_SELECTED)
-        } else if response.hovered() && gate.open {
-            Some(theme::BG_HOVER)
+        let radius = CornerRadius::same(11);
+        let lit = response.hovered() && gate.open;
+        let (fill, line) = if self.chosen {
+            let accent = theme::ACCENT;
+            (accent.gamma_multiply(0.08), accent.gamma_multiply(0.5))
+        } else if lit {
+            (kit::SOFT, kit::LINE)
         } else {
-            None
+            (kit::FOOT, kit::LINE)
         };
-        if let Some(fill) = fill {
-            ui.painter().rect_filled(rect, radius, fill);
-        }
-        let mark = egui::pos2(rect.left() + 14.0, rect.top() + 5.0 + label.size().y / 2.0);
-        self.paint_mark(ui, mark);
-        let mut at = egui::pos2(rect.left() + left, rect.top() + 5.0);
-        let below = label.size().y + 1.0;
+        let line = Stroke::new(1.0, line);
+        ui.painter()
+            .rect(rect, radius, fill, line, StrokeKind::Inside);
+        let center = rect.center().y;
+        self.paint_mark(ui, egui::pos2(rect.left() + PAD.x + 9.0, center));
+        let mut at = egui::pos2(rect.left() + left, center - words / 2.0);
+        let below = label.size().y + 3.0;
         ui.painter().galley(at, label, theme::TEXT_PRIMARY);
         if let Some(details) = details {
             at.y += below;
             ui.painter().galley(at, details, theme::TEXT_TERTIARY);
         }
         if self.number <= 9 {
-            ui.painter().text(
-                egui::pos2(rect.right() - 12.0, mark.y),
-                egui::Align2::RIGHT_CENTER,
-                self.number.to_string(),
-                FontId::monospace(11.0),
-                theme::TEXT_DISABLED,
-            );
+            let at = egui::pos2(rect.right() - PAD.x - 18.5, center);
+            kit::key(ui, at, &self.number.to_string());
         }
         if response.has_focus() {
             theme::paint_inside_focus_ring(ui.painter(), rect, radius);
@@ -884,68 +1422,79 @@ impl OptionRow {
 
     fn paint_mark(&self, ui: &Ui, center: egui::Pos2) {
         let painter = ui.painter();
-        let color = if self.chosen {
-            theme::ACCENT
-        } else {
-            theme::BORDER_CONTROL
-        };
-        let stroke = Stroke::new(1.5, color);
+        let ring = Stroke::new(1.5, theme::BORDER_CONTROL);
         if self.multiple {
-            let slot = Rect::from_center_size(center, egui::Vec2::splat(13.0));
-            let radius = CornerRadius::same(3);
-            painter.rect_stroke(slot, radius, stroke, StrokeKind::Inside);
+            let slot = Rect::from_center_size(center, egui::Vec2::splat(17.0));
+            let radius = CornerRadius::same(5);
             if self.chosen {
-                let glyph = theme::IconGlyph::Check;
-                theme::paint_icon(painter, slot.shrink(1.0), glyph, color);
+                painter.rect_filled(slot, radius, theme::ACCENT);
+                let color = theme::ACCENT_TEXT;
+                paint_line_icon(painter, center, 14.0, LineIcon::Check, color);
+            } else {
+                painter.rect_stroke(slot, radius, ring, StrokeKind::Inside);
             }
+        } else if self.chosen {
+            painter.circle_filled(center, 9.0, theme::ACCENT);
+            painter.circle_filled(center, 3.5, kit::CARD);
         } else {
-            painter.circle_stroke(center, 6.0, stroke);
-            if self.chosen {
-                painter.circle_filled(center, 3.0, color);
-            }
+            painter.circle_stroke(center, 8.25, ring);
         }
     }
 }
 
-/// A control of a request. All look the same: none is recommended.
-fn button(ui: &mut Ui, id: Id, label: &str, name: &str, gate: &Gate, cx: &mut Cx<'_>) -> bool {
-    let shown = if gate.open { 1.0 } else { 0.55 };
-    let old = ui.opacity();
-    ui.multiply_opacity(shown);
-    let action = theme::secondary_action(ui, id, label, 28.0, true, theme::BG_ELEVATED);
-    ui.set_opacity(old);
-    action
-        .response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, gate.open, name));
-    cx.stop(id);
-    gate.lets(ui, &action.response)
+/// The row for an answer in own words.
+fn own_answer(ui: &mut Ui, id: Id, text: &mut String, hint: &str, secret: bool) -> Response {
+    let focused = ui.memory(|memory| memory.has_focus(id));
+    let lit = focused || !text.is_empty();
+    let line = if lit {
+        theme::ACCENT.gamma_multiply(0.5)
+    } else {
+        kit::LINE
+    };
+    let shown = egui::Frame::new()
+        .fill(kit::FOOT)
+        .stroke(Stroke::new(1.0, line))
+        .corner_radius(CornerRadius::same(11))
+        .inner_margin(Margin {
+            left: 41,
+            right: 12,
+            top: 11,
+            bottom: 11,
+        })
+        .show(ui, |ui| edit(ui, id, text, hint, secret, 14.0));
+    let mark = egui::pos2(
+        shown.response.rect.left() + 21.0,
+        shown.response.rect.center().y,
+    );
+    let color = theme::TEXT_TERTIARY;
+    paint_line_icon(ui.painter(), mark, 16.0, LineIcon::Pen, color);
+    shown.inner
 }
 
-fn terminal_button(ui: &mut Ui, base: Id, cx: &mut Cx<'_>) -> bool {
-    let id = base.with("terminal");
-    let label = "Use terminal";
-    let gap = theme::BG_ELEVATED;
-    let action = theme::secondary_action(ui, id, label, 28.0, true, gap);
-    named(action, label, cx).activated
-}
-
-/// A field of one line.
+/// A field of one line, apart from what is around it.
 fn field(ui: &mut Ui, id: Id, text: &mut String, hint: &str, secret: bool) -> Response {
-    let font = FontId::proportional(13.0);
     let focused = ui.memory(|memory| memory.has_focus(id));
     let line = if focused {
-        theme::BORDER_CONTROL_HOVER
+        theme::ACCENT.gamma_multiply(0.45)
     } else {
-        theme::BORDER
+        kit::MENU_LINE
     };
-    let frame = egui::Frame::new()
-        .fill(theme::BG_DEEP)
+    egui::Frame::new()
+        .fill(kit::CODE)
         .stroke(Stroke::new(1.0, line))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(10, 6));
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(13, 10))
+        .show(ui, |ui| edit(ui, id, text, hint, secret, 14.0))
+        .inner
+}
+
+fn edit(ui: &mut Ui, id: Id, text: &mut String, hint: &str, secret: bool, size: f32) -> Response {
+    let font = kit::font(size);
     let hint_text = egui::RichText::new(hint)
         .font(font.clone())
         .color(theme::TEXT_TERTIARY);
+    ui.visuals_mut().text_cursor.stroke = Stroke::new(2.0, theme::ACCENT);
+    ui.spacing_mut().interact_size.y = 0.0;
     let response = ui.add(
         egui::TextEdit::singleline(text)
             .id(id)
@@ -954,7 +1503,8 @@ fn field(ui: &mut Ui, id: Id, text: &mut String, hint: &str, secret: bool) -> Re
             .hint_text(hint_text)
             .password(secret)
             .desired_width(f32::INFINITY)
-            .frame(frame),
+            .margin(Margin::ZERO)
+            .frame(egui::Frame::NONE),
     );
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, hint));
     response
