@@ -88,6 +88,7 @@ impl Bench {
             delay: Duration::MAX,
             copied: None,
         };
+        bench.document.look_as_a_file();
         // The fonts are installed after the first frame.
         bench.frame(Vec::new());
         bench.frame(Vec::new());

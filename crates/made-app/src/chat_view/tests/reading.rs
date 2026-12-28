@@ -886,3 +886,23 @@ fn a_failed_command_shows_the_end_of_what_it_said_once() {
     bench.settle();
     assert_eq!(count(&bench), 1);
 }
+
+#[test]
+fn a_code_block_shows_the_file_that_it_names_or_its_language() {
+    let text = "```rust:src/Main.rs\nlet a = 1;\n```\n\n```toml\nb = 2\n```\n\n```\nc\n```\n";
+    let mut bench = Bench::with(vec![answer("a", text, ItemState::Done)]);
+    bench.settle();
+    assert!(bench.at("src/Main.rs").bottom() < bench.at("let a = 1;").top());
+    assert!(bench.at("toml").bottom() < bench.at("b = 2").top());
+}
+
+#[test]
+fn an_image_that_a_text_names_shows_once_with_its_name() {
+    let text = "Before\n\n![The plan](https://example.org/plan.png)\n\nAfter";
+    let mut bench = Bench::with(vec![answer("a", text, ItemState::Done)]);
+    bench.settle();
+    let named = bench.texts.iter();
+    let named = named.filter(|item| item.text.contains("The plan")).count();
+    assert_eq!(named, 1);
+    assert!(bench.at("The plan").top() > bench.at("After").top());
+}

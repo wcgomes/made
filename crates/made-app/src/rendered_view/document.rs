@@ -236,6 +236,12 @@ impl Document {
         }
     }
 
+    /// Draws it as the file view draws a file, to compare the two.
+    #[cfg(test)]
+    pub(super) fn look_as_a_file(&mut self) {
+        self.page.look = DocumentStyle::FILE;
+    }
+
     /// Shows it as something beside the answer, before it is laid out.
     pub(crate) fn make_quiet(&mut self) {
         self.page.look = DocumentStyle::QUIET;

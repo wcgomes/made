@@ -12653,7 +12653,7 @@ mod tests {
         };
         // One outside of the agent's folder says so in its place.
         show(&mut panel, wrote("../other.html"));
-        panel.press_text("Open page");
+        panel.press_text("Open beside chat");
         assert_eq!(panel.bench.browser().layout(), BrowserLayout::Hidden);
         assert!(text_rect(&panel.idle(), "outside the agent's folder").is_some());
         show(
@@ -12669,7 +12669,7 @@ mod tests {
             !panel.bench.browser().page().busy,
             "nothing opens by itself"
         );
-        panel.press_text("Open page");
+        panel.press_text("Open beside chat");
         assert_eq!(panel.bench.browser().layout(), BrowserLayout::Split);
         assert_eq!(panel.bench.left_surface(), LeftSurface::Terminal);
         // There is no program behind it here, so it keeps what failed to open.
@@ -12698,7 +12698,7 @@ mod tests {
                 made_chat::ItemState::Done,
             )),
         );
-        assert!(text_rect(&panel.idle(), "Image from example.org").is_some());
+        assert!(text_rect(&panel.idle(), "From example.org").is_some());
         let wait = |panel: &mut Commenting, done: &dyn Fn(&egui::FullOutput) -> bool| {
             let started = Instant::now();
             loop {
@@ -12725,7 +12725,7 @@ mod tests {
             });
         wait(&mut panel, &|output| {
             text_rect(output, "cannot be shown").is_none()
-                && text_rect(output, "Image from").is_none()
+                && text_rect(output, "From example.org").is_none()
         });
     }
 

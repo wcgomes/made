@@ -1111,6 +1111,19 @@ mod tests {
     const BLOCKS: usize = 6;
     const LINES: usize = 10;
 
+    #[test]
+    fn a_code_block_may_name_its_file() {
+        assert_eq!(file_of("rust:src/Main.rs"), Some("src/Main.rs"));
+        assert_eq!(file_of("src/main.rs"), Some("src/main.rs"));
+        assert_eq!(file_of("toml:Cargo.toml"), Some("Cargo.toml"));
+        for language in ["rust", "asp.net", "c++", "rust:ignore"] {
+            assert_eq!(file_of(language), None, "{language}");
+        }
+        let extension = |language| language_extension(language);
+        assert_eq!(extension("rust:src/Main.rs").as_deref(), Some("rs"));
+        assert_eq!(extension("web/app.ts").as_deref(), Some("ts"));
+    }
+
     fn flow() -> Flow {
         let block = format!("```rust\n{}```\n\n", "let x = 1;\n".repeat(LINES));
         let key = ParseKey::new(RootGeneration::INITIAL, 1);

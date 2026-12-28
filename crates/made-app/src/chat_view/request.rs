@@ -139,7 +139,7 @@ struct Current {
     head: Head,
     content: Option<Content>,
     /// The colors of the texts that are still looked for, by their place.
-    colors: Vec<(usize, Receiver<Colors>)>,
+    colors: Vec<Coloring>,
     /// What the agent says about it, as its own words.
     words: Option<TextBlock>,
     replies: Vec<Draft>,
@@ -461,12 +461,12 @@ fn command_colors(text: &str) -> Colors {
     colors
 }
 
+/// The block at this place gets its colors when they are found.
+type Coloring = (usize, Receiver<Colors>);
+
 /// The top of the card for a permission, and everything that is asked for,
 /// complete. What the top says completely is not said again.
-fn permission(
-    asked: &Permission,
-    cx: &Cx<'_>,
-) -> (Head, Vec<TextBlock>, Vec<(usize, Receiver<Colors>)>) {
+fn permission(asked: &Permission, cx: &Cx<'_>) -> (Head, Vec<TextBlock>, Vec<Coloring>) {
     let mut texts = Vec::new();
     let mut colors = Vec::new();
     let mut pieces = Vec::new();
@@ -570,11 +570,7 @@ fn permission(
     (head, texts, colors)
 }
 
-fn change_texts(
-    change: &FileChange,
-    texts: &mut Vec<TextBlock>,
-    colors: &mut Vec<(usize, Receiver<Colors>)>,
-) {
+fn change_texts(change: &FileChange, texts: &mut Vec<TextBlock>, colors: &mut Vec<Coloring>) {
     match changes::build(&change.diff) {
         Some(changed) => {
             let found = changes::color(&changed.block, &change.path);
