@@ -2657,3 +2657,22 @@ fn no_content_reaches_debug_or_an_error() {
         assert!(!text.contains(MARKER), "{text}");
     }
 }
+
+#[test]
+fn rules_that_the_program_leaves_out_are_told_once() {
+    let mut chat = Chat::new();
+    chat.order(
+        "errors Ignoring 2 permissions.allow entries from .claude/settings.json: this workspace \
+         has not been trusted. Run Claude Code interactively here once.",
+    );
+    // It is read beside the messages.
+    std::thread::sleep(Duration::from_millis(200));
+    for text in ["One", "Two"] {
+        let sent = chat.ask(text);
+        chat.begin();
+        chat.finish(json!({ "user_message_uuids": [sent["uuid"]] }));
+        chat.idle(Outcome::Completed);
+    }
+    let told = |item: &&Item| matches!(&item.kind, ItemKind::Notice(notice) if notice.text.as_str().contains("allow rules"));
+    assert_eq!(chat.conversation.items(None).iter().filter(told).count(), 1);
+}

@@ -82,6 +82,7 @@ pub(super) fn run(start: Start, outlet: Outlet, process: Process, inbox: Receive
         commands: Vec::new(),
         requests: HashMap::new(),
         each: false,
+        told_left_out: false,
         message: String::new(),
         texts: Vec::new(),
         calls: HashMap::new(),
@@ -225,6 +226,7 @@ struct Session {
     requests: HashMap<String, Asked>,
     /// A question may be left open.
     each: bool,
+    told_left_out: bool,
 
     /// The answer whose parts arrive.
     message: String,
@@ -1098,6 +1100,29 @@ impl Session {
             self.ask(json!({ "subtype": "get_settings" }), Ours::Settings(None));
         }
         self.work();
+        self.tell_left_out();
+    }
+
+    /// Without its interface the program leaves out the allow rules of a
+    /// project that it was not told to trust, and says so only among its
+    /// errors.
+    fn tell_left_out(&mut self) {
+        let is_told = |line: &str| {
+            line.starts_with("Ignoring ")
+                && line.contains("permissions.allow")
+                && line.contains("not been trusted")
+        };
+        if self.told_left_out || !self.process.errors().lines().any(is_told) {
+            return;
+        }
+        self.told_left_out = true;
+        self.notice(
+            "claude/left-out-rules",
+            NoticeKind::Information,
+            "Claude Code does not use the allow rules of this project here, because you have not \
+             trusted the folder in its own interface. It asks for approval instead. To use the \
+             rules, switch to the terminal once and trust the folder there.",
+        );
     }
 
     fn identity(&mut self, id: &str) {
