@@ -19,6 +19,9 @@ jiff = { version = "1", default-features = false, features = ["std"] }
 made-platform = { path = "../made-platform", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# The shared local server of Codex speaks WebSocket over its Unix socket. The
+# same version the bridge already uses.
+tungstenite = "0.30"
 # `file:` addresses of attachments.
 url = "2"
 

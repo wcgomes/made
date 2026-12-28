@@ -3341,7 +3341,7 @@ pub use detach::{kill_child_and_group, kill_reaped_child_group, own_process_grou
 pub use entry_state::{entry_state, EntryKind, EntryState};
 pub use file_lock::locked_by_another;
 pub use file_replace::{create_replacement_file, finish_replacement_file};
-pub use local_socket::LocalSocket;
+pub use local_socket::{LocalSocket, LocalStream};
 pub use open_regular::{
     is_sharing_violation, open_regular_nonblocking, open_writable_regular_nonblocking,
 };
