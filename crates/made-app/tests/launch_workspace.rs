@@ -701,7 +701,8 @@ fn spool_records_of_the_tab_move_its_explorer_and_foreign_ones_do_not() {
         file.write_all(line.as_bytes()).unwrap();
     };
     let tick_until = |workbench: &mut made_app::Workbench, expected: &Path| {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        // Longer than a record waits for a listing, which none gives here.
+        let deadline = Instant::now() + Duration::from_secs(10);
         while workbench.explorer_root() != Some(expected) && Instant::now() < deadline {
             workbench.tick(&ctx);
             std::thread::sleep(Duration::from_millis(20));
@@ -736,7 +737,7 @@ fn spool_records_of_the_tab_move_its_explorer_and_foreign_ones_do_not() {
         "a later record of any event follows"
     );
     append(&root.join("missing"), "Stop", &[4_000_000, pane_pid]);
-    for _ in 0..30 {
+    for _ in 0..175 {
         workbench.tick(&ctx);
         std::thread::sleep(Duration::from_millis(20));
     }
