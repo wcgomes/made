@@ -376,6 +376,8 @@ pub(super) struct Pages {
     wanted: Wanted,
     /// The parent that the file does not have.
     missing: Option<String>,
+    /// A compaction came after what is taken now.
+    compacted: bool,
     /// Where the line before the wanted one was.
     from: u64,
     results: HashMap<String, Finished>,
@@ -401,6 +403,7 @@ impl Pages {
             subagent,
             wanted: Wanted::Last,
             missing: None,
+            compacted: false,
             results: HashMap::new(),
             aside: HashMap::new(),
             ended: HashMap::new(),
@@ -551,8 +554,9 @@ impl Pages {
             }
             return false;
         }
-        // Without a chain nobody knows what the program would go back to.
-        let is_chained = !matches!(self.wanted, Wanted::Any);
+        // Without a chain nobody knows what the program would go back to, and
+        // it does not go back to what it summarized.
+        let is_chained = !matches!(self.wanted, Wanted::Any) && !self.compacted;
         self.advance(&head);
         match head.kind.as_str() {
             "assistant" => {
@@ -570,8 +574,12 @@ impl Pages {
                     return false;
                 };
                 let is_prompt = matches!(item.kind, ItemKind::User(_));
+                // The summary comes before the command that asked for it, and
+                // stays.
+                let compacts = matches!(&item.kind, ItemKind::User(message)
+                    if message.command.as_ref().is_some_and(|it| it.as_str() == "compact"));
                 if is_prompt {
-                    taken.add_prompt(item, &head, true, is_chained);
+                    taken.add_prompt(item, &head, !compacts, is_chained && !compacts);
                 } else {
                     taken.add(item);
                 }
@@ -607,6 +615,7 @@ impl Pages {
             }
             "system" => {
                 let content = string(&line, "content").unwrap_or_default();
+                self.compacted |= string(&line, "subtype") == Some("compact_boundary");
                 let notice = match string(&line, "subtype") {
                     Some("compact_boundary") => (NoticeKind::Compaction, Some(content)),
                     Some("local_command") => (

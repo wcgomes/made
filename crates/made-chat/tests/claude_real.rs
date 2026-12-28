@@ -68,6 +68,14 @@ fn folder() -> (PathBuf, Option<tempfile::TempDir>) {
 
 impl Chat {
     fn open(folder: &Path, conversation: Option<ConversationId>) -> Self {
+        Self::open_branch(folder, conversation, None)
+    }
+
+    fn open_branch(
+        folder: &Path,
+        conversation: Option<ConversationId>,
+        branch: Option<BranchOf>,
+    ) -> Self {
         forget_other_agents();
         let program = std::env::split_paths(&std::env::var_os("PATH").unwrap())
             .map(|folder| folder.join("claude"))
@@ -80,7 +88,7 @@ impl Chat {
             folder: folder.to_owned(),
             environment: Vec::new(),
             conversation,
-            branch: None,
+            branch,
             options: vec![
                 (OptionKind::Model, "haiku".into()),
                 (OptionKind::Effort, "low".into()),
@@ -124,6 +132,70 @@ impl Chat {
             text: text.into(),
             ..Prompt::default()
         });
+    }
+
+    /// Asks and allows everything until the answer is complete.
+    #[track_caller]
+    fn ask_allowing(&mut self, text: &str) {
+        self.ask(text);
+        loop {
+            self.until(|chat| {
+                chat.needs_attention() || matches!(chat.activity(), Activity::Idle(_))
+            });
+            if !self.conversation.needs_attention() {
+                break;
+            }
+            self.choose("allow");
+        }
+        self.idle(Outcome::Completed);
+    }
+
+    #[track_caller]
+    fn points(&mut self) -> Vec<Point> {
+        let list = self.conversation.list_points().unwrap();
+        self.act(list);
+        self.until(|chat| *chat.points() != Asked::Waiting);
+        let Asked::Here(points) = self.conversation.points() else {
+            panic!("{:?}", self.conversation.points());
+        };
+        assert!(!points.more);
+        points.points.clone()
+    }
+
+    #[track_caller]
+    fn preview(&mut self, point: &Point) -> Preview {
+        let preview = self.conversation.preview(&point.id).unwrap();
+        self.act(preview);
+        self.until(|chat| *chat.preview_of(&point.id) != Asked::Waiting);
+        let Asked::Here(preview) = self.conversation.preview_of(&point.id) else {
+            panic!("{:?}", self.conversation.preview_of(&point.id));
+        };
+        preview.clone()
+    }
+
+    #[track_caller]
+    fn take_back(&mut self, point: &Point, scope: Scope) -> Rewound {
+        let action = self.conversation.take_back(&point.id, scope).unwrap();
+        self.act(action);
+        self.until(|chat| chat.changing().is_none());
+        self.conversation.take_rewound().expect("what became of it")
+    }
+
+    #[track_caller]
+    fn branch(&mut self, name: Option<&str>) -> Branch {
+        let action = self.conversation.branch(None, name.map(Text::from));
+        self.act(action.unwrap());
+        self.until(|chat| chat.changing().is_none());
+        self.conversation.take_branched().unwrap().unwrap()
+    }
+
+    #[track_caller]
+    fn has_plausible_context(&mut self) {
+        self.until(|chat| chat.context().is_some());
+        let context = self.conversation.context().unwrap();
+        println!("# context: {context:?}");
+        assert!(context.used > 1000 && context.used < context.total);
+        assert!(context.total >= 100_000);
     }
 
     fn answer(&mut self, answer: Answer) {
@@ -346,4 +418,307 @@ fn a_conversation_that_is_missing_is_not_replaced() {
     chat.until(|chat| matches!(chat.activity(), Activity::Ended(_)));
     assert!(matches!(chat.conversation.activity(),
         Activity::Ended(error) if *error.reason() == Reason::NotFound));
+}
+
+/// A Git project with the one file `plum.txt`.
+fn project(folder: &Path) -> PathBuf {
+    let git = std::process::Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(folder)
+        .status();
+    assert!(git.unwrap().success());
+    let file = folder.join("plum.txt");
+    std::fs::write(&file, "one\n").unwrap();
+    file
+}
+
+fn read(file: &Path) -> String {
+    std::fs::read_to_string(file).unwrap().trim().to_owned()
+}
+
+/// What Claude Code stored of a conversation.
+fn stored(id: &ConversationId) -> Option<Vec<u8>> {
+    let projects = Path::new(&std::env::var_os("HOME").unwrap()).join(".claude/projects");
+    let name = format!("{}.jsonl", id.as_str());
+    let mut projects = std::fs::read_dir(projects).unwrap().flatten();
+    projects.find_map(|project| std::fs::read(project.path().join(&name)).ok())
+}
+
+const WORDS: &str = "Without tools: list every fruit that I named in my messages so far, except \
+                     in names of files. Name nothing else.";
+
+#[test]
+#[ignore = "uses the installed Claude Code and its sign-in"]
+fn messages_and_files_are_taken_back() {
+    let (folder, _temp) = folder();
+    let file = project(&folder);
+    let mut chat = Chat::open(&folder, None);
+    chat.idle(Outcome::None);
+    let id = chat.conversation.id().unwrap().clone();
+    let _cleanup = Cleanup(id.as_str().to_owned());
+
+    chat.ask_allowing("Remember the fruit mango. Reply ok.");
+    chat.ask_allowing(
+        "Remember the fruit lemon. Then replace the text of plum.txt with just the word two, \
+         with your tools for files and not with Bash.",
+    );
+    assert_eq!(read(&file), "two");
+    chat.ask_allowing("Remember the fruit papaya. Reply ok.");
+    chat.has_plausible_context();
+
+    let story = chat.story();
+    let points = chat.points();
+    let texts: Vec<_> = points.iter().map(|point| point.text.as_str()).collect();
+    assert_eq!(points.len(), 3, "{texts:?}");
+    assert!(texts[1].contains("lemon") && points.iter().all(|point| point.sent.is_some()));
+    assert_eq!(points[0].scopes, [Scope::Files]);
+    let all = [Scope::Both, Scope::Conversation, Scope::Files];
+    assert_eq!(points[1].scopes, all);
+    assert_eq!(points[2].scopes, all);
+
+    // Asking changes nothing, and tells the file.
+    let preview = chat.preview(&points[1]);
+    println!("# preview: {preview:?}");
+    assert_eq!(preview.files, Some(vec![file.clone().into()]));
+    assert_eq!(preview.lines, Some((1, 1)));
+    let nothing = chat.preview(&points[2]);
+    println!("# preview of nothing: {nothing:?}");
+    assert_eq!(nothing.files, Some(Vec::new()));
+    assert_eq!((read(&file).as_str(), chat.story()), ("two", story.clone()));
+
+    // Files alone, with a change by hand that is lost.
+    std::fs::write(&file, "by hand\n").unwrap();
+    let rewound = chat.take_back(&points[1], Scope::Files);
+    println!("# files: {rewound:?}");
+    assert!(rewound.is_complete());
+    assert_eq!(rewound.conversation, Part::NotAsked);
+    assert_eq!(rewound.files, Part::Changed);
+    assert_eq!(rewound.changed, [FilePath::from(file.clone())]);
+    assert_eq!((read(&file).as_str(), chat.story()), ("one", story.clone()));
+
+    // The conversation alone. Until the next message it comes back when the
+    // chat closes.
+    std::fs::write(&file, "by hand\n").unwrap();
+    let points = chat.points();
+    let rewound = chat.take_back(&points[2], Scope::Conversation);
+    println!("# conversation: {rewound:?}");
+    assert!(rewound.is_complete());
+    assert_eq!(rewound.conversation, Part::Changed);
+    assert_eq!(rewound.files, Part::NotAsked);
+    assert!(rewound.message.unwrap().text.contains("papaya"));
+    let shorter = chat.story();
+    assert_eq!(shorter[..], story[..shorter.len()]);
+    assert!(!shorter.iter().any(|line| line.contains("papaya")));
+    chat.connection.close(Duration::from_secs(5));
+    let mut chat = Chat::open(&folder, Some(id.clone()));
+    chat.idle(Outcome::None);
+    assert_eq!(chat.story(), story);
+    chat.has_plausible_context();
+
+    // Straight after opening, before any message.
+    let points = chat.points();
+    assert_eq!(points.len(), 3);
+    let preview = chat.preview(&points[1]);
+    println!("# preview after opening: {preview:?}");
+    assert_eq!(preview.files, Some(vec![file.clone().into()]));
+    let rewound = chat.take_back(&points[1], Scope::Both);
+    println!("# both: {rewound:?}");
+    assert!(rewound.is_complete());
+    assert_eq!(
+        (rewound.conversation, rewound.files),
+        (Part::Changed, Part::Changed)
+    );
+    assert!(rewound.message.unwrap().text.contains("lemon"));
+    assert_eq!(read(&file), "one");
+    let shorter = chat.story();
+    assert_eq!(shorter[..], story[..2]);
+
+    // The program does not know them any more, also when opened again.
+    chat.ask_allowing(WORDS);
+    let said = chat.last_answer();
+    assert!(said.contains("mango") && !said.contains("lemon") && !said.contains("papaya"));
+    let story = chat.story();
+    assert_eq!((story.len(), &story[..2]), (4, &shorter[..]));
+    assert_eq!(chat.points().len(), 2);
+    chat.connection.close(Duration::from_secs(5));
+    let mut chat = Chat::open(&folder, Some(id));
+    chat.idle(Outcome::None);
+    assert_eq!(chat.story(), story);
+    assert_eq!(chat.points().len(), 2);
+    chat.connection.close(Duration::from_secs(5));
+}
+
+#[test]
+#[ignore = "uses the installed Claude Code and its sign-in"]
+fn commands_are_not_covered_and_a_branch_is_a_copy() {
+    let (folder, _temp) = folder();
+    let file = project(&folder);
+    let mut chat = Chat::open(&folder, None);
+    chat.idle(Outcome::None);
+    let id = chat.conversation.id().unwrap().clone();
+    let _cleanup = Cleanup(id.as_str().to_owned());
+    chat.ask_allowing("Remember the fruit mango. Reply ok.");
+    chat.ask_allowing(
+        "Remember the fruit lemon. Replace the text of plum.txt with just the word two, with \
+         your tools for files and not with Bash. Then run with Bash exactly: echo x > shell.txt",
+    );
+    let shell = folder.join("shell.txt");
+    assert_eq!((read(&file).as_str(), read(&shell).as_str()), ("two", "x"));
+    let story = chat.story();
+    let before = stored(&id).unwrap();
+
+    let branch = chat.branch(Some("Made test")).clone();
+    println!("# branch: {branch:?}");
+    let _copy = Cleanup(branch.conversation.as_str().to_owned());
+    assert!(branch.of.is_some());
+    let open = || {
+        Chat::open_branch(
+            &folder,
+            Some(branch.conversation.clone()),
+            branch.of.clone(),
+        )
+    };
+    let mut copy = open();
+    copy.idle(Outcome::None);
+    assert_eq!(copy.conversation.id(), Some(&branch.conversation));
+    assert_eq!(copy.story(), story);
+    copy.has_plausible_context();
+    copy.ask_allowing(WORDS);
+    let said = copy.last_answer();
+    assert!(said.contains("mango") && said.contains("lemon"));
+    let longer = copy.story();
+    assert_eq!(longer[..story.len()], story[..]);
+    println!("# title: {:?}", copy.conversation.title());
+    let points = copy.points();
+    assert_eq!(points.len(), 3);
+    let preview = copy.preview(&points[1]);
+    println!("# preview in the copy: {preview:?}");
+    copy.connection.close(Duration::from_secs(5));
+    assert!(stored(&branch.conversation).is_some());
+
+    let mut copy = open();
+    copy.idle(Outcome::None);
+    assert_eq!(copy.story(), longer);
+    println!("# title: {:?}", copy.conversation.title());
+    let points = copy.points();
+    let preview = copy.preview(&points[1]);
+    println!("# preview in the copy opened again: {preview:?}");
+    assert_eq!(preview.files, Some(vec![file.clone().into()]));
+    copy.connection.close(Duration::from_secs(5));
+
+    // The original is as it was, and what the command made stays.
+    assert!(stored(&id).unwrap().starts_with(&before));
+    assert_eq!(chat.story(), story);
+    let points = chat.points();
+    assert_eq!(points.len(), 2);
+    let preview = chat.preview(&points[1]);
+    assert_eq!(preview.files, Some(vec![file.clone().into()]));
+    let rewound = chat.take_back(&points[1], Scope::Both);
+    println!("# both: {rewound:?}");
+    assert!(rewound.is_complete());
+    assert_eq!(rewound.changed, [FilePath::from(file.clone())]);
+    assert_eq!((read(&file).as_str(), read(&shell).as_str()), ("one", "x"));
+
+    // A copy of what is left, before the original goes on.
+    let branch = chat.branch(None);
+    assert!(branch.of.as_ref().unwrap().until.is_some());
+    let _shorter = Cleanup(branch.conversation.as_str().to_owned());
+    let mut copy = Chat::open_branch(&folder, Some(branch.conversation), branch.of);
+    copy.idle(Outcome::None);
+    assert_eq!(copy.story(), story[..2]);
+    copy.ask_allowing(WORDS);
+    let said = copy.last_answer();
+    assert!(said.contains("mango") && !said.contains("lemon"), "{said}");
+    copy.connection.close(Duration::from_secs(5));
+    assert!(stored(&id).unwrap().starts_with(&before));
+    chat.connection.close(Duration::from_secs(5));
+}
+
+#[test]
+#[ignore = "uses the installed Claude Code and its sign-in"]
+fn a_message_during_an_answer_is_taken_back() {
+    let (folder, _temp) = folder();
+    let mut chat = Chat::open(&folder, None);
+    chat.idle(Outcome::None);
+    let _cleanup = Cleanup(chat.conversation.id().unwrap().as_str().to_owned());
+    chat.ask("Remember the fruit mango. Run with Bash exactly: sleep 6 && echo done. Reply ok.");
+    // It runs without a question.
+    let runs = |item: &Item| {
+        item.state == ItemState::Running
+            && matches!(&item.kind, ItemKind::Tool(tool) if matches!(tool.what, ToolUse::Command { .. }))
+    };
+    chat.until(|chat| chat.items(None).back().is_some_and(runs));
+    chat.ask("Remember the fruit kiwi too.");
+    chat.idle(Outcome::Completed);
+    let story = chat.story();
+    println!("# {story:?}");
+    let points = chat.points();
+    assert_eq!(points.len(), 2);
+    assert_eq!(points[1].scopes, [Scope::Conversation]);
+    let rewound = chat.take_back(&points[1], Scope::Conversation);
+    println!("# conversation: {rewound:?}");
+    assert!(rewound.is_complete());
+    println!("# {:?}", chat.story());
+    assert!(!chat.story().iter().any(|line| line.contains("kiwi")));
+    chat.ask_allowing(WORDS);
+    let said = chat.last_answer();
+    assert!(said.contains("mango") && !said.contains("kiwi"), "{said}");
+    chat.connection.close(Duration::from_secs(5));
+}
+
+#[test]
+#[ignore = "uses the installed Claude Code and its sign-in"]
+fn messages_are_taken_back_to_a_compaction_and_no_further() {
+    let (folder, _temp) = folder();
+    let file = project(&folder);
+    let mut chat = Chat::open(&folder, None);
+    chat.idle(Outcome::None);
+    let id = chat.conversation.id().unwrap().clone();
+    let _cleanup = Cleanup(id.as_str().to_owned());
+    chat.ask_allowing("Remember the fruit mango. Reply ok.");
+    chat.ask_allowing(
+        "Remember the fruit lemon. Then replace the text of plum.txt with just the word two, \
+         with your tools for files and not with Bash.",
+    );
+    chat.send(Prompt {
+        command: Some("compact".into()),
+        ..Prompt::default()
+    });
+    chat.idle(Outcome::Completed);
+    chat.ask_allowing("Remember the fruit papaya. Reply ok.");
+    chat.ask_allowing("Remember the fruit cherry. Reply ok.");
+    let points = chat.points();
+    let texts: Vec<_> = points.iter().map(|point| point.text.as_str()).collect();
+    assert_eq!(points.len(), 4, "{texts:?}");
+    assert_eq!(points[1].scopes, [Scope::Files]);
+    let preview = chat.preview(&points[1]);
+    println!("# preview before the compaction: {preview:?}");
+    let all = [Scope::Both, Scope::Conversation, Scope::Files];
+    assert_eq!(
+        (&points[2].scopes[..], &points[3].scopes[..]),
+        (&all[..], &all[..])
+    );
+
+    let story = chat.story();
+    let rewound = chat.take_back(&points[2], Scope::Conversation);
+    println!("# conversation: {rewound:?}");
+    assert!(rewound.is_complete());
+    let shorter = chat.story();
+    println!("# {} -> {}", story.len(), shorter.len());
+    assert!(shorter.len() < story.len() && !shorter.iter().any(|line| line.contains("papaya")));
+    chat.ask_allowing(WORDS);
+    let said = chat.last_answer();
+    println!("# {said}");
+    assert!(!said.contains("papaya") && !said.contains("cherry"));
+    let story = chat.story();
+    chat.connection.close(Duration::from_secs(5));
+
+    let mut chat = Chat::open(&folder, Some(id));
+    chat.idle(Outcome::None);
+    assert_eq!(chat.story(), story);
+    let points = chat.points();
+    let preview = chat.preview(&points[1]);
+    println!("# preview before the compaction, opened again: {preview:?}");
+    assert_eq!(read(&file), "two");
+    chat.connection.close(Duration::from_secs(5));
 }
