@@ -658,19 +658,25 @@ fn live_desktop_editor_is_written_and_closed() {
     let file = file.to_str().unwrap();
     // It fails, and touches nothing, when the editor already runs.
     let opened = live.json("one", &["launch", editor, "--no-attach", "--arg", file]);
-    let (name, process) = (
-        opened["data"]["app"].as_str().unwrap(),
-        &opened["data"]["pid"],
-    );
-    assert!(process.is_number(), "{opened}");
+    let process = &opened["data"]["pid"];
+    // The program that starts can hand the document to another process.
     let window = || {
         let all = live.json("one", &list);
         let mut all = all["data"].as_array().unwrap().iter();
-        let own = all.find(|window| &window["pid"] == process)?;
-        Some(own["id"].as_str().unwrap().to_owned())
+        let own = all.find(|window| {
+            let title = window["title"].as_str().unwrap_or_default();
+            &window["pid"] == process || title.contains("made-live")
+        })?;
+        let text = |key: &str| own[key].as_str().unwrap().to_owned();
+        Some((text("id"), text("app_name")))
     };
-    until("the window", || window().is_some());
-    let window_id = window().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while window().is_none() {
+        let all = live.json("one", &list);
+        assert!(Instant::now() < deadline, "no window: {opened} {all}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let (window_id, name) = window().unwrap();
     let snapshot = ["snapshot", "-i", "--max-depth", "30", "--window-id"];
     let snapshot = [&snapshot[..], &[&window_id]].concat();
     let field = || {
@@ -692,10 +698,10 @@ fn live_desktop_editor_is_written_and_closed() {
     // The document is not saved, and without this the editor would ask.
     live.json(
         "one",
-        &["close-app", name, "--window-id", &window_id, "--force"],
+        &["close-app", &name, "--window-id", &window_id, "--force"],
     );
     let in_use = Status::InUse {
-        application: Some(name.to_owned()),
+        application: Some(name.clone()),
     };
     assert_eq!(desktops.status(tab, || None), in_use);
     until("the editor ends", || window().is_none());
