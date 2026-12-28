@@ -1762,12 +1762,14 @@ fn closing_ends_the_program_and_what_it_started() {
     chat.ask("Serve");
     chat.peer.order("child");
     let child = chat.hear().as_u64().unwrap();
-    chat.connection
-        .take()
-        .unwrap()
-        .close(std::time::Duration::from_secs(3));
+    let connection = chat.connection.take().unwrap();
+    // It is heard meanwhile: Windows drops what was not read when a program is
+    // ended.
+    let limit = std::time::Duration::from_secs(3);
+    let closing = std::thread::spawn(move || connection.close(limit));
     let asked = chat.expect("turn/interrupt");
     assert_eq!(asked["params"]["turnId"], "turn-1");
+    closing.join().unwrap();
     #[cfg(unix)]
     {
         let alive = std::process::Command::new("ps")

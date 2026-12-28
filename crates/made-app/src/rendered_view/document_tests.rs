@@ -273,10 +273,24 @@ fn preview(text: &str, height: f32) -> Vec<Item> {
     }
 }
 
+/// Colors the code of `text` once without a limit. The rules of a language are
+/// compiled at their first use, which a slow computer may not do in time.
+fn compile_rules(text: &str) {
+    for block in text.split("```").skip(1).step_by(2) {
+        let (language, code) = block.split_once('\n').unwrap_or((block, ""));
+        if let Some(extension) = super::language_extension(language) {
+            let path = format!("code.{extension}");
+            let highlighter = crate::editor_view::shared_highlighter();
+            drop(highlighter.highlight_with_clock(path.as_ref(), code, || Duration::ZERO));
+        }
+    }
+}
+
 #[test]
 fn a_document_looks_as_in_the_file_view() {
     for name in FIXTURES {
         let text = fixture(name);
+        compile_rules(&text);
         let expected = preview(&text, 6000.0);
         let mut bench = Bench::empty();
         bench.height = 6000.0;

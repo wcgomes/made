@@ -2765,6 +2765,8 @@ def claude_hook_follow(h, fx, workspace):
         tab.claude_state()
         pid = tab.type_claude()
         first, second = claude_workdirs(fx, 'follow-a', 'follow-b')
+        # The listing names a running session and confirms the folder of a hook.
+        fx.set_agents([{'pid': pid, 'cwd': second, 'kind': 'interactive', 'name': 'follow'}])
         budgets = []
         steps = [
             (('SessionStart', 'f-1', first), lambda s: claude_session_cwd(s, 'f-1') == first

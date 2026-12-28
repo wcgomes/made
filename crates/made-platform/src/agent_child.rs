@@ -280,9 +280,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_process_seen_before_it_lost_its_parent_is_ended_after_the_child() {
-        // Of `sleep` macOS does not tell the environment.
+        // Of `sleep` macOS does not tell the environment. dash complains that
+        // it has no terminal, and nobody reads that here.
         let (mut child, mut input, mut output) =
-            shell("sh -mc 'sleep 60 >/dev/null 2>&1 & echo $!; read line'; echo 0");
+            shell("sh -mc 'sleep 60 >/dev/null 2>&1 & echo $!; read line' 2>/dev/null; echo 0");
         let orphan = pid(&mut output);
         child.remember();
         input.write_all(b"\n").unwrap();

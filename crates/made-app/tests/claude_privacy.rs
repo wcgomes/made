@@ -205,7 +205,8 @@ fn read_sources(
                 .strip_prefix(root)
                 .unwrap_or(&path)
                 .display()
-                .to_string();
+                .to_string()
+                .replace('\\', "/");
             let source = std::fs::read_to_string(&path)
                 .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
             out.push((format!("{prefix}/{name}"), source));

@@ -2069,13 +2069,18 @@ fn closing_stops_an_answer_and_ends_what_runs_in_the_background() {
     let child = chat.hear().as_u64().unwrap() as u32;
     assert!(is_running(child));
     let connection = chat.connection.take().unwrap();
-    let began = Instant::now();
-    connection.close(Duration::from_secs(1));
-    assert!(began.elapsed() < Duration::from_millis(1500));
-    assert!(!is_running(child));
+    // It is heard meanwhile: Windows drops what was not read when a program is
+    // ended.
+    let closing = std::thread::spawn(move || {
+        let began = Instant::now();
+        connection.close(Duration::from_secs(1));
+        began.elapsed()
+    });
     // The request got no answer.
     assert_eq!(chat.hear()["request"]["subtype"], "interrupt");
     assert_eq!(chat.hear(), "end of input");
+    assert!(closing.join().unwrap() < Duration::from_millis(1500));
+    assert!(!is_running(child));
 }
 
 #[cfg(unix)]
