@@ -114,6 +114,8 @@ impl Rewind {
                     cx.intents.push(ChatIntent::Branch { before: None, name });
                 }
             }
+            // The message field shows them itself.
+            Wants::Own(Function::Servers, _) => {}
             Wants::OnlyThere(typed) => {
                 self.told = Some(only_there(&one_line(&typed, 60), agent));
             }
@@ -207,6 +209,7 @@ impl Rewind {
             Some(Function::TakeBack) => Some(("Taking back…", true)),
             Some(Function::Restore) => Some(("Bringing back…", true)),
             Some(Function::Branch) => Some(("Making a copy…", true)),
+            Some(Function::Servers) => None,
             None if self.escape.is_some() => {
                 let here = conversation.capabilities().own.take_back.is_some();
                 let words = if here {
@@ -424,7 +427,7 @@ impl Open {
             let name = match self.function {
                 Function::Branch => "Branch the conversation",
                 Function::Restore => "Bring the messages back",
-                Function::TakeBack => "Go back to a message",
+                Function::TakeBack | Function::Servers => "Go back to a message",
             };
             egui::WidgetInfo::labeled(egui::Role::Dialog, true, name)
         });

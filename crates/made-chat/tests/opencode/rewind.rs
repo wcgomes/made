@@ -121,9 +121,9 @@ fn the_offer_has_the_names_and_rules_of_the_program() {
             .collect()
     };
     // There is nothing to restore yet.
-    assert_eq!(names(&user), ["undo", "fork"]);
+    assert_eq!(names(&user), ["undo", "fork", "mcps"]);
     user.undo();
-    assert_eq!(names(&user), ["undo", "redo", "fork"]);
+    assert_eq!(names(&user), ["undo", "redo", "fork", "mcps"]);
 
     let own = |function| Typed::Own {
         function,

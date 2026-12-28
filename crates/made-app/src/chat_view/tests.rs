@@ -27,6 +27,7 @@ mod pictures;
 mod reading;
 mod references;
 mod rewinding;
+mod servers;
 mod writing;
 
 const FOLDER: &str = "/work/project";
@@ -307,6 +308,9 @@ impl Bench {
             ),
             ChatIntent::SetOption { option, value } => self.chat.set_option(option, &value),
             ChatIntent::StopTask(id) => self.chat.stop_task(&id),
+            ChatIntent::ListServers => self.chat.list_servers(),
+            ChatIntent::SwitchServer { server, on } => self.chat.switch_server(&server, on),
+            ChatIntent::ReconnectServer(server) => self.chat.reconnect_server(&server),
             ChatIntent::FollowTask { task, open } => Some(Action::Follow { task, open }),
             ChatIntent::LoadOlder { parent } => self.chat.load_older(parent.as_ref()),
             ChatIntent::ListPoints => self.chat.list_points(),

@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui;
 use made_chat::{
@@ -710,6 +710,7 @@ impl Workbench {
         }
         let before = chat.id();
         let mut placed = false;
+        chat.conversation.tell_time(SystemTime::now());
         for event in taken {
             placed |= matches!(event, Event::Directory(_));
             if matches!(event, Event::PromptAccepted(..)) {
@@ -1941,6 +1942,9 @@ impl Workbench {
             ChatIntent::Answer { ticket, answer } => conversation.answer(ticket, answer).ok(),
             ChatIntent::SetOption { option, value } => conversation.set_option(option, &value),
             ChatIntent::StopTask(id) => conversation.stop_task(&id),
+            ChatIntent::ListServers => conversation.list_servers(),
+            ChatIntent::SwitchServer { server, on } => conversation.switch_server(&server, on),
+            ChatIntent::ReconnectServer(server) => conversation.reconnect_server(&server),
             ChatIntent::FollowTask { task, open } => Some(Action::Follow { task, open }),
             ChatIntent::LoadOlder { parent } => conversation.load_older(parent.as_ref()),
             ChatIntent::ListPoints => conversation.list_points(),

@@ -8,7 +8,7 @@
 use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde_json::{json, Map, Value};
 
@@ -16,13 +16,14 @@ use super::requests::Form;
 use super::session::words;
 use super::{
     calls, content_text, flag, is_settled, list, string, text_block, Agent, Change, Extra, Output,
-    Role, Started,
+    Query, Role, Started,
 };
 use crate::{
     Answer, Branching, ChatError, Choice, CommandKind, Connection, Effect, EscapeTwice, Event,
     FileRule, Function, ImageLimits, Incomplete, Lasts, NoticeKind, Open, OptionKind, OptionValue,
     OwnCommand, OwnFunctions, PlanApproval, Question, QuestionOption, Questions, Reply,
-    RequestKind, TakingBack, TaskKind, TaskState, Text, ToolUse, Waker, Written,
+    RequestKind, Server, ServerId, ServerState, TakingBack, TaskKind, TaskState, Text, ToolUse,
+    Waker, Written,
 };
 
 /// The oldest version whose messages the connection was made for.
@@ -51,7 +52,7 @@ const PERMISSIONS: [(&str, &str, Option<&str>, bool); 5] = [
     ("dontAsk", "Do not ask", None, false),
 ];
 
-const OWN: [OwnCommand; 2] = [
+const OWN: [OwnCommand; 3] = [
     OwnCommand {
         function: Function::TakeBack,
         name: "rewind",
@@ -64,6 +65,12 @@ const OWN: [OwnCommand; 2] = [
         function: Function::Branch,
         name: "fork",
         aliases: &[],
+        takes_name: false,
+    },
+    OwnCommand {
+        function: Function::Servers,
+        name: "mcps",
+        aliases: &["connectors"],
         takes_name: false,
     },
 ];
@@ -345,6 +352,14 @@ impl Agent for Grok {
     }
 
     fn extra(&self, method: &str, params: &Value) -> Extra {
+        if method == "_x.ai/mcp_initialized" {
+            return Extra::Servers(None);
+        }
+        if method == "_x.ai/mcp/server_status" {
+            let why = string(params, "detail").or(string(params, "reason"));
+            let name = string(params, "name");
+            return Extra::Servers(name.map(|name| (name.into(), why.map(Text::from))));
+        }
         if !matches!(
             method,
             "_x.ai/session_notification"
@@ -495,6 +510,28 @@ impl Agent for Grok {
         about(params, "totalTokens").as_u64()
     }
 
+    fn servers(&self, session: &str) -> Query {
+        Query::Ask("_x.ai/mcp/list", json!({ "sessionId": session }))
+    }
+
+    fn switch(&self, session: &str, server: &ServerId, on: bool) -> Option<Query> {
+        let params = json!({
+            "session_id": session, "server_name": server.as_str(), "enabled": on,
+        });
+        Some(Query::Ask("_x.ai/mcp/toggle", params))
+    }
+
+    fn listed(&mut self, answer: &Value) -> Option<Vec<Server>> {
+        // Its own requests have their result in the protocol's.
+        let list = answer.get("result").unwrap_or(answer).get("servers")?;
+        Some(list.as_array()?.iter().filter_map(server).collect())
+    }
+
+    fn moment(&self, params: &Value) -> Option<SystemTime> {
+        let since = Duration::from_millis(about(params, "agentTimestampMs").as_u64()?);
+        SystemTime::UNIX_EPOCH.checked_add(since)
+    }
+
     fn sizes(&self, opened: &Value) -> Vec<(String, u64)> {
         let models = opened.get("models").unwrap_or(&Value::Null);
         list(models, "availableModels")
@@ -553,10 +590,10 @@ impl Agent for Grok {
     }
 
     fn command(&self, command: &Value) -> Option<CommandKind> {
-        // These turn approvals off.
+        // These turn approvals off, and the chat has a function for the others.
         if matches!(
             string(command, "name")?,
-            "always-approve" | "auto" | "auto-review" | "yolo"
+            "always-approve" | "auto" | "auto-review" | "yolo" | "mcps" | "connectors"
         ) {
             return None;
         }
@@ -594,6 +631,27 @@ impl Agent for Grok {
             ),
         })
     }
+}
+
+/// A server, without what starts it, which is there too.
+fn server(told: &Value) -> Option<Server> {
+    let name = string(told, "name").filter(|name| !name.is_empty())?;
+    let session = told.get("session").unwrap_or(&Value::Null);
+    let is_off = session.get("enabled").and_then(Value::as_bool) == Some(false);
+    let state = match string(session, "status") {
+        _ if is_off => ServerState::Off,
+        Some("ready") => ServerState::Connected,
+        Some("initializing") => ServerState::Connecting,
+        Some("needsauth" | "setuprequired") => ServerState::NeedsSignIn,
+        Some("unavailable") => ServerState::Failed,
+        _ => ServerState::On,
+    };
+    let mut server = Server::new(name, state);
+    let tools = session.get("tools").and_then(Value::as_array);
+    server.tools = tools
+        .map(Vec::len)
+        .filter(|_| state == ServerState::Connected);
+    Some(server)
 }
 
 /// The questions of a call or request. Their positions name them.

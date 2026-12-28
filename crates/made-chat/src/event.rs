@@ -3,7 +3,7 @@
 use crate::{
     AgentOption, Branch, ChatError, Command, ConversationId, FilePath, Item, ItemId, ItemState,
     OptionKind, OwnFunctions, PointId, Points, Preview, PromptId, Request, RequestId, Rewound,
-    Task, TaskId, Text,
+    ServerId, Servers, Task, TaskId, Text,
 };
 
 /// A connection reports everything as one of these, in the order in which it
@@ -19,6 +19,15 @@ use crate::{
 /// - **Settings:** [`Event::Options`] and [`Event::Commands`] always carry the
 ///   complete list, again whenever it changes, such as the efforts of another
 ///   model. They may come at any time after `Opened`.
+/// - **Servers:** [`Event::Servers`] comes soon after `Opened` where the agent
+///   tells about its MCP servers, and again when it changed as far as the
+///   agent says so. It always carries the complete list. An
+///   `Action::ListServers` brings a list, unless it is the one that is known.
+///   A `SwitchServer` or `ReconnectServer` is answered by exactly one
+///   [`Event::ServerRefused`] or by a list from after the agent has done it.
+///   Without a way to ask the agent there is no list.
+/// - **Times:** an item in a history has [`Item::at`] where the agent keeps
+///   it. A live item may leave it out.
 /// - **Messages of the user:** the connection reports each as an item of kind
 ///   `User`, once, whether or not the agent echoes it, directly before
 ///   [`Event::PromptAccepted`]. After that, exactly one `Activity::Idle` ends
@@ -112,6 +121,14 @@ pub enum Event {
         error: ChatError,
     },
     Commands(Vec<Command>),
+    /// All MCP servers.
+    Servers(Servers),
+    /// The answer to a `SwitchServer` or `ReconnectServer` that did not work.
+    /// The earlier state stays.
+    ServerRefused {
+        server: ServerId,
+        error: ChatError,
+    },
     /// `None` when the agent does not tell, such as after messages were taken
     /// back.
     Context(Option<ContextUse>),
@@ -146,6 +163,8 @@ impl Event {
                 | Self::Options(_)
                 | Self::OptionRefused { .. }
                 | Self::Commands(_)
+                | Self::Servers(_)
+                | Self::ServerRefused { .. }
                 | Self::Context(_)
                 | Self::Points(_)
                 | Self::Preview { .. }

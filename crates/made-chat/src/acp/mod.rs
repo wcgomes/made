@@ -5,6 +5,8 @@
 //! - `calls`: tool calls as items, from everything said about each
 //! - `requests`: permissions, forms, questions and plans, with the answers
 //! - `options`: model, effort, modes, commands and skills
+//! - `beside`: commands of the program outside of the conversation
+//! - `watch`: when to ask for the MCP servers, for all connections
 //! - [`grok`] and [`antigravity`]: what each agent adds or does differently
 //!
 //! The common parts know the protocol only and name no agent. What differs is
@@ -16,6 +18,7 @@
 //! changes.
 
 pub mod antigravity;
+mod beside;
 mod calls;
 pub mod grok;
 mod options;
@@ -24,14 +27,15 @@ mod session;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{channel, Sender};
+use std::time::SystemTime;
 
 use serde_json::{json, Value};
 
 use crate::{
     ChatError, CommandKind, Connection, Event, ImageLimits, Lasts, NoticeKind, Open, OptionKind,
-    OptionValue, Outlet, OwnFunctions, Question, Reply, RequestKind, TaskKind, TaskState, Text,
-    ToolUse, Waker,
+    OptionValue, Outlet, OwnFunctions, Question, Reply, RequestKind, Server, ServerId, TaskKind,
+    TaskState, Text, ToolUse, Waker,
 };
 
 /// What one agent adds to the protocol or does differently.
@@ -194,6 +198,21 @@ trait Agent: Send {
         None
     }
 
+    /// How it is asked for the MCP servers.
+    fn servers(&self, session: &str) -> Query;
+
+    /// How it is told to turn one on or off.
+    fn switch(&self, session: &str, server: &ServerId, on: bool) -> Option<Query>;
+
+    /// The servers in the answer to [`Agent::servers`]. `None` when it is no
+    /// list.
+    fn listed(&mut self, answer: &Value) -> Option<Vec<Server>>;
+
+    /// When an update of the history was made.
+    fn moment(&self, _params: &Value) -> Option<SystemTime> {
+        None
+    }
+
     /// The size of the context of each model, from the answer that opened the
     /// session.
     fn sizes(&self, _opened: &Value) -> Vec<(String, u64)> {
@@ -255,6 +274,9 @@ enum Extra {
         error: Option<Text>,
     },
     Notice(NoticeKind, Text),
+    /// Something about the MCP servers is new; which one, and what it says
+    /// about it.
+    Servers(Option<(ServerId, Option<Text>)>),
 }
 
 /// A task that began.
@@ -281,6 +303,14 @@ enum Change {
     Tell(&'static str, Value),
 }
 
+/// How an agent is asked for something that the protocol has no words for.
+enum Query {
+    /// In the conversation.
+    Ask(&'static str, Value),
+    /// With these arguments for its program, beside the conversation.
+    Run(Vec<String>),
+}
+
 /// Starts `command` and opens the conversation with it.
 fn open(
     agent: Box<dyn Agent>,
@@ -298,9 +328,13 @@ fn open(
         options: open.options,
     };
     let outlet = Outlet::new(events, waker);
-    crate::process::connect(&mut command, move |process, inbox| {
-        session::run(agent, start, outlet, process, inbox);
-    })
+    let (inputs, inbox) = channel();
+    let beside = beside::Beside::new(&command, inputs.clone());
+    let (process, connection) = crate::process::launch(&mut command, inputs)?;
+    crate::process::start("made-chat", move || {
+        session::run(agent, start, outlet, process, beside, inbox);
+    })?;
+    Ok(connection)
 }
 
 /// Whether `version` is at least `needed`.

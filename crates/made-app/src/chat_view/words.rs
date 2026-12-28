@@ -2,7 +2,9 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::time::{Duration, SystemTime};
 
+use jiff::tz::TimeZone;
 use made_chat::{
     Access, ChatError, Choice, Cover, Effect, FileChangeKind, Incomplete, Item, ItemKind,
     ItemState, Lasts, OptionKind, Permission, Reason, Subject, Task, TaskKind, TaskState, Tool,
@@ -11,6 +13,7 @@ use made_chat::{
 
 use super::escape::{one_line, path, readable, reveal};
 use crate::browser::PageKind;
+use crate::recent_sessions::full_time;
 use crate::theme::{self, LineIcon};
 
 /// The line of a tool call: what is done, and to what.
@@ -229,6 +232,27 @@ pub(super) fn quiet_calls<'a>(items: impl Iterator<Item = &'a Item>) -> String {
         first.make_ascii_uppercase();
     }
     words
+}
+
+/// The date and time of `at`, how long ago that is, and how long it took.
+pub(super) fn when(at: SystemTime, now: SystemTime, took: Option<Duration>) -> String {
+    const DAY: u64 = 24 * 3600;
+    let since = at
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    let date = i64::try_from(since.as_millis()).unwrap_or_default();
+    let date = full_time(date, &TimeZone::system());
+    let ago = now.duration_since(at).unwrap_or_default().as_secs();
+    let ago = match ago {
+        0..60 => "just now".to_owned(),
+        60..DAY => format!("{} ago", elapsed(ago).0),
+        _ if ago < 2 * DAY => "1 day ago".to_owned(),
+        _ => format!("{} days ago", ago / DAY),
+    };
+    let took = took.map_or(String::new(), |took| {
+        format!(" · took {}", elapsed(took.as_secs().max(1)).0)
+    });
+    format!("{date} · {ago}{took}")
 }
 
 /// Time as `8 s`, `3 min` or `2 h 5 min`, and seconds until it reads

@@ -53,6 +53,8 @@ pub struct State {
     pub streams_begun: usize,
     /// Addresses whose next request gets no answer.
     pub hang_up: Vec<String>,
+    /// Addresses that get no answer as long as they are here.
+    pub held: Vec<String>,
     /// Requests of any kind, with or without the password.
     pub connections: usize,
 }
@@ -166,8 +168,11 @@ impl Server {
             self.state().asked.push(asked);
             return None;
         }
+        self.state().asked.push(asked.clone());
+        while self.state().held.contains(&address) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let (status, answer) = self.answer(&asked);
-        self.state().asked.push(asked);
         respond(&mut stream, status, &answer)
     }
 
@@ -266,6 +271,13 @@ impl Server {
         }
     }
 
+    /// The service reports something of a folder.
+    pub fn says_of(&self, folder: &str, kind: &str, data: Value) {
+        for stream in &mut self.state().streams {
+            send_of(stream, folder, kind, &data);
+        }
+    }
+
     /// Ends all streams, as when the service goes away.
     pub fn drop_streams(&self) {
         for stream in self.state().streams.drain(..) {
@@ -328,8 +340,12 @@ fn respond(stream: &mut TcpStream, status: u16, body: &Value) -> Option<()> {
 }
 
 fn send(stream: &mut TcpStream, kind: &str, data: &Value) {
+    send_of(stream, FOLDER, kind, data);
+}
+
+fn send_of(stream: &mut TcpStream, folder: &str, kind: &str, data: &Value) {
     let event = json!({
-        "id": "evt_1", "type": kind, "location": { "directory": FOLDER }, "data": data,
+        "id": "evt_1", "type": kind, "location": { "directory": folder }, "data": data,
     });
     let text = format!(": heartbeat\n\ndata: {event}\n\n");
     let _ = write!(stream, "{:x}\r\n{text}\r\n", text.len());

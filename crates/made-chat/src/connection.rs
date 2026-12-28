@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use crate::{
     Answer, BranchOf, ChatError, ConversationId, Event, OptionKind, PointId, Prompt, PromptId,
-    RequestId, Scope, TaskId, Text, ValueId,
+    RequestId, Scope, ServerId, TaskId, Text, ValueId,
 };
 
 /// The connection to one conversation of one agent.
@@ -61,6 +61,15 @@ pub enum Action {
         value: ValueId,
     },
     StopTask(TaskId),
+    /// Asks for the MCP servers again. The user opened their list, or one is
+    /// still connecting.
+    ListServers,
+    /// Turns an MCP server on or off with the agent's own function.
+    SwitchServer {
+        server: ServerId,
+        on: bool,
+    },
+    ReconnectServer(ServerId),
     /// Asks for the items before the oldest one of a list.
     LoadOlder {
         parent: Option<TaskId>,

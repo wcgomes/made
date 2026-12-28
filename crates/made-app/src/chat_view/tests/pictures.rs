@@ -600,6 +600,25 @@ fn scene(name: &str, bench: &mut Bench) {
                 _ => {}
             }
         }
+        "servers" | "servers-list" | "servers-reopen" => {
+            bench.say(match name {
+                "servers" => super::servers::told(Some(made_chat::Kept::Project)),
+                "servers-list" => super::servers::told(None),
+                _ => super::servers::plain(),
+            });
+            bench.wait(1.0);
+            bench.press("MCP servers");
+        }
+        "when" | "when-within" | "when-asked" => {
+            bench.open(super::servers::dated(), false);
+            bench.settle();
+            let at = bench.at(match name {
+                "when" => "It holds 40",
+                "when-within" => "I look at",
+                _ => "And how old",
+            });
+            bench.frame(vec![egui::Event::PointerMoved(at.center())]);
+        }
         "efforts" => {
             bench.wait(1.0);
             bench.press("Effort: High");
@@ -938,7 +957,7 @@ pub(super) fn tasks() -> Vec<Event> {
     ]
 }
 
-const SCENES: [&str; 68] = [
+const SCENES: [&str; 74] = [
     "artifacts",
     "artifacts-older",
     "artifacts-gone",
@@ -981,6 +1000,12 @@ const SCENES: [&str; 68] = [
     "models-antigravity",
     "models-claude",
     "models-grok",
+    "servers",
+    "servers-list",
+    "servers-reopen",
+    "when",
+    "when-within",
+    "when-asked",
     "efforts",
     "lists",
     "connecting",
@@ -1034,6 +1059,9 @@ fn render(name: &str, size: egui::Vec2, state: RenderState, folder: &Path) {
         ..
     } = bench;
     let mut view = view;
+    // Only what shows under the pointer is drawn with one.
+    let pointer = ctx.input(|input| input.pointer.hover_pos());
+    let pointer = pointer.filter(|_| name.starts_with("when"));
     let memory = ctx.memory(|memory| memory.clone());
     // Images belong to the context that they were drawn in.
     view.images = super::super::images::Images::new(view.serial);
@@ -1079,6 +1107,9 @@ fn render(name: &str, size: egui::Vec2, state: RenderState, folder: &Path) {
                 }
             }
         });
+    if let Some(at) = pointer {
+        harness.hover_at(at);
+    }
     for step in 0..60 {
         // The clock of the bench goes on: motions and waits compare with it.
         harness.input_mut().time = Some(time + f64::from(step) / 60.0);

@@ -22,6 +22,7 @@ use super::numbered::{self, Attachments, Marks};
 use super::options::Options;
 use super::request::note;
 use super::rewind::Wants;
+use super::servers::Servers;
 use super::{words, ChatIntent};
 use crate::theme::{self, paint_line_icon, LineIcon};
 
@@ -142,6 +143,7 @@ pub(super) struct Composer {
     asked: Option<String>,
     note: Option<String>,
     pub(super) options: Options,
+    servers: Servers,
 }
 
 enum Insert {
@@ -271,7 +273,7 @@ impl Composer {
                         bottom: 12,
                     })
                     .show(ui, |ui| self.show_field(ui, field, most, given, cx));
-                self.show_controls(ui, field, cx);
+                self.show_controls(ui, field, given.agent, cx);
             });
         let card = Rect::from_min_max(top, egui::pos2(top.x + width, ui.cursor().top()));
         ui.painter().set(ground, kit::card(card, line));
@@ -1141,6 +1143,18 @@ impl Composer {
             self.closed = self.list.take();
         }
         match cx.conversation.typed(&self.written()) {
+            Typed::Own {
+                function: Function::Servers,
+                ..
+            } => {
+                self.clear();
+                if cx.conversation.servers().is_some() {
+                    self.servers.open();
+                } else {
+                    self.note = Some("The agent has not told its MCP servers.".to_owned());
+                }
+                return;
+            }
             Typed::Own { function, name } => {
                 if may_change(cx.conversation) {
                     self.clear();
@@ -1187,7 +1201,7 @@ impl Composer {
         }
     }
 
-    fn show_controls(&mut self, ui: &mut Ui, field: Id, cx: &mut Cx<'_>) {
+    fn show_controls(&mut self, ui: &mut Ui, field: Id, agent: &str, cx: &mut Cx<'_>) {
         let working = *cx.conversation.activity() == Activity::Working;
         let can_send = self.can_send(cx.conversation);
         // While there is nothing to send, stopping is all there is to do.
@@ -1216,6 +1230,7 @@ impl Composer {
             self.closed = None;
         }
         self.options.show(&mut left, field, cx);
+        self.servers.show(&mut left, field, agent, cx);
         let height = (left.min_rect().height() + 2.0).max(BUTTON);
         ui.allocate_space(egui::vec2(width, height));
         let mut at = egui::pos2(start + width - BUTTON, top + height - BUTTON);
@@ -1605,6 +1620,7 @@ fn own_details(conversation: &Conversation, function: Function) -> &'static str 
         Function::TakeBack => "Take back your last message and what came after it",
         Function::Restore => "Bring back the messages that were taken back",
         Function::Branch => "Continue in a copy of this conversation, in a new tab",
+        Function::Servers => "Show the MCP servers",
     }
 }
 

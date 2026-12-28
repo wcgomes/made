@@ -8,6 +8,7 @@ use super::content::{encoded, reply_text, string, REPLY};
 use super::requests::Response;
 use super::session::{refused, Ours, Phase, Purpose, Sent, Session};
 use super::settings::{COMPACT, REVIEW};
+use crate::watch;
 use crate::{
     Action, Answer, ChatError, Event, Function, Item, ItemKind, ItemState, OptionKind, Prompt,
     PromptId, Reason, Reply, RequestId, Rewound, Scope, UserMessage, ValueId,
@@ -19,6 +20,15 @@ const IMPLEMENT: &str = "Implement the plan.";
 impl Session {
     pub(super) fn action(&mut self, action: Action) {
         match action {
+            Action::ListServers => {
+                if matches!(self.phase, Phase::Open) {
+                    self.servers.ask();
+                }
+            }
+            // Codex has no function for either.
+            Action::SwitchServer { server, .. } | Action::ReconnectServer(server) => {
+                self.emit(watch::refused(server, &Reason::Refused.into()));
+            }
             Action::Prompt { id, prompt } => {
                 if let Err(error) = self.prompt(id, prompt) {
                     self.emit(Event::PromptRefused { prompt: id, error });

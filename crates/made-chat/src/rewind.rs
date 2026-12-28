@@ -45,6 +45,8 @@ pub enum Function {
     TakeBack,
     Restore,
     Branch,
+    /// Shows the MCP servers.
+    Servers,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -79,6 +79,8 @@ pub struct Chat {
     pub peer: Peer,
     pub start: Value,
     pub turns: Cell<u32>,
+    /// The last question about the servers.
+    pub servers: Option<Value>,
 }
 
 pub fn open_in(home: &Path, port: u16) -> Open {
@@ -146,6 +148,7 @@ impl Chat {
             peer,
             start: Value::Null,
             turns: Cell::new(0),
+            servers: None,
         }
     }
 
@@ -256,9 +259,16 @@ impl Chat {
             .say(&json!({ "method": method, "params": params }));
     }
 
-    /// The next message that Codex received.
+    /// The next message that Codex received. The question about the servers
+    /// comes beside the others and is kept aside.
     pub fn hear(&mut self) -> Value {
-        self.peer.hear().expect("the connection ended")
+        loop {
+            let message = self.peer.hear().expect("the connection ended");
+            if message["method"] != "mcpServerStatus/list" {
+                return message;
+            }
+            self.servers = Some(message);
+        }
     }
 
     /// The next message, which is a request for `method`.

@@ -86,7 +86,14 @@ fn each_program_offers_what_it_has() {
         .iter()
         .map(|own| (own.name, own.aliases))
         .collect();
-    assert_eq!(names, [("rewind", &["undo"][..]), ("fork", &[])]);
+    assert_eq!(
+        names,
+        [
+            ("rewind", &["undo"][..]),
+            ("fork", &[]),
+            ("mcps", &["connectors"]),
+        ]
+    );
 
     let chat = open(Antigravity);
     let own = &chat.conversation.capabilities().own;
@@ -98,7 +105,7 @@ fn each_program_offers_what_it_has() {
         .iter()
         .map(|own| (own.name, own.aliases))
         .collect();
-    assert_eq!(names, [("fork", &["branch"][..])]);
+    assert_eq!(names, [("fork", &["branch"][..]), ("mcp", &[])]);
 }
 
 #[test]

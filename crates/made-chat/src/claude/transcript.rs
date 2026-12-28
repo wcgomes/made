@@ -353,10 +353,11 @@ struct Taken<'a> {
 
 impl Taken<'_> {
     fn add_prompt(&mut self, item: Item, head: &Head, begins: bool, is_chained: bool) {
+        let item = item.at(head.at());
         self.prompts.push(Prompt {
             item: item.clone(),
             until: head.parent_uuid.clone().filter(|_| is_chained),
-            sent: head.timestamp.as_deref().and_then(moment),
+            sent: head.at(),
             begins,
         });
         self.add(item);
@@ -387,6 +388,8 @@ struct Finished {
     result: Value,
     refused: bool,
     stopped: bool,
+    /// When it arrived.
+    at: Option<SystemTime>,
 }
 
 /// Goes through one file from its end.
@@ -522,6 +525,7 @@ impl Pages {
                     uuid: field("uuid"),
                     parent_uuid: first_field(&start, "parentUuid")
                         .or_else(|| last_field(&end, "parentUuid")),
+                    timestamp: field("timestamp"),
                     ..Head::default()
                 };
                 if !self.is_wanted(&head) {
@@ -532,9 +536,9 @@ impl Pages {
                 match first_field(&start, "tool_use_id").or_else(|| last_field(&end, "tool_use_id"))
                 {
                     Some(call) => {
-                        self.results.insert(call, Finished::too_large());
+                        self.results.insert(call, Finished::too_large(head.at()));
                     }
-                    None => taken.add(too_large(id)),
+                    None => taken.add(too_large(id).at(head.at())),
                 }
                 return false;
             }
@@ -569,7 +573,7 @@ impl Pages {
         };
         if !is_wanted {
             if head.kind == "user" {
-                self.take_results(&mut line);
+                self.take_results(&head, &mut line);
             } else if let Some(message) = head.message.as_ref().and_then(|m| m.id.clone()) {
                 self.aside.entry(message).or_default().push((head, line));
             }
@@ -590,7 +594,7 @@ impl Pages {
                 false
             }
             "user" => {
-                self.take_results(&mut line);
+                self.take_results(&head, &mut line);
                 let Some(item) = self.message(&head, &line) else {
                     return false;
                 };
@@ -602,7 +606,7 @@ impl Pages {
                 if is_prompt {
                     taken.add_prompt(item, &head, !compacts, is_chained && !compacts);
                 } else {
-                    taken.add(item);
+                    taken.add(item.at(head.at()));
                 }
                 is_prompt
             }
@@ -651,11 +655,9 @@ impl Pages {
                 if let (kind, Some(text)) = notice {
                     let text = text.into();
                     let notice = ItemKind::Notice(Notice { kind, text });
-                    taken.add(Item::new(
-                        head.uuid.unwrap_or_default(),
-                        notice,
-                        ItemState::Done,
-                    ));
+                    let at = head.at();
+                    let id = head.uuid.unwrap_or_default();
+                    taken.add(Item::new(id, notice, ItemState::Done).at(at));
                 }
                 false
             }
@@ -687,7 +689,7 @@ impl Pages {
         };
     }
 
-    fn take_results(&mut self, line: &mut Value) {
+    fn take_results(&mut self, head: &Head, line: &mut Value) {
         let decision = line.get("permissionDecision").unwrap_or(&Value::Null);
         let denied = string(line, "toolDenialKind");
         let stopped = string(line, "toolCallEnded").is_some_and(|how| how.starts_with("stopped"));
@@ -707,6 +709,7 @@ impl Pages {
                         result: result.clone(),
                         refused,
                         stopped,
+                        at: head.at(),
                     },
                 );
             }
@@ -824,7 +827,8 @@ impl Pages {
             } else if let Some(kind) = said(line, block) {
                 // Nothing to read, and it is over.
                 if !matches!(&kind, ItemKind::Thinking(thinking) if thinking.text.is_empty()) {
-                    taken.add(Item::new(format!("{uuid}:{index}"), kind, ItemState::Done));
+                    let item = Item::new(format!("{uuid}:{index}"), kind, ItemState::Done);
+                    taken.add(item.at(head.at()));
                 }
             }
         }
@@ -902,7 +906,9 @@ impl Pages {
             }
             task
         });
-        (Item::new(id, kind, state), task)
+        // When the work in the background ended is not told.
+        let at = finished.at.filter(|_| !goes_on);
+        (Item::new(id, kind, state).at(at), task)
     }
 
     fn task(
@@ -1017,12 +1023,13 @@ fn too_large(id: String) -> Item {
 }
 
 impl Finished {
-    fn too_large() -> Self {
+    fn too_large(at: Option<SystemTime>) -> Self {
         Self {
             block: serde_json::json!({ "content": "The result is too large to show." }),
             result: Value::Null,
             refused: false,
             stopped: false,
+            at,
         }
     }
 }
@@ -1070,6 +1077,12 @@ struct Head {
     is_meta: bool,
     timestamp: Option<String>,
     message: Option<HeadMessage>,
+}
+
+impl Head {
+    fn at(&self) -> Option<SystemTime> {
+        self.timestamp.as_deref().and_then(moment)
+    }
 }
 
 #[derive(Default, Deserialize)]

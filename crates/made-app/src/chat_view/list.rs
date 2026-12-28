@@ -6,6 +6,7 @@
 //! visible, so that nothing that the user reads moves when heights change.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, SystemTime};
 
 use eframe::egui::{
     self, CornerRadius, EventFilter, Id, Key, Pos2, Rangef, Rect, Sense, Stroke, StrokeKind, Ui,
@@ -124,6 +125,21 @@ impl Row {
 struct Placed {
     index: usize,
     top: f32,
+}
+
+/// When an item was sent or finished, and for the last answer to a message
+/// how long the agent took.
+fn when(items: &VecDeque<Item>, index: usize) -> Option<String> {
+    let item = &items[index];
+    let at = item.at?;
+    let is_user = |item: &Item| matches!(item.kind, ItemKind::User(_));
+    let last = items.get(index + 1).is_none_or(is_user);
+    let took = (last && !is_user(item)).then(|| {
+        let mut before = items.range(..index).rev();
+        let asked = before.find(|item| is_user(item))?.at?;
+        at.duration_since(asked).ok()
+    });
+    Some(super::words::when(at, SystemTime::now(), took.flatten()))
 }
 
 /// Something that comes on screen at the wish of the user.
@@ -970,6 +986,15 @@ impl Thread {
             let seek = self.seek.as_mut().filter(|seek| seek.item == item.id);
             cx.seek = seek.as_ref().map(|seek| seek.target.clone());
             cx.sought = None;
+            cx.when = None;
+            if matches!(item.kind, ItemKind::User(_) | ItemKind::Answer(_)) {
+                let size = egui::vec2(self.width, row.height - row.above);
+                if ui.rect_contains_pointer(Rect::from_min_size(origin, size)) {
+                    cx.when = when(source.items, *index);
+                    // How long ago it was goes on.
+                    ui.ctx().request_repaint_after(Duration::from_secs(30));
+                }
+            }
             let toggled = body.paint(ui, item, origin, open, cx);
             if let (Some(seek), Some(place)) = (seek, cx.sought.take()) {
                 seek.found += 1;

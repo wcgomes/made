@@ -12,6 +12,8 @@ use crate::{
 
 const COMMAND: &str = "command:";
 const SKILL: &str = "skill:";
+/// Shows the servers.
+pub(super) const SERVERS: &str = "mcps";
 /// The service's own word for no variant chosen.
 const NO_VARIANT: &str = "default";
 
@@ -263,7 +265,8 @@ impl Offer {
             hint: None,
         };
         let commands = self.commands.iter().filter_map(|value| {
-            let name = str_of(value, "name")?;
+            // The chat has a function for that one.
+            let name = str_of(value, "name").filter(|name| *name != SERVERS)?;
             Some(command(COMMAND, name, CommandKind::Command, value))
         });
         let skills = self.skills.iter().filter_map(|value| {

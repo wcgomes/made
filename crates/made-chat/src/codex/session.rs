@@ -19,11 +19,12 @@ use super::settings::{Catalog, Settings};
 use super::threads::{Agent, Background, Facts, Pages};
 use super::{greeting, is_supported, version_in, NEEDED};
 use crate::process::Input;
+use crate::watch::Watch;
 use crate::wire::Message;
 use crate::{
     Activity, AgentOption, Capabilities, ChatError, Command, ConversationId, Event, Item, ItemId,
     ItemKind, ItemState, NoticeKind, Opened, OptionKind, Outcome, Outlet, PromptId, Reason, Reply,
-    Request, RequestId, RequestKind, TaskId, Text, Tool, UserMessage, ValueId,
+    Request, RequestId, RequestKind, Server, TaskId, Text, Tool, UserMessage, ValueId,
 };
 
 /// What a conversation begins with.
@@ -74,6 +75,7 @@ pub(super) fn run(
         told: false,
         notices: HashSet::new(),
         rewind: Rewind::default(),
+        servers: Watch::default(),
         count: 0,
     };
     match greeted {
@@ -82,12 +84,21 @@ pub(super) fn run(
     }
     let mut reads = true;
     while !matches!(session.phase, Phase::Over) {
-        let input = match session.branch_due() {
+        session.look_at_servers();
+        let due = session.branch_due().into_iter();
+        let input = match due.chain(session.servers.wait()).min() {
             None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
             Some(due) => inbox.recv_timeout(due.saturating_duration_since(Instant::now())),
         };
         match input {
-            Err(RecvTimeoutError::Timeout) => session.branch_is_free(),
+            Err(RecvTimeoutError::Timeout) => {
+                if session
+                    .branch_due()
+                    .is_some_and(|due| due <= Instant::now())
+                {
+                    session.branch_is_free();
+                }
+            }
             Ok(Input::Message(message)) => session.message(message),
             Ok(Input::Action(action)) => session.action(action),
             Ok(Input::Ended) => {
@@ -122,6 +133,8 @@ pub(super) enum Ours {
     Prepared(Map<String, Value>, Vec<OptionKind>),
     Models,
     Skills,
+    /// The servers, after those of earlier pages.
+    Servers(Vec<Server>),
     /// A message, by the identifier Made gave it.
     Prompt {
         id: String,
@@ -231,6 +244,7 @@ pub(super) struct Session {
     /// Notices that do not belong to an answer.
     notices: HashSet<String>,
     pub rewind: Rewind,
+    pub servers: Watch,
     count: u64,
 }
 
@@ -494,6 +508,7 @@ impl Session {
         if !self.working {
             self.emit(Event::Activity(Activity::Idle(Outcome::None)));
         }
+        self.servers.ask();
     }
 
     fn ask_skills(&mut self) {
@@ -692,6 +707,7 @@ impl Session {
                 self.catalog.set_skills(list(&answer, "data"));
                 self.tell_commands();
             }
+            (Ours::Servers(before), answer) => self.servers_told(before, answer),
             (Ours::Prompt { id, steers }, answer) => self.prompt_answered(&id, steers, answer),
             (Ours::Set { change, .. }, Ok(_)) => {
                 self.settings.read(&change);
@@ -831,6 +847,7 @@ impl Session {
                 let facts = Facts::of(settings, None, "effort");
                 self.agent_told(thread, facts);
             }
+            "mcpServer/startupStatus/updated" if is_main => self.server_changed(params),
             "thread/reverted" if is_main => self.reverted(),
             "thread/tokenUsage/updated" if is_main => self.usage(params),
             "thread/closed" | "thread/deleted" | "thread/archived" if is_main => {
@@ -847,6 +864,7 @@ impl Session {
     fn general(&mut self, method: &str, params: &Value) {
         match method {
             "skills/changed" => self.ask_skills(),
+            "mcpServer/startupStatus/updated" => self.server_changed(params),
             "configWarning" | "deprecationNotice" | "warning" if self.link.own().is_some() => {
                 let words: Vec<_> = ["summary", "message", "details"]
                     .iter()

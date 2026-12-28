@@ -5,16 +5,20 @@
 //! an answer that ends after it, and a plan is a file that the agent asks
 //! about in its answer.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc::Sender;
 
 use serde_json::{json, Value};
 
-use super::{calls, flag, is_settled, list, string, text_block, Agent, Output, Role};
+use super::{
+    beside, calls, flag, is_settled, list, string, text_block, Agent, Output, Query, Role,
+};
 use crate::{
     Branching, ChatError, CommandKind, Connection, EscapeTwice, Event, Function, ImageLimits, Open,
-    OwnCommand, OwnFunctions, Question, QuestionOption, Text, ToolUse, Waker, Written,
+    OwnCommand, OwnFunctions, Question, QuestionOption, Server, ServerId, ServerState, Text,
+    ToolUse, Waker, Written,
 };
 
 /// The oldest version whose messages the connection was made for.
@@ -33,12 +37,26 @@ const COMMANDS: [&str; 11] = [
     "swarm", "usage",
 ];
 
-const OWN: [OwnCommand; 1] = [OwnCommand {
-    function: Function::Branch,
-    name: "fork",
-    aliases: &["branch"],
-    takes_name: false,
-}];
+const OWN: [OwnCommand; 2] = [
+    OwnCommand {
+        function: Function::Branch,
+        name: "fork",
+        aliases: &["branch"],
+        takes_name: false,
+    },
+    OwnCommand {
+        function: Function::Servers,
+        name: SERVERS,
+        aliases: &[],
+        takes_name: false,
+    },
+];
+
+const SERVERS: &str = "mcp";
+
+/// The columns in the program's list of servers.
+const TABLE: [&str; 4] = ["NAME", "TYPE", "STATUS", "COMMAND/URL"];
+const NO_SERVERS: &str = "No MCP servers configured.";
 
 /// Taking back works in the terminal only, and so does branching in a version
 /// without a request for it.
@@ -61,10 +79,15 @@ pub fn open(
 ) -> Result<Box<dyn Connection>, ChatError> {
     let mut command = Command::new(&open.program);
     command.arg("acp").args(&open.arguments);
-    super::open(Box::new(Antigravity), command, open, events, waker)
+    super::open(Box::<Antigravity>::default(), command, open, events, waker)
 }
 
-struct Antigravity;
+#[derive(Default)]
+struct Antigravity {
+    /// Which servers were on when the conversation opened. It keeps them until
+    /// it is opened again.
+    began: Option<HashMap<ServerId, bool>>,
+}
 
 fn name(call: &Value) -> &str {
     string(call, "name")
@@ -186,7 +209,8 @@ impl Agent for Antigravity {
     }
 
     fn command(&self, command: &Value) -> Option<CommandKind> {
-        Some(if COMMANDS.contains(&string(command, "name")?) {
+        let name = string(command, "name").filter(|name| *name != SERVERS)?;
+        Some(if COMMANDS.contains(&name) {
             CommandKind::Command
         } else {
             CommandKind::Skill
@@ -197,6 +221,7 @@ impl Agent for Antigravity {
     fn own(&self, hello: &Value) -> OwnFunctions {
         if !session_can(hello, "fork") {
             return OwnFunctions {
+                commands: &OWN[1..],
                 escape_twice: Some(EscapeTwice { within: None }),
                 only_there: ONLY_THERE.map(Text::from).to_vec(),
                 ..OwnFunctions::default()
@@ -221,6 +246,34 @@ impl Agent for Antigravity {
     fn closes_branch(&self, hello: &Value) -> bool {
         session_can(hello, "close")
     }
+
+    fn servers(&self, _session: &str) -> Query {
+        Query::Run(["mcp", "list"].map(str::to_owned).to_vec())
+    }
+
+    fn switch(&self, _session: &str, server: &ServerId, on: bool) -> Option<Query> {
+        let name = server.as_str();
+        // The program would take it for an option.
+        if name.starts_with('-') {
+            return None;
+        }
+        let verb = if on { "enable" } else { "disable" };
+        Some(Query::Run(["mcp", verb, name].map(str::to_owned).to_vec()))
+    }
+
+    fn listed(&mut self, answer: &Value) -> Option<Vec<Server>> {
+        let mut list = servers(beside::text(answer)?)?;
+        let is_on = |server: &Server| server.state == ServerState::On;
+        let began = self.began.get_or_insert_with(|| {
+            let states = list.iter().map(|server| (server.id.clone(), is_on(server)));
+            states.collect()
+        });
+        for server in &mut list {
+            let was_on = began.get(&server.id).copied().unwrap_or(false);
+            server.after_reopening = is_on(server) != was_on;
+        }
+        Some(list)
+    }
 }
 
 /// Whether the program has this request for sessions.
@@ -229,6 +282,32 @@ fn session_can(hello: &Value, what: &str) -> bool {
     capabilities
         .and_then(|all| all.get("sessionCapabilities")?.get(what))
         .is_some_and(|can| !can.is_null())
+}
+
+/// The servers in the program's table. What starts each is there too, and is
+/// left out. `None` when the table is not as it is known.
+fn servers(text: &str) -> Option<Vec<Server>> {
+    let fields = |line: &str| -> Vec<String> {
+        let fields = line.split("  ").map(str::trim);
+        let fields = fields.filter(|field| !field.is_empty());
+        fields.map(str::to_owned).collect()
+    };
+    let mut lines = text.lines().map(str::trim);
+    if text.trim() == NO_SERVERS {
+        return Some(Vec::new());
+    }
+    lines.find(|line| fields(line) == TABLE)?;
+    let rows = lines.take_while(|line| !line.is_empty());
+    let server = |row: &str| {
+        let row = fields(row);
+        let state = match row.get(2)?.as_str() {
+            "enabled" => ServerState::On,
+            "disabled" => ServerState::Off,
+            _ => return None,
+        };
+        Some(Server::new(row[0].as_str(), state))
+    };
+    rows.map(server).collect()
 }
 
 /// The questions of a call. A form with fields follows, except in the history.

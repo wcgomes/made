@@ -16,11 +16,12 @@ use super::rewind::{own, Rewinding};
 use super::service::Finder;
 use super::settings::{InUse, Offer};
 use super::{stream, Instruction, Pending};
+use crate::watch::Watch;
 use crate::{
     Action, Activity, AnswerText, Capabilities, ChatError, ContextUse, Event, FilePath,
     ImageLimits, Item, ItemId, ItemKind, ItemState, Open, Opened, OptionKind, Outcome, Outlet,
-    PromptId, Reason, RequestId, Task, TaskId, TaskKind, TaskState, Text, Thinking, UserMessage,
-    ValueId,
+    PromptId, Reason, RequestId, ServerId, Servers, Task, TaskId, TaskKind, TaskState, Text,
+    Thinking, UserMessage, ValueId,
 };
 
 /// What is kept of a model.
@@ -76,6 +77,10 @@ pub(super) enum Input {
     Lost(u64),
     /// A command was run, or could not be.
     CommandRan(PromptId, Result<Value, HttpError>),
+    /// The MCP servers; `None` when the service told none.
+    Servers(Option<Servers>),
+    /// A server was turned on or off, or could not be.
+    ServerChanged(ServerId, Result<(), HttpError>),
     Close,
 }
 
@@ -208,6 +213,7 @@ pub(super) struct Worker {
     /// Messages of the user that came while a command had none yet, and that
     /// do not have its words.
     pub(super) strange: Vec<String>,
+    pub(super) servers: Watch,
 }
 
 impl Worker {
@@ -264,6 +270,7 @@ impl Worker {
             output_due: None,
             commands_due: Vec::new(),
             strange: Vec::new(),
+            servers: Watch::default(),
         }
     }
 
@@ -349,6 +356,7 @@ impl Worker {
         for (option, value) in std::mem::take(&mut self.options) {
             self.keep_option(option, value)?;
         }
+        self.servers.ask();
         Ok(())
     }
 
@@ -399,7 +407,9 @@ impl Worker {
             if self.gone {
                 return Err(Halt::Closed);
             }
-            let due = [self.settings_due, self.texts_due, self.output_due];
+            self.look_at_servers()?;
+            let servers = self.servers.wait();
+            let due = [self.settings_due, self.texts_due, self.output_due, servers];
             let commands = self.commands_due.iter().map(|(due, _)| *due);
             let input = match due.into_iter().flatten().chain(commands).min() {
                 None => self.inputs.recv().map_err(|_| Halt::Closed)?,
@@ -425,6 +435,8 @@ impl Worker {
                     return Err(Halt::Lost);
                 }
                 Input::CommandRan(prompt, result) => self.command_ran(prompt, result),
+                Input::Servers(servers) => self.servers_told(servers),
+                Input::ServerChanged(server, answer) => self.server_answered(server, answer),
                 Input::Close => return Err(Halt::Closed),
                 Input::Event(..) | Input::Lost(_) => {}
             }
@@ -858,7 +870,8 @@ impl Worker {
             let kind = str_of(message, "type").unwrap_or_default();
             if kind == "idle" {
                 // An answer that failed before it had a message.
-                all.extend(content::failure(&talk.last, &message["error"]));
+                let failure = content::failure(&talk.last, &message["error"]);
+                all.extend(failure.map(|item| item.at(content::ended(message))));
                 continue;
             }
             if ["user", "assistant", "skill"].contains(&kind) {

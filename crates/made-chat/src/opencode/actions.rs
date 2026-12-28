@@ -61,6 +61,12 @@ impl Worker {
             Action::TakeBack { point, .. } => self.take_back(point),
             Action::Restore => self.restore(),
             Action::Branch { before, .. } => self.branch(before),
+            Action::ListServers => {
+                self.servers.ask();
+                Ok(())
+            }
+            Action::SwitchServer { server, on } => self.connect_server(server, on),
+            Action::ReconnectServer(server) => self.connect_server(server, true),
         }
     }
 

@@ -1,6 +1,7 @@
 //! From the service's messages and tool calls to items.
 
 use std::path::Path;
+use std::time::{Duration, SystemTime};
 
 use base64::Engine as _;
 use serde_json::{Map, Value};
@@ -52,8 +53,34 @@ pub(super) fn pretty(value: &Value) -> Text {
         .into()
 }
 
+fn moment(value: &Value, key: &str) -> Option<SystemTime> {
+    let since = Duration::from_millis(value["time"][key].as_u64()?);
+    SystemTime::UNIX_EPOCH.checked_add(since)
+}
+
+/// When a message was finished. One that takes no time has only a beginning.
+pub(super) fn ended(message: &Value) -> Option<SystemTime> {
+    moment(message, "completed").or_else(|| moment(message, "created"))
+}
+
 /// The items of one stored message. An unfinished one gives what it has.
 pub(super) fn items(message: &Value, folder: &Path) -> Vec<Item> {
+    let mut items = made_of(message, folder);
+    for item in &mut items {
+        item.at = match item.kind {
+            ItemKind::User(_) => moment(message, "created"),
+            _ if item.state == ItemState::Running => None,
+            // A part of an answer may have its own.
+            _ => item.at.or_else(|| match str_of(message, "type") {
+                Some("assistant") => moment(message, "completed"),
+                _ => ended(message),
+            }),
+        };
+    }
+    items
+}
+
+fn made_of(message: &Value, folder: &Path) -> Vec<Item> {
     let Some(id) = str_of(message, "id") else {
         return Vec::new();
     };
@@ -121,7 +148,7 @@ fn answer(id: &str, message: &Value, folder: &Path) -> Vec<Item> {
                 ItemState::Running
             }
         };
-        items.push(match str_of(part, "type").unwrap_or_default() {
+        let item = match str_of(part, "type").unwrap_or_default() {
             "text" => {
                 texts += 1;
                 let kind = ItemKind::Answer(AnswerText {
@@ -141,7 +168,8 @@ fn answer(id: &str, message: &Value, folder: &Path) -> Vec<Item> {
                 let id = format!("{id}/part/{index}");
                 Item::new(id, unknown(other), ItemState::Done)
             }
-        });
+        };
+        items.push(item.at(moment(part, "completed")));
     }
     items.extend(failure(id, &message["error"]));
     items

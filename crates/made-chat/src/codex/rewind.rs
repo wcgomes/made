@@ -21,12 +21,20 @@ const PAGE: u32 = 20;
 /// of another tab can open it.
 const LET_GO: Duration = Duration::from_secs(5);
 
-const COMMANDS: &[OwnCommand] = &[OwnCommand {
-    function: Function::Branch,
-    name: "fork",
-    aliases: &[],
-    takes_name: true,
-}];
+const COMMANDS: &[OwnCommand] = &[
+    OwnCommand {
+        function: Function::Branch,
+        name: "fork",
+        aliases: &[],
+        takes_name: true,
+    },
+    OwnCommand {
+        function: Function::Servers,
+        name: "mcp",
+        aliases: &[],
+        takes_name: false,
+    },
+];
 
 pub(super) fn own(thread: &Value) -> OwnFunctions {
     // It refuses to take anything back in one that an older version began.

@@ -114,6 +114,7 @@ fn the_offer_has_the_names_and_rules_of_the_program() {
         [
             (Function::TakeBack, "rewind", &["checkpoint", "undo"][..]),
             (Function::Branch, "branch", &[]),
+            (Function::Servers, "mcp", &[]),
         ]
     );
     assert_eq!(own.escape_twice, Some(EscapeTwice { within: None }));
@@ -226,6 +227,29 @@ fn messages_before_a_compaction_keep_only_their_files() {
     assert_eq!(told, [("u1", files), ("u2", files), ("u4", all)]);
     chat.take_back("u4", Scope::Conversation);
     assert_eq!(chat.restart()[2..4], ["--resume-session-at", "o1"]);
+}
+
+#[test]
+fn a_server_that_was_changing_when_it_starts_again_is_let_go() {
+    let mut chat = open();
+    let list = json!({ "mcpServers": [{ "name": "a", "status": "connected" }] });
+    let asked = chat.asked_servers();
+    chat.respond(&asked, list.clone());
+    chat.until(|chat| chat.servers().is_some());
+    let switch = chat.conversation.switch_server(&"a".into(), false);
+    chat.act(switch.unwrap());
+    assert_eq!(chat.hear()["request"]["subtype"], "mcp_toggle");
+    chat.take_back("u2", Scope::Conversation);
+    chat.restart();
+    chat.until(|chat| !chat.servers().unwrap().list[0].is_changing());
+    let server = &chat.conversation.servers().unwrap().list[0];
+    assert_eq!(*server.refused().unwrap().reason(), Reason::Ended);
+    chat.servers = None;
+    chat.greet(json!({}));
+    assert!(chat.rewound().is_complete());
+    // The new one is asked too.
+    chat.ask("Another");
+    assert!(chat.servers.is_some());
 }
 
 #[test]

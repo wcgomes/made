@@ -3,6 +3,7 @@
 //! conversation.
 
 mod rewind;
+mod servers;
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -38,6 +39,10 @@ struct Chat {
     says: TcpStream,
     hears: BufReader<TcpStream>,
     start: Value,
+    /// Where other programs of the connection reach the test.
+    listener: Option<TcpListener>,
+    /// The last question about the servers.
+    servers: Option<Value>,
 }
 
 fn open_with(home: &Path, change: impl FnOnce(&mut Open)) -> (Open, TcpListener) {
@@ -69,6 +74,12 @@ fn connect(agent: Agent, open: Open) -> (Box<dyn Connection>, Receiver<Event>) {
 impl Chat {
     /// The program has started and said nothing yet.
     fn start(agent: Agent, change: impl FnOnce(&mut Open)) -> Self {
+        let mut chat = Self::start_listening(agent, change);
+        chat.listener = None;
+        chat
+    }
+
+    fn start_listening(agent: Agent, change: impl FnOnce(&mut Open)) -> Self {
         let home = tempfile::tempdir().unwrap();
         let (open, listener) = open_with(home.path(), change);
         let (connection, events) = connect(agent, open);
@@ -84,6 +95,8 @@ impl Chat {
             hears: BufReader::new(says.try_clone().unwrap()),
             says,
             start: Value::Null,
+            listener: Some(listener),
+            servers: None,
         };
         chat.start = chat.hear();
         chat
@@ -167,8 +180,19 @@ impl Chat {
         writeln!(self.says, "!{order}").unwrap();
     }
 
-    /// The next message that the program received.
+    /// The next message that the program received. The question about the
+    /// servers comes beside the others and is kept aside.
     fn hear(&mut self) -> Value {
+        loop {
+            let message = self.hear_all();
+            if message["method"] != "_x.ai/mcp/list" {
+                return message;
+            }
+            self.servers = Some(message);
+        }
+    }
+
+    fn hear_all(&mut self) -> Value {
         let mut line = String::new();
         self.hears.read_line(&mut line).unwrap();
         assert!(!line.is_empty(), "the program ended");

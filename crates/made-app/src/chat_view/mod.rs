@@ -17,6 +17,7 @@ mod options;
 mod request;
 mod rewind;
 mod search;
+mod servers;
 mod status;
 mod tasks;
 mod text_block;
@@ -34,7 +35,7 @@ use std::time::Duration;
 use eframe::egui::{self, Id, Key, Modifiers, Rect, Ui};
 use made_chat::{
     Activity, Answer, ChatError, Conversation, Function, Image, OptionKind, PointId, Prompt,
-    PromptId, Rewound, Scope, TaskId, Text, Ticket, UserMessage, ValueId,
+    PromptId, Rewound, Scope, ServerId, TaskId, Text, Ticket, UserMessage, ValueId,
 };
 
 use composer::{Composer, Given};
@@ -82,6 +83,14 @@ pub enum ChatIntent {
         value: ValueId,
     },
     StopTask(TaskId),
+    /// The list of MCP servers opened.
+    ListServers,
+    /// Turns an MCP server on or off, in the agent.
+    SwitchServer {
+        server: ServerId,
+        on: bool,
+    },
+    ReconnectServer(ServerId),
     FollowTask {
         task: TaskId,
         open: bool,
@@ -270,6 +279,7 @@ impl ChatView {
             note: None,
             selecting: None,
             reveal: None,
+            when: None,
         };
         let base = Id::unique(("made-chat", self.serial));
         let field = field_id(self.serial);

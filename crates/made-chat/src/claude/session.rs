@@ -4,26 +4,28 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::prelude::{Engine as _, BASE64_STANDARD};
 use serde_json::{json, Value};
 
 use super::options::{Catalog, Settings, BYPASS};
 use super::requests::{self, Asked};
+use super::servers;
 use super::tools::{announced, asked_effort, called, finish, flag, list, string, Ending};
 use super::transcript::{
     first_field, last_field, level, model_of, said, task_state, Files, Page, Pages,
 };
 use super::{is_supported, mode, new_id, option, NEEDED};
 use crate::process::{Input, Process};
+use crate::watch::{refused, Watch};
 use crate::wire::Message;
 use crate::{
     Action, Activity, AgentOption, Answer, AnswerText, BranchOf, Capabilities, ChatError, Command,
     ContextUse, ConversationId, Event, Function, ImageLimits, ImageSource, Item, ItemId, ItemKind,
     ItemState, Notice, NoticeKind, Open, Opened, OptionKind, Outcome, Outlet, Output, PointId,
-    Prompt, PromptId, Reason, Request, RequestId, RequestKind, Rewound, Scope, Task, TaskId,
-    TaskKind, TaskState, Text, Thinking, ToolUse, Unknown, UserMessage, ValueId,
+    Prompt, PromptId, Reason, Request, RequestId, RequestKind, Rewound, Scope, ServerId, Task,
+    TaskId, TaskKind, TaskState, Text, Thinking, ToolUse, Unknown, UserMessage, ValueId,
 };
 use rewind::{Rewinding, Unproven};
 
@@ -102,19 +104,25 @@ pub(super) fn run(start: Start, outlet: Outlet, process: Process, inbox: Receive
         rewinding: None,
         unproven: None,
         context: None,
+        servers: Watch::looking(),
     };
     session.greet();
     while !matches!(session.phase, Phase::Over) {
-        let input = if session.polls() {
-            match session.inbox.recv_timeout(OUTPUT_EVERY) {
+        if session.servers.due() {
+            session.ask(json!({ "subtype": "mcp_status" }), Ours::Servers);
+        }
+        let look = session.servers.wait();
+        let look = look.map(|at| at.saturating_duration_since(Instant::now()));
+        let poll = session.polls().then_some(OUTPUT_EVERY);
+        let input = match look.into_iter().chain(poll).min() {
+            Some(pause) => match session.inbox.recv_timeout(pause) {
                 Err(RecvTimeoutError::Timeout) => {
                     session.poll();
                     continue;
                 }
                 input => input.ok(),
-            }
-        } else {
-            session.inbox.recv().ok()
+            },
+            None => session.inbox.recv().ok(),
         };
         match input {
             Some(Input::Message(message)) => session.message(message),
@@ -163,6 +171,9 @@ enum Ours {
         tries: bool,
     },
     Context,
+    Servers,
+    /// To turn a server on or off, or to connect it again.
+    Server(ServerId),
     /// To stop, and to give up the messages that no answer has begun with.
     Stop,
     /// The effect shows elsewhere.
@@ -259,6 +270,7 @@ struct Session {
     rewinding: Option<Rewinding>,
     unproven: Option<Unproven>,
     context: Option<ContextUse>,
+    servers: Watch,
 }
 
 impl Session {
@@ -538,7 +550,17 @@ impl Session {
                     self.put(item);
                 }
             }
-            Some("stream_event" | "control_response" | "system") => {}
+            Some("control_response") => {
+                // Without an answer the servers would not be asked for again.
+                let asked = known("request_id")
+                    .filter(|id| matches!(self.ours.get(id), Some(Ours::Servers)));
+                if asked.and_then(|id| self.ours.remove(&id)).is_some() {
+                    for event in self.servers.listed(None) {
+                        self.emit(event);
+                    }
+                }
+            }
+            Some("stream_event" | "system") => {}
             _ if is_result => {
                 while let Some(sent) = self.sending.first().filter(|_| !self.tells_fate) {
                     let id = sent.uuid.clone();
@@ -605,6 +627,21 @@ impl Session {
             Ours::Preview(point) => self.previewed(point, error, &body),
             Ours::Files { tries } => self.files_told(tries, error, &body),
             Ours::Context => self.context_told(error, &body),
+            Ours::Servers => {
+                let list = servers::read(&body).filter(|_| error.is_none());
+                for event in self.servers.listed(list) {
+                    self.emit(event);
+                }
+            }
+            Ours::Server(server) => {
+                let answer = match error {
+                    Some(error) => Err(ChatError::with_detail(Reason::Refused, error)),
+                    None => Ok(()),
+                };
+                if let Some(event) = self.servers.changed(server, answer) {
+                    self.emit(event);
+                }
+            }
             Ours::Stop => {
                 for id in list(&body, "cancelled").iter().filter_map(Value::as_str) {
                     self.not_taken(id);
@@ -675,6 +712,7 @@ impl Session {
             self.emit(Event::Activity(Activity::Idle(Outcome::None)));
         }
         self.ask_context();
+        self.servers.ask();
     }
 
     /// The parts of an answer as they are written.
@@ -986,6 +1024,10 @@ impl Session {
         }
         self.emit(Event::Activity(Activity::Idle(self.outcome)));
         self.ask_context();
+        if self.servers.is_told() {
+            // The program does not say when one changed.
+            self.servers.ask();
+        }
     }
 
     fn work(&mut self) {
@@ -1418,6 +1460,24 @@ impl Session {
 impl Session {
     fn action(&mut self, action: Action) {
         match action {
+            Action::ListServers => {
+                // One that starts again is asked when it is open.
+                if matches!(self.phase, Phase::Open) {
+                    self.servers.ask();
+                }
+            }
+            Action::SwitchServer { server, on } => {
+                let request = json!({
+                    "subtype": "mcp_toggle", "serverName": server.as_str(), "enabled": on,
+                });
+                self.change_server(server, request);
+            }
+            Action::ReconnectServer(server) => {
+                let request = json!({
+                    "subtype": "mcp_reconnect", "serverName": server.as_str(),
+                });
+                self.change_server(server, request);
+            }
             Action::Prompt { id, prompt } => {
                 if let Err(error) = self.prompt(id, prompt) {
                     self.emit(Event::PromptRefused { prompt: id, error });
@@ -1612,6 +1672,15 @@ impl Session {
             return self.emit(refuse(request, Reason::Ended));
         }
         self.request_ended(request.as_str());
+    }
+
+    fn change_server(&mut self, server: ServerId, request: Value) {
+        // The program may be about to start again.
+        if !matches!(self.phase, Phase::Open) || self.rewinding.is_some() {
+            return self.emit(refused(server, &Reason::Refused.into()));
+        }
+        self.servers.change(server.clone());
+        self.ask(request, Ours::Server(server));
     }
 
     fn set_option(&mut self, option: OptionKind, value: &ValueId) {

@@ -5,25 +5,27 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::prelude::{Engine as _, BASE64_STANDARD};
 use serde_json::{json, Value};
 
+use super::beside::Beside;
 use super::calls::{self, Call};
 use super::options::{self, Settings};
 use super::requests::{self, Asked, Form};
 use super::{is_supported, list, string, text_block, Agent, Change, Extra, Role, Started};
 use crate::items::Items;
 use crate::process::{Input, Process};
+use crate::watch::{refused, Watch};
 use crate::wire::Message;
 use crate::{
     Action, Activity, Answer, AnswerText, Capabilities, ChatError, Command, ContextUse, Effect,
     Event, FilePath, Function, ImageLimits, ImageSource, Item, ItemId, ItemKind, ItemState,
     Mention, Notice, NoticeKind, Opened, OptionKind, Outcome, Outlet, Output, OwnFunctions, Plan,
     PlanStep, PointId, Prompt, PromptId, QuestionRecord, Reason, Request, RequestId, RequestKind,
-    Rewound, Scope, StepState, Task, TaskId, TaskKind, TaskState, Text, Thinking, ToolUse, Unknown,
-    UserMessage, ValueId,
+    Rewound, Scope, ServerId, StepState, Task, TaskId, TaskKind, TaskState, Text, Thinking,
+    ToolUse, Unknown, UserMessage, ValueId,
 };
 
 /// How often the output of a background command is read while it is open.
@@ -38,6 +40,7 @@ const SIGNED_OUT: i64 = -32000;
 const TOO_LARGE: &str = "The result is too large to show.";
 
 mod rewind;
+mod servers;
 
 /// What a session begins with.
 pub(super) struct Start {
@@ -52,6 +55,7 @@ pub(super) fn run(
     start: Start,
     outlet: Outlet,
     process: Process,
+    beside: Beside,
     inbox: Receiver<Input>,
 ) {
     let mut session = Session {
@@ -60,6 +64,7 @@ pub(super) fn run(
         start,
         outlet,
         process,
+        beside,
         phase: Phase::Opening,
         version: String::new(),
         replay: Some(Items::default()),
@@ -89,6 +94,9 @@ pub(super) fn run(
         size: None,
         sizes: Vec::new(),
         context: None,
+        servers: Watch::default(),
+        switched: HashMap::new(),
+        moment: None,
     };
     let hello = json!({
         "protocolVersion": 1,
@@ -98,16 +106,19 @@ pub(super) fn run(
     session.ask("initialize", hello, Ours::Hello);
     let mut reads = true;
     while !matches!(session.phase, Phase::Over) {
-        let input = if session.followed.is_empty() {
-            inbox.recv().ok()
-        } else {
-            match inbox.recv_timeout(OUTPUT_EVERY) {
+        session.look_at_servers();
+        let look = session.servers.wait();
+        let look = look.map(|at| at.saturating_duration_since(Instant::now()));
+        let poll = (!session.followed.is_empty()).then_some(OUTPUT_EVERY);
+        let input = match look.into_iter().chain(poll).min() {
+            Some(pause) => match inbox.recv_timeout(pause) {
                 Err(RecvTimeoutError::Timeout) => {
                     session.poll();
                     continue;
                 }
                 input => input.ok(),
-            }
+            },
+            None => inbox.recv().ok(),
         };
         match input {
             Some(Input::Message(message)) => session.message(message),
@@ -152,6 +163,10 @@ enum Ours {
     Fork,
     /// Letting go of the branch, which the agent opened too.
     Closed(String),
+    /// The MCP servers.
+    Servers,
+    /// Turning one on or off.
+    Server(ServerId, bool),
     /// The effect shows elsewhere.
     Other,
 }
@@ -162,6 +177,8 @@ struct Live {
     thinking: bool,
     /// The agent's identifier of the message.
     message: Option<String>,
+    /// When its last piece was written, in the history.
+    at: Option<SystemTime>,
 }
 
 /// A message of the user that arrives in parts, from the history.
@@ -190,6 +207,7 @@ struct Session {
     start: Start,
     outlet: Outlet,
     process: Process,
+    beside: Beside,
     phase: Phase,
     /// The agent's identifier of the conversation; empty until it named one.
     id: String,
@@ -241,16 +259,31 @@ struct Session {
     sizes: Vec<(String, u64)>,
     /// As last reported.
     context: Option<ContextUse>,
+
+    servers: Watch,
+    /// Servers that were turned on or off here, until the agent shows it.
+    switched: HashMap<ServerId, bool>,
+    /// When what the history is telling was, where the agent says so.
+    moment: Option<SystemTime>,
 }
 
 impl Session {
     /// Reports an event, or adds it to the history that is being collected.
     fn emit(&mut self, event: Event) {
-        if let Some(replay) = &mut self.replay {
+        // The servers are no part of the history.
+        let is_apart = matches!(event, Event::Servers(_) | Event::ServerRefused { .. });
+        if let Some(replay) = self.replay.as_mut().filter(|_| !is_apart) {
             match event {
-                Event::Item(item) => drop(replay.put(item)),
+                Event::Item(item) => {
+                    let id = item.id.clone();
+                    replay.put(item);
+                    replay.date(&id, self.moment);
+                }
                 Event::Append { id, text } => drop(replay.append(&id, &text)),
-                Event::ItemState { id, state } => drop(replay.set_state(&id, state)),
+                Event::ItemState { id, state } => {
+                    replay.set_state(&id, state);
+                    replay.date(&id, self.moment);
+                }
                 // The rest is reported from its own field when it is open.
                 _ => {}
             }
@@ -367,6 +400,7 @@ impl Session {
             Message::TooLong { start, end } => return self.too_long(&start, &end),
         };
         let params = message.get("params").unwrap_or(&Value::Null);
+        self.moment = self.agent.moment(params);
         match (string(&message, "method"), message.get("id")) {
             (Some(method), Some(id)) => self.request(id, method, params, &message),
             (Some("session/update"), None) => self.update(params),
@@ -399,6 +433,11 @@ impl Session {
         };
         let text = |name: &str| first(name)?.as_str().map(str::to_owned);
         let method = text("method");
+        self.moment = None;
+        let ends = [first("id"), last("id")];
+        if method.is_none() && ends.iter().any(|id| self.servers_too_long(id.as_ref())) {
+            return;
+        }
         let session = text("sessionId");
         let Some(parent) = self.parent(session.as_deref()) else {
             return;
@@ -492,6 +531,8 @@ impl Session {
             (Ours::Fork, answer) => self.forked(answer),
             // Without it the branch is there too.
             (Ours::Closed(branch), _) => self.branched(&branch),
+            (Ours::Servers, answer) => self.servers_told(answer),
+            (Ours::Server(server, on), answer) => self.server_switched(server, on, answer),
             (Ours::Other, _) => {}
         }
     }
@@ -554,6 +595,7 @@ impl Session {
         }
         self.answer_early();
         self.emit(Event::Activity(Activity::Idle(Outcome::None)));
+        self.servers.ask();
     }
 
     /// Turns to the requests that came while the history was collected.
@@ -573,8 +615,10 @@ impl Session {
     /// Nothing else of what is stored goes on.
     fn close_replay(&mut self, replay: &mut Items, running: &[TaskId]) {
         let runs = |task: &TaskId| running.contains(task);
-        self.texts
-            .retain(|parent, _| parent.as_ref().is_some_and(runs));
+        let ends = |parent: &Parent| !parent.as_ref().is_some_and(runs);
+        let texts = std::mem::take(&mut self.texts).into_iter();
+        let (ended, open): (HashMap<_, _>, _) = texts.partition(|(parent, _)| ends(parent));
+        self.texts = open;
         self.messages.clear();
         self.plans.clear();
         for call in self.calls.values_mut() {
@@ -595,6 +639,9 @@ impl Session {
                 known.task.state = TaskState::Lost;
                 known.task.can_stop = false;
             }
+        }
+        for text in ended.values() {
+            replay.date(&text.id, text.at);
         }
     }
 
@@ -725,7 +772,9 @@ impl Session {
     fn finish_text(&mut self, parent: &Parent) {
         if let Some(live) = self.texts.remove(parent) {
             let (id, state) = (live.id, ItemState::Done);
+            let now = std::mem::replace(&mut self.moment, live.at);
             self.emit(Event::ItemState { id, state });
+            self.moment = now;
         }
     }
 
@@ -752,8 +801,9 @@ impl Session {
             return;
         }
         let message = string(update, "messageId");
-        if let Some(live) = self.texts.get(parent) {
+        if let Some(live) = self.texts.get_mut(parent) {
             if live.thinking == thinking && live.message.as_deref() == message {
+                live.at = self.moment;
                 let (id, text) = (live.id.clone(), text.into());
                 return self.emit(Event::Append { id, text });
             }
@@ -764,6 +814,7 @@ impl Session {
             id: id.clone(),
             thinking,
             message: message.map(str::to_owned),
+            at: self.moment,
         };
         self.texts.insert(parent.clone(), live);
         let text = text.into();
@@ -949,6 +1000,7 @@ impl Session {
             Extra::Resolved(call) => {
                 self.end_requests(|asked| asked.call.as_deref() == Some(&call));
             }
+            Extra::Servers(about) if parent.is_none() => self.server_changed(about),
             Extra::Notice(kind, text) if parent.is_none() => self.notice(kind, text),
             Extra::TurnEnded {
                 turn,
@@ -1139,7 +1191,9 @@ impl Session {
         }
         if let Some(replay) = &mut self.replay {
             replay.close(Some(id), state == TaskState::Done, |_| false);
-            replay.finish_calls_of(id, state);
+            for call in replay.finish_calls_of(id, state) {
+                replay.date(&call.id, self.moment);
+            }
         }
         self.emit(Event::Task(task));
     }
@@ -1343,6 +1397,16 @@ impl Session {
 impl Session {
     fn action(&mut self, action: Action) {
         match action {
+            Action::ListServers => {
+                if matches!(self.phase, Phase::Open) {
+                    self.servers.ask();
+                }
+            }
+            Action::SwitchServer { server, on } => self.switch_server(server, on),
+            // No agent of this protocol has a request for it.
+            Action::ReconnectServer(server) => {
+                self.emit(refused(server, &Reason::Refused.into()));
+            }
             Action::Prompt { id, prompt } => {
                 if let Err(error) = self.prompt(id, prompt) {
                     self.emit(Event::PromptRefused { prompt: id, error });

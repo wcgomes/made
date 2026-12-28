@@ -123,6 +123,8 @@ impl Session {
         for turn in list(&answer, "data").iter().rev() {
             let runs = !older && string(turn, "status") == Some("inProgress");
             let turn_id = string(turn, "id").unwrap_or_default();
+            let began = time(turn, "startedAt", Duration::from_secs);
+            let ended = time(turn, "completedAt", Duration::from_secs);
             if runs {
                 self.goes_on(thread, turn_id);
             }
@@ -147,6 +149,12 @@ impl Session {
                     ItemKind::Question(_) if runs => open = Some(value),
                     _ => {}
                 }
+                let own = |key| time(value, key, MS);
+                item.at = match &item.kind {
+                    ItemKind::User(_) => own("startedAtMs").or(own("completedAtMs")).or(began),
+                    _ if item.state == ItemState::Running => None,
+                    _ => own("completedAtMs").or(ended),
+                };
                 if item.state == ItemState::Running && !runs {
                     item.state = ItemState::Interrupted;
                     let process = string(value, "processId");
@@ -158,7 +166,8 @@ impl Session {
             }
             if let Some(error) = turn.get("error").filter(|error| !error.is_null()) {
                 let id = format!("error-{turn_id}");
-                items.push(place.item(&id, failure(error), ItemState::Done));
+                let item = place.item(&id, failure(error), ItemState::Done);
+                items.push(item.at(ended));
             }
         }
         let told: Vec<Value> = told.into_iter().cloned().collect();
@@ -168,6 +177,7 @@ impl Session {
             let id = place.id(string(asked, "id").unwrap_or_default());
             if let Some(item) = items.iter_mut().find(|item| item.id == id) {
                 item.state = ItemState::Running;
+                item.at = None;
                 self.questions.insert(id, item.clone());
             }
         }

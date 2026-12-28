@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 
 use super::content::{self, str_of};
 use super::http::{escape, HttpError};
+use super::settings::SERVERS;
 use super::worker::{Halt, Step, Worker};
 use crate::{
     Branch, Branching, ChatError, ContextUse, EscapeTwice, Event, FilePath, FileRule, Function,
@@ -29,6 +30,7 @@ const COMMANDS: &[OwnCommand] = &[
     command(Function::TakeBack, "undo"),
     command(Function::Restore, "redo"),
     command(Function::Branch, "fork"),
+    command(Function::Servers, SERVERS),
 ];
 
 pub(super) fn own() -> OwnFunctions {

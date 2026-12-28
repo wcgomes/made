@@ -2,14 +2,15 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
+use std::time::SystemTime;
 
 use crate::items::Items;
 use crate::{
     Action, Activity, AgentOption, Answer, Branch, Capabilities, Change, ChatError, Command,
     Connection, ContextUse, ConversationId, Event, FilePath, FileRule, Function, Item, ItemId,
     ListChange, ListWhat, OptionKind, Outcome, OwnCommand, Part, PointId, Points, Preview, Prompt,
-    PromptId, Queued, QueuedState, Reason, Request, RequestId, Rewound, Scope, Task, TaskId,
-    TaskState, Text, Ticket, Typed, ValueId,
+    PromptId, Queued, QueuedState, Reason, Request, RequestId, Rewound, Scope, ServerId, Servers,
+    Task, TaskId, TaskState, Text, Ticket, Typed, ValueId,
 };
 
 /// Everything known about one conversation, kept by the tab as long as it
@@ -39,6 +40,9 @@ pub struct Conversation {
     tasks: Vec<Task>,
     options: Vec<AgentOption>,
     commands: Vec<Command>,
+    servers: Option<Servers>,
+    /// See [`Conversation::tell_time`].
+    now: Option<SystemTime>,
     queue: Vec<Queued>,
     prompts: u64,
     context: Option<ContextUse>,
@@ -125,6 +129,8 @@ impl Conversation {
             tasks: Vec::new(),
             options: Vec::new(),
             commands: Vec::new(),
+            servers: None,
+            now: None,
             queue: Vec::new(),
             prompts: 0,
             context: None,
@@ -221,6 +227,11 @@ impl Conversation {
         &self.commands
     }
 
+    /// The agent's MCP servers. `None` until it tells, and where it does not.
+    pub fn servers(&self) -> Option<&Servers> {
+        self.servers.as_ref()
+    }
+
     /// Messages that the agent has not accepted yet, in the order in which
     /// they were written.
     pub fn queue(&self) -> &[Queued] {
@@ -305,6 +316,13 @@ impl Conversation {
                     error,
                 }))
             }
+            Action::SwitchServer { server, .. } | Action::ReconnectServer(server) => {
+                let server = server.clone();
+                Some(Box::new(move |error| Event::ServerRefused {
+                    server,
+                    error,
+                }))
+            }
             Action::LoadOlder { parent } => {
                 let parent = parent.clone();
                 Some(Box::new(move |_| Event::Older {
@@ -334,7 +352,9 @@ impl Conversation {
                 }))
             }
             Action::Branch { .. } => Some(Box::new(|error| Event::Branched(Err(error)))),
-            Action::Stop | Action::StopTask(_) | Action::Follow { .. } => None,
+            Action::Stop | Action::StopTask(_) | Action::Follow { .. } | Action::ListServers => {
+                None
+            }
         };
         if let Action::Prompt { id, prompt } = &action {
             // The last gate before the model: a command of the agent's own
@@ -445,6 +465,36 @@ impl Conversation {
             option: kind,
             value: value.clone(),
         })
+    }
+
+    /// Asks for the servers again. It changes nothing.
+    pub fn list_servers(&self) -> Option<Action> {
+        self.servers.as_ref().map(|_| Action::ListServers)
+    }
+
+    pub fn switch_server(&mut self, id: &ServerId, on: bool) -> Option<Action> {
+        let servers = self.servers.as_mut()?;
+        servers.switch?;
+        let server = servers.get_mut(id)?;
+        if server.is_changing() || server.is_on() == on {
+            return None;
+        }
+        server.changing = Some(on);
+        server.refused = None;
+        Some(Action::SwitchServer {
+            server: id.clone(),
+            on,
+        })
+    }
+
+    pub fn reconnect_server(&mut self, id: &ServerId) -> Option<Action> {
+        let server = self.servers.as_mut()?.get_mut(id)?;
+        if !server.can_reconnect || server.is_changing() {
+            return None;
+        }
+        server.changing = Some(true);
+        server.refused = None;
+        Some(Action::ReconnectServer(id.clone()))
     }
 
     pub fn stop_task(&self, id: &TaskId) -> Option<Action> {
@@ -564,6 +614,12 @@ impl Conversation {
 
 /// What the connection reports.
 impl Conversation {
+    /// The time at which the next events arrived, for items whose time the
+    /// agent leaves out.
+    pub fn tell_time(&mut self, now: SystemTime) {
+        self.now = Some(now);
+    }
+
     /// Applies an event and says what changed.
     pub fn apply(&mut self, event: Event) -> Change {
         let mut change = Change::default();
@@ -614,12 +670,15 @@ impl Conversation {
                 });
             }
             Event::Item(item) => {
+                let id = item.id.clone();
                 change.items.extend(self.items.put(item));
+                self.items.date(&id, self.now);
                 change.items.extend(self.items.limit_images());
             }
             Event::Append { id, text } => change.items.extend(self.items.append(&id, &text)),
             Event::ItemState { id, state } => {
                 change.items.extend(self.items.set_state(&id, state));
+                self.items.date(&id, self.now);
             }
             Event::Task(task) => return self.put_task(task),
             Event::TaskOutput { id, text } => {
@@ -676,6 +735,20 @@ impl Conversation {
                 }
             }
             Event::Commands(commands) => change.commands = replace(&mut self.commands, commands),
+            Event::Servers(mut servers) => {
+                if let Some(known) = &self.servers {
+                    servers.keep_refusals(known);
+                }
+                change.servers = replace(&mut self.servers, Some(servers));
+            }
+            Event::ServerRefused { server, error } => {
+                let servers = self.servers.as_mut();
+                if let Some(server) = servers.and_then(|known| known.get_mut(&server)) {
+                    server.changing = None;
+                    server.refused = Some(error);
+                    change.servers = true;
+                }
+            }
             Event::Context(context) => change.context = replace(&mut self.context, context),
             Event::Points(points) => {
                 if self.points == Asked::Waiting {
@@ -757,6 +830,8 @@ impl Conversation {
         for option in &mut self.options {
             options |= option.changing.take().is_some();
         }
+        // Nobody tells any more how they are.
+        let servers = self.servers.take().is_some();
         for (_, older) in &mut self.older {
             // The next connection says again whether there is more.
             *older = Older::No;
@@ -788,6 +863,7 @@ impl Conversation {
             status: requests,
             tasks,
             options,
+            servers,
             queue,
             ..Change::default()
         }

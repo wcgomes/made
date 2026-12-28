@@ -5,6 +5,7 @@
 //! - `requests`: permissions, questions and plans, with the answers
 //! - `tools`: calls and their results as items
 //! - `options`: model, effort, permission mode, commands and skills
+//! - `servers`: the MCP servers
 //! - `transcript`: what was said before, from the stored conversation
 //!
 //! The program runs with the user's own settings, hooks, skills and sign-in,
@@ -14,6 +15,7 @@
 
 mod options;
 mod requests;
+mod servers;
 mod session;
 mod tools;
 mod transcript;

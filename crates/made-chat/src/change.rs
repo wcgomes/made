@@ -16,6 +16,8 @@ pub struct Change {
     pub tasks: bool,
     pub options: bool,
     pub commands: bool,
+    /// The MCP servers.
+    pub servers: bool,
     pub queue: bool,
     /// Identifier, title, directory, version or capabilities.
     pub about: bool,
@@ -84,6 +86,7 @@ impl Change {
         self.tasks |= later.tasks;
         self.options |= later.options;
         self.commands |= later.commands;
+        self.servers |= later.servers;
         self.queue |= later.queue;
         self.about |= later.about;
         self.context |= later.context;

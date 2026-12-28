@@ -59,6 +59,8 @@ const CARD_LINE: f32 = 62.0;
 const PAGE_SENT: f32 = 420.0;
 /// Side of the control that copies an answer.
 const COPY: f32 = 26.0;
+/// The size of the text that says when a message was.
+const WHEN: f32 = 12.0;
 const IMAGE_WAITING: egui::Vec2 = egui::vec2(180.0, 96.0);
 /// Text of a change that is compared in the frame; more goes to a thread.
 const COMPARE_HERE: usize = 48 * 1024;
@@ -104,6 +106,9 @@ pub(super) struct Cx<'a> {
     pub(super) corner_width: f32,
     /// What lies over the conversation.
     pub(super) covered: Option<Rect>,
+    /// When the item that is painted was sent or finished, while it is
+    /// pointed at.
+    pub(super) when: Option<String>,
     /// What to bring on screen of the item that is painted.
     pub(super) seek: Option<Target>,
     /// Where that was.
@@ -1133,8 +1138,17 @@ impl Body {
                     }
                 };
                 let id = part_id(cx.serial, id, "copy", 0);
+                if let Some(when) = &cx.when {
+                    paint_when(ui, when, place, copy.is_some());
+                }
                 paint_copy_answer(ui, &answer.text, whole, place, copy.is_some(), id, cx);
             }
+        }
+        if let (ItemKind::User(_), Some(when)) = (&item.kind, &cx.when) {
+            let end = self.rest.last().map_or(0.0, |part| part.top + part.height);
+            // In the room before the answer.
+            let at = origin + egui::vec2(self.width - 2.0, end + 10.0);
+            kit::text_before(ui, at, when, kit::font(WHEN), theme::TEXT_TERTIARY);
         }
         toggled
     }
@@ -2571,6 +2585,26 @@ pub(super) fn user_words(user: &made_chat::UserMessage, conversation: &Conversat
     }
     text.push_str(&user.text);
     readable(text.trim_end())
+}
+
+/// Says when an answer was finished, beside the control that copies it at
+/// `place`. Without a line of its own it has a ground, as the control has.
+fn paint_when(ui: &Ui, words: &str, place: Rect, own_line: bool) {
+    let color = theme::TEXT_TERTIARY;
+    if own_line {
+        let at = egui::pos2(place.right() + 6.0, place.center().y);
+        let room = ui.clip_rect().right() - at.x - 8.0;
+        kit::text(ui, at, words, kit::font(WHEN), color, room);
+        return;
+    }
+    let painter = ui.painter();
+    let galley = painter.layout_no_wrap(words.to_owned(), kit::font(WHEN), color);
+    let size = egui::vec2(galley.size().x + 16.0, place.height());
+    let at = egui::pos2(place.left() - 4.0 - size.x, place.top());
+    let ground = Rect::from_min_size(at, size);
+    painter.rect_filled(ground, CornerRadius::same(7), kit::SOFT);
+    let at = ground.center() - galley.size() / 2.0;
+    painter.galley(at, galley, color);
 }
 
 /// The control that copies `text`, all of the answer in `whole` as the agent

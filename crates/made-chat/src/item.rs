@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use crate::{CommandId, FilePath, ItemId, Mention, Output, Question, Reply, TaskId, Text};
 
@@ -13,6 +14,9 @@ pub struct Item {
     pub parent: Option<TaskId>,
     pub kind: ItemKind,
     pub state: ItemState,
+    /// When the user sent it, or when it was finished. `None` while it runs
+    /// and where nobody knows.
+    pub at: Option<SystemTime>,
     pub(crate) revision: u64,
 }
 
@@ -24,8 +28,15 @@ impl Item {
             parent: None,
             kind,
             state,
+            at: None,
             revision: 0,
         }
+    }
+
+    /// The same item, sent or finished at `at`.
+    pub fn at(mut self, at: Option<SystemTime>) -> Self {
+        self.at = at;
+        self
     }
 
     /// The same item, in the conversation of a subagent.

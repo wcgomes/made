@@ -2,6 +2,7 @@
 //! wants. No content here comes from a real conversation.
 
 mod rewind;
+mod servers;
 
 use std::cell::Cell;
 use std::io::{BufRead, BufReader, Write};
@@ -33,6 +34,8 @@ struct Chat {
     listener: TcpListener,
     /// The last question about the context in use.
     context: Option<Value>,
+    /// The last question about the servers.
+    servers: Option<Value>,
 }
 
 fn open_with(home: &Path, change: impl FnOnce(&mut Open)) -> (Open, TcpListener) {
@@ -81,6 +84,7 @@ impl Chat {
             lines: Cell::new(0),
             listener,
             context: None,
+            servers: None,
         };
         chat.start = chat.hear();
         chat
@@ -178,19 +182,24 @@ impl Chat {
         writeln!(self.says, "!{order}").unwrap();
     }
 
-    /// The next message that the program received. The question about the
-    /// context follows every answer and is kept aside.
+    /// The next message that the program received. The questions about the
+    /// context and the servers come beside the others and are kept aside.
     fn hear(&mut self) -> Value {
         loop {
-            let mut line = String::new();
-            self.hears.read_line(&mut line).unwrap();
-            assert!(!line.is_empty(), "the program ended");
-            let message: Value = serde_json::from_str(&line).unwrap();
-            if message["request"]["subtype"] != "get_context_usage" {
-                return message;
+            let message = self.hear_all();
+            match message["request"]["subtype"].as_str() {
+                Some("get_context_usage") => self.context = Some(message),
+                Some("mcp_status") => self.servers = Some(message),
+                _ => return message,
             }
-            self.context = Some(message);
         }
+    }
+
+    fn hear_all(&mut self) -> Value {
+        let mut line = String::new();
+        self.hears.read_line(&mut line).unwrap();
+        assert!(!line.is_empty(), "the program ended");
+        serde_json::from_str(&line).unwrap()
     }
 
     fn system(&mut self, subtype: &str, more: Value) {

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::{Ours, Phase, Session};
-use crate::claude::options::TERMINAL;
+use crate::claude::options::{SERVERS, TERMINAL};
 use crate::claude::tools::{flag, list, string};
 use crate::claude::transcript::{Files, Prompts};
 use crate::claude::{command, new_id};
@@ -29,7 +29,7 @@ const POINTS: usize = 100;
 /// How long the program may take to end by itself, and then by force.
 const GOODBYE: Duration = Duration::from_secs(5);
 
-const COMMANDS: [OwnCommand; 2] = [
+const COMMANDS: [OwnCommand; 3] = [
     OwnCommand {
         function: Function::TakeBack,
         name: "rewind",
@@ -41,6 +41,12 @@ const COMMANDS: [OwnCommand; 2] = [
         name: "branch",
         aliases: &[],
         takes_name: true,
+    },
+    OwnCommand {
+        function: Function::Servers,
+        name: SERVERS,
+        aliases: &[],
+        takes_name: false,
     },
 ];
 
@@ -286,6 +292,9 @@ impl Session {
         self.phase = Phase::Opening(Vec::new());
         if !self.goodbye() {
             return;
+        }
+        for event in self.servers.restart() {
+            self.emit(event);
         }
         self.settle_branch();
         self.keep_mode();

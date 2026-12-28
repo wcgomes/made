@@ -2,6 +2,7 @@
 //! that no event walks a list.
 
 use std::collections::{HashMap, VecDeque};
+use std::time::SystemTime;
 
 use crate::{
     Image, ImageSource, Item, ItemChange, ItemId, ItemKind, ItemState, TaskId, TaskState, Text,
@@ -130,6 +131,7 @@ impl Items {
         if known.state.is_settled() && !item.state.is_settled() {
             return None;
         }
+        known.at = item.at.or(known.at);
         let state = item.state;
         let same_state = known.state == state;
         known.state = state;
@@ -194,6 +196,15 @@ impl Items {
         })
     }
 
+    /// Dates an item that the user just sent or that was just finished.
+    pub(crate) fn date(&mut self, id: &ItemId, now: Option<SystemTime>) {
+        if let Some(item) = self.get_mut(id) {
+            if item.state.is_finished() || matches!(item.kind, ItemKind::User(_)) {
+                item.at = item.at.or(now);
+            }
+        }
+    }
+
     /// Replaces a list. Items that are the same keep their revision.
     pub(crate) fn replace(&mut self, parent: Option<&TaskId>, items: Vec<Item>) {
         let mut before: HashMap<ItemId, Item> = HashMap::new();
@@ -224,6 +235,7 @@ impl Items {
                 if old.kind == new.kind {
                     new.revision = old.revision;
                 }
+                new.at = new.at.or(old.at);
             }
         }
     }

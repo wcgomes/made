@@ -96,7 +96,7 @@ fn the_offer_has_the_names_and_rules_of_codex() {
     assert!(back.chosen && back.files == FileRule::Stay && back.ends_commands && !back.restorable);
     // Taking back has no command.
     let names: Vec<_> = own.commands.iter().map(|own| own.name).collect();
-    assert_eq!(names, ["fork"]);
+    assert_eq!(names, ["fork", "mcp"]);
     for (text, typed) in [
         (
             "/fork",

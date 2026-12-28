@@ -7,6 +7,7 @@
 //! - `actions`: what the user does
 //! - `rewind`: taking back messages, branches and the context in use
 //! - `requests`: permissions, questions and plans, with the answers
+//! - `servers`: the MCP servers
 //! - `content`: Codex's items as the conversation's
 //! - `settings`: model, effort, modes, commands and skills
 //!
@@ -24,6 +25,7 @@ mod link;
 mod requests;
 mod rewind;
 pub mod server;
+mod servers;
 mod session;
 mod settings;
 mod threads;

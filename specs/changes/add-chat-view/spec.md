@@ -477,6 +477,46 @@ A new artifact MUST change the number with a short highlight that does not repea
 - When the agent asks for permission
 - Then the panel closes and the request is visible
 
+### Requirement: MCP servers (CV-18)
+
+Where the agent tells which MCP servers its conversation has, the chat MUST show a control beside the message field with how many of them are connected, and MUST mark it while one failed or needs a sign-in. Without a server, or without a way to ask the agent, the control MUST NOT show. It MUST open a list of the servers with the state of each as the agent tells it, with the number of tools where it tells that, and the agent's own command for this list, where it has one, MUST open the same. An agent that tells only which servers are turned on MUST have them named so, and not as connected.
+
+Where the agent offers a function or a command to turn a server on or off, the list MUST have a switch for each server that uses it, and MUST NOT have one otherwise. Made MUST NOT write any configuration of the agent itself, MUST NOT turn a server on or off without the user's action, and MUST say in the list how long the agent keeps the change and for which conversations. A change that the agent applies only when the conversation is opened again MUST be shown as waiting for that, and reopening MUST be offered while it would stop nothing. A change that the agent refuses MUST keep the earlier state and say why. A server that failed MUST offer to be connected again where the agent has a function for it. The command, address and secrets of a server MUST NOT be shown or kept.
+
+#### Scenario: Turn a server off
+- Given Claude Code, OpenCode or Grok Build with two connected servers
+- When the user turns one off in the list
+- Then the agent turns it off, the list and the number of connected servers show it, and the other server stays connected
+
+#### Scenario: A server that failed
+- Given a server whose program ends at once
+- When the chat is shown
+- Then the control is marked, and the list names the server as failed
+
+#### Scenario: Only when it is opened again
+- Given Antigravity with one server turned on
+- When the user turns it off
+- Then the list says that this takes effect when the conversation reopens, and offers that once the agent has finished
+
+#### Scenario: No switch
+- Given Codex with one connected server
+- When the user opens the list
+- Then the server is listed with its state and has no switch
+
+### Requirement: Time of a message (CV-19)
+
+While the user points at one of their messages or at an answer, the chat MUST show the date and time at which it was sent or finished and how long ago that was, and at the last answer to a message also how long it took since that message. For a message from the stored conversation the time MUST be the one that the agent keeps; where nobody knows it, the chat MUST show nothing. Showing a time MUST NOT move anything in the conversation.
+
+#### Scenario: Look at an earlier answer
+- Given a conversation of yesterday whose agent keeps the times of its messages
+- When the user opens it in the chat and points at an answer
+- Then its date and time, and how long ago that was, show beside the control that copies it
+
+#### Scenario: Time unknown
+- Given an agent that does not tell the times of stored messages
+- When the user points at one of them
+- Then no time shows
+
 ## MODIFIED Requirements
 
 ### Requirement: V1 Scope Boundary
@@ -866,7 +906,7 @@ Revealed About diagnostics MUST show the single Claude Code row for a remote wor
 ### Requirement: Claude Code privacy and observation boundary
 
 <!-- specs/claude-code-session-follow.md -->
-This requirement holds in every mode of a tab, with one exception: a tab in chat mode MAY receive, read and show the content of its own conversation, and take from its connection that tab's status, title, identity and directory, and what the connection reports of the conversation's model, effort, mode, commands, skills, tasks, version and sign-in, as `specs/chat-view.md` defines, for that tab only. Apart from that exception, Made MUST observe Claude Code only through the structured status-protocol emissions of `Program status protocol in the terminal`, the metadata-only records of `Claude Code session events`, and the `pid`, `cwd`, `kind` and `name` fields of the `claude agents --json` listing as `Claude Code explorer follow and precedence` uses it, and the `sessionId` field of the entry that `Claude Code agent-view session follow` selects, only to show that conversation's browser (`specs/agent-browser.md`). Made MUST read a tab's terminal window title only as the bounded tooltip title of `Claude Code tab presentation` and as the selector of `Claude Code agent-view session follow`, only while a Claude Code protocol status is live in that tab, and a change of that title then also triggers a listing run; without a live protocol status a title change triggers nothing and the title is not kept. Made MUST use the user's input to a tab only to detect whether it submits a line (Enter, Return, or pasted text containing a newline) as a listing trigger, and for CV-03 of `specs/chat-view.md` to remember in memory, per tab, only whether a line was submitted since the program started, and MUST NOT keep, log or otherwise inspect that input. A window title MUST NOT be used for status or identity, other than to select that listed entry, and MUST NOT be used as or trusted as a shell or session directory; its one effect on a directory is to select, by exact normalized name, one of the user's own background sessions listed by `claude agents --json`, whose listed directory is then validated before use. On the host and on any SSH server, Made MUST NOT read or scrape screen or scrollback contents, prompts, Claude Code transcripts or session files, including Claude Code's internal `~/.claude/sessions` and `~/.claude/jobs` directories, the IDE lockfile, status-line output, or Claude Code configuration to derive status, title, identity or directory. The one exception to the reading limits of this requirement is the session list of the Open workspace screen, which reads session files only as `Session list reading boundary` of `specs/made-ui-ux.md` permits, displays only what it names, and feeds no tab's status, title, identity or directory; a session the user confirmed to delete there is removed as `Open Workspace Session Deletion` of that spec permits. Made MUST NOT configure a Claude Code status line or HTTP hook, MUST NOT open a network listener for Claude Code, and MUST NOT send any Claude Code data off the device, except that for an SSH tab the owned-session metadata SSH-11 permits travels from the server to the client over that tab's authenticated SSH transport, and the session list SSH-12 permits over that server's, and nothing else does. Prompt text, the protocol `msg` field, notification message text, tool data and transcript content MUST NOT be stored, logged, displayed or copied by Made, except the session label that boundary permits the list to display. Session titles, session ids and directories are untrusted: they MUST be sanitized by replacing control characters and newlines with spaces and removing bidirectional and format control characters before display, logging or copy, and directories MUST be validated before use and never executed or passed to a shell.
+This requirement holds in every mode of a tab, with one exception: a tab in chat mode MAY receive, read and show the content of its own conversation, and take from its connection that tab's status, title, identity and directory, and what the connection reports of the conversation's model, effort, mode, commands, skills, MCP servers, tasks, version and sign-in, as `specs/chat-view.md` defines, for that tab only. Apart from that exception, Made MUST observe Claude Code only through the structured status-protocol emissions of `Program status protocol in the terminal`, the metadata-only records of `Claude Code session events`, and the `pid`, `cwd`, `kind` and `name` fields of the `claude agents --json` listing as `Claude Code explorer follow and precedence` uses it, and the `sessionId` field of the entry that `Claude Code agent-view session follow` selects, only to show that conversation's browser (`specs/agent-browser.md`). Made MUST read a tab's terminal window title only as the bounded tooltip title of `Claude Code tab presentation` and as the selector of `Claude Code agent-view session follow`, only while a Claude Code protocol status is live in that tab, and a change of that title then also triggers a listing run; without a live protocol status a title change triggers nothing and the title is not kept. Made MUST use the user's input to a tab only to detect whether it submits a line (Enter, Return, or pasted text containing a newline) as a listing trigger, and for CV-03 of `specs/chat-view.md` to remember in memory, per tab, only whether a line was submitted since the program started, and MUST NOT keep, log or otherwise inspect that input. A window title MUST NOT be used for status or identity, other than to select that listed entry, and MUST NOT be used as or trusted as a shell or session directory; its one effect on a directory is to select, by exact normalized name, one of the user's own background sessions listed by `claude agents --json`, whose listed directory is then validated before use. On the host and on any SSH server, Made MUST NOT read or scrape screen or scrollback contents, prompts, Claude Code transcripts or session files, including Claude Code's internal `~/.claude/sessions` and `~/.claude/jobs` directories, the IDE lockfile, status-line output, or Claude Code configuration to derive status, title, identity or directory. The one exception to the reading limits of this requirement is the session list of the Open workspace screen, which reads session files only as `Session list reading boundary` of `specs/made-ui-ux.md` permits, displays only what it names, and feeds no tab's status, title, identity or directory; a session the user confirmed to delete there is removed as `Open Workspace Session Deletion` of that spec permits. Made MUST NOT configure a Claude Code status line or HTTP hook, MUST NOT open a network listener for Claude Code, and MUST NOT send any Claude Code data off the device, except that for an SSH tab the owned-session metadata SSH-11 permits travels from the server to the client over that tab's authenticated SSH transport, and the session list SSH-12 permits over that server's, and nothing else does. Prompt text, the protocol `msg` field, notification message text, tool data and transcript content MUST NOT be stored, logged, displayed or copied by Made, except the session label that boundary permits the list to display. Session titles, session ids and directories are untrusted: they MUST be sanitized by replacing control characters and newlines with spaces and removing bidirectional and format control characters before display, logging or copy, and directories MUST be validated before use and never executed or passed to a shell.
 
 #### Scenario: No prompt or message content anywhere
 

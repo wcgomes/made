@@ -5,6 +5,7 @@ mod peer;
 #[cfg(unix)]
 mod real;
 mod rewind;
+mod servers;
 #[cfg(unix)]
 mod shared;
 

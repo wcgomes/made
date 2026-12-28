@@ -153,4 +153,6 @@ identifier!(
     ProviderId,
     /// A command or skill the agent reported.
     CommandId,
+    /// An MCP server, as the agent names it.
+    ServerId,
 );

@@ -51,6 +51,10 @@ impl Worker {
     pub(super) fn take(&mut self, event: &Value) -> Step {
         let kind = str_of(event, "type").unwrap_or_default();
         let data = &event["data"];
+        if kind == "mcp.status.changed" {
+            self.server_changed(event);
+            return Ok(());
+        }
         if kind.ends_with(".updated") && !kind.starts_with("session.") {
             return self.take_update(kind, event);
         }
@@ -112,6 +116,7 @@ impl Worker {
                     self.folder = folder.into();
                     self.emit(Event::Directory(folder.into()));
                     self.settings_due = Some(Instant::now());
+                    self.servers.ask();
                 }
             }
             "session.agent.selected" if main => {

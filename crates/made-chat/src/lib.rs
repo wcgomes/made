@@ -47,8 +47,10 @@ mod process;
 mod prompt;
 mod request;
 mod rewind;
+mod servers;
 mod task;
 mod text;
+mod watch;
 pub mod wire;
 
 pub use acp::{antigravity, grok};
@@ -76,8 +78,9 @@ pub use rewind::{
     Branch, BranchOf, Branching, EscapeTwice, FileRule, Function, NotCovered, OwnCommand,
     OwnFunctions, Part, Point, Points, Preview, Restored, Rewound, Scope, TakingBack, Typed,
 };
+pub use servers::{Kept, Server, ServerState, Servers, Switch};
 pub use task::{Task, TaskKind, TaskState};
 pub use text::{
     ChoiceId, CommandId, ConversationId, FilePath, ItemId, OptionId, PointId, ProviderId,
-    QuestionId, RequestId, TaskId, Text, ValueId,
+    QuestionId, RequestId, ServerId, TaskId, Text, ValueId,
 };

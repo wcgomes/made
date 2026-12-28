@@ -185,8 +185,13 @@ fn effort_name(effort: &str) -> String {
     }
 }
 
+/// Shows the servers. The connection has a function for it, so it is no
+/// command of the list.
+pub(super) const SERVERS: &str = "mcp";
+
 /// Commands that the program uses itself.
-const HIDDEN: [&str; 3] = [
+const HIDDEN: [&str; 4] = [
+    SERVERS,
     "__remote-workflow",
     "workflow-launch-exec",
     "auto-mode-setup",
