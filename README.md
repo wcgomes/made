@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <img src=".github/assets/readme/hero.gif" alt="In Made's chat, OpenCode works with two subagents and draws three pictures and a page, which a click on the artifacts shows. The same conversation then appears in the terminal and goes back to the chat. Claude Code, Codex, Antigravity and Grok Build are in other tabs, some of them grouped, with the repository's changes and commit graph beside them" width="960">
+  <img src=".github/assets/readme/hero.gif" alt="In Made's chat, OpenCode works with two subagents and draws three pictures and a page, which opens beside the chat. Asked to bring them to life, it animates the pictures, and a click in the artifacts plays one of them. The same conversation then appears in the terminal and goes back to the chat. Claude Code, Codex, Antigravity and Grok Build are in other tabs, some of them grouped, with the repository's changes and commit graph beside them" width="960">
 </p>
 
 Made is for people who want a UI and for people who live in the terminal. The chat shows your agent's work in a graphical interface: subagents, approvals, images and pages. The terminal is native, fast and drawn on the GPU, with the agent's own interface. Both show the same conversation, and around them you have files, git, worktrees and agent sessions. Run Claude Code, Codex, OpenCode or no agent at all.
@@ -59,14 +59,14 @@ Made is for people who want a UI and for people who live in the terminal. The ch
       Watch it and use it beside your agent. Each session signs in on its own, apart from the others.
     </td>
     <td width="50%" valign="top">
-      <img src=".github/assets/readme/browser-feedback.gif" alt="Commenting on a button and on an area of a page, then adding both comments and a marked picture to the message in the chat">
+      <img src=".github/assets/readme/browser-feedback.gif" alt="Dragging a mark over three bars of a chart and clicking a banner, with a comment on each. The comments and the marked picture go to the message in the chat, and the agent changes the page as asked">
       <h3>Point at what is wrong</h3>
       Click an element or drag over an area and comment. Your agent gets the picture and your words.
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src=".github/assets/readme/desktop.gif" alt="A click on the computer icon turns Agent Desktop on. The agent is asked to write in TextEdit, the icon says that TextEdit is in use by the agent, and the agent replies that the text is written">
+      <img src=".github/assets/readme/desktop.gif" alt="A click on the computer icon turns Agent Desktop on. Asked in the chat, the agent ticks three tasks in a separate tasks app, over Made's window, and adds a new one">
       <h3>Let your agent use your apps</h3>
       Computer use for any of your agents, off until you turn it on. What it can do varies by system.
     </td>
