@@ -378,6 +378,52 @@ In chat mode the tab's name, mark and status, the explorer's root and following,
 - When the user works with the keyboard alone at 720×480
 - Then the request, the message field, the switch and an opened tool call can each be reached, used and left, with visible focus
 
+### Requirement: Taking back messages and branching (CV-16)
+
+The chat MUST offer to take back messages, to restore what was taken back, and to branch the conversation exactly where the agent itself has that function and gives a client a way to use it. The commands MUST have the names and aliases that the agent gives them in its own interface and MUST appear in the list of `/` with the agent's others; Made MUST NOT add a command that the agent does not have, and MUST NOT give one agent the name of another's. A key MUST open this only where it does so in the agent's own interface, and then under the same conditions. A command that the agent has only in its own interface MUST NOT reach the model as text; the chat MUST say so and offer the switch to the terminal.
+
+| | Take back | Files | Restore | Branch | Escape twice, idle and empty field |
+|---|---|---|---|---|---|
+| Claude Code | `/rewind`, `/checkpoint`, `/undo` | the user's choice: both, conversation, or files | none | `/branch` | the list of messages |
+| Codex | only the key | stay | none | `/fork` | the list of messages |
+| OpenCode | `/undo` | as OpenCode restores them | `/redo`, until the next message | `/fork`, whole or before a message | nothing |
+| Grok Build | `/rewind`, `/undo` | stay | none | `/fork` | the list of messages, within 800 ms |
+| Antigravity | in the terminal | | | `/fork`, `/branch` | nothing |
+
+Opening the list MUST change nothing. Before messages are taken back the user MUST choose the message and confirm, and MUST have read whether files change, that a later change by hand to such a file is lost where that is so, which kinds of change the agent does not cover, and, where the agent tells them, which files. Where the agent can restore what was taken back, its command MAY act at once, as in its own interface, and the chat MUST then keep a visible way to restore for as long as the agent can. It MUST act only while the agent does not work. Escape that stopped an answer MUST NOT count as the first of the two.
+
+The text of the message taken back MUST return to the message field without losing what the user had written there. The conversation on screen MUST be what the agent holds afterwards. A failure MUST say what was and what was not changed and MUST NOT leave the chat showing messages that the agent no longer has. A branch MUST open as a chat in a new tab and leave the original conversation as it was. Made MUST NOT keep copies of files or messages of its own for this, and MUST NOT change files itself.
+
+#### Scenario: Take back with files
+- Given a conversation with Claude Code in which the second message changed a file
+- When the user presses Escape twice in the empty field, chooses the second message, chooses conversation and files, and confirms
+- Then the file is as before that message, the conversation ends before it, and its text is in the message field
+
+#### Scenario: Files stay
+- Given the same with Codex or Grok Build
+- When the user takes the second message back
+- Then the confirmation said that files stay as they are, and they do
+
+#### Scenario: Undo and redo
+- Given a conversation with OpenCode in which the last message changed a file
+- When the user runs `/undo` and then `/redo`
+- Then the message and its change are gone and then back, and after another message `/redo` is not offered
+
+#### Scenario: Nothing invented
+- Given Codex, which has no command to take back messages
+- When the user types `/undo`
+- Then the list offers none, and Escape twice in the empty field opens the list of messages
+
+#### Scenario: Only in the terminal
+- Given a chat with Antigravity
+- When the user sends `/rewind`
+- Then nothing is sent to the model, and the chat says that this works in the terminal and offers the switch
+
+#### Scenario: Branch
+- Given a conversation with an agent that can branch
+- When the user runs its command
+- Then a new tab shows the copy as a chat, and the original is unchanged
+
 ## MODIFIED Requirements
 
 ### Requirement: V1 Scope Boundary

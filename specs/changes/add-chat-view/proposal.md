@@ -23,6 +23,7 @@ In chat mode Made runs or reaches the agent without its interface, through the s
 
 ## Decision index
 
+- **Taking back and branching (CV-16):** in this change, as the user decided on 2026-12-28, only with each agent's own commands, keys and functions. Made is the interface of the agents and adds no function of its own.
 - **One mode at a time:** decided by the user for lightness; the switch need not be instant. Without its interface an idle agent took less memory in four of five programs (OpenCode about half, Grok Build half, Antigravity a third less, Codex slightly less, Claude Code the same), measured on macOS with isolated configurations.
 - **No single protocol:** ACP serves Grok Build and Antigravity. OpenCode's `acp` starts a private server beside the shared one, and Claude Code and Codex speak it only through adapters that Made would have to ship. Each agent therefore uses its own interface ([connections](design.md#connections)).
 - **Proven before the spec:** on 2026-12-27 a conversation went from structured mode to the real interface and back in all five agents and kept its content; approvals were answered in all five and questions in four. Codex's question was not provoked ([evidence](design.md#evidence)).

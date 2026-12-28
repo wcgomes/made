@@ -124,6 +124,17 @@ Not settled, and decided where it is built: how the permission mode of a termina
 - **Images:** a conversation keeps at most 128 MiB of encoded images; the oldest then say that they cannot be shown. Images loaded from other servers are kept up to 64 MiB for each chat, and can be asked for again.
 - **Choosing files:** Made has no dependency with the system's file chooser. The `+` button and `@` choose from the files of the workspace, and an image chosen there is attached.
 
+## Taking back messages and branching (CV-16)
+
+Read on 2026-12-28 in the documentation, the sources and the installed programs; nothing was run (7.2).
+
+- **Claude Code:** files by the control request `rewind_files` with `dry_run` for the preview, which needs `CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING` at the start and when resuming; the program then keeps its own backups, as its interface does by default. The conversation by starting again with `--resume` and `--resume-session-at`, which the SDK documents. The program also has a request `rewind_conversation`, which is internal and therefore not used. Not covered: changes by shell commands and most by subagents. "Summarize from here" stays in the terminal. `/fork` there starts background work and stays in the terminal; `/branch` is `--fork-session`.
+- **Codex:** `thread/revert` with `beforeTurnId`, for paginated threads only, and `thread/fork`. Its documentation says that Escape twice forks; the program 0.180.0 reverts the same thread.
+- **OpenCode:** `revert/stage`, `DELETE revert` and `fork`. The next message makes the revert final. Files are found by comparing its own snapshots, and a later change by hand is overwritten but comes back with `/redo`.
+- **Grok Build:** `x.ai/rewind/points` and `x.ai/rewind/execute` with `mode: conversation_only`, as its own interface sends; the default of the request would change files, and `force: false` only tries. `x.ai/session/fork`. All three are internal to Grok.
+- **Antigravity:** `session/fork` only. No way to rewind over ACP was found.
+- **Escape while an agent works** stops the answer in the chat for all five (CV-05), also where the agent's own interface wants a second press or another key.
+
 ## Permission mode of Claude Code's interface
 
 Its interface writes a changed permission mode into the transcript only when it ends, also when a signal ends it (2.1.358, tested in the interface with Shift+Tab, SIGHUP and SIGTERM). Reading it before the switch would give the earlier mode, which can ask for less. Made therefore notes the length of the file, ends the terminal, and takes the mode written after that length; when there is none, the chat begins in the mode that asks before everything. No question is needed.
