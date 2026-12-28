@@ -435,6 +435,26 @@ fn made_page(bench: &mut Bench) -> (tempfile::TempDir, PathBuf) {
 }
 
 #[test]
+fn a_page_that_is_not_made_yet_has_no_card() {
+    let mut bench = Bench::with(Vec::new());
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("report.html");
+    bench.folder = folder.path().to_path_buf();
+    let change = edit(path.to_str().unwrap(), "", "<p>1</p>");
+    bench.say(Event::Item(call("c", change.clone(), ItemState::Running)));
+    bench.settle();
+    assert!(bench.has("report.html") && !bench.has("Not there any more"));
+    assert!(bench.control("Open source").is_none());
+    std::fs::write(&path, "<p>1</p>").unwrap();
+    bench.say(Event::ItemState {
+        id: "c".into(),
+        state: ItemState::Done,
+    });
+    bench.settle();
+    assert!(bench.control("Open source").is_some());
+}
+
+#[test]
 fn a_page_offers_the_browser_only_when_there_is_one() {
     let mut bench = Bench::with(Vec::new());
     let (_kept, path) = made_page(&mut bench);

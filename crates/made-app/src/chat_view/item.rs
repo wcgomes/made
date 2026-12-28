@@ -472,9 +472,14 @@ impl Body {
         }
         if self.state != item.state {
             self.state = item.state;
-            // Only words about the item change: what is laid out stays.
-            self.head = head(item, cx);
-            self.set_ending(item);
+            if matches!(item.kind, ItemKind::Tool(_)) {
+                // Its end decides about the cards and the output below it.
+                self.build(item, cx);
+            } else {
+                // Only words about the item change: what is laid out stays.
+                self.head = head(item, cx);
+                self.set_ending(item);
+            }
         }
         match &item.kind {
             ItemKind::Answer(made_chat::AnswerText { text, .. })
@@ -600,7 +605,9 @@ impl Body {
                     self.rest.push(part(Content::Tail(block), 4.0, INDENT));
                 }
                 self.add_images(&tool.images, false);
-                for change in &tool.changes {
+                // Before it is done the file may not be there yet.
+                let done = item.state == ItemState::Done;
+                for change in tool.changes.iter().filter(|_| done) {
                     let kind = page_kind(&change.path);
                     if let Some(kind) = kind.filter(|_| change.kind != FileChangeKind::Deleted) {
                         self.add_page(cx.folder.join(change.path.as_path()), kind, false);

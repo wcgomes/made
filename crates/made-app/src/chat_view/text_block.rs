@@ -267,7 +267,7 @@ impl TextBlock {
         (digits as f32 * DIGIT).max(20.0)
     }
 
-    fn has_numbers(&self) -> bool {
+    pub(super) fn has_numbers(&self) -> bool {
         // The first line of a change is its header, which has none.
         self.lines
             .iter()

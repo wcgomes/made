@@ -222,7 +222,10 @@ fn texts(before: &str, after: &str, to: &mut Builder) {
             );
             skipped = 0;
         }
-        let (number_a, number_b) = (Some(a as u32 + 1), Some(b as u32 + 1));
+        // The text may be a part of the file, which nothing tells: only a new
+        // file has its lines counted for sure.
+        let number = |at: usize| before.is_empty().then_some(at as u32 + 1);
+        let (number_a, number_b) = (number(a), number(b));
         match edit {
             Edit::Keep => {
                 to.line(CellKind::Context, [number_a, number_b], &old[a]);
@@ -241,9 +244,9 @@ fn texts(before: &str, after: &str, to: &mut Builder) {
     }
     if before.ends_with('\n') != after.ends_with('\n') && !before.is_empty() && !after.is_empty() {
         let text = if after.ends_with('\n') {
-            "Line break added at the end of the file"
+            "Line break added at the end"
         } else {
-            "Line break removed from the end of the file"
+            "Line break removed from the end"
         };
         to.line(CellKind::Hunk, [None, None], text);
     }
@@ -399,5 +402,6 @@ mod tests {
         assert_eq!((changed.added, changed.removed), (1, 1));
         assert!(changed.block.text().starts_with("17 unchanged lines"));
         assert!(changed.block.lines() < 12);
+        assert!(!changed.block.has_numbers(), "where it is in the file");
     }
 }
