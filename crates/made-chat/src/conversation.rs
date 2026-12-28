@@ -393,6 +393,7 @@ impl Conversation {
                     self.older.clear();
                 }
                 self.items.replace(parent.as_ref(), items);
+                change.items.extend(self.items.limit_images());
                 self.set_older(parent.clone(), if more { Older::Yes } else { Older::No });
                 change.lists.push(ListChange {
                     parent,
@@ -405,13 +406,17 @@ impl Conversation {
                 more,
             } => {
                 let added = self.items.prepend(parent.as_ref(), items);
+                change.items.extend(self.items.limit_images());
                 self.set_older(parent.clone(), if more { Older::Yes } else { Older::No });
                 change.lists.push(ListChange {
                     parent,
                     what: ListWhat::Older(added),
                 });
             }
-            Event::Item(item) => change.items.extend(self.items.put(item)),
+            Event::Item(item) => {
+                change.items.extend(self.items.put(item));
+                change.items.extend(self.items.limit_images());
+            }
             Event::Append { id, text } => change.items.extend(self.items.append(&id, &text)),
             Event::ItemState { id, state } => {
                 change.items.extend(self.items.set_state(&id, state));
@@ -550,6 +555,9 @@ impl Conversation {
                 }
                 task.prompt = task.prompt.or_else(|| known.prompt.take());
                 task.result = task.result.or_else(|| known.result.take());
+                task.name = task.name.or_else(|| known.name.take());
+                task.model = task.model.or_else(|| known.model.take());
+                task.effort = task.effort.or_else(|| known.effort.take());
                 task.started = task.started.or(known.started);
                 *known = task;
             }

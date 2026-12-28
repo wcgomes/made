@@ -204,6 +204,36 @@ fn images_attach_up_to_the_limits_and_can_be_removed() {
 }
 
 #[test]
+fn an_image_is_chosen_from_the_files_and_attached() {
+    let mut bench = ready();
+    bench.press("Add a file or an image");
+    bench.write("shot");
+    bench.files = vec!["shots/shot.png".into()];
+    bench.files_for = "shot".into();
+    bench.frames(3);
+    bench.intents.clear();
+    bench.key(Key::Enter);
+    let path = PathBuf::from(FOLDER).join("shots/shot.png");
+    assert_eq!(bench.intents, [ChatIntent::AttachFiles(vec![path])]);
+    assert_eq!(bench.view.composer.text(), "");
+}
+
+#[test]
+fn lines_go_in_at_the_cursor_and_the_text_around_them_stays() {
+    let mut bench = ready();
+    bench.write("Please fix:thanks");
+    for _ in 0.."thanks".len() {
+        bench.key(Key::ArrowLeft);
+    }
+    bench.view.insert_lines("Comments\n1. too low");
+    bench.frames(2);
+    bench.write("!");
+    let text = "Please fix:\nComments\n1. too low\n!thanks";
+    assert_eq!(bench.view.composer.text(), text);
+    assert!(sent(&bench).is_empty());
+}
+
+#[test]
 fn dropped_files_go_to_the_tab() {
     #[derive(Debug)]
     struct Dropped(PathBuf);

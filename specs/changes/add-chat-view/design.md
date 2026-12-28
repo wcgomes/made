@@ -103,6 +103,13 @@ Not settled, and decided where it is built: how the permission mode of a termina
 - A Codex thread whose first message and preview are empty is left out of the recent sessions, and of the active ones while it is idle, whoever opened it.
 - The chat joins a running session where attaching is resuming by the session's own identifier: OpenCode's service and Codex's shared server. Such a tab can also switch from the terminal to the chat.
 
+## Facts found in task 6.1
+
+- **Pages of the agent** open as a `file` address that only the action in the conversation can make: the page is an HTML file inside the folder of the conversation after links are resolved. The address field still takes only `http` and `https`, what agents can open is unchanged, and there is no listener. With Chrome 159 the page's script ran, and it could read neither the file beside it with `fetch` nor its text in a frame.
+- **OpenCode, browser instruction:** the plugin that gives it runs only in OpenCode's own interface, so the chat's connection gives the same words under the same name through `PUT /api/experimental/session/{id}/instructions/entries/{key}`, after the session is made and before its first message. The address was read from the program (its generated client), and only the scripted service was asked. **Open:** once with the real one (7.2).
+- **Images:** a conversation keeps at most 128 MiB of encoded images; the oldest then say that they cannot be shown. Images loaded from other servers are kept up to 64 MiB for each chat, and can be asked for again.
+- **Choosing files:** Made has no dependency with the system's file chooser. The `+` button and `@` choose from the files of the workspace, and an image chosen there is attached.
+
 ## Permission mode of Claude Code's interface
 
 Its interface writes a changed permission mode into the transcript only when it ends, also when a signal ends it (2.1.358, tested in the interface with Shift+Tab, SIGHUP and SIGTERM). Reading it before the switch would give the earlier mode, which can ask for less. Made therefore notes the length of the file, ends the terminal, and takes the mode written after that length; when there is none, the chat begins in the mode that asks before everything. No question is needed.

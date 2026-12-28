@@ -203,6 +203,7 @@ impl Worker {
         self.session = Some(session.clone());
         self.loaded = true;
         self.emit(Event::Identity(session.into()));
+        self.instruct();
         Ok(Ok(()))
     }
 

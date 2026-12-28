@@ -5,6 +5,7 @@
 //! visible part and dropped when it is far. While text only grows, its parts
 //! grow with it.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
@@ -24,6 +25,7 @@ use super::images::{Images, Look};
 use super::text_block::{Style, TextBlock};
 use super::words::{self, Phrase};
 use super::{ChatIntent, TEXT_INTERVAL};
+use crate::browser::is_page;
 use crate::diff_view::CellKind;
 use crate::rendered_images::{data_address_bytes, Named};
 use crate::rendered_view::document::{Document, DocumentOutput};
@@ -53,6 +55,7 @@ pub(super) struct Cx<'a> {
     pub(super) folder: &'a Path,
     pub(super) browser: bool,
     pub(super) images: &'a mut Images,
+    pub(super) pages: &'a mut HashMap<PathBuf, &'static str>,
     pub(super) intents: &'a mut Vec<ChatIntent>,
     /// Tells the views of a window apart.
     pub(super) serial: u64,
@@ -870,13 +873,6 @@ impl Stack {
     }
 }
 
-fn is_page(path: &Path) -> bool {
-    let extension = path.extension().and_then(|extension| extension.to_str());
-    extension.is_some_and(|extension| {
-        extension.eq_ignore_ascii_case("html") || extension.eq_ignore_ascii_case("htm")
-    })
-}
-
 /// Where a link of an answer leads. Agents name files from the root of the
 /// computer or from the folder that they work in.
 fn target(file: &FileRef, folder: &Path) -> PathBuf {
@@ -1540,14 +1536,29 @@ fn paint_page(ui: &mut Ui, path: &Path, rect: Rect, id: Id, cx: &mut Cx<'_>) {
         let (width, pressed) = small_button(ui, at, "Open page", id.with("page"), cx);
         at.x += width + 6.0;
         if pressed {
+            cx.pages.remove(path);
             cx.intents.push(ChatIntent::OpenPage(path.to_path_buf()));
         }
     }
-    if small_button(ui, at, "Open source", id.with("source"), cx).1 {
+    let (width, pressed) = small_button(ui, at, "Open source", id.with("source"), cx);
+    at.x += width + 10.0;
+    if pressed {
         cx.intents.push(ChatIntent::OpenFile {
             path: path.to_path_buf(),
             line: None,
         });
+    }
+    if let Some(why) = cx.pages.get(path) {
+        let place = rect.with_min_x(at.x.min(rect.right()));
+        let font = FontId::proportional(12.5);
+        let job = theme::ellipsized_job(*why, font, theme::WARNING, place.width());
+        let galley = ui.painter().layout_job(job);
+        let height = galley.size().y;
+        let at = egui::pos2(place.left(), place.top() + (24.0 - height) / 2.0);
+        ui.painter().galley(at, galley, theme::WARNING);
+        let response = ui.interact(place, id.with("why"), Sense::hover());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, *why));
+        response.on_hover_text(*why);
     }
 }
 

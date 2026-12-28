@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::actions::Sent;
 use super::content::{self, str_of};
@@ -14,7 +14,7 @@ use super::events::{LiveCall, LiveText, Waiting};
 use super::http::{escape, Client, HttpError, Sockets};
 use super::service::Finder;
 use super::settings::{InUse, Offer};
-use super::{stream, Pending};
+use super::{stream, Instruction, Pending};
 use crate::{
     Action, Activity, AnswerText, Capabilities, ChatError, Event, ImageLimits, Item, ItemId,
     ItemKind, ItemState, Open, Opened, OptionKind, Outcome, Outlet, PromptId, Reason, RequestId,
@@ -149,6 +149,7 @@ pub(super) struct Worker {
     /// The user took the conversation back to before this message.
     pub(super) revert: Option<String>,
     options: Vec<(OptionKind, ValueId)>,
+    instruction: Option<Instruction>,
     pub(super) offer: Offer,
     pub(super) used: InUse,
     pub(super) outcome: Outcome,
@@ -179,6 +180,7 @@ pub(super) struct Worker {
 impl Worker {
     pub(super) fn new(
         open: Open,
+        instruction: Option<Instruction>,
         outlet: Outlet,
         sockets: Sockets,
         pending: Pending,
@@ -203,6 +205,7 @@ impl Worker {
             title: String::new(),
             revert: None,
             options: open.options,
+            instruction,
             offer: Offer::default(),
             used: InUse::default(),
             outcome: Outcome::None,
@@ -303,10 +306,28 @@ impl Worker {
             self.begin(service.version)?;
             self.resume()?;
         }
+        self.instruct();
         for (option, value) in std::mem::take(&mut self.options) {
             self.keep_option(option, value)?;
         }
         Ok(())
+    }
+
+    /// Gives the conversation its instruction, once per start of the service.
+    /// Without it the agent only knows less.
+    pub(super) fn instruct(&self) {
+        let (Some(instruction), Some(session)) = (&self.instruction, &self.session) else {
+            return;
+        };
+        let path = format!(
+            "/api/experimental/session/{}/instructions/entries/{}",
+            escape(session),
+            escape(instruction.key)
+        );
+        if let Ok(client) = self.client() {
+            let body = json!({ "value": instruction.text });
+            let _ = client.request("PUT", &path, Some(&body));
+        }
     }
 
     fn begin(&mut self, version: String) -> Step {

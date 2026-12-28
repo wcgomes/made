@@ -29,9 +29,29 @@ use crate::{Action, ChatError, Connection, Event, Open, Outlet, Reason, RequestI
 use http::Sockets;
 use worker::{Input, Worker};
 
+/// A standing instruction for the agent, which the service keeps with the
+/// conversation and does not show as a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Instruction {
+    /// Another one with the same name takes its place.
+    pub key: &'static str,
+    pub text: String,
+}
+
 /// Opens a conversation of OpenCode.
 pub fn open(
     open: Open,
+    events: Sender<Event>,
+    waker: Waker,
+) -> Result<Box<dyn Connection>, ChatError> {
+    open_instructed(open, None, events, waker)
+}
+
+/// Like [`open`], and gives the conversation `instruction` before the next
+/// message. When the service refuses it, the conversation goes on without it.
+pub fn open_instructed(
+    open: Open,
+    instruction: Option<Instruction>,
     events: Sender<Event>,
     waker: Waker,
 ) -> Result<Box<dyn Connection>, ChatError> {
@@ -41,6 +61,7 @@ pub fn open(
     let pending = Pending::default();
     let worker = Worker::new(
         open,
+        instruction,
         Outlet::new(events, waker),
         sockets.clone(),
         pending.clone(),

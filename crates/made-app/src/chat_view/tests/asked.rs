@@ -376,3 +376,47 @@ fn what_was_asked_and_chosen_stays_in_the_conversation() {
     assert!(bench.has("Which store should hold") && bench.has("SQLite"));
     assert!(!bench.has("Plain files"));
 }
+
+/// `Keyboard only` of CV-15, for what the view itself has. The switch is the
+/// tab's.
+#[test]
+fn a_small_view_is_used_with_the_keyboard_alone() {
+    let mut bench = Bench::with(vec![call("c", command("cargo test"), ItemState::Done)]);
+    bench.size = egui::vec2(720.0, 480.0);
+    bench.say(Event::Activity(Activity::Working));
+    bench.say(Event::Request(allow_command("r", "ls")));
+    bench.frames(3);
+    bench.wait(1.0);
+    let reach = |bench: &mut Bench, wanted: &dyn Fn(&str) -> bool| {
+        let mut seen = Vec::new();
+        for _ in 0..40 {
+            bench.key(Key::Tab);
+            bench.frames(2);
+            let name = bench.focused_name();
+            seen.push(name.clone());
+            if wanted(&name) {
+                let place = bench.control(&name).unwrap().rect;
+                let screen = Rect::from_min_size(Pos2::ZERO, bench.size);
+                assert!(screen.contains_rect(place), "{name} is at {place:?}");
+                return;
+            }
+        }
+        panic!("not reached with Tab, but {seen:?}");
+    };
+    // The call opens, and is left again.
+    reach(&mut bench, &|name| name.contains("cargo test"));
+    let closed = bench.controls.len();
+    bench.key(Key::Enter);
+    bench.settle();
+    assert!(bench.controls.len() > closed, "the call did not open");
+    reach(&mut bench, &|name| name == "Allow once");
+    bench.key(Key::Enter);
+    assert_eq!(answers(&bench), [choice("once")]);
+    bench.say(Event::RequestEnded("r".into()));
+    bench.frames(3);
+    if !bench.writes() {
+        reach(&mut bench, &|name| name == "Write the next message");
+    }
+    bench.write("thanks");
+    assert_eq!(bench.view.composer.text(), "thanks");
+}

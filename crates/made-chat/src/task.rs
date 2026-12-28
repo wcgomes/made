@@ -8,14 +8,22 @@ use crate::{Output, TaskId, Text};
 ///
 /// The steps of a subagent are the items whose `parent` is its identifier. An
 /// [`crate::Event::Task`] for a known task replaces all of it, except that an
-/// empty `output` and a missing `prompt`, `result` or `started` leave what was
-/// received.
+/// empty `output` and a missing `prompt`, `result`, `started`, `name`, `model` or
+/// `effort` leave what was received.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Task {
     pub id: TaskId,
     /// The subagent that started it; `None` for the main agent.
     pub parent: Option<TaskId>,
     pub kind: TaskKind,
+    /// How the agent calls a subagent, such as the name of its definition.
+    pub name: Option<Text>,
+    /// The model and the effort of a subagent, only as the agent tells them.
+    pub model: Option<Text>,
+    pub effort: Option<Text>,
+    /// The agent that started it goes on meanwhile. `false` also when the
+    /// agent does not tell.
+    pub background: bool,
     pub description: Text,
     /// What a subagent was told to do.
     pub prompt: Option<Text>,
@@ -36,6 +44,10 @@ impl Task {
             id: id.into(),
             parent: None,
             kind,
+            name: None,
+            model: None,
+            effort: None,
+            background: false,
             description: description.into(),
             prompt: None,
             result: None,

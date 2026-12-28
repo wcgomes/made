@@ -263,7 +263,8 @@ pub enum ImageSource {
     File(FilePath),
     /// On another server: requested only when the user asks for it.
     Remote(Text),
-    /// The agent named an image that it did not deliver.
+    /// The agent named an image that it did not deliver, or the conversation
+    /// has too many to keep this one.
     Missing,
 }
 

@@ -3,7 +3,13 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use crate::{Item, ItemChange, ItemId, ItemKind, ItemState, TaskId, TaskState, Text, What};
+use crate::{
+    Image, ImageSource, Item, ItemChange, ItemId, ItemKind, ItemState, TaskId, TaskState, Text,
+    What,
+};
+
+/// Encoded images kept of one conversation. The oldest go first.
+pub const MAX_IMAGES: usize = 128 * 1024 * 1024;
 
 #[derive(Default)]
 pub(crate) struct Items {
@@ -12,7 +18,40 @@ pub(crate) struct Items {
     index: HashMap<ItemId, Place>,
     /// Identifiers of the unfinished items, which are few.
     open: Vec<ItemId>,
+    pictures: Pictures,
     revisions: u64,
+}
+
+/// The items that hold encoded images.
+#[derive(Default)]
+struct Pictures {
+    /// The oldest first.
+    order: VecDeque<ItemId>,
+    sizes: HashMap<ItemId, usize>,
+    total: usize,
+}
+
+impl Pictures {
+    /// Notes what the item holds now; one that is new is the oldest or the
+    /// newest.
+    fn note(&mut self, id: &ItemId, size: usize, oldest: bool) {
+        if size == 0 {
+            return self.forget(id);
+        }
+        self.total += size;
+        match self.sizes.insert(id.clone(), size) {
+            Some(before) => self.total -= before,
+            None if oldest => self.order.push_front(id.clone()),
+            None => self.order.push_back(id.clone()),
+        }
+    }
+
+    fn forget(&mut self, id: &ItemId) {
+        if let Some(size) = self.sizes.remove(id) {
+            self.total -= size;
+            self.order.retain(|known| known != id);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -73,6 +112,7 @@ impl Items {
             item.revision = revision;
             let parent = item.parent.clone();
             self.track(&id, item.state);
+            self.pictures.note(&id, image_bytes(&item.kind), false);
             let list = self.list_mut(parent.as_ref());
             let position = list.first + list.items.len() as i64;
             list.items.push_back(item);
@@ -103,6 +143,8 @@ impl Items {
             None => What::State,
         };
         let parent = known.parent.clone();
+        let size = image_bytes(&known.kind);
+        self.pictures.note(&id, size, false);
         self.track(&id, state);
         Some(ItemChange { id, parent, what })
     }
@@ -160,12 +202,14 @@ impl Items {
                 self.tasks.clear();
                 self.index.clear();
                 self.open.clear();
+                self.pictures = Pictures::default();
                 std::mem::take(&mut self.main)
             }
             Some(task) => {
                 let gone = self.tasks.remove(task).unwrap_or_default();
                 for item in &gone.items {
                     self.index.remove(&item.id);
+                    self.pictures.forget(&item.id);
                     self.open.retain(|open| *open != item.id);
                 }
                 gone
@@ -195,6 +239,7 @@ impl Items {
             item.revision = self.new_revision();
             let id = item.id.clone();
             self.track(&id, item.state);
+            self.pictures.note(&id, image_bytes(&item.kind), true);
             let list = self.list_mut(parent);
             list.first -= 1;
             let position = list.first;
@@ -207,6 +252,33 @@ impl Items {
             added += 1;
         }
         added
+    }
+
+    /// Lets the oldest images go while there are more than [`MAX_IMAGES`].
+    pub(crate) fn limit_images(&mut self) -> Vec<ItemChange> {
+        let mut changes = Vec::new();
+        while self.pictures.total > MAX_IMAGES {
+            let Some(id) = self.pictures.order.front().cloned() else {
+                break;
+            };
+            self.pictures.forget(&id);
+            let revision = self.new_revision();
+            let Some(item) = self.get_mut(&id) else {
+                continue;
+            };
+            for image in images_mut(&mut item.kind) {
+                if matches!(image.source, ImageSource::Data { .. }) {
+                    image.source = ImageSource::Missing;
+                }
+            }
+            item.revision = revision;
+            changes.push(ItemChange {
+                id,
+                parent: item.parent.clone(),
+                what: What::Replaced,
+            });
+        }
+        changes
     }
 
     /// Finishes what an ended answer left unfinished in one list. Tool calls
@@ -266,6 +338,32 @@ impl Items {
             self.open.push(id.clone());
         }
     }
+}
+
+fn images(kind: &ItemKind) -> &[Image] {
+    match kind {
+        ItemKind::User(message) => &message.images,
+        ItemKind::Answer(answer) => &answer.images,
+        ItemKind::Tool(tool) => &tool.images,
+        _ => &[],
+    }
+}
+
+fn images_mut(kind: &mut ItemKind) -> &mut [Image] {
+    match kind {
+        ItemKind::User(message) => &mut message.images,
+        ItemKind::Answer(answer) => &mut answer.images,
+        ItemKind::Tool(tool) => &mut tool.images,
+        _ => &mut [],
+    }
+}
+
+fn image_bytes(kind: &ItemKind) -> usize {
+    let sizes = images(kind).iter().map(|image| match &image.source {
+        ImageSource::Data { bytes, .. } => bytes.len(),
+        _ => 0,
+    });
+    sizes.sum()
 }
 
 fn grow(text: &mut Text, more: &str) -> (usize, bool) {

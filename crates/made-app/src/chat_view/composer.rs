@@ -74,6 +74,8 @@ pub(super) struct Composer {
 
 enum Insert {
     Text(String),
+    /// In lines of its own.
+    Lines(String),
     File(PathBuf),
 }
 
@@ -87,6 +89,14 @@ pub(super) struct Given<'a> {
 impl Composer {
     pub(super) fn insert_text(&mut self, text: &str) {
         self.inserts.push(Insert::Text(text.to_owned()));
+    }
+
+    pub(super) fn insert_lines(&mut self, text: &str) {
+        self.inserts.push(Insert::Lines(text.to_owned()));
+    }
+
+    pub(super) fn image_count(&self) -> usize {
+        self.images.len()
     }
 
     pub(super) fn insert_file(&mut self, path: PathBuf) {
@@ -118,6 +128,11 @@ impl Composer {
     #[cfg(test)]
     pub(super) fn text(&self) -> &str {
         &self.text
+    }
+
+    #[cfg(test)]
+    pub(super) fn draft(&self) -> (&str, &[Image]) {
+        (&self.text, &self.images)
     }
 
     /// Draws the waiting messages and the field into `ui`. The text is at most
@@ -483,6 +498,16 @@ impl Composer {
         for insert in std::mem::take(&mut self.inserts) {
             let text = match insert {
                 Insert::Text(text) => text.replace("\r\n", "\n").replace('\r', "\n"),
+                Insert::Lines(mut text) => {
+                    let (before, after) = (&self.text[..at.start], &self.text[at.end..]);
+                    if !before.is_empty() && !before.ends_with('\n') {
+                        text.insert(0, '\n');
+                    }
+                    if !after.is_empty() && !after.starts_with('\n') {
+                        text.push('\n');
+                    }
+                    text
+                }
                 Insert::File(path) => {
                     let mut text = self.name(&path, folder);
                     let before = self.text[..at.start].chars().next_back();

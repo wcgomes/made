@@ -16,6 +16,9 @@ use made_explorer::media::MEDIA_SIZE_LIMIT;
 
 /// Decoded pixels of all chats of a window.
 pub(super) const MOST_DECODED: usize = 64 * 1024 * 1024;
+/// Encoded images from other servers, for one chat. The conversation bounds
+/// its own.
+const MOST_REMOTE: usize = 64 * 1024 * 1024;
 /// Longest side of a decoded image, in pixels.
 const LONGEST: u32 = 1024;
 /// Images remembered for one chat before those out of sight are forgotten.
@@ -43,6 +46,8 @@ enum State {
 struct Entry {
     state: State,
     bytes: Option<Arc<[u8]>>,
+    /// When it was looked at last, by [`Images::looks`].
+    looked: u64,
 }
 
 struct Held {
@@ -84,6 +89,7 @@ pub(super) struct Images {
     owner: u64,
     entries: HashMap<Key, Entry>,
     shelf: Option<Shelf>,
+    looks: u64,
 }
 
 impl Drop for Images {
@@ -123,6 +129,51 @@ impl Images {
             owner,
             entries: HashMap::new(),
             shelf: None,
+            looks: 0,
+        }
+    }
+
+    /// Forgets an image with its pixels: the next one may have its place in
+    /// memory, and with it its key.
+    fn forget(&mut self, key: &Key) {
+        self.entries.remove(key);
+        if let Some(shelf) = &self.shelf {
+            let mut held = shelf.lock();
+            held.retain(|held| held.owner != self.owner || held.key != *key);
+        }
+    }
+
+    /// Forgets the images that the conversation has no more.
+    fn forget_gone(&mut self) {
+        let gone = self.entries.iter().filter(|(key, entry)| {
+            let bytes = entry.bytes.as_ref();
+            matches!(key, Key::Data(_)) && bytes.is_some_and(|it| Arc::strong_count(it) == 1)
+        });
+        for key in gone.map(|(key, _)| key.clone()).collect::<Vec<_>>() {
+            self.forget(&key);
+        }
+    }
+
+    /// Forgets the images from other servers that were not looked at for
+    /// longest, while they are too many. The user can ask for them again.
+    fn limit_remote(&mut self) {
+        loop {
+            let remote = self.entries.iter().filter_map(|(key, entry)| {
+                let bytes = entry.bytes.as_ref()?.len();
+                matches!(key, Key::Remote(_)).then_some((key, entry.looked, bytes))
+            });
+            let (mut total, mut oldest) = (0, None);
+            for (key, looked, bytes) in remote {
+                total += bytes;
+                if oldest.is_none_or(|(_, before)| looked < before) {
+                    oldest = Some((key, looked));
+                }
+            }
+            let Some((key, _)) = oldest.filter(|_| total > MOST_REMOTE) else {
+                return;
+            };
+            let key = key.clone();
+            self.forget(&key);
         }
     }
 
@@ -136,6 +187,8 @@ impl Images {
             .filter(|entry| matches!(entry.state, State::Waiting(_)))
             .count();
         let shelf = self.shelf.get_or_insert_with(|| Shelf::of(ctx)).clone();
+        self.looks += 1;
+        let looked = self.looks;
         if !self.entries.contains_key(&key) {
             let bytes = match source {
                 ImageSource::Data { bytes, .. } => Some(Arc::clone(bytes)),
@@ -145,6 +198,7 @@ impl Images {
             if running >= AT_ONCE {
                 return Look::Waiting;
             }
+            self.forget_gone();
             if self.entries.len() >= MOST_KNOWN {
                 // They are decoded again when they are looked at.
                 let held = shelf.lock();
@@ -155,12 +209,18 @@ impl Images {
                 });
             }
             let state = start(&key, bytes.clone());
-            self.entries.insert(key.clone(), Entry { state, bytes });
+            let entry = Entry {
+                state,
+                bytes,
+                looked,
+            };
+            self.entries.insert(key, entry);
             return Look::Waiting;
         }
         let Some(entry) = self.entries.get_mut(&key) else {
             return Look::Waiting;
         };
+        entry.looked = looked;
         let frame = ctx.cumulative_frame_nr();
         match &entry.state {
             State::Asked => Look::Waiting,
@@ -214,6 +274,7 @@ impl Images {
         let entry = Entry {
             state: State::Asked,
             bytes: None,
+            looked: self.looks,
         };
         self.entries.insert(Key::Remote(address.to_owned()), entry);
     }
@@ -225,7 +286,14 @@ impl Images {
             Some(_) => start(&key, bytes.clone()),
             None => State::Missing,
         };
-        self.entries.insert(key, Entry { state, bytes });
+        self.looks += 1;
+        let entry = Entry {
+            state,
+            bytes,
+            looked: self.looks,
+        };
+        self.entries.insert(key, entry);
+        self.limit_remote();
     }
 
     /// The image with its bytes, when it came from another server.
@@ -339,6 +407,32 @@ mod tests {
         assert!(matches!(wait(&mut one, &ctx, &sources[0]), Look::Shown(..)));
         drop((one, two));
         assert_eq!(total(&shelf), 0);
+    }
+
+    #[test]
+    fn encoded_images_leave_with_the_conversation_and_remote_ones_have_a_bound() {
+        let ctx = egui::Context::default();
+        let mut images = Images::new(1);
+        let gone = bmp(8, 1);
+        assert!(matches!(wait(&mut images, &ctx, &gone), Look::Shown(..)));
+        drop(gone);
+        let kept = bmp(8, 2);
+        assert!(matches!(wait(&mut images, &ctx, &kept), Look::Shown(..)));
+        assert_eq!(images.entries.len(), 1);
+        assert_eq!(Shelf::of(&ctx).lock().len(), 1);
+
+        let address = |index: usize| format!("https://example.org/{index}.png");
+        let remote = |index: usize| ImageSource::Remote(address(index).as_str().into());
+        let large: Arc<[u8]> = vec![0; MOST_REMOTE / 4].into();
+        for index in 0..4 {
+            images.arrived(&address(index), Some(Arc::clone(&large)));
+        }
+        // Looking at the first one makes the second one the oldest.
+        images.look(&ctx, &remote(0));
+        images.arrived(&address(4), Some(large));
+        assert_ne!(images.look(&ctx, &remote(0)), Look::Unasked);
+        assert_eq!(images.look(&ctx, &remote(1)), Look::Unasked);
+        assert_ne!(images.look(&ctx, &remote(4)), Look::Unasked);
     }
 
     #[test]
