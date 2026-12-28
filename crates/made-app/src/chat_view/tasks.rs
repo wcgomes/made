@@ -42,6 +42,8 @@ const PURPOSE: f32 = 280.0;
 /// Room for the pill of several tasks, and the least of it.
 const MANY: f32 = 130.0;
 const FEW: f32 = 62.0;
+/// The least room for the pill of what failed.
+const FAILED: f32 = 104.0;
 /// Most tasks of a kind with a pill each, and the least room there for what a
 /// subagent does.
 const MOST: usize = 8;
@@ -399,13 +401,15 @@ impl Strip {
             }
         }
         let shown = self.panel.as_ref().map(|panel| panel.kind).or(self.wanted);
+        let pinned = self.panel.as_ref().filter(|panel| panel.pinned);
+        let pinned = pinned.map(|panel| panel.kind);
         let mut failed: Vec<&Task> = Vec::new();
         for task in beside.iter().rev().copied() {
             let news = task.ended.is_some_and(|ended| ended >= self.since);
             if task.state != TaskState::Failed || !(news || self.ran.contains(&task.id)) {
                 continue;
             }
-            if shown == Some(kind(task)) || opened == Some(&task.id) {
+            if opened == Some(&task.id) {
                 self.seen.insert(task.id.clone());
             }
             if !self.seen.contains(&task.id) {
@@ -422,7 +426,11 @@ impl Strip {
             let told = |task: &&&Task| {
                 thread.names(&task.id) || failed.iter().any(|failed| failed.id == task.id)
             };
-            let ended = rest.iter().filter(|task| !told(task)).count();
+            let mut ended = rest.iter().filter(|task| !told(task)).count();
+            if running + ended == 0 && shown == Some(of) {
+                // The pill of an open panel stays.
+                ended = rest.len();
+            }
             tasks.append(&mut rest);
             Group {
                 kind: of,
@@ -437,6 +445,7 @@ impl Strip {
             .collect();
         if groups.is_empty() && failed.is_empty() && now.is_none() {
             self.panel = None;
+            self.wanted = None;
             return false;
         }
         let width = ui.available_width();
@@ -446,7 +455,12 @@ impl Strip {
         let mut at = egui::pos2(rect.left() + 4.0, center);
         let mut to_steps = false;
         if let Some(now) = now {
-            let end = right - groups.len() as f32 * (FEW + CARD_GAP);
+            let news = if failed.is_empty() {
+                0.0
+            } else {
+                FAILED + CARD_GAP
+            };
+            let end = right - news - groups.len() as f32 * (FEW + CARD_GAP);
             let (end, pressed) = show_now(ui, at, end, base.with("step"), now, cx);
             to_steps = pressed;
             at.x = end + CARD_GAP;
@@ -506,6 +520,15 @@ impl Strip {
         if self.panel.as_ref().is_some_and(is_gone) {
             self.panel = None;
         }
+        // What failed stays told while a panel is open: a pill that went would
+        // move the others away from the pointer.
+        let now_open = self.panel.as_ref().map(|panel| panel.kind);
+        let left = pinned.filter(|left| now_open != Some(*left));
+        if let Some(left) = left {
+            let known = failed.iter().filter(|task| kind(task) == left);
+            self.seen.extend(known.map(|task| task.id.clone()));
+            ui.ctx().request_repaint();
+        }
         to_steps
     }
 
@@ -524,6 +547,9 @@ impl Strip {
         let is_open = egui::Popup::is_id_open(ctx, popup);
         let mut panel = self.panel.take_if(|panel| panel.kind == group.kind);
         if !is_open {
+            if panel.is_some() {
+                self.over = Some((group.kind, None));
+            }
             if panel.is_some_and(|panel| panel.by_key) && ctx.memory(|it| it.focused().is_none()) {
                 pill.request_focus();
             }
@@ -533,6 +559,7 @@ impl Strip {
         let mut fresh = false;
         if pressed || wanted.is_some() {
             if panel.as_ref().is_some_and(|panel| panel.pinned) {
+                self.over = Some((group.kind, None));
                 egui::Popup::close_id(ctx, popup);
                 return;
             }
@@ -547,9 +574,7 @@ impl Strip {
         // A press on the pill of one task opened that instead.
         let elsewhere = !panel.pinned && pill.clicked();
         if elsewhere || panel.leaves(ctx, pill.rect, cx.now) {
-            if elsewhere {
-                self.over = Some((group.kind, None));
-            }
+            self.over = Some((group.kind, None));
             egui::Popup::close_id(ctx, popup);
             return;
         }
@@ -660,6 +685,7 @@ impl Panel {
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = ROW_GAP;
+                let outer = cx.reveal.take();
                 for (index, task) in tasks.iter().enumerate() {
                     let size = egui::vec2(ui.available_width(), ROW);
                     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
@@ -671,6 +697,8 @@ impl Panel {
                     }
                     self.show_row(ui, rect, id, task, stops, cx);
                 }
+                bring_up(ui, cx.reveal.map(|(range, _)| range));
+                cx.reveal = outer;
             });
     }
 
@@ -703,6 +731,9 @@ impl Panel {
             right.x = begins;
             if answer.is_some() {
                 self.asked = None;
+                if by_key(ui.ctx()) {
+                    ui.memory_mut(|memory| memory.request_focus(id));
+                }
             }
             if answer == Some(true) {
                 cx.intents.push(ChatIntent::StopTask(task.id.clone()));
@@ -822,17 +853,37 @@ fn show_question(
     if yes || no {
         ui.ctx().request_repaint();
     }
-    let yes = yes && cx.now - since >= SEEN;
+    let yes = yes && cx.now - since >= SEEN && !is_held(ui.ctx());
     (begins, (yes || no).then_some(yes))
 }
 
 /// Side of a small control in a row.
 const SLOT: f32 = 26.0;
 
+/// Brings what the keyboard went to on screen, from inside of a scroll area.
+fn bring_up(ui: &Ui, range: Option<Rangef>) {
+    if let Some(range) = range {
+        let place = Rect::from_x_y_ranges(ui.max_rect().x_range(), range);
+        let none = egui::style::ScrollAnimation::none();
+        ui.scroll_to_rect_animation(place.expand(4.0), None, none);
+        ui.ctx().request_repaint();
+    }
+}
+
 /// The place of a small control that ends at `end`, or `before` that.
 fn slot(end: egui::Pos2, before: f32) -> Rect {
     let center = egui::pos2(end.x - SLOT / 2.0 - before, end.y);
     Rect::from_center_size(center, egui::Vec2::splat(SLOT))
+}
+
+/// Whether the press comes from a key that is only held down: whoever asked for
+/// the stop with it has not answered yet.
+fn is_held(ctx: &egui::Context) -> bool {
+    let is_new = |event: &egui::Event| {
+        let new = |key: &egui::Key| [egui::Key::Enter, egui::Key::Space].contains(key);
+        matches!(event, egui::Event::Key { key, pressed: true, repeat: false, .. } if new(key))
+    };
+    by_key(ctx) && !ctx.input(|input| input.events.iter().any(is_new))
 }
 
 /// Whether a press came from the keyboard: that counts as a click too.
@@ -892,29 +943,37 @@ fn show_now(
     cx: &mut Cx<'_>,
 ) -> (f32, bool) {
     const PARTS: f32 = 52.0;
+    const LEAST: f32 = 40.0;
     let count = format!("{} of {}", now.done, now.all);
     let color = theme::TEXT_TERTIARY;
     let count = ui.painter().layout_no_wrap(count, kit::font(13.0), color);
     let around = 11.0 + PARTS + 9.0 + 9.0 + count.size().x + 11.0;
     let room = (right - left.x - around).min(300.0);
     let color = theme::TEXT_PRIMARY;
-    let job = theme::ellipsized_job(now.words.as_str(), kit::font(13.0), color, room.max(40.0));
-    let words = ui.painter().layout_job(job);
-    let size = egui::vec2(around + words.size().x, PILL);
+    let words = (room >= LEAST).then(|| {
+        let job = theme::ellipsized_job(now.words.as_str(), kit::font(13.0), color, room);
+        ui.painter().layout_job(job)
+    });
+    // With little room only the count is left.
+    let width = match &words {
+        Some(words) => around + words.size().x,
+        None => 11.0 + count.size().x + 11.0,
+    };
+    let size = egui::vec2(width, PILL);
     let rect = Rect::from_min_size(egui::pos2(left.x, left.y - PILL / 2.0), size);
     let name = format!(
         "Step at work: {}, {} of {} done. Show all",
         now.words, now.done, now.all
     );
     let (_, pressed) = pill(ui, rect, id, &name, cx);
-    let bar = Rect::from_min_size(
-        egui::pos2(rect.left() + 11.0, left.y - 2.0),
-        egui::vec2(PARTS, 4.0),
-    );
-    kit::progress(ui, bar, now.done, now.running, now.all);
-    let at = egui::pos2(bar.right() + 9.0, left.y - words.size().y / 2.0);
-    let after = at.x + words.size().x + 9.0;
-    ui.painter().galley(at, words, color);
+    let mut after = rect.left() + 11.0;
+    if let Some(words) = words {
+        let bar = Rect::from_min_size(egui::pos2(after, left.y - 2.0), egui::vec2(PARTS, 4.0));
+        kit::progress(ui, bar, now.done, now.running, now.all);
+        let at = egui::pos2(bar.right() + 9.0, left.y - words.size().y / 2.0);
+        after = at.x + words.size().x + 9.0;
+        ui.painter().galley(at, words, color);
+    }
     let at = egui::pos2(after, left.y - count.size().y / 2.0);
     ui.painter().galley(at, count, theme::TEXT_TERTIARY);
     (rect.right(), pressed)
@@ -938,15 +997,31 @@ fn show_failed(
     };
     let name = format!("{}: {} {end}. Open", words::task_kind(task), title(task));
     let color = theme::ERROR;
-    let end = ui.painter().layout_no_wrap(end, kit::font(13.0), color);
+    let mut end = ui.painter().layout_no_wrap(end, kit::font(13.0), color);
     let font = match task.kind {
         TaskKind::Subagent => kit::bold(13.0),
         TaskKind::Command(_) => kit::mono(12.5),
     };
-    let around = 33.0 + 7.0 + end.size().x + 11.0;
-    let room = (right - left.x - around).clamp(24.0, NAME);
+    let mut around = 33.0 + 7.0 + end.size().x + 11.0;
+    let mut room = (right - left.x - around).min(NAME);
+    if room < 24.0 {
+        // With little room it says how many failed.
+        let short = if more == 0 {
+            "failed".to_owned()
+        } else {
+            format!("{} failed", more + 1)
+        };
+        end = ui.painter().layout_no_wrap(short, kit::font(13.0), color);
+        around = 33.0 + end.size().x + 11.0;
+        room = 0.0;
+    }
     let tone = theme::TEXT_PRIMARY;
-    let job = theme::ellipsized_job(title(task), font, tone, room);
+    let name_shown = if room > 0.0 {
+        title(task)
+    } else {
+        String::new()
+    };
+    let job = theme::ellipsized_job(name_shown, font, tone, room);
     let words = ui.painter().layout_job(job);
     let size = egui::vec2(around + words.size().x, PILL);
     let rect = Rect::from_min_size(egui::pos2(left.x, left.y - PILL / 2.0), size);
@@ -958,7 +1033,8 @@ fn show_failed(
     let mark = egui::pos2(rect.left() + 18.0, left.y);
     paint_line_icon(ui.painter(), mark, 15.0, LineIcon::Warning, color);
     let at = egui::pos2(rect.left() + 33.0, left.y - words.size().y / 2.0);
-    let after = at.x + words.size().x + 7.0;
+    let gap = if room > 0.0 { 7.0 } else { 0.0 };
+    let after = at.x + words.size().x + gap;
     ui.painter().galley(at, words, tone);
     let at = egui::pos2(after, left.y - end.size().y / 2.0);
     ui.painter().galley(at, end, color);
@@ -1254,7 +1330,15 @@ impl OpenTask {
                 ui.allocate_space(size);
                 let whole = Rect::from_min_size(at, size);
                 let whole = whole.with_min_y(whole.top() - BAR);
+                let outer = cx.reveal.take();
                 self.show_parts(ui, whole, tall, base, task, cx);
+                // Steps that are out of sight in their own box end with it.
+                let range = cx.reveal.map(|(range, _)| {
+                    let (top, bottom) = (whole.top() + BAR, whole.bottom());
+                    Rangef::new(range.min.clamp(top, bottom), range.max.clamp(top, bottom))
+                });
+                bring_up(ui, range);
+                cx.reveal = outer;
             });
         back
     }
@@ -1473,6 +1557,9 @@ fn show_bar(
         let (begins, answer) = show_question(ui, right, wide, base, since, cx);
         if answer.is_some() {
             *asked = None;
+            if by_key(ui.ctx()) {
+                ui.memory_mut(|memory| memory.request_focus(base.with("stop")));
+            }
         }
         if answer == Some(true) {
             cx.intents.push(ChatIntent::StopTask(task.id.clone()));

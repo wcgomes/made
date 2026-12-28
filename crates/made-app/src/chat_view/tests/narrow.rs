@@ -481,57 +481,55 @@ fn an_open_task_keeps_its_parts_apart_with_little_room() {
         (0..8).map(line).collect()
     };
     for height in [300.0, 420.0, 546.0, 700.0] {
-        {
-            let mut bench = Bench::with(vec![user("u", "Go")]);
-            bench.size = egui::vec2(876.0, height);
-            for event in super::pictures::tasks() {
-                bench.say(event);
-            }
-            let mut task = bench.chat.task(&"t1".into()).unwrap().clone();
-            task.background = true;
-            task.prompt = Some(lines("Wish").as_str().into());
-            task.result = Some(lines("Finding").as_str().into());
-            bench.say(Event::Task(task));
-            let mut server = bench.chat.task(&"t2".into()).unwrap().clone();
-            server.kind = made_chat::TaskKind::Command(lines("echo").as_str().into());
-            bench.say(Event::Task(server));
-            bench.say(Event::TaskOutput {
-                id: "t2".into(),
-                text: lines("Output").as_str().into(),
-            });
+        let mut bench = Bench::with(vec![user("u", "Go")]);
+        bench.size = egui::vec2(876.0, height);
+        for event in super::pictures::tasks() {
+            bench.say(event);
+        }
+        let mut task = bench.chat.task(&"t1".into()).unwrap().clone();
+        task.background = true;
+        task.prompt = Some(lines("Wish").as_str().into());
+        task.result = Some(lines("Finding").as_str().into());
+        bench.say(Event::Task(task));
+        let mut server = bench.chat.task(&"t2".into()).unwrap().clone();
+        server.kind = made_chat::TaskKind::Command(lines("echo").as_str().into());
+        bench.say(Event::Task(server));
+        bench.say(Event::TaskOutput {
+            id: "t2".into(),
+            text: lines("Output").as_str().into(),
+        });
+        bench.settle_text();
+        for name in ["Subagent: Find the callers", "Command: Development server"] {
+            let case = format!("{height} {name}");
+            bench.press(name);
             bench.settle_text();
-            for name in ["Subagent: Find the callers", "Command: Development server"] {
-                let case = format!("{height} {name}");
-                bench.press(name);
-                bench.settle_text();
-                assert_eq!(overlaps(&bench), [], "{case}");
-                // Whatever the room, the wheel reaches the end of each part.
-                let mut left = if name.starts_with("Sub") {
-                    vec!["Wish 7", "Three places call it.", "Finding 7"]
-                } else {
-                    vec!["echo 7", "Output 7"]
-                };
-                let end = bench.control("Attach").or(bench.control("Add"));
-                let end = end.unwrap().rect.top() - 50.0;
-                let mut y = 64.0;
-                while y < end.max(65.0) && !left.is_empty() {
-                    for _ in 0..30 {
-                        left.retain(|words| !in_sight(&bench, words));
-                        if left.is_empty() {
-                            break;
-                        }
-                        bench.wheel(Pos2::new(438.0, y), -30.0);
-                        assert_eq!(overlaps(&bench), [], "{case}");
+            assert_eq!(overlaps(&bench), [], "{case}");
+            // Whatever the room, the wheel reaches the end of each part.
+            let mut left = if name.starts_with("Sub") {
+                vec!["Wish 7", "Three places call it.", "Finding 7"]
+            } else {
+                vec!["echo 7", "Output 7"]
+            };
+            let end = bench.control("Attach").or(bench.control("Add"));
+            let end = end.unwrap().rect.top() - 50.0;
+            let mut y = 64.0;
+            while y < end.max(65.0) && !left.is_empty() {
+                for _ in 0..30 {
+                    left.retain(|words| !in_sight(&bench, words));
+                    if left.is_empty() {
+                        break;
                     }
-                    for _ in 0..3 {
-                        bench.wheel(Pos2::new(438.0, y), 4000.0);
-                    }
-                    y += 24.0;
+                    bench.wheel(Pos2::new(438.0, y), -30.0);
+                    assert_eq!(overlaps(&bench), [], "{case}");
                 }
-                assert!(left.is_empty(), "{case}: {left:?} not reached");
-                bench.press("Back to the conversation");
-                bench.settle_text();
+                for _ in 0..3 {
+                    bench.wheel(Pos2::new(438.0, y), 4000.0);
+                }
+                y += 24.0;
             }
+            assert!(left.is_empty(), "{case}: {left:?} not reached");
+            bench.press("Back to the conversation");
+            bench.settle_text();
         }
     }
 }

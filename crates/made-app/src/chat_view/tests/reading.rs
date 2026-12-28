@@ -1163,3 +1163,238 @@ fn tasks_have_a_pill_each_while_they_fit() {
         }
     }
 }
+
+/// Nine commands that run: too many for a pill each.
+fn nine_commands(bench: &mut Bench) {
+    for index in 0..9 {
+        bench.say(server(&format!("c{index}"), &format!("watch {index}")));
+    }
+    bench.settle_text();
+}
+
+fn fail(bench: &mut Bench, id: &str) {
+    let mut task = bench.chat.task(&id.into()).unwrap().clone();
+    task.state = made_chat::TaskState::Failed;
+    task.ended = Some(std::time::SystemTime::now());
+    bench.say(Event::Task(task));
+    bench.frames(3);
+}
+
+#[test]
+fn a_panel_that_is_closed_stays_closed_under_a_resting_pointer() {
+    let mut bench = Bench::with(vec![user("u", "Go")]);
+    bench.say(Event::Activity(Activity::Working));
+    nine_commands(&mut bench);
+    let open = |bench: &Bench| bench.has("watch 0");
+    rest(&mut bench, "9 commands");
+    assert!(open(&bench));
+    bench.key(Key::Escape);
+    bench.wait(1.0);
+    bench.frames(3);
+    assert!(!open(&bench) && !bench.taken().contains(&Action::Stop));
+    // Nothing is in the way of the agent's stop any more.
+    bench.key(Key::Escape);
+    bench.frames(2);
+    assert!(bench.taken().contains(&Action::Stop));
+    // A press keeps it open, the next one closes it.
+    away(&mut bench);
+    rest(&mut bench, "9 commands");
+    let at = bench.place("9 commands");
+    bench.click(at);
+    bench.wait(1.0);
+    bench.frames(2);
+    assert!(open(&bench));
+    bench.click(at);
+    bench.wait(1.0);
+    bench.frames(3);
+    assert!(!open(&bench));
+    // It opens again for a pointer that comes back.
+    away(&mut bench);
+    rest(&mut bench, "9 commands");
+    assert!(open(&bench));
+}
+
+#[test]
+fn several_failures_open_their_panel_and_are_then_seen() {
+    let mut bench = Bench::with(vec![user("u", "Go")]);
+    for id in ["f1", "f2"] {
+        // The conversation names them, so no pill would.
+        let mut tool = command("make");
+        tool.task = Some(id.into());
+        bench.say(Event::Item(call(&format!("i{id}"), tool, ItemState::Done)));
+        bench.say(server(id, &format!("serve {id}")));
+    }
+    bench.settle_text();
+    fail(&mut bench, "f1");
+    fail(&mut bench, "f2");
+    let pill = "Command: serve f2 and 1 more failed";
+    assert!(bench.control(pill).is_some(), "{:?}", bench.controls);
+    bench.press(pill);
+    bench.settle_text();
+    let rows = |bench: &Bench| {
+        let names = bench.controls.iter().map(|control| control.name.as_str());
+        let row = |name: &&str| name.starts_with("Command: serve") && *name != pill;
+        names
+            .filter(row)
+            .filter(|name| name.contains("failed,") || name.contains(", failed"))
+            .count()
+    };
+    assert!(rows(&bench) >= 2, "{:?}", bench.controls);
+    bench.key(Key::Escape);
+    bench.frames(4);
+    assert!(bench.control("Command: serve f2 and").is_none());
+    // Nothing opens by itself later.
+    away(&mut bench);
+    bench.wait(30.0);
+    bench.say(server("s", "npm run dev"));
+    bench.settle_text();
+    assert!(!bench.has("ready on 5173"));
+}
+
+#[test]
+fn a_look_at_what_runs_keeps_the_news_of_a_failure() {
+    let mut bench = Bench::with(vec![user("u", "Go")]);
+    bench.say(server("s1", "npm run dev"));
+    bench.say(server("s2", "cargo watch"));
+    bench.settle_text();
+    fail(&mut bench, "s2");
+    let news = "Command: cargo watch failed";
+    assert!(bench.control(news).is_some());
+    let place = bench.place("Command: npm run dev");
+    rest(&mut bench, "Command: npm run dev");
+    bench.wait(1.0);
+    bench.frames(3);
+    assert!(bench.has("ready on 5173"));
+    assert_eq!(bench.place("Command: npm run dev"), place);
+    away(&mut bench);
+    assert!(bench.control(news).is_some());
+}
+
+#[test]
+fn a_key_that_is_held_does_not_confirm_a_stop() {
+    let hold = |bench: &mut Bench| {
+        for _ in 0..4 {
+            bench.time += 0.5;
+            // The first is new, the others repeat until the key goes up.
+            bench.frame(vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+    };
+    let release = |bench: &mut Bench| {
+        bench.frame(vec![egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]);
+    };
+    let tab_to = |bench: &mut Bench, name: &str| {
+        for _ in 0..40 {
+            if bench.focused_name().starts_with(name) {
+                return;
+            }
+            bench.key(Key::Tab);
+        }
+        panic!("{name} not reached");
+    };
+    for in_panel in [true, false] {
+        let mut bench = Bench::with(vec![user("u", "Go")]);
+        nine_commands(&mut bench);
+        let stop = Action::StopTask("c0".into());
+        if in_panel {
+            tab_to(&mut bench, "9 commands");
+            bench.key(Key::Enter);
+            bench.settle_text();
+            tab_to(&mut bench, "Stop watch 0");
+        } else {
+            bench.press("9 commands");
+            bench.settle_text();
+            bench.press("Command: watch 0");
+            bench.settle_text();
+            tab_to(&mut bench, "Stop");
+        }
+        hold(&mut bench);
+        assert!(bench.has("Stop it?") && !bench.taken().contains(&stop));
+        release(&mut bench);
+        bench.wait(0.5);
+        assert_eq!(bench.focused_name(), "Confirm stop");
+        bench.key(Key::Enter);
+        assert!(bench.taken().contains(&stop), "{in_panel}");
+        // The keyboard stays where it was.
+        let place = if in_panel { "Command: watch 0" } else { "Stop" };
+        assert!(bench.focused_name().starts_with(place), "{in_panel}");
+    }
+}
+
+#[test]
+fn step_failure_and_tasks_fit_in_a_narrow_window() {
+    for width in [360.0, 420.0, 500.0, 600.0, 1000.0] {
+        for failures in [1, 2] {
+            let mut items = vec![user("u", "Go"), plan("p")];
+            items.extend(long(40));
+            let mut bench = Bench::with(items);
+            bench.size.x = width;
+            bench.say(Event::Activity(Activity::Working));
+            for index in 0..3 + failures {
+                bench.say(server(&format!("c{index}"), &format!("watch {index}")));
+            }
+            for index in 0..3 {
+                subagent(&mut bench, &format!("agent{index}"), |task| {
+                    task.background = true;
+                });
+            }
+            bench.settle_text();
+            for index in 0..failures {
+                fail(&mut bench, &format!("c{index}"));
+            }
+            bench.settle_text();
+            let case = format!("{width} {failures}");
+            assert!(bench.control("Step at work").is_some(), "{case}");
+            let line = bench.control("Step at work").unwrap().rect.center().y;
+            let on_line = |control: &&Control| (control.rect.center().y - line).abs() < 1.0;
+            let mut pills: Vec<Rect> = bench
+                .controls
+                .iter()
+                .filter(on_line)
+                .map(|c| c.rect)
+                .collect();
+            pills.sort_by(|a, b| a.left().total_cmp(&b.left()));
+            assert!(pills.len() >= 4, "{case}: {pills:?}");
+            assert!(
+                pills.iter().all(|pill| pill.right() <= width),
+                "{case}: {pills:?}"
+            );
+            let apart = pills
+                .windows(2)
+                .all(|pair| pair[0].right() <= pair[1].left());
+            assert!(apart, "{case}: {pills:?}");
+        }
+    }
+}
+
+#[test]
+fn the_keyboard_brings_the_rows_of_a_panel_on_screen() {
+    let mut bench = Bench::with(vec![user("u", "Go")]);
+    for index in 0..20 {
+        bench.say(server(&format!("c{index}"), &format!("watch {index}")));
+    }
+    bench.settle_text();
+    bench.press("20 commands");
+    bench.settle_text();
+    for _ in 0..80 {
+        if bench.focused_name().starts_with("Command: watch 19") {
+            break;
+        }
+        bench.key(Key::Tab);
+    }
+    bench.frames(3);
+    assert!(bench.focused_name().starts_with("Command: watch 19"));
+    let words = bench.texts.iter().find(|item| item.text == "watch 19");
+    assert!(words.is_some_and(|item| item.seen.height() > 8.0));
+}

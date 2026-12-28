@@ -348,13 +348,17 @@ fn own_scene(name: &str, bench: &mut Bench) -> bool {
             request.task = Some("b".into());
             bench.say(Event::Request(request));
         }
-        "agents" | "agents-shown" | "builder" => {
+        "agents" | "when-agents-shown" | "builder" => {
             bench.open(vec![user("u", "Fix the parser")], false);
             bench.say(options());
             say_all(bench, agents());
             bench.frames(3);
             match name {
-                "agents-shown" => bench.press("Show details"),
+                "when-agents-shown" => {
+                    let at = bench.place("Command: ");
+                    bench.frame(vec![egui::Event::PointerMoved(at)]);
+                    bench.wait(0.4);
+                }
                 "builder" => bench.press("Subagent: builder"),
                 _ => {}
             }
@@ -980,7 +984,7 @@ const SCENES: [&str; 74] = [
     "back-losing",
     "whole",
     "agents",
-    "agents-shown",
+    "when-agents-shown",
     "builder",
     "steps",
     "steps-away",
