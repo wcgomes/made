@@ -244,6 +244,8 @@ pub struct ChatDecl {
 pub struct RecordedPermission {
     /// The length of the stored conversation of a folder and identifier.
     pub length: fn(&Path, &str) -> Option<u64>,
+    /// Whether nothing of a conversation was stored, for sure.
+    pub nothing: fn(&str) -> bool,
     /// The mode written after that length.
     pub since: fn(&Path, &str, u64) -> Option<String>,
     /// The mode that asks before everything, for when none was written.

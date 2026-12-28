@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::Path;
 
-use made_chat::claude::{permission_since, stored_length};
+use made_chat::claude::{is_not_stored, permission_since, stored_length};
 
 #[test]
 fn only_a_permission_mode_written_after_the_given_length_counts() {
@@ -40,4 +40,19 @@ fn only_a_permission_mode_written_after_the_given_length_counts() {
     assert_eq!(permission_since(folder, "one", 0), None);
     assert_eq!(permission_since(folder, "../one", 0), None);
     assert_eq!(stored_length(folder, "other"), None);
+    assert!(is_not_stored("other") && !is_not_stored("one") && !is_not_stored("../one"));
+
+    // What cannot be read is no proof that nothing is there.
+    #[cfg(unix)]
+    {
+        let elsewhere = tempfile::tempdir().unwrap();
+        let project = elsewhere.path().join("-work");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("linked.jsonl"), mode("plan")).unwrap();
+        fs::remove_dir_all(data.path().join("projects")).unwrap();
+        assert!(is_not_stored("linked"));
+        std::os::unix::fs::symlink(elsewhere.path(), data.path().join("projects")).unwrap();
+        assert_eq!(stored_length(folder, "linked"), None);
+        assert!(!is_not_stored("linked"));
+    }
 }

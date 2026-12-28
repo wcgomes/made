@@ -205,6 +205,9 @@ pub(super) struct Worker {
     pub(super) output_due: Option<Instant>,
     /// Commands that ran and have no message yet.
     pub(super) commands_due: Vec<(Instant, PromptId)>,
+    /// Messages of the user that came while a command had none yet, and that
+    /// do not have its words.
+    pub(super) strange: Vec<String>,
 }
 
 impl Worker {
@@ -260,6 +263,7 @@ impl Worker {
             texts_due: None,
             output_due: None,
             commands_due: Vec::new(),
+            strange: Vec::new(),
         }
     }
 

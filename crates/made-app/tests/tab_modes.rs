@@ -147,6 +147,7 @@ static RECORDS: Scripted = Scripted {
     permission: PermissionScope::Process,
     recorded: Some(RecordedPermission {
         length: |_, _| Some(7),
+        nothing: |_| false,
         since: |_, id, from| {
             assert_eq!((id, from), ("conversation-1", 7));
             RECORDED.lock().unwrap().clone()
@@ -163,6 +164,7 @@ static LATE: Scripted = Scripted {
     permission: PermissionScope::Process,
     recorded: Some(RecordedPermission {
         length: |_, _| None,
+        nothing: |id| id == "empty",
         since: |_, _, _| None,
         strictest: "ask",
     }),
@@ -933,7 +935,13 @@ fn a_running_session_opens_in_the_chat_only_where_the_chat_can_join_it() {
     it.greet(Some("served"));
     it.app.render();
     assert!(it.app.model.close_workspace(served));
-    it.wait(|_| LIVE.load(Ordering::SeqCst) == 0);
+    // The terminal of the other conversation goes on meanwhile.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while LIVE.load(Ordering::SeqCst) > 0 {
+        assert!(Instant::now() < deadline, "the connection did not end");
+        it.app.render();
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert!(it.agent.taken().is_empty());
 
     // With the chat as choice the other one still opens in the terminal.
@@ -1457,6 +1465,26 @@ fn a_terminal_in_which_nothing_was_said_opens_a_new_conversation() {
     it.wait_opened(1);
     let opened = &it.agent.opened()[0];
     assert!(opened.conversation.is_none() && opened.options.is_empty());
+}
+
+#[test]
+fn a_conversation_that_cannot_be_read_is_not_given_up() {
+    if isolated("a_conversation_that_cannot_be_read_is_not_given_up") {
+        return;
+    }
+    let mut it = Fixture::new(TabModes::always(TabMode::Terminal));
+    let folder = it.folder("project");
+    let id = it.terminal(&LATE, &folder);
+    it.submit(id);
+    // Its length is not known, and it is not known to be empty.
+    report(Some("conversation-1"));
+    it.app.render();
+    it.toggle(id);
+    it.answer(id, Reply::Trust);
+    it.wait_opened(1);
+    let opened = &it.agent.opened()[0];
+    let known = opened.conversation.as_ref().map(|id| id.as_str());
+    assert_eq!(known, Some("conversation-1"));
 }
 
 #[test]

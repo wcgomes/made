@@ -33,6 +33,14 @@ pub fn stored_length(folder: &Path, id: &str) -> Option<u64> {
     files(folder, id)?.length()
 }
 
+/// Whether the program surely stored nothing of a conversation: it names one
+/// before anything is said, and makes its file with the first message.
+pub fn is_not_stored(id: &str) -> bool {
+    transcript::is_plain(id)
+        && transcript::data_directory(&[])
+            .is_some_and(|data| transcript::Files::are_missing(&data, id))
+}
+
 /// The permission mode that the program wrote into the stored conversation
 /// after it was `from` bytes long. Its interface writes a change only when it
 /// ends, so an earlier record can name a mode that is no longer in use.

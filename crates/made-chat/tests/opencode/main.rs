@@ -1008,6 +1008,60 @@ fn a_message_of_another_window_is_not_what_a_command_became() {
 }
 
 #[test]
+fn a_command_whose_message_leaves_its_words_out_shows_once() {
+    let server = Server::new();
+    let mut user = fresh(&server);
+    user.write(Prompt {
+        text: "123".into(),
+        command: Some("command:review".into()),
+        ..Prompt::default()
+    });
+    server.wait_for("POST", &format!("/api/session/{SESSION}/command"));
+    // The words went to a program, and only what it wrote is in the message.
+    let stored = message("msg_9", "Review this change: Fix the parser");
+    server
+        .state()
+        .messages
+        .insert(SESSION.into(), vec![stored.clone()]);
+    server.says(
+        "session.inbox.enqueued",
+        json!({ "inboxID": "msg_9", "item": { "type": "user", "payload": stored } }),
+    );
+    server.says("session.execution.started", json!({}));
+    server.says("session.inbox.delivered", json!({ "inboxID": "msg_9" }));
+    user.until("the command", |user| user.conversation.queue().is_empty());
+    server.says("session.execution.succeeded", json!({}));
+    user.until_idle();
+    user.settle();
+    assert_eq!(user.lines(), ["user: 123 Done"]);
+}
+
+#[test]
+fn a_patch_that_moves_a_file_can_be_allowed_and_says_so() {
+    let server = Server::new();
+    let mut user = working(&server);
+    let patch = "*** Begin Patch\n*** Update File: a.rs\n*** Move to: b.rs\n@@\n-1\n+2\n";
+    begin_call(&server, "patch", json!({ "patchText": patch }));
+    let asked = |resources: Value| {
+        json!({
+            "id": "per_1", "action": "edit", "resources": resources,
+            "source": { "type": "tool", "messageID": "m2", "id": "c1" },
+            "metadata": { "files": [
+                { "file": "b.rs", "patch": "@@ -1 +1 @@\n-1\n+2", "status": "modified" }
+            ] },
+        })
+    };
+    server.says("permission.asked", asked(json!(["a.rs", "b.rs"])));
+    let shown = permission(&mut user);
+    assert_eq!(shown.incomplete, None);
+    let [Subject::Changes(changes)] = &shown.subjects[..] else {
+        panic!("{:?}", shown.subjects);
+    };
+    assert!(matches!(&changes[0].kind,
+        FileChangeKind::Moved { from } if from.ends_with("a.rs")));
+}
+
+#[test]
 fn commands_and_skills_are_shown_as_typed() {
     let server = Server::new();
     let mut user = fresh(&server);

@@ -111,6 +111,27 @@ impl Files {
             .map(|(_, files)| files)
     }
 
+    /// Whether no project has a file of the conversation `id`. A folder that
+    /// cannot be read may have one.
+    pub(super) fn are_missing(data: &Path, id: &str) -> bool {
+        let is_absent = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+        let projects = match std::fs::read_dir(data.join("projects")) {
+            Ok(projects) => projects,
+            Err(error) => return is_absent(&error),
+        };
+        let file = format!("{id}.jsonl");
+        projects.into_iter().all(|project| {
+            let Ok(project) = project else { return false };
+            match project.path().join(&file).symlink_metadata() {
+                Ok(_) => false,
+                // A file among the folders has none.
+                Err(error) => {
+                    is_absent(&error) || error.kind() == std::io::ErrorKind::NotADirectory
+                }
+            }
+        })
+    }
+
     fn open(&self, path: &Path) -> Option<File> {
         let path = path.canonicalize().ok()?;
         if !path.starts_with(&self.root) {

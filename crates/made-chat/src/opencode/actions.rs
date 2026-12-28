@@ -18,6 +18,9 @@ use crate::{
 
 /// How long after it ran a command's message may appear.
 const COMMAND: Duration = Duration::from_secs(2);
+/// How long after it one with the typed words may still come, when another
+/// message is there.
+const BETTER: Duration = Duration::from_secs(1);
 
 /// A message or command that the agent has not taken yet.
 pub(super) struct Sent {
@@ -249,19 +252,41 @@ impl Worker {
             return;
         }
         match result {
-            Ok(_) => self.commands_due.push((Instant::now() + COMMAND, id)),
+            Ok(_) => {
+                let rest = if self.strange.is_empty() {
+                    COMMAND
+                } else {
+                    BETTER
+                };
+                self.commands_due.push((Instant::now() + rest, id));
+            }
             Err(error) => self.refuse_prompt(id, Self::refused(&error)),
         }
     }
 
-    /// Ends a command that made no message, such as one that only shows
-    /// something in OpenCode's own interface.
-    pub(super) fn end_command(&mut self, id: PromptId) {
+    /// Ends a command that has run. It became the oldest message that nobody
+    /// here sent: its template may leave the typed words out. Without one it
+    /// made none, as one that only shows something in OpenCode's own interface.
+    pub(super) fn end_command(&mut self, id: PromptId) -> Step {
         let waits = |sent: &Sent| sent.prompt == id && sent.message.is_none();
         let Some(index) = self.sent.iter().position(waits) else {
-            return;
+            return Ok(());
         };
         let session = self.session.clone().unwrap_or_default();
+        if !self.strange.is_empty() {
+            let message = self.strange.remove(0);
+            self.is_command(index, &message);
+            if self.inbox.contains_key(&message) {
+                return Ok(());
+            }
+            // It was shown already, in the words of the template.
+            self.reread(&session, &message)?;
+            if self.sent.iter().any(|sent| sent.prompt == id) {
+                self.sent.retain(|sent| sent.prompt != id);
+                self.emit(Event::PromptAccepted(id));
+            }
+            return Ok(());
+        }
         if let How::Command(typed) = self.sent.remove(index).how {
             let item = format!("command/{}", id.number());
             let item = Item::new(item, ItemKind::User(typed), ItemState::Done);
@@ -271,6 +296,21 @@ impl Worker {
                 self.outcome = Outcome::Completed;
                 self.activity(Activity::Idle(Outcome::Completed));
             }
+        }
+        Ok(())
+    }
+
+    /// The command at `index` has become this message.
+    fn is_command(&mut self, index: usize, message: &str) {
+        if let Some(sent) = self.sent.get_mut(index) {
+            sent.message = Some(message.to_owned());
+            if let How::Command(typed) = &sent.how {
+                self.typed.insert(message.to_owned(), typed.clone());
+            }
+        }
+        let waits = |sent: &Sent| matches!(sent.how, How::Command(_)) && sent.message.is_none();
+        if !self.sent.iter().any(waits) {
+            self.strange.clear();
         }
     }
 
@@ -297,8 +337,9 @@ impl Worker {
 
     /// A message of the user appeared. When it is not one that was sent from
     /// here, it is what the oldest command has become that it can be of.
-    /// Others come from other windows. A command puts the words after it into
-    /// its message; of one without any, nothing tells it apart.
+    /// Others come from other windows. Most commands put the words after them
+    /// into their message, see [`Self::end_command`] for the rest; of one
+    /// without any, nothing tells it apart.
     pub(super) fn found_message(&mut self, id: &str, text: &str) {
         if self
             .sent
@@ -318,11 +359,19 @@ impl Worker {
         let command = [true, false]
             .into_iter()
             .find_map(|has_words| self.sent.iter().position(|sent| fits(sent, has_words)));
-        if let Some(sent) = command.and_then(|index| self.sent.get_mut(index)) {
-            sent.message = Some(id.to_owned());
-            if let How::Command(typed) = &sent.how {
-                self.typed.insert(id.to_owned(), typed.clone());
+        if let Some(index) = command {
+            self.is_command(index, id);
+            return;
+        }
+        let waits = |sent: &Sent| matches!(sent.how, How::Command(_)) && sent.message.is_none();
+        if self.sent.iter().any(waits) {
+            self.strange.push(id.to_owned());
+            let soon = Instant::now() + BETTER;
+            for (due, _) in &mut self.commands_due {
+                *due = soon.min(*due);
             }
+        } else {
+            self.strange.clear();
         }
     }
 

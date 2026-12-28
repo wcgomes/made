@@ -6,8 +6,8 @@ use serde_json::{json, Value};
 
 use super::content::{self, path, pretty, str_of};
 use crate::{
-    Access, Answer, Choice, Cover, Diff, Effect, Incomplete, Lasts, Permission, Question,
-    QuestionOption, Questions, RequestKind, Subject, Text, Written,
+    Access, Answer, Choice, Cover, Diff, Effect, FileChangeKind, Incomplete, Lasts, Permission,
+    Question, QuestionOption, Questions, RequestKind, Subject, Text, Written,
 };
 
 const ONCE: &str = "once";
@@ -95,7 +95,15 @@ pub(super) fn permission(asked: &Value, call: &Call, folder: &Path) -> RequestKi
             }
         },
         "edit" => {
-            let changes = content::changes(&metadata["files"], folder);
+            let mut changes = content::changes(&metadata["files"], folder);
+            // The request names both places of a moved file, and its files only
+            // the new one.
+            for (from, to) in content::moves(input) {
+                let (from, to) = (path(folder, from), path(folder, to));
+                if let Some(moved) = changes.iter_mut().find(|change| change.path == to) {
+                    moved.kind = FileChangeKind::Moved { from };
+                }
+            }
             let sent = metadata["files"].as_array().map_or(0, Vec::len);
             let is_whole =
                 changes.len() == sent && changes.iter().all(|change| change.diff != Diff::Unknown);
@@ -104,7 +112,10 @@ pub(super) fn permission(asked: &Value, call: &Call, folder: &Path) -> RequestKi
             }
             if resources.iter().any(|named| {
                 let named = path(folder, named);
-                !changes.iter().any(|change| change.path == named)
+                !changes.iter().any(|change| {
+                    change.path == named
+                        || matches!(&change.kind, FileChangeKind::Moved { from } if *from == named)
+                })
             }) {
                 incomplete = incomplete.or(Some(Incomplete::Missing));
                 subjects.push(files(Access::Write, &resources, folder));

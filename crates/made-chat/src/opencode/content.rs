@@ -430,6 +430,21 @@ fn patched(input: &Value) -> impl Iterator<Item = &str> {
     })
 }
 
+/// Where a patch moves files from and to.
+pub(super) fn moves(input: &Value) -> impl Iterator<Item = (&str, &str)> {
+    let patch = str_of(input, "patchText").unwrap_or_default();
+    let mut from = None;
+    patch.lines().filter_map(move |line| {
+        if let Some(to) = line.strip_prefix("*** Move to: ") {
+            return from.take().map(|from| (from, to));
+        }
+        if line.starts_with("*** ") {
+            from = line.strip_prefix("*** Update File: ");
+        }
+        None
+    })
+}
+
 /// The input that the line in plain words does not say.
 fn further_input(name: &str, input: &Value, created: bool) -> Option<Text> {
     let known: &[&str] = match name {

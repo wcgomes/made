@@ -62,6 +62,7 @@ impl Integration for ClaudeCode {
             permission: PermissionScope::Process,
             recorded: Some(RecordedPermission {
                 length: made_chat::claude::stored_length,
+                nothing: made_chat::claude::is_not_stored,
                 since: made_chat::claude::permission_since,
                 strictest: "default",
             }),

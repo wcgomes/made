@@ -1032,8 +1032,9 @@ impl Workbench {
         let (TabMode::Terminal, Some(recorded)) = (self.modes.mode, recorded) else {
             return Ok(session);
         };
-        let folder = self.chat_folder();
-        Ok(session.filter(|id| (recorded.length)(&folder, id).is_some()))
+        // The one that the tab was opened with is never given up.
+        let own = self.resume.as_ref().map(|session| session.id.as_str());
+        Ok(session.filter(|id| own == Some(id.as_str()) || !(recorded.nothing)(id)))
     }
 
     fn terminal_conversation(&self, program: SessionProgram) -> Result<Option<String>, String> {
@@ -1146,6 +1147,13 @@ impl Workbench {
                             .options
                             .iter()
                             .any(|(kind, _)| *kind == OptionKind::Permission));
+                let is_lost = |(kind, _): &(OptionKind, ValueId)| {
+                    *kind == OptionKind::Effort
+                        && decl.options.iter().all(|(known, _)| known != kind)
+                };
+                if chat.options_in_use().iter().any(is_lost) {
+                    lines.push(format!("The effort of {label} may be another one there."));
+                }
                 // What never opened had no permission mode to keep.
                 if !known && chat.conversation.version().is_some() {
                     lines.push(format!(

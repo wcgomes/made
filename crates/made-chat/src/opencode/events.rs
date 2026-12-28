@@ -402,7 +402,7 @@ impl Worker {
     }
 
     /// Reads one message and reports it.
-    fn reread(&mut self, session: &str, message: &str) -> Step {
+    pub(super) fn reread(&mut self, session: &str, message: &str) -> Step {
         let path = Self::session_path(session, &format!("/message/{}", escape(message)));
         if let Some(message) = self.read(&path)?.filter(Value::is_object) {
             self.report(session, &[message]);
@@ -649,7 +649,7 @@ impl Worker {
         let commands = std::mem::take(&mut self.commands_due);
         for (due, prompt) in commands {
             if due <= now {
-                self.end_command(prompt);
+                self.end_command(prompt)?;
             } else {
                 self.commands_due.push((due, prompt));
             }

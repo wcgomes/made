@@ -5262,6 +5262,11 @@ impl AppModel {
             return match active {
                 Some(_) if !background => Err("Session not deleted: it is running outside Made."),
                 Some(_) => self.start_session_delete(host, key, DeletionStart::Background),
+                None if host == HostId::Local && chat_ends(&self.modes, &key) => {
+                    self.session_delete.chat_ends = true;
+                    self.session_delete.running = Some((host, key));
+                    Ok(())
+                }
                 None => self.start_session_delete(host, key, DeletionStart::Inactive),
             };
         };
