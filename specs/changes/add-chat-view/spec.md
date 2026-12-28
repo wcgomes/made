@@ -424,6 +424,34 @@ The text of the message taken back MUST return to the message field without losi
 - When the user runs its command
 - Then a new tab shows the copy as a chat, and the original is unchanged
 
+### Requirement: Artifacts of the conversation (CV-17)
+
+While the loaded conversation has at least one artifact, the chat MUST show a control with their number at the top, beside the switch between terminal and chat; without one the control MUST NOT appear. An artifact is an image, page, video, sound or PDF file that the agent made or showed, also through a subagent as far as the agent reveals it. Images that the user sent and other changed files MUST NOT count. The same file shown several times MUST appear once, at its latest place.
+
+The control MUST open a panel over the chat with the images as thumbnails and the others as a list, each newest first, with the names and icons of the explorer. From each the user MUST be able to open it, under the rules of CV-10, and to go to its place in the conversation. The panel MUST leave the message field and a waiting request visible and usable; where there is no room for both, it MUST take the place of the chat and close when a request arrives. Escape MUST close it before it does anything else. A file that is gone MUST stay listed and say so. An image of another server MUST NOT be loaded by opening the panel. While earlier messages are not loaded, the panel MUST say so and offer to load them.
+
+A new artifact MUST change the number with a short highlight that does not repeat and respects reduced motion. Made MUST NOT search folders for artifacts, keep copies or a list of them on disk, or read thumbnails while the panel is closed, and an idle chat with the panel open MUST run no frames.
+
+#### Scenario: Find an artifact again
+- Given a long conversation in which the agent showed an image and made a page
+- When the user opens the panel and chooses to go to the image's place
+- Then the conversation shows that place, and the page can be opened beside the chat from the panel
+
+#### Scenario: What does not count
+- Given a conversation in which the user sent an image and the agent changed three source files
+- When the chat is shown
+- Then there is no control for artifacts
+
+#### Scenario: File gone
+- Given a page that was made and then deleted
+- When the user opens the panel
+- Then it is listed as not there any more, cannot be opened, and its place in the conversation can be reached
+
+#### Scenario: Request while it is open
+- Given the panel open at 720×480
+- When the agent asks for permission
+- Then the panel closes and the request is visible
+
 ## MODIFIED Requirements
 
 ### Requirement: V1 Scope Boundary
