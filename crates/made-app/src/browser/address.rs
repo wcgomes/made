@@ -150,7 +150,7 @@ mod tests {
         assert_eq!(opened_again(&address), Some(address));
         for (path, why) in [
             ("gone.html", "missing"),
-            ("notes.txt", "no HTML page"),
+            ("notes.txt", "files of this kind"),
             ("../secret.html", "outside"),
         ] {
             let refused = page_address(&folder.join(path), &folder).unwrap_err();
