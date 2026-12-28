@@ -3,6 +3,7 @@
 
 use eframe::egui::{self, Id, Rect, Sense, Ui};
 use made_chat::{Activity, ChatError, CommandKind, ItemState, Reason};
+use made_platform::PlatformFamily;
 
 use super::item::{paint_busy, Cx, INDENT};
 use super::kit::{self, Button, Kind, Notice};
@@ -109,7 +110,7 @@ fn show_start(ui: &Ui, rect: Rect, branch: Option<&str>, cx: &Cx<'_>) {
         (false, false) => {}
     }
     if cx.conversation.capabilities().images.is_some() {
-        let paste = if cfg!(target_os = "macos") {
+        let paste = if PlatformFamily::current() == PlatformFamily::MacOs {
             "\u{2318}V"
         } else {
             "Ctrl+V"

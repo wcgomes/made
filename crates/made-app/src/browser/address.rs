@@ -5,6 +5,8 @@ use std::fmt::Write as _;
 use std::net::Ipv4Addr;
 use std::path::Path;
 
+use made_platform::PlatformFamily;
+
 /// The address to open for what the user typed, or `None` when it is not a web
 /// address. Nothing is ever sent to a search engine.
 pub fn normalize_address(text: &str) -> Option<String> {
@@ -83,7 +85,8 @@ pub(crate) fn page_kind(path: &Path) -> Option<PageKind> {
 /// `path`, which is absolute, as a `file` address.
 fn file_address(path: &Path) -> Option<String> {
     let bytes = path.as_os_str().as_encoded_bytes();
-    let (mut address, rest) = if cfg!(windows) {
+    let windows = PlatformFamily::current() == PlatformFamily::Windows;
+    let (mut address, rest) = if windows {
         let bytes = bytes.strip_prefix(br"\\?\").unwrap_or(bytes);
         let [drive, b':', rest @ ..] = bytes else {
             return None;
@@ -98,7 +101,7 @@ fn file_address(path: &Path) -> Option<String> {
     };
     for byte in rest {
         match byte {
-            b'\\' if cfg!(windows) => address.push('/'),
+            b'\\' if windows => address.push('/'),
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'/' | b'-' | b'.' | b'_' | b'~' => {
                 address.push(char::from(*byte));
             }
