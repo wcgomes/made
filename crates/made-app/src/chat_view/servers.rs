@@ -26,6 +26,7 @@ pub(super) struct Servers {
     wanted: bool,
     /// The panel opened, and nothing of it was seen yet.
     fresh: bool,
+    is_open: bool,
 }
 
 /// How a server is, in a word or two, and the color of its mark.
@@ -115,7 +116,7 @@ impl Servers {
         if opened {
             cx.intents.push(ChatIntent::ListServers);
         }
-        egui::Popup::menu(&response)
+        let shown = egui::Popup::menu(&response)
             .id(popup)
             .open_memory(command)
             .align(RectAlign::TOP_START)
@@ -134,6 +135,15 @@ impl Servers {
                 self.fresh = opened && ui.is_sizing_pass();
                 show_panel(ui, popup, known, agent, most, opened, cx);
             });
+        let was_open = std::mem::replace(&mut self.is_open, shown.is_some());
+        if was_open && !self.is_open {
+            // The keyboard goes back to where the panel came from.
+            ui.memory_mut(|memory| {
+                if memory.focused().is_none() {
+                    memory.request_focus(id);
+                }
+            });
+        }
     }
 }
 
@@ -200,6 +210,8 @@ fn show_panel(
         let at = egui::pos2(rect.left() + PAD, rect.center().y);
         let words = "None is set up for this agent.";
         kit::text(ui, at, words, kit::font(13.5), faint, width);
+        let mut first = opened;
+        read(ui, rect, id.with("none"), words, &mut first, cx);
         return;
     }
     let at = egui::pos2(head.right() - PAD, head.center().y);
@@ -265,25 +277,32 @@ fn show_server(
     ui.painter().circle_filled(at, 3.5, color);
     let name = one_line(&server.name, 80);
 
-    let mut hold = |ui: &Ui, id: Id| {
-        if std::mem::take(first) {
-            ui.memory_mut(|memory| memory.request_focus(id));
-        }
-    };
+    let error = server.error.as_ref();
+    let error = error.filter(|_| server.state == ServerState::Failed && !server.is_changing());
+    let error = error.map(|error| one_line(error, 400));
+    let mut spoken = format!("{name}, {state}");
+    if let Some(error) = &error {
+        spoken = format!("{spoken}. {error}");
+    }
+
     let mut right = rect.right() - PAD;
     if can_switch {
         let on = server.is_on();
         let place = egui::pos2(right - SWITCH.x, center - SWITCH.y / 2.0);
         let place = Rect::from_min_size(place, SWITCH);
         let switch = id.with("switch");
-        hold(ui, switch);
-        if show_switch(ui, place, switch, &format!("{name}, {state}"), on, cx) {
+        hold(ui, switch, first);
+        let (response, turned) = show_switch(ui, place, switch, &spoken, on, cx);
+        reveal(ui, rect, &response);
+        if turned {
             cx.intents.push(ChatIntent::SwitchServer {
                 server: server.id.clone(),
                 on: !on,
             });
         }
         right = place.left() - 9.0;
+    } else {
+        read(ui, rect, id.with("row"), &spoken, first, cx);
     }
     if server.can_reconnect && !server.is_changing() {
         let again = "Reconnect";
@@ -295,9 +314,9 @@ fn show_server(
         let place = egui::pos2(right - size.x, center - size.y / 2.0);
         let place = Rect::from_min_size(place, size);
         let button = id.with("reconnect");
-        hold(ui, button);
         let label = format!("Reconnect {name}");
         let (response, pressed) = row_button(ui, place, button, &label, cx);
+        reveal(ui, rect, &response);
         let radius = CornerRadius::same(6);
         let lit = response.hovered() || response.has_focus();
         let fill = if lit { kit::UNLIT } else { kit::MENU_LINE };
@@ -310,6 +329,9 @@ fn show_server(
         if pressed {
             cx.intents
                 .push(ChatIntent::ReconnectServer(server.id.clone()));
+            // This control goes away.
+            let next = if can_switch { "switch" } else { "row" };
+            ui.memory_mut(|memory| memory.request_focus(id.with(next)));
         }
         right = place.left() - 9.0;
     }
@@ -329,15 +351,46 @@ fn show_server(
     };
     let at = egui::pos2(left, center);
     kit::text(ui, at, &name, kit::font(13.5), color, end - left);
-    let error = server.error.as_ref();
-    let error = error.filter(|_| server.state != ServerState::Connected);
     if let Some(error) = error {
-        response.on_hover_text(one_line(error, 400));
+        response.on_hover_text(error);
     }
 }
 
-/// Returns whether it was turned.
-fn show_switch(ui: &Ui, rect: Rect, id: Id, name: &str, on: bool, cx: &mut Cx<'_>) -> bool {
+/// Gives the keyboard to the first control of a panel that just opened.
+fn hold(ui: &Ui, id: Id, first: &mut bool) {
+    if std::mem::take(first) {
+        ui.memory_mut(|memory| memory.request_focus(id));
+    }
+}
+
+/// Brings the row on screen whose control got the keyboard.
+fn reveal(ui: &Ui, row: Rect, control: &egui::Response) {
+    if control.gained_focus() {
+        ui.scroll_to_rect_animation(row, None, egui::style::ScrollAnimation::none());
+    }
+}
+
+/// A row without a control: the keyboard and a screen reader reach it too.
+fn read(ui: &Ui, rect: Rect, id: Id, words: &str, first: &mut bool, cx: &mut Cx<'_>) {
+    let response = ui.interact(rect, id, Sense::focusable_noninteractive());
+    cx.stop(id);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ListItem, true, words));
+    hold(ui, id, first);
+    reveal(ui, rect, &response);
+    if response.has_focus() {
+        theme::paint_inside_focus_ring(ui.painter(), rect, CornerRadius::same(8));
+    }
+}
+
+/// Returns also whether it was turned.
+fn show_switch(
+    ui: &Ui,
+    rect: Rect,
+    id: Id,
+    name: &str,
+    on: bool,
+    cx: &mut Cx<'_>,
+) -> (egui::Response, bool) {
     // It is small: the room around it belongs to it.
     let (response, pressed) = row_button(ui, rect.expand2(egui::vec2(8.0, 8.0)), id, name, cx);
     let role = egui::Role::Switch;
@@ -365,7 +418,7 @@ fn show_switch(ui: &Ui, rect: Rect, id: Id, name: &str, on: bool, cx: &mut Cx<'_
     if response.has_focus() {
         theme::paint_inside_focus_ring(ui.painter(), rect.expand(3.0), CornerRadius::same(11));
     }
-    pressed
+    (response, pressed)
 }
 
 /// Says that a change waits, with the way to have it now.

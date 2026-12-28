@@ -64,7 +64,7 @@ Agent Desktop lets the agent of a conversation read and operate the applications
   - Your messages go to the agent, and the agent sends them to its provider, as in its own interface. Made sends them nowhere else.
   - Messages, tool output, questions, answers and text you have not sent are not written to Made's files, logs or diagnostics.
   - So that the session list can show Claude Code conversations that you began in the chat, Made keeps their identifiers, at most the latest 1,000, in its private settings. For a copy of a conversation that you made there, it also keeps the identifiers of the original and of the message where the copy begins, for at most the latest 200 copies. It keeps nothing else of them.
-  - The chat shows the names and states of the agent's MCP servers and keeps them in memory only. When you turn one on or off, Made asks the agent to do it, and the agent saves it as it does in its own interface.
+  - The chat shows the name and state of each of the agent's MCP servers, how many tools it has and, in plain words, why it failed, and keeps this in memory only. When you turn one on or off, Made asks the agent to do it, and the agent saves it as it does in its own interface.
   - An image from the web in an answer is requested only when you ask to see it.
 
 ## More Information and Contact

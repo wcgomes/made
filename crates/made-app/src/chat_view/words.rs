@@ -235,7 +235,8 @@ pub(super) fn quiet_calls<'a>(items: impl Iterator<Item = &'a Item>) -> String {
 }
 
 /// The date and time of `at`, how long ago that is, and how long it took.
-pub(super) fn when(at: SystemTime, now: SystemTime, took: Option<Duration>) -> String {
+/// Also the seconds until these words change.
+pub(super) fn when(at: SystemTime, now: SystemTime, took: Option<Duration>) -> (String, u64) {
     const DAY: u64 = 24 * 3600;
     let since = at
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -243,16 +244,19 @@ pub(super) fn when(at: SystemTime, now: SystemTime, took: Option<Duration>) -> S
     let date = i64::try_from(since.as_millis()).unwrap_or_default();
     let date = full_time(date, &TimeZone::system());
     let ago = now.duration_since(at).unwrap_or_default().as_secs();
-    let ago = match ago {
-        0..60 => "just now".to_owned(),
-        60..DAY => format!("{} ago", elapsed(ago).0),
-        _ if ago < 2 * DAY => "1 day ago".to_owned(),
-        _ => format!("{} days ago", ago / DAY),
+    let (ago, left) = match ago {
+        0..60 => ("just now".to_owned(), 60 - ago),
+        60..DAY => {
+            let (words, left) = elapsed(ago);
+            (format!("{words} ago"), left)
+        }
+        _ if ago < 2 * DAY => ("1 day ago".to_owned(), DAY - ago % DAY),
+        _ => (format!("{} days ago", ago / DAY), DAY - ago % DAY),
     };
     let took = took.map_or(String::new(), |took| {
         format!(" · took {}", elapsed(took.as_secs().max(1)).0)
     });
-    format!("{date} · {ago}{took}")
+    (format!("{date} · {ago}{took}"), left)
 }
 
 /// Time as `8 s`, `3 min` or `2 h 5 min`, and seconds until it reads

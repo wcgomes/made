@@ -6,7 +6,7 @@ use serde_json::Value;
 use super::{words, Ours, Phase, Session};
 use crate::acp::Query;
 use crate::watch::refused;
-use crate::{ChatError, Kept, Reason, ServerId, ServerState, Servers, Switch, Text};
+use crate::{ChatError, Kept, Reason, Server, ServerId, ServerState, Servers, Switch, Text};
 
 impl Session {
     /// Asks for the servers when it is time to.
@@ -34,12 +34,37 @@ impl Session {
             return self.emit(refused(server, &Reason::Refused.into()));
         };
         self.servers.change(server.clone());
-        self.query(query, true, Ours::Server(server, on));
+        // One after the other: they may write into the same file.
+        self.switches.push_back((query, server, on));
+        if self.switches.len() == 1 {
+            self.switch_next();
+        }
+    }
+
+    fn switch_next(&mut self) {
+        if let Some((query, server, on)) = self.switches.front().cloned() {
+            self.query(query, true, Ours::Server(server, on));
+        }
     }
 
     pub(super) fn servers_told(&mut self, answer: Result<&Value, &Value>) {
-        let list = answer.ok().and_then(|answer| self.agent.listed(answer));
-        let servers = list.map(|mut list| {
+        let mut list = answer.ok().and_then(|answer| self.agent.listed(answer));
+        if let Some(list) = list
+            .as_ref()
+            .filter(|_| self.agent.lists_settings() && !self.servers.is_stale())
+        {
+            // What it does not list was not taken, whatever it answered.
+            for (id, on) in std::mem::take(&mut self.switched) {
+                let is_so = |server: &Server| (server.state != ServerState::Off) == on;
+                let known = list.iter().find(|server| server.id == id);
+                if known.is_some_and(|server| !is_so(server)) {
+                    let error = Err(Reason::Refused.into());
+                    let event = self.servers.changed(id, error);
+                    event.into_iter().for_each(|event| self.emit(event));
+                }
+            }
+        }
+        let servers = list.take().map(|mut list| {
             for server in &mut list {
                 let Some(on) = self.switched.get(&server.id).copied() else {
                     continue;
@@ -58,13 +83,9 @@ impl Session {
                 server.error = None;
                 server.after_reopening = true;
             }
-            Servers {
-                list,
-                // Both agents write it into the user's settings.
-                switch: Some(Switch {
-                    kept: Kept::Everywhere,
-                }),
-            }
+            // Both agents write it into the user's settings.
+            let kept = Kept::Everywhere;
+            Servers::new(list, Some(Switch { kept }))
         });
         for event in self.servers.listed(servers) {
             self.emit(event);
@@ -77,6 +98,8 @@ impl Session {
         on: bool,
         answer: Result<&Value, &Value>,
     ) {
+        self.switches.pop_front();
+        self.switch_next();
         let answer = match answer {
             Ok(_) => {
                 self.switched.insert(server.clone(), on);

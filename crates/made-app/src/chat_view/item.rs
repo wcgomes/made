@@ -61,6 +61,8 @@ const PAGE_SENT: f32 = 420.0;
 const COPY: f32 = 26.0;
 /// The size of the text that says when a message was.
 const WHEN: f32 = 12.0;
+/// Its middle, below the end of the message.
+const WHEN_BELOW: f32 = 8.0;
 const IMAGE_WAITING: egui::Vec2 = egui::vec2(180.0, 96.0);
 /// Text of a change that is compared in the frame; more goes to a thread.
 const COMPARE_HERE: usize = 48 * 1024;
@@ -1147,7 +1149,7 @@ impl Body {
         if let (ItemKind::User(_), Some(when)) = (&item.kind, &cx.when) {
             let end = self.rest.last().map_or(0.0, |part| part.top + part.height);
             // In the room before the answer.
-            let at = origin + egui::vec2(self.width - 2.0, end + 10.0);
+            let at = origin + egui::vec2(self.width - 2.0, end + WHEN_BELOW + 2.0);
             kit::text_before(ui, at, when, kit::font(WHEN), theme::TEXT_TERTIARY);
         }
         toggled
@@ -2588,23 +2590,17 @@ pub(super) fn user_words(user: &made_chat::UserMessage, conversation: &Conversat
 }
 
 /// Says when an answer was finished, beside the control that copies it at
-/// `place`. Without a line of its own it has a ground, as the control has.
+/// `place`: in its line, or else in the room below the answer.
 fn paint_when(ui: &Ui, words: &str, place: Rect, own_line: bool) {
-    let color = theme::TEXT_TERTIARY;
+    let (font, color) = (kit::font(WHEN), theme::TEXT_TERTIARY);
     if own_line {
         let at = egui::pos2(place.right() + 6.0, place.center().y);
         let room = ui.clip_rect().right() - at.x - 8.0;
-        kit::text(ui, at, words, kit::font(WHEN), color, room);
-        return;
+        kit::text(ui, at, words, font, color, room);
+    } else {
+        let at = egui::pos2(place.left() - 6.0, place.top() + 12.0 + WHEN_BELOW);
+        kit::text_before(ui, at, words, font, color);
     }
-    let painter = ui.painter();
-    let galley = painter.layout_no_wrap(words.to_owned(), kit::font(WHEN), color);
-    let size = egui::vec2(galley.size().x + 16.0, place.height());
-    let at = egui::pos2(place.left() - 4.0 - size.x, place.top());
-    let ground = Rect::from_min_size(at, size);
-    painter.rect_filled(ground, CornerRadius::same(7), kit::SOFT);
-    let at = ground.center() - galley.size() / 2.0;
-    painter.galley(at, galley, color);
 }
 
 /// The control that copies `text`, all of the answer in `whole` as the agent

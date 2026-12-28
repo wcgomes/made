@@ -208,6 +208,11 @@ trait Agent: Send {
     /// list.
     fn listed(&mut self, answer: &Value) -> Option<Vec<Server>>;
 
+    /// The list is what the user's settings say, not how the conversation is.
+    fn lists_settings(&self) -> bool {
+        false
+    }
+
     /// When an update of the history was made.
     fn moment(&self, _params: &Value) -> Option<SystemTime> {
         None
@@ -304,6 +309,7 @@ enum Change {
 }
 
 /// How an agent is asked for something that the protocol has no words for.
+#[derive(Clone)]
 enum Query {
     /// In the conversation.
     Ask(&'static str, Value),

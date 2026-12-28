@@ -41,7 +41,7 @@ impl Session {
             }
             (list, _) => list,
         };
-        let servers = list.map(|list| Servers { list, switch: None });
+        let servers = list.map(|list| Servers::new(list, None));
         for event in self.servers.listed(servers) {
             self.emit(event);
         }

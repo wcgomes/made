@@ -258,6 +258,30 @@ fn a_server_of_grok_is_turned_off_and_on() {
 }
 
 #[test]
+fn another_server_of_grok_stays_connected() {
+    let mut chat = Chat::new(Grok);
+    chat.tell_servers(json!([
+        session("a", true, "ready"),
+        session("b", true, "ready")
+    ]));
+    chat.until(|chat| chat.servers().is_some());
+    chat.flip("a", false);
+    let asked = chat.hear();
+    chat.respond(&asked, json!({ "result": { "ok": true } }));
+    chat.tell_servers(json!([
+        session("a", false, "ready"),
+        session("b", true, "ready")
+    ]));
+    chat.changed("a");
+    assert_eq!(
+        chat.states(),
+        [("a", ServerState::Off), ("b", ServerState::Connected)]
+    );
+    assert!(!chat.server("a").after_reopening);
+    assert_eq!(chat.conversation.servers().unwrap().ready(), 1);
+}
+
+#[test]
 fn a_server_is_told_while_messages_are_taken_back() {
     let mut chat = Chat::new(Grok);
     chat.tell_servers(json!([session("a", true, "ready")]));
@@ -390,6 +414,48 @@ fn a_server_of_antigravity_changes_when_it_opens_again() {
     chat.beside().ends(TABLE, 0);
     chat.settle();
     assert_eq!(chat.server("with a blank").state, ServerState::Off);
+}
+
+#[test]
+fn changes_of_antigravity_run_one_after_the_other_and_the_list_decides() {
+    let mut chat = Chat::with_programs();
+    let both = TABLE.replace("disabled", "enabled ");
+    chat.beside().ends(&both, 0);
+    chat.until(|chat| chat.servers().is_some());
+    chat.flip("probe-ok", false);
+    let first = chat.beside();
+    chat.flip("with a blank", false);
+    std::thread::sleep(Duration::from_millis(50));
+    let listener = chat.listener.as_ref().unwrap();
+    assert!(listener.accept().is_err(), "the first is not done");
+    first.ends("Done.", 0);
+    let second = chat.beside();
+    assert_eq!(second.arguments(), ["mcp", "disable", "with a blank"]);
+    second.ends("Done.", 0);
+    // The first change is not in the settings.
+    let list = chat.beside();
+    assert_eq!(list.arguments(), ["mcp", "list"]);
+    list.ends(TABLE, 0);
+    chat.changed("probe-ok");
+    chat.changed("with a blank");
+    assert!(chat.server("probe-ok").is_on());
+    assert!(!chat.server("probe-ok").after_reopening);
+    assert!(chat.server("probe-ok").refused().is_some());
+    assert_eq!(chat.server("with a blank").state, ServerState::Off);
+    assert!(chat.server("with a blank").refused().is_none());
+}
+
+#[test]
+fn a_change_that_hangs_ends_soon_after_the_conversation() {
+    let mut chat = Chat::with_programs();
+    chat.beside().ends(TABLE, 0);
+    chat.until(|chat| chat.servers().is_some());
+    chat.flip("probe-ok", false);
+    let change = chat.beside();
+    let begun = Instant::now();
+    drop(chat);
+    change.wait_for_end();
+    assert!(begun.elapsed() < Duration::from_secs(5));
 }
 
 #[test]

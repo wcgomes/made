@@ -261,3 +261,33 @@ fn a_refused_option_keeps_the_earlier_value_and_the_reason() {
     let refused = option.refused().unwrap();
     assert_eq!(refused.detail(), Some(&"not in your plan".into()));
 }
+
+#[test]
+fn a_list_from_before_a_change_does_not_end_the_waiting() {
+    let list = |state| {
+        Servers::new(
+            vec![Server::new("a", state)],
+            Some(Switch {
+                kept: Kept::Project,
+            }),
+        )
+    };
+    let mut chat = Chat::new(FakeAgent::silent());
+    chat.say(Event::Servers(list(ServerState::Connected)));
+    let off = chat.conversation.switch_server(&"a".into(), false);
+    chat.send(off.unwrap());
+    let is_off = |chat: &Chat| {
+        let server = &chat.conversation.servers().unwrap().list[0];
+        (server.is_changing(), server.is_on())
+    };
+    chat.say(Event::Servers(list(ServerState::Connected)));
+    assert_eq!(is_off(&chat), (true, false));
+    assert!(chat
+        .conversation
+        .switch_server(&"a".into(), false)
+        .is_none());
+    let mut answer = list(ServerState::Off);
+    answer.answers = vec!["a".into()];
+    chat.say(Event::Servers(answer));
+    assert_eq!(is_off(&chat), (false, false));
+}

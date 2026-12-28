@@ -127,7 +127,7 @@ fn a_sign_of_the_service_leads_to_another_look() {
 #[test]
 fn a_server_is_turned_off_and_on() {
     let server = Server::new();
-    let mut user = with_servers(&server, &[(NAME, "connected")]);
+    let mut user = with_servers(&server, &[(NAME, "connected"), ("other", "connected")]);
     let off = user.conversation.switch_server(&NAME.into(), false);
     server.state().held.push(format!("POST {DISCONNECT}"));
     user.act(off.unwrap());
@@ -141,10 +141,11 @@ fn a_server_is_turned_off_and_on() {
         user.conversation.title() == Some(&"Meanwhile".into())
     });
     assert!(first(&user).is_changing());
-    has(&server, &[(NAME, "disabled")]);
+    has(&server, &[(NAME, "disabled"), ("other", "connected")]);
     server.state().held.clear();
     changed(&mut user);
     assert_eq!(first(&user).state, ServerState::Off);
+    assert_eq!(told(&user)[1].1, ServerState::Connected);
     assert!(first(&user).refused().is_none());
 
     has(&server, &[(NAME, "failed")]);

@@ -336,7 +336,7 @@ An idle chat MUST run no frames, under the terms of RE-01, and MUST NOT poll. A 
 
 On the reference machine, with a conversation of 2,000 messages: drawing an arriving answer SHOULD use no more CPU than 1.2 times what Made's terminal uses for the same text at the same frame limit; 95% of the frames while scrolling, and while an answer arrives, SHOULD take less than 8 ms of work and none more than 16 ms; and the conversation SHOULD add less than 40 MB of memory without images. Memory for images and for tool output MUST be bounded.
 
-In chat mode Made MUST start no more than one process of its own choice per tab for the agent, besides those that the agent starts. That process and those it started MUST have ended 5 seconds after the tab closes, also when they do not react.
+In chat mode Made MUST start no more than one lasting process of its own choice per tab for the agent, besides those that the agent starts and short commands of the agent about its MCP servers (CV-18). That process and those it started MUST have ended 5 seconds after the tab closes, also when they do not react.
 
 #### Scenario: Idle chat
 - Given a chat with 2,000 messages, visible and idle for one second
@@ -481,7 +481,7 @@ A new artifact MUST change the number with a short highlight that does not repea
 
 Where the agent tells which MCP servers its conversation has, the chat MUST show a control beside the message field with how many of them are connected, and MUST mark it while one failed or needs a sign-in. Without a server, or without a way to ask the agent, the control MUST NOT show. It MUST open a list of the servers with the state of each as the agent tells it, with the number of tools where it tells that, and the agent's own command for this list, where it has one, MUST open the same. An agent that tells only which servers are turned on MUST have them named so, and not as connected.
 
-Where the agent offers a function or a command to turn a server on or off, the list MUST have a switch for each server that uses it, and MUST NOT have one otherwise. Made MUST NOT write any configuration of the agent itself, MUST NOT turn a server on or off without the user's action, and MUST say in the list how long the agent keeps the change and for which conversations. A change that the agent applies only when the conversation is opened again MUST be shown as waiting for that, and reopening MUST be offered while it would stop nothing. A change that the agent refuses MUST keep the earlier state and say why. A server that failed MUST offer to be connected again where the agent has a function for it. The command, address and secrets of a server MUST NOT be shown or kept.
+Where the agent offers a function or a command to turn a server on or off, the list MUST have a switch for each server that uses it, and MUST NOT have one otherwise. Made MUST NOT write any configuration of the agent itself, MUST NOT turn a server on or off without the user's action, and MUST say in the list how long the agent keeps the change and for which conversations. A change that the agent applies only when the conversation is opened again MUST be shown as waiting for that, and reopening MUST be offered while it would stop nothing. A change that the agent refuses MUST keep the earlier state and say why. A server that failed MUST offer to be connected again where the agent has a function for it. The command, address and secrets of a server MUST NOT be shown or kept, also not as part of what the agent says about a failure.
 
 #### Scenario: Turn a server off
 - Given Claude Code, OpenCode or Grok Build with two connected servers
@@ -505,7 +505,7 @@ Where the agent offers a function or a command to turn a server on or off, the l
 
 ### Requirement: Time of a message (CV-19)
 
-While the user points at one of their messages or at an answer, the chat MUST show the date and time at which it was sent or finished and how long ago that was, and at the last answer to a message also how long it took since that message. For a message from the stored conversation the time MUST be the one that the agent keeps; where nobody knows it, the chat MUST show nothing. Showing a time MUST NOT move anything in the conversation.
+While the user points at one of their messages or at an answer, the chat MUST show at its end the date and time at which it was sent or finished and how long ago that was, and at the last answer to a message also how long it took since that message. For a message from the stored conversation the time MUST be the one that the agent keeps; where nobody knows it, the chat MUST show nothing. Showing a time MUST NOT move or cover anything in the conversation.
 
 #### Scenario: Look at an earlier answer
 - Given a conversation of yesterday whose agent keeps the times of its messages

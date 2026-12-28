@@ -9,13 +9,10 @@ use crate::{Kept, Server, ServerState, Servers, Switch, Text};
 /// and its address, which nobody here takes.
 pub(super) fn read(body: &Value) -> Option<Servers> {
     let list = body.get("mcpServers")?.as_array()?;
-    Some(Servers {
-        list: list.iter().filter_map(server).collect(),
-        // It keeps them with the project.
-        switch: Some(Switch {
-            kept: Kept::Project,
-        }),
-    })
+    // It keeps them with the project.
+    let kept = Kept::Project;
+    let list = list.iter().filter_map(server).collect();
+    Some(Servers::new(list, Some(Switch { kept })))
 }
 
 fn server(told: &Value) -> Option<Server> {

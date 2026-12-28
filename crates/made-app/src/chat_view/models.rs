@@ -642,6 +642,9 @@ impl Row<'_> {
             } else {
                 ui.painter().galley(at, price, theme::TEXT_TERTIARY);
             }
+        }
+        if self.prices > 0.0 {
+            // Also without a price, so that the sizes stand below each other.
             right -= self.prices + APART;
         }
         if let Some(size) = self.value.model.context {

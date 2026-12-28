@@ -79,7 +79,8 @@ impl Watch {
     pub(crate) fn reason(&mut self, server: ServerId, reason: Option<Text>) {
         match reason {
             Some(reason) if self.reasons.len() < MOST => {
-                self.reasons.insert(server, cut(&reason, ERROR));
+                let reason = said(&reason, &server);
+                self.reasons.insert(server, reason);
             }
             _ => drop(self.reasons.remove(&server)),
         }
@@ -100,6 +101,11 @@ impl Watch {
     pub(crate) fn wait(&self) -> Option<Instant> {
         let is_free = !self.asking && self.changing.is_empty();
         self.next.filter(|_| is_free)
+    }
+
+    /// Whether the answer to come is from before a change.
+    pub(crate) fn is_stale(&self) -> bool {
+        self.stale
     }
 
     /// Whether the agent has told about its servers.
@@ -128,7 +134,10 @@ impl Watch {
                 self.ask();
                 None
             }
-            Err(error) => Some(refused(server, &error)),
+            Err(error) => {
+                self.changed.retain(|known| *known != server);
+                Some(refused(server, &error))
+            }
         }
     }
 
@@ -158,6 +167,7 @@ impl Watch {
             return Vec::new();
         }
         self.told = Some(servers.clone());
+        servers.answers = changed;
         vec![Event::Servers(servers)]
     }
 
@@ -180,11 +190,9 @@ impl Watch {
             if server.state == ServerState::Failed && server.error.is_none() {
                 server.error = self.reasons.get(&server.id).cloned();
             }
-            server.error = server
-                .error
-                .take()
-                .filter(|error| !error.trim().is_empty())
-                .map(|error| cut(&error, ERROR));
+            let error = server.error.take();
+            let error = error.map(|error| said(&error, &server.id));
+            server.error = error.filter(|error| !error.is_empty());
         }
     }
 }
@@ -192,12 +200,35 @@ impl Watch {
 /// The answer to a change that did not happen.
 pub(crate) fn refused(server: ServerId, error: &ChatError) -> Event {
     let reason = error.reason().clone();
-    let words = error.detail().filter(|words| !words.trim().is_empty());
-    let error = match words {
-        Some(words) => ChatError::with_detail(reason, cut(words, ERROR)),
+    let words = error.detail().map(|words| said(words, &server));
+    let error = match words.filter(|words| !words.is_empty()) {
+        Some(words) => ChatError::with_detail(reason, words),
         None => reason.into(),
     };
     Event::ServerRefused { server, error }
+}
+
+/// What the agent says about a failure of `server`, or nothing when that may
+/// hold more than plain words: an address with a key in it, a path, or the
+/// command that starts the server is not for the screen.
+fn said(text: &Text, server: &ServerId) -> Text {
+    let words = text.trim().replace(server.as_str(), "");
+    let is_plain = |word: &str| {
+        let word = word.trim_matches(|sign: char| ".,:;!?()'\"`".contains(sign));
+        let is_number = word.len() <= 5 && word.bytes().all(|sign| sign.is_ascii_digit());
+        let is_word = word.chars().count() <= 20
+            && word
+                .chars()
+                .all(|sign| sign.is_alphabetic() || "'-".contains(sign));
+        let tells_program = ["spawn", "command", "exec"];
+        let word_is = word.to_lowercase();
+        (is_number || is_word) && !tells_program.contains(&word_is.as_str())
+    };
+    if words.split_whitespace().all(is_plain) {
+        cut(&text.trim().into(), ERROR)
+    } else {
+        Text::default()
+    }
 }
 
 fn cut(text: &Text, most: usize) -> Text {
@@ -213,15 +244,10 @@ mod tests {
     use crate::{Kept, Switch};
 
     fn list(servers: &[(&str, ServerState)]) -> Servers {
-        Servers {
-            list: servers
-                .iter()
-                .map(|(name, state)| Server::new(*name, *state))
-                .collect(),
-            switch: Some(Switch {
-                kept: Kept::Project,
-            }),
-        }
+        let servers = servers.iter();
+        let list = servers.map(|(name, state)| Server::new(*name, *state));
+        let kept = Kept::Project;
+        Servers::new(list.collect(), Some(Switch { kept }))
     }
 
     #[test]
@@ -293,14 +319,11 @@ mod tests {
             .map(|number| Server::new(format!("s{number}"), ServerState::Failed))
             .collect();
         servers[0].name = "é".repeat(5000).into();
-        servers[1].error = Some("é".repeat(5000).into());
+        servers[1].error = Some("é é ".repeat(5000).into());
         servers[2].id = "s3".into();
         let mut watch = Watch::default();
         watch.reason("s4".into(), Some("Why".into()));
-        let events = watch.listed(Some(Servers {
-            list: servers,
-            switch: None,
-        }));
+        let events = watch.listed(Some(Servers::new(servers, None)));
         let [Event::Servers(Servers { list, .. })] = &events[..] else {
             panic!("{events:?}");
         };
@@ -310,5 +333,30 @@ mod tests {
         assert_eq!(error(1).unwrap().chars().count(), ERROR);
         assert_eq!(list[3].id.as_str(), "s4", "each has its own name");
         assert_eq!(error(3).unwrap().as_str(), "Why");
+    }
+
+    #[test]
+    fn only_plain_words_about_a_failure_are_told() {
+        let said = |text: &str| said(&text.into(), &"my-server2".into()).into_string();
+        for plain in [
+            "Connection closed",
+            "Connection closed: MCP server process exited with code 1",
+            "Server not found: my-server2",
+            "server 'my-server2' not found in config",
+            "HTTP 401 (Unauthorized)",
+        ] {
+            assert_eq!(said(plain), plain);
+        }
+        for more in [
+            "error sending request for url (https://mcp.example.test/sse?api_key=MARKER)",
+            "connect to mcp.example.test failed",
+            "spawn npx ENOENT",
+            "command not found: npx",
+            "No such file: /home/me/server",
+            "Bad key sk-MARKER123",
+            "TOKEN=MARKER is not valid",
+        ] {
+            assert_eq!(said(more), "", "{more}");
+        }
     }
 }

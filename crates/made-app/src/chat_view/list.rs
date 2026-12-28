@@ -128,18 +128,23 @@ struct Placed {
 }
 
 /// When an item was sent or finished, and for the last answer to a message
-/// how long the agent took.
-fn when(items: &VecDeque<Item>, index: usize) -> Option<String> {
+/// how long the agent took. Also the seconds until these words change.
+fn when(items: &VecDeque<Item>, index: usize, works: bool) -> Option<(String, u64)> {
     let item = &items[index];
     let at = item.at?;
     let is_user = |item: &Item| matches!(item.kind, ItemKind::User(_));
-    let last = items.get(index + 1).is_none_or(is_user);
-    let took = (last && !is_user(item)).then(|| {
-        let mut before = items.range(..index).rev();
-        let asked = before.find(|item| is_user(item))?.at?;
-        at.duration_since(asked).ok()
-    });
-    Some(super::words::when(at, SystemTime::now(), took.flatten()))
+    let took = || {
+        let asked = items.range(..index).rev().find(|item| is_user(item))?.at?;
+        let after = |item: &&Item| matches!(item.kind, ItemKind::User(_) | ItemKind::Answer(_));
+        let is_last = match items.range(index + 1..).find(after) {
+            Some(next) => is_user(next),
+            // More may come.
+            None => !works,
+        };
+        at.duration_since(asked).ok().filter(|_| is_last)
+    };
+    let took = if is_user(item) { None } else { took() };
+    Some(words::when(at, SystemTime::now(), took))
 }
 
 /// Something that comes on screen at the wish of the user.
@@ -990,9 +995,11 @@ impl Thread {
             if matches!(item.kind, ItemKind::User(_) | ItemKind::Answer(_)) {
                 let size = egui::vec2(self.width, row.height - row.above);
                 if ui.rect_contains_pointer(Rect::from_min_size(origin, size)) {
-                    cx.when = when(source.items, *index);
-                    // How long ago it was goes on.
-                    ui.ctx().request_repaint_after(Duration::from_secs(30));
+                    let works = *cx.conversation.activity() == Activity::Working;
+                    if let Some((words, left)) = when(source.items, *index, works) {
+                        cx.when = Some(words);
+                        ui.ctx().request_repaint_after(Duration::from_secs(left));
+                    }
                 }
             }
             let toggled = body.paint(ui, item, origin, open, cx);

@@ -81,12 +81,9 @@ impl Worker {
 /// `None` when it is no list.
 fn read(answer: &Value) -> Option<Servers> {
     let list = answer["data"].as_array()?;
-    Some(Servers {
-        list: list.iter().filter_map(server).collect(),
-        switch: Some(Switch {
-            kept: Kept::UntilRestart,
-        }),
-    })
+    let kept = Kept::UntilRestart;
+    let list = list.iter().filter_map(server).collect();
+    Some(Servers::new(list, Some(Switch { kept })))
 }
 
 fn server(told: &Value) -> Option<Server> {

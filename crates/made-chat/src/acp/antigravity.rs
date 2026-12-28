@@ -261,6 +261,10 @@ impl Agent for Antigravity {
         Some(Query::Run(["mcp", verb, name].map(str::to_owned).to_vec()))
     }
 
+    fn lists_settings(&self) -> bool {
+        true
+    }
+
     fn listed(&mut self, answer: &Value) -> Option<Vec<Server>> {
         let mut list = servers(beside::text(answer)?)?;
         let is_on = |server: &Server| server.state == ServerState::On;

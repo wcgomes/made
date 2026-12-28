@@ -1,11 +1,13 @@
 //! The engine of one conversation: what the agent says becomes events, what
 //! the user does becomes messages to it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime};
+
+use super::Query;
 
 use base64::prelude::{Engine as _, BASE64_STANDARD};
 use serde_json::{json, Value};
@@ -96,6 +98,7 @@ pub(super) fn run(
         context: None,
         servers: Watch::default(),
         switched: HashMap::new(),
+        switches: VecDeque::new(),
         moment: None,
     };
     let hello = json!({
@@ -263,6 +266,8 @@ struct Session {
     servers: Watch,
     /// Servers that were turned on or off here, until the agent shows it.
     switched: HashMap<ServerId, bool>,
+    /// What the agent was asked to turn on or off, and what waits for that.
+    switches: VecDeque<(Query, ServerId, bool)>,
     /// When what the history is telling was, where the agent says so.
     moment: Option<SystemTime>,
 }

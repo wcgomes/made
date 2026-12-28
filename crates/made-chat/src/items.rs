@@ -14,6 +14,8 @@ pub const MAX_IMAGES: usize = 128 * 1024 * 1024;
 
 #[derive(Default)]
 pub(crate) struct Items {
+    /// The time of what the agent is telling, see [`Items::date`].
+    pub(crate) now: Option<SystemTime>,
     main: List,
     tasks: HashMap<TaskId, List>,
     index: HashMap<ItemId, Place>,
@@ -189,6 +191,7 @@ impl Items {
         item.state = state;
         let parent = item.parent.clone();
         self.track(id, state);
+        self.date(id, self.now);
         Some(ItemChange {
             id: id.clone(),
             parent,

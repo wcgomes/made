@@ -28,35 +28,30 @@ pub(super) fn told(kept: Option<Kept>) -> Event {
     };
     let mut figma = server("figma", ServerState::Failed);
     figma.error = Some("Connection closed".into());
-    Event::Servers(Servers {
-        list: vec![
-            with("sentry", 12),
-            with("context7", 2),
-            with("github", 41),
-            with("clock", 1),
-            figma,
-            server("notion", ServerState::NeedsSignIn),
-            server("postgres", ServerState::Connecting),
-            server("playwright", ServerState::Off),
-        ],
-        switch: kept.map(|kept| Switch { kept }),
-    })
+    let list = vec![
+        with("sentry", 12),
+        with("context7", 2),
+        with("github", 41),
+        with("clock", 1),
+        figma,
+        server("notion", ServerState::NeedsSignIn),
+        server("postgres", ServerState::Connecting),
+        server("playwright", ServerState::Off),
+    ];
+    Event::Servers(Servers::new(list, kept.map(|kept| Switch { kept })))
 }
 
 /// Those of an agent that tells only what is turned on.
 pub(super) fn plain() -> Event {
     let mut postgres = server("postgres", ServerState::Off);
     postgres.after_reopening = true;
-    Event::Servers(Servers {
-        list: vec![
-            server("github", ServerState::On),
-            server("linear", ServerState::On),
-            postgres,
-        ],
-        switch: Some(Switch {
-            kept: Kept::Everywhere,
-        }),
-    })
+    let list = vec![
+        server("github", ServerState::On),
+        server("linear", ServerState::On),
+        postgres,
+    ];
+    let kept = Kept::Everywhere;
+    Event::Servers(Servers::new(list, Some(Switch { kept })))
 }
 
 fn bench(servers: Event) -> Bench {
@@ -90,10 +85,7 @@ fn the_control_tells_how_many_are_connected_and_what_is_wrong() {
 
 #[test]
 fn an_agent_without_servers_has_no_control_until_its_command_asks() {
-    let mut bench = bench(Event::Servers(Servers {
-        list: Vec::new(),
-        switch: None,
-    }));
+    let mut bench = bench(Event::Servers(Servers::new(Vec::new(), None)));
     assert!(bench.control("MCP servers").is_none());
     let mut capabilities = capabilities();
     capabilities.own = OwnFunctions {
@@ -176,6 +168,7 @@ fn one_that_failed_is_connected_again() {
         Some(ChatIntent::ReconnectServer(server)) if server.as_str() == "figma"
     ));
     assert!(bench.control("Reconnect figma").is_none());
+    assert_eq!(bench.focused_name(), "figma, Connecting…");
 }
 
 #[test]
@@ -183,7 +176,35 @@ fn an_agent_that_lets_nobody_switch_only_shows_them() {
     let mut bench = bench(told(None));
     bench.press("MCP servers");
     bench.at("12 tools");
-    assert!(bench.control("github, ").is_none());
+    let row = bench.control("github, ").expect("to be read");
+    assert_eq!(row.role, accesskit::Role::ListItem, "no switch");
+    assert!(!bench
+        .controls
+        .iter()
+        .any(|it| it.role == accesskit::Role::Switch));
+}
+
+#[test]
+fn a_list_without_switches_is_read_and_scrolled_with_the_keyboard() {
+    let list = (1..=14).map(|at| server(&format!("s{at}"), ServerState::Connected));
+    let mut bench = Bench::with(Vec::new());
+    bench.size = egui::vec2(420.0, 442.0);
+    bench.say(Event::Servers(Servers::new(list.collect(), None)));
+    bench.frames(2);
+    bench.press("MCP servers");
+    bench.frames(3);
+    assert_eq!(bench.focused_name(), "s1, Connected");
+    for _ in 1..14 {
+        bench.key(Key::Tab);
+    }
+    bench.frames(3);
+    assert_eq!(bench.focused_name(), "s14, Connected");
+    let row = bench.at("s14");
+    let button = bench.control("MCP servers").unwrap().rect;
+    assert!(row.bottom() < button.top(), "it came on screen: {row:?}");
+    bench.key(Key::Escape);
+    bench.frames(2);
+    assert_eq!(bench.focused_name(), "MCP servers: 14 of 14 connected");
 }
 
 #[test]
@@ -196,6 +217,14 @@ fn a_change_that_waits_offers_to_reopen_when_nothing_would_stop() {
     bench.at("once the agent has finished");
     assert!(bench.control("Reopen").is_none());
     bench.say(Event::Activity(Activity::Idle(Outcome::None)));
+    let task = made_chat::Task::new("t", made_chat::TaskKind::Command("sleep 9".into()), "Watch");
+    bench.say(Event::Task(task.clone()));
+    bench.frames(2);
+    assert!(bench.control("Reopen").is_none(), "a command runs");
+    bench.say(Event::Task(made_chat::Task {
+        state: made_chat::TaskState::Done,
+        ..task
+    }));
     bench.frames(2);
     bench.press("Reopen");
     assert!(matches!(wants(&bench).last(), Some(ChatIntent::Reopen)));
@@ -205,6 +234,7 @@ fn a_change_that_waits_offers_to_reopen_when_nothing_would_stop() {
 fn the_keyboard_reaches_the_switches_and_escape_closes() {
     let mut bench = bench(told(Some(Kept::UntilRestart)));
     bench.press("MCP servers");
+    bench.at("For this folder, until Agent restarts");
     bench.frames(3);
     assert_eq!(bench.focused_name(), "sentry, 12 tools");
     bench.key(Key::Space);
@@ -251,7 +281,60 @@ fn a_message_tells_when_it_was_while_it_is_pointed_at() {
     assert!(!bench.has("took"), "another answer follows");
     point(&mut bench, "It holds 40 items.");
     bench.at(" · 2 h 59 min ago · took 48 s");
+    // It changes nothing until the words do.
+    bench.frames(60);
+    assert!(bench.delay > Duration::from_secs(1), "{:?}", bench.delay);
     // Nobody knows when these were.
     point(&mut bench, "Ten minutes.");
     assert!(!bench.has(" ago"));
+}
+
+#[test]
+fn how_long_it_took_shows_at_the_last_answer_only() {
+    let mut tool = call(
+        "c",
+        Tool::new(ToolUse::Other("look".into())),
+        ItemState::Done,
+    );
+    tool.at = ago(100);
+    let items = vec![
+        user("u", "Look at it").at(ago(200)),
+        answer("a1", "I look at it.", ItemState::Done).at(ago(150)),
+        tool,
+    ];
+    let mut bench = Bench::with(items);
+    let point = |bench: &mut Bench| {
+        let at = bench.at("I look at it.").center();
+        bench.frame(vec![egui::Event::PointerMoved(at)]);
+        bench.frames(2);
+    };
+    bench.say(Event::Activity(Activity::Working));
+    point(&mut bench);
+    bench.at("2 min ago");
+    assert!(!bench.has("took"), "more may come");
+    bench.say(Event::Activity(Activity::Idle(Outcome::Completed)));
+    point(&mut bench);
+    bench.at("took 50 s");
+}
+
+#[test]
+fn a_time_covers_no_text() {
+    let long = "The cache holds the items that were used last and drops the oldest. ".repeat(8);
+    let mut bench = Bench::with(vec![
+        user("u", "Tell").at(ago(200)),
+        answer("a1", &long, ItemState::Done).at(ago(150)),
+        answer("a2", "That is all.", ItemState::Done).at(ago(100)),
+    ]);
+    let first = bench.at("The cache holds");
+    bench.frame(vec![egui::Event::PointerMoved(first.center())]);
+    bench.frames(2);
+    let time = bench.at("2 min ago");
+    let texts = bench
+        .texts
+        .iter()
+        .filter(|text| !text.text.contains(" ago"));
+    for text in texts {
+        let over = text.rect.shrink(1.0).intersects(time.shrink(1.0));
+        assert!(!over, "{:?} over {:?}", time, text.text);
+    }
 }

@@ -9,6 +9,9 @@ pub struct Servers {
     pub list: Vec<Server>,
     /// `None` where the agent lets nobody turn a server on or off.
     pub switch: Option<Switch>,
+    /// Servers whose change it answers: it is from after the agent has done
+    /// that. The user goes on waiting for the change of any other.
+    pub answers: Vec<ServerId>,
 }
 
 /// What turning a server on or off does. It is the agent's own function, and
@@ -93,6 +96,14 @@ impl Server {
 }
 
 impl Servers {
+    pub fn new(list: Vec<Server>, switch: Option<Switch>) -> Self {
+        Self {
+            list,
+            switch,
+            answers: Vec::new(),
+        }
+    }
+
     /// How many work, or are on where the agent tells no more.
     pub fn ready(&self) -> usize {
         let ready = |server: &&Server| {
@@ -101,13 +112,20 @@ impl Servers {
         self.list.iter().filter(ready).count()
     }
 
-    /// Why a change did not happen stays until the server is another way or
-    /// the user tries again.
-    pub(crate) fn keep_refusals(&mut self, before: &Self) {
+    /// What the user waits for goes on until it is answered. Why a change did
+    /// not happen stays until the server is another way or the user tries
+    /// again.
+    pub(crate) fn go_on_from(&mut self, before: &Self) {
+        let answers = std::mem::take(&mut self.answers);
         for server in &mut self.list {
             let mut before = before.list.iter();
-            let known = before.find(|known| known.id == server.id);
-            if let Some(known) = known.filter(|known| known.state == server.state) {
+            let Some(known) = before.find(|known| known.id == server.id) else {
+                continue;
+            };
+            if !answers.contains(&server.id) {
+                server.changing = known.changing;
+            }
+            if known.state == server.state {
                 server.refused.clone_from(&known.refused);
             }
         }

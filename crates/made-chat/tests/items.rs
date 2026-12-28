@@ -243,3 +243,30 @@ fn a_background_command_shows_output_and_stops_only_where_the_agent_allows_it() 
     assert_eq!(chat.task(&id).unwrap().state, TaskState::Lost);
     assert_eq!(chat.stop_task(&id), None);
 }
+
+#[test]
+fn what_happens_now_has_the_time_and_a_history_only_its_own() {
+    let at = |seconds| Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds));
+    let answer = |id: &str, state| Item::new(id, ItemKind::Answer(AnswerText::default()), state);
+    let mut chat = Conversation::new();
+    chat.tell_time(at(10).unwrap());
+    chat.apply(Event::History {
+        parent: None,
+        items: vec![
+            answer("old", ItemState::Done),
+            answer("told", ItemState::Done).at(at(3)),
+        ],
+        more: false,
+    });
+    chat.apply(Event::Activity(Activity::Working));
+    chat.apply(Event::Item(answer("done", ItemState::Running)));
+    chat.apply(Event::Item(answer("stopped", ItemState::Running)));
+    chat.tell_time(at(20).unwrap());
+    chat.apply(Event::Item(answer("done", ItemState::Done)));
+    chat.tell_time(at(30).unwrap());
+    // A repeated report does not make it later.
+    chat.apply(Event::Item(answer("done", ItemState::Done)));
+    chat.apply(Event::Activity(Activity::Idle(Outcome::Stopped)));
+    let times: Vec<_> = chat.items(None).iter().map(|item| item.at).collect();
+    assert_eq!(times, [None, at(3), at(20), at(30)]);
+}

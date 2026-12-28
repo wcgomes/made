@@ -41,8 +41,6 @@ pub struct Conversation {
     options: Vec<AgentOption>,
     commands: Vec<Command>,
     servers: Option<Servers>,
-    /// See [`Conversation::tell_time`].
-    now: Option<SystemTime>,
     queue: Vec<Queued>,
     prompts: u64,
     context: Option<ContextUse>,
@@ -130,7 +128,6 @@ impl Conversation {
             options: Vec::new(),
             commands: Vec::new(),
             servers: None,
-            now: None,
             queue: Vec::new(),
             prompts: 0,
             context: None,
@@ -617,7 +614,7 @@ impl Conversation {
     /// The time at which the next events arrived, for items whose time the
     /// agent leaves out.
     pub fn tell_time(&mut self, now: SystemTime) {
-        self.now = Some(now);
+        self.items.now = Some(now);
     }
 
     /// Applies an event and says what changed.
@@ -672,13 +669,12 @@ impl Conversation {
             Event::Item(item) => {
                 let id = item.id.clone();
                 change.items.extend(self.items.put(item));
-                self.items.date(&id, self.now);
+                self.items.date(&id, self.items.now);
                 change.items.extend(self.items.limit_images());
             }
             Event::Append { id, text } => change.items.extend(self.items.append(&id, &text)),
             Event::ItemState { id, state } => {
                 change.items.extend(self.items.set_state(&id, state));
-                self.items.date(&id, self.now);
             }
             Event::Task(task) => return self.put_task(task),
             Event::TaskOutput { id, text } => {
@@ -737,7 +733,7 @@ impl Conversation {
             Event::Commands(commands) => change.commands = replace(&mut self.commands, commands),
             Event::Servers(mut servers) => {
                 if let Some(known) = &self.servers {
-                    servers.keep_refusals(known);
+                    servers.go_on_from(known);
                 }
                 change.servers = replace(&mut self.servers, Some(servers));
             }

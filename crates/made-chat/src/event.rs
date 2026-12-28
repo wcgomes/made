@@ -24,7 +24,8 @@ use crate::{
 ///   agent says so. It always carries the complete list. An
 ///   `Action::ListServers` brings a list, unless it is the one that is known.
 ///   A `SwitchServer` or `ReconnectServer` is answered by exactly one
-///   [`Event::ServerRefused`] or by a list from after the agent has done it.
+///   [`Event::ServerRefused`] or by a list from after the agent has done
+///   it, which names the server in `answers`.
 ///   Without a way to ask the agent there is no list.
 /// - **Times:** an item in a history has [`Item::at`] where the agent keeps
 ///   it. A live item may leave it out.
