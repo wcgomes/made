@@ -2208,6 +2208,23 @@ impl Workbench {
         }
     }
 
+    /// The view of the conversation that the tab shows and that goes on.
+    pub(super) fn live_chat(&self) -> Option<&ChatView> {
+        let live = matches!(self.content(), super::Content::Chat { live: true });
+        self.modes
+            .chat
+            .as_ref()
+            .filter(|_| live)
+            .map(|chat| &chat.view)
+    }
+
+    pub(super) fn show_artifacts(&mut self, ui: &egui::Ui, rect: egui::Rect, id: egui::Id) {
+        let active = self.visible && self.modes.ask.is_none();
+        if let Some(chat) = self.modes.chat.as_mut() {
+            chat.view.show_artifacts(ui, rect, id, active);
+        }
+    }
+
     /// Give the keyboard to the message field, when the chat has the tab.
     pub(crate) fn focus_chat(&mut self) -> bool {
         if self.modes.mode != TabMode::Chat {

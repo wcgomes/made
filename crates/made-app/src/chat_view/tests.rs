@@ -18,6 +18,7 @@ use made_chat::{
 use super::{ChatContext, ChatIntent, ChatView};
 use crate::theme;
 
+mod artifacts;
 mod asked;
 mod costs;
 mod pictures;
@@ -42,7 +43,8 @@ fn texts(output: &egui::FullOutput) -> Vec<Painted> {
         match shape {
             Shape::Vec(shapes) => shapes.iter().for_each(|shape| visit(shape, clip, found)),
             Shape::Text(text) => {
-                let rect = Rect::from_min_size(text.pos, text.galley.size());
+                // Text at the right of its place begins left of its position.
+                let rect = text.galley.rect.translate(text.pos.to_vec2());
                 if clip.intersects(rect) {
                     found.push(Painted {
                         text: text.galley.job.text.clone(),
@@ -70,6 +72,18 @@ struct Control {
     rect: Rect,
 }
 
+/// Draws the control that the tab draws over the chat, left of the switch and
+/// the globe.
+fn show_top(view: &mut ChatView, ui: &egui::Ui, active: bool) {
+    let Some(width) = view.artifacts_width(ui).filter(|_| !view.is_filled()) else {
+        return;
+    };
+    let corner = ui.max_rect().right_top();
+    let at = corner + egui::vec2(-58.0 - width, 6.0);
+    let rect = Rect::from_min_size(at, egui::vec2(width, 24.0));
+    view.show_artifacts(ui, rect, Id::unique("artifacts"), active);
+}
+
 /// The tab around one chat.
 struct Bench {
     ctx: egui::Context,
@@ -85,6 +99,8 @@ struct Bench {
     files_for: String,
     browser: bool,
     active: bool,
+    /// Where the agent works.
+    folder: PathBuf,
     /// What the agent calls an image in a text.
     form: &'static str,
     /// Everything the user wanted, in order.
@@ -127,6 +143,7 @@ impl Bench {
             files_for: String::new(),
             browser: true,
             active: true,
+            folder: FOLDER.into(),
             form: "Image #",
             intents: Vec::new(),
             texts: Vec::new(),
@@ -201,7 +218,7 @@ impl Bench {
             focused: true,
             ..raw
         };
-        let folder = PathBuf::from(FOLDER);
+        let folder = self.folder.clone();
         let mut intents = Vec::new();
         let output = self.ctx.run_ui(raw, |ui| {
             theme::track_focus_visible(ui.ctx());
@@ -219,6 +236,7 @@ impl Bench {
                 image_form: self.form,
             };
             intents.extend(self.view.show(&mut ui, &self.chat, &context));
+            show_top(&mut self.view, &ui, self.active);
         });
         self.read(output);
         for intent in intents {

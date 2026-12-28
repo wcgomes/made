@@ -21,6 +21,8 @@ pub(super) const MOST_DECODED: usize = 64 * 1024 * 1024;
 const MOST_REMOTE: usize = 64 * 1024 * 1024;
 /// Longest side of a decoded image, in pixels.
 const LONGEST: u32 = 1024;
+/// The same for one among many.
+const LONGEST_SMALL: u32 = 480;
 /// Images remembered for one chat before those out of sight are forgotten.
 const MOST_KNOWN: usize = 200;
 /// Images decoded at once, for one chat.
@@ -32,6 +34,8 @@ enum Key {
     Data(usize),
     File(PathBuf),
     Remote(String),
+    /// The same image with fewer pixels, for a place among many.
+    Small(Box<Self>),
 }
 
 enum State {
@@ -156,7 +160,16 @@ impl Images {
     fn forget_gone(&mut self) {
         let gone = self.entries.iter().filter(|(key, entry)| {
             let bytes = entry.bytes.as_ref();
-            matches!(key, Key::Data(_)) && bytes.is_some_and(|it| Arc::strong_count(it) == 1)
+            // Large and small hold the same bytes.
+            let both = match key {
+                Key::Data(_) => self
+                    .entries
+                    .contains_key(&Key::Small(Box::new((*key).clone()))),
+                Key::Small(large) => self.entries.contains_key(large),
+                _ => false,
+            };
+            matches!(key, Key::Data(_) | Key::Small(_))
+                && bytes.is_some_and(|it| Arc::strong_count(it) == 1 + usize::from(both))
         });
         for key in gone.map(|(key, _)| key.clone()).collect::<Vec<_>>() {
             self.forget(&key);
@@ -186,10 +199,26 @@ impl Images {
         }
     }
 
+    /// The image with few pixels, for a place among many. One of another server
+    /// that is not here shows as not asked for.
+    pub(super) fn look_small(&mut self, ctx: &egui::Context, source: &ImageSource) -> Look {
+        if let ImageSource::Remote(_) = source {
+            return self.look(ctx, source);
+        }
+        match key(source) {
+            Some(large) => self.look_at(ctx, source, Key::Small(Box::new(large))),
+            None => Look::Missing,
+        }
+    }
+
     pub(super) fn look(&mut self, ctx: &egui::Context, source: &ImageSource) -> Look {
-        let Some(key) = key(source) else {
-            return Look::Missing;
-        };
+        match key(source) {
+            Some(key) => self.look_at(ctx, source, key),
+            None => Look::Missing,
+        }
+    }
+
+    fn look_at(&mut self, ctx: &egui::Context, source: &ImageSource, key: Key) -> Look {
         let running = self
             .entries
             .values()
@@ -280,8 +309,14 @@ impl Images {
 
     /// Whether it is an animation, of which only the first picture shows here.
     pub(super) fn moves(&self, source: &ImageSource) -> bool {
-        let entry = key(source).and_then(|key| self.entries.get(&key));
-        entry.is_some_and(|entry| matches!(entry.state, State::Known { moves: true, .. }))
+        let Some(large) = key(source) else {
+            return false;
+        };
+        let small = Key::Small(Box::new(large.clone()));
+        [large, small].iter().any(|key| {
+            let entry = self.entries.get(key);
+            entry.is_some_and(|entry| matches!(entry.state, State::Known { moves: true, .. }))
+        })
     }
 
     /// The user asked for an image on another server.
@@ -343,6 +378,10 @@ fn make_room(held: &mut Vec<Held>, bytes: usize) {
 }
 
 fn start(key: &Key, bytes: Option<Arc<[u8]>>) -> State {
+    let (key, longest) = match key {
+        Key::Small(large) => (&**large, LONGEST_SMALL),
+        _ => (key, LONGEST),
+    };
     let path = match key {
         Key::File(path) => Some(path.clone()),
         _ => None,
@@ -359,7 +398,7 @@ fn start(key: &Key, bytes: Option<Arc<[u8]>>) -> State {
             };
             let image = bytes.and_then(|bytes| {
                 let moves = moves(&bytes);
-                let image = crate::rendered_images::site_icon(bytes, LONGEST)?;
+                let image = crate::rendered_images::site_icon(bytes, longest)?;
                 Some(Decoded { image, moves })
             });
             // The chat may be gone already.

@@ -422,19 +422,24 @@ fn an_image_opens_large_and_one_from_elsewhere_loads_only_when_asked() {
     assert!(bench.has("cannot be shown"));
 }
 
+/// The agent makes a page in a folder of its own.
+fn made_page(bench: &mut Bench) -> (tempfile::TempDir, PathBuf) {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("report.html");
+    std::fs::write(&path, "<p>1</p>").unwrap();
+    bench.folder = folder.path().to_path_buf();
+    let change = edit(path.to_str().unwrap(), "", "<p>1</p>");
+    bench.say(Event::Item(call("c", change, ItemState::Done)));
+    bench.settle();
+    (folder, path)
+}
+
 #[test]
 fn a_page_offers_the_browser_only_when_there_is_one() {
-    let items = || {
-        vec![call(
-            "c",
-            edit("/work/project/report.html", "", "<p>1</p>"),
-            ItemState::Done,
-        )]
-    };
-    let mut bench = Bench::with(items());
+    let mut bench = Bench::with(Vec::new());
+    let (_kept, path) = made_page(&mut bench);
     bench.press("Open beside chat");
     bench.press("Open source");
-    let path = PathBuf::from("/work/project/report.html");
     assert_eq!(
         bench.intents,
         [
@@ -449,12 +454,8 @@ fn a_page_offers_the_browser_only_when_there_is_one() {
 
 #[test]
 fn a_page_that_does_not_open_says_why_in_its_place() {
-    let mut bench = Bench::with(vec![call(
-        "c",
-        edit("/work/project/report.html", "", "<p>1</p>"),
-        ItemState::Done,
-    )]);
-    let path = PathBuf::from("/work/project/report.html");
+    let mut bench = Bench::with(Vec::new());
+    let (_kept, path) = made_page(&mut bench);
     bench.view.page_failed(path, "The page is missing");
     bench.frames(2);
     let line = bench.at("The page is missing");
@@ -670,7 +671,7 @@ fn the_corner_of_the_switch_and_the_globe_stays_free() {
             for _ in 0..12 {
                 bench.wheel(Pos2::new(width / 2.0, 200.0), 7.0);
                 for item in &bench.texts {
-                    assert!(!item.seen.intersects(corner), "{width}: {}", item.text);
+                    assert!(!item.seen.intersects(corner), "{width}: {item:?}");
                 }
                 for control in &bench.controls {
                     // The list and its rows are cut off there, as their

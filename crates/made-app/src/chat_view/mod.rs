@@ -5,6 +5,8 @@
 mod changes;
 mod composer;
 mod escape;
+mod files;
+mod gallery;
 mod images;
 mod item;
 mod kit;
@@ -13,6 +15,7 @@ mod numbered;
 mod options;
 mod request;
 mod rewind;
+mod search;
 mod status;
 mod tasks;
 mod text_block;
@@ -34,11 +37,14 @@ use made_chat::{
 };
 
 use composer::{Composer, Given};
+use files::Files;
+use gallery::{Gallery, Wish};
 use images::Images;
-use item::Cx;
+use item::{Cx, Target};
 use list::{Now, Scroll, Source, Thread, COLUMN, SIDE};
 use request::Requests;
 use rewind::Rewind;
+use search::Search;
 use tasks::{OpenTask, Strip};
 
 use crate::integrations::Mark;
@@ -50,7 +56,7 @@ pub const TEXT_INTERVAL: Duration = Duration::from_millis(33);
 /// The conversation stays at least this high above the field.
 const LEAST: f32 = 56.0;
 /// The top right corner of the view, where the tab draws the switch and the
-/// globe over it.
+/// globe over it. The control of the artifacts stands left of them.
 const CORNER: egui::Vec2 = egui::vec2(64.0, 34.0);
 /// A view that is lower than this saves room for what the agent asks.
 const TIGHT: f32 = 480.0;
@@ -163,6 +169,9 @@ pub struct ChatView {
     /// The tasks that are open, one from within the other.
     tasks: Vec<OpenTask>,
     images: Images,
+    files: Files,
+    gallery: Gallery,
+    search: Search,
     /// Why a page that the user wanted to open did not.
     pages: HashMap<PathBuf, &'static str>,
     /// The part of the conversation whose text is selected.
@@ -188,6 +197,9 @@ impl Default for ChatView {
             strip: Strip::default(),
             tasks: Vec::new(),
             images: Images::new(serial),
+            files: Files::default(),
+            gallery: Gallery::default(),
+            search: Search::default(),
             pages: HashMap::new(),
             owner: None,
             fed: f64::NEG_INFINITY,
@@ -223,13 +235,18 @@ impl ChatView {
             .retain(|open| conversation.task(&open.id).is_some());
         self.take_keys(ui, conversation, context, &mut intents);
         self.take_dropped(ui, context, &mut intents);
+        let ctx = ui.ctx().clone();
+        let corner_width = self.gallery.control_width(ui);
+        let corner_width = CORNER.x + corner_width.map_or(0.0, |width| width + 2.0);
         let mut cx = Cx {
+            ctx: &ctx,
             conversation,
             busy: theme::ACCENT,
             folder: context.folder,
             browser: context.browser,
             mark: context.mark,
             images: &mut self.images,
+            files: &mut self.files,
             pages: &mut self.pages,
             intents: &mut intents,
             serial: self.serial,
@@ -243,6 +260,10 @@ impl ChatView {
             owner: self.owner,
             screen: rect.height(),
             corner: rect.top() + CORNER.y,
+            corner_width,
+            covered: None,
+            seek: None,
+            sought: None,
             follow: None,
             wants: None,
             note: None,
@@ -251,6 +272,7 @@ impl ChatView {
         };
         let base = Id::unique(("made-chat", self.serial));
         let field = field_id(self.serial);
+        self.gallery.update(&cx);
 
         // What is below has the height that it had. When that changes, the
         // frame is done again before anyone sees it.
@@ -258,7 +280,7 @@ impl ChatView {
         let width = (rect.width() - 2.0 * SIDE).clamp(80.0, COLUMN).round();
         let left = (rect.center().x - width / 2.0).round();
         // Where the column reaches the corner, it begins below it.
-        let beside = left + width <= rect.right() - CORNER.x;
+        let beside = left + width <= rect.right() - corner_width;
         let top = if beside { 0.0 } else { CORNER.y };
         let tight = rect.height() - top < TIGHT;
         let least = if asked && tight { top } else { LEAST + top };
@@ -269,6 +291,19 @@ impl ChatView {
         let items = conversation.items(None);
         let mut back = false;
         let mut to_steps = None;
+        let panel = self.gallery.place(rect, above.bottom(), asked, &cx);
+        if let Some(panel) = panel.filter(|_| self.gallery.fills) {
+            // It takes the place of all else, which stays as it is.
+            let wish = self.gallery.show(ui, panel, base, &mut cx);
+            cx.files.step(&ctx, now);
+            self.grant(wish, now, &mut intents);
+            return intents;
+        }
+        let searched = self.tasks.last().map(|open| open.id.clone());
+        cx.covered = panel.or_else(|| {
+            let is_open = self.search.is_open();
+            is_open.then(|| self.search.place(rect, &cx))
+        });
         if let Some(open) = self.tasks.last_mut() {
             if let Some(task) = conversation.task(&open.id) {
                 back = open.show(ui, above, base, task, &mut cx);
@@ -315,7 +350,11 @@ impl ChatView {
                     let away = away.filter(|_| working && self.tasks.is_empty());
                     let now = away.and_then(|index| Now::of(items, index));
                     let thread = &self.thread;
-                    if self.strip.show(ui, base, now.as_ref(), thread, &mut cx) {
+                    let opened = self.tasks.last().map(|open| &open.id);
+                    if self
+                        .strip
+                        .show(ui, base, now.as_ref(), thread, opened, &mut cx)
+                    {
                         to_steps = now.map(|now| now.index);
                     }
                     // What is asked for gets the room that the controls leave:
@@ -368,6 +407,24 @@ impl ChatView {
                 .request_discard("the message field changed its height");
         }
 
+        let mut wish = None;
+        if let Some(panel) = panel {
+            wish = self.gallery.show(ui, panel, base, &mut cx);
+        } else if self.search.is_open() {
+            let parent = searched.as_ref();
+            if let Some((item, target)) = self.search.show(ui, rect, base, parent, &mut cx) {
+                let thread = match self.tasks.last_mut() {
+                    Some(open) => open.thread(),
+                    None => &mut self.thread,
+                };
+                thread.seek(item, target, now);
+            }
+            if !self.search.is_open() {
+                self.composer.focus();
+                ui.ctx().request_repaint();
+            }
+        }
+        cx.files.step(&ctx, now);
         if let Some(wants) = cx.wants.take() {
             self.rewind.take(wants, context.agent, &mut cx);
             ui.ctx().request_repaint();
@@ -389,6 +446,7 @@ impl ChatView {
         if back {
             self.go_back(&mut intents);
         }
+        self.grant(wish, now, &mut intents);
         if let Some(task) = follow {
             intents.push(ChatIntent::FollowTask {
                 task: task.clone(),
@@ -409,6 +467,61 @@ impl ChatView {
             ui.ctx().request_repaint();
         }
         intents
+    }
+
+    /// Does what the user wants from the panel of artifacts.
+    fn grant(&mut self, wish: Option<Wish>, now: f64, intents: &mut Vec<ChatIntent>) {
+        let Some(wish) = wish else { return };
+        self.gallery.close();
+        self.composer.focus();
+        let Wish::Place(index) = wish else { return };
+        let Some(artifact) = self.gallery.at(index) else {
+            return;
+        };
+        let (item, thing) = (artifact.item.clone(), artifact.thing.clone());
+        let task = artifact.task.clone();
+        if self.tasks.last().map(|open| &open.id) != task.as_ref() {
+            while !self.tasks.is_empty() {
+                self.go_back(intents);
+            }
+            if let Some(task) = task {
+                intents.push(ChatIntent::FollowTask {
+                    task: task.clone(),
+                    open: true,
+                });
+                self.tasks.push(OpenTask::new(task));
+            }
+        }
+        let thread = match self.tasks.last_mut() {
+            Some(open) => open.thread(),
+            None => &mut self.thread,
+        };
+        thread.seek(item, Target::Thing(thing), now);
+    }
+
+    /// How wide the control of the artifacts is, for the tab, which draws the
+    /// controls beside it; `None` while there is none, or while the panel has
+    /// the place of the chat and its controls.
+    pub(crate) fn artifacts_width(&self, ui: &Ui) -> Option<f32> {
+        self.gallery.control_width(ui)
+    }
+
+    /// The panel has the place of the chat and of the controls over it.
+    pub(crate) fn is_filled(&self) -> bool {
+        self.gallery.fills && self.gallery.is_open()
+    }
+
+    /// Draws the control of the artifacts into `rect`.
+    pub(crate) fn show_artifacts(&mut self, ui: &Ui, rect: Rect, id: Id, active: bool) {
+        if self.gallery.show_control(ui, rect, id, active) {
+            self.gallery.toggle();
+            self.files.forget_times();
+            self.search.close();
+            if !self.gallery.is_open() {
+                self.composer.focus();
+            }
+            ui.ctx().request_repaint();
+        }
     }
 
     fn go_back(&mut self, intents: &mut Vec<ChatIntent>) {
@@ -432,6 +545,25 @@ impl ChatView {
             self.rewind.go_on();
         }
         self.rewind.follow_input(ui, conversation);
+        if context.active && !egui::Popup::is_any_open(ui.ctx()) {
+            let find = |input: &mut egui::InputState| input.consume_key(Modifiers::COMMAND, Key::F);
+            if ui.input_mut(find) && !conversation.items(None).is_empty() {
+                self.gallery.close();
+                self.search.open();
+            }
+            // They close before Escape does anything else.
+            if self.gallery.is_open() || self.search.is_open() {
+                let escape =
+                    |input: &mut egui::InputState| input.consume_key(Modifiers::NONE, Key::Escape);
+                if ui.input_mut(escape) {
+                    self.gallery.close();
+                    self.search.close();
+                    self.composer.focus();
+                    ui.ctx().request_repaint();
+                    return;
+                }
+            }
+        }
         if !context.active
             || egui::Popup::is_any_open(ui.ctx())
             || self.composer.holds_escape()

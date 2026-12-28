@@ -10,9 +10,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use eframe::egui::{
     self, CornerRadius, EventFilter, Id, Key, Pos2, Rangef, Rect, Sense, Stroke, StrokeKind, Ui,
 };
-use made_chat::{Item, ItemId, ItemKind, Older, StepState, TaskId};
+use made_chat::{Activity, Item, ItemId, ItemKind, Older, StepState, TaskId};
 
-use super::item::{estimate, gap, row_button, small_button, Body, Cx, HEAD, INDENT};
+use super::item::{estimate, gap, row_button, small_button, Body, Cx, Target, HEAD, INDENT};
 use super::{kit, motion, words, ChatIntent};
 use crate::theme::{self, paint_line_icon, LineIcon};
 
@@ -37,6 +37,9 @@ const FAR: f32 = 48.0;
 const BAR: f32 = 10.0;
 /// Calls that only looked at something are told in one line from this many on.
 const TOGETHER: usize = 3;
+/// How long something is looked for, and how long it shines.
+const SEEK: f64 = 3.0;
+const SHINE: f64 = 1.4;
 /// Items at the end that are looked at in every frame. Those before change no
 /// more.
 const LAST: usize = 64;
@@ -123,6 +126,26 @@ struct Placed {
     top: f32,
 }
 
+/// Something that comes on screen at the wish of the user.
+struct Seek {
+    item: ItemId,
+    target: Target,
+    /// It is given up then: what is shown may not hold it.
+    until: f64,
+    /// Its item was brought near the screen.
+    near: bool,
+    /// Frames in which it was found: heights become known only then.
+    found: u8,
+}
+
+/// What the user was brought to, which shines for a moment.
+struct Mark {
+    item: ItemId,
+    /// From the top left corner of the item.
+    rect: Rect,
+    since: f64,
+}
+
 /// The end coming into view.
 struct Glide {
     from: f32,
@@ -165,6 +188,8 @@ pub(super) struct Thread {
     seen: usize,
     asked: Option<usize>,
     pending: Option<Scroll>,
+    seek: Option<Seek>,
+    mark: Option<Mark>,
     grip: Option<f32>,
     /// How far below its place the end was in the last frame.
     past: f32,
@@ -196,6 +221,8 @@ impl Default for Thread {
             seen: 0,
             asked: None,
             pending: None,
+            seek: None,
+            mark: None,
             grip: None,
             past: 0.0,
             frame: 0,
@@ -217,6 +244,54 @@ impl Thread {
 
     pub(super) fn scroll(&mut self, scroll: Scroll) {
         self.pending = Some(scroll);
+    }
+
+    /// Brings `target` of the item `item` on screen.
+    pub(super) fn seek(&mut self, item: ItemId, target: Target, now: f64) {
+        self.mark = None;
+        self.seek = Some(Seek {
+            item,
+            target,
+            until: now + SEEK,
+            near: false,
+            found: 0,
+        });
+    }
+
+    /// Shows the item that is looked for, and scrolls to it unless it is on
+    /// screen.
+    fn go_near(&mut self, items: &VecDeque<Item>, screen: f32, now: f64) {
+        let Some(seek) = &mut self.seek else { return };
+        let index = items.iter().position(|item| item.id == seek.item);
+        let Some(index) = index.filter(|_| now < seek.until) else {
+            self.seek = None;
+            return;
+        };
+        if std::mem::replace(&mut seek.near, true) {
+            return;
+        }
+        if self.rows[index].hidden() {
+            let first = (0..=index).rev();
+            let mut first = first.filter(|at| matches!(self.rows[*at].place, Place::First(..)));
+            if let Some(first) = first.next() {
+                self.turn(items, first);
+            }
+        }
+        // What stands on screen stays where it is.
+        let mut top = self.offset;
+        let known = index >= self.anchor
+            && self.rows.range(self.anchor..index).all(|row| {
+                top += row.height;
+                top < screen
+            });
+        let row = &self.rows[index];
+        let whole = known && top + row.above >= 0.0 && top + row.height <= screen;
+        self.follow = false;
+        self.loose = true;
+        self.glide = None;
+        if !whole {
+            self.pending = Some(Scroll::To(index));
+        }
     }
 
     /// Where the steps of the agent are, while they are out of view.
@@ -453,6 +528,10 @@ impl Thread {
         } else {
             INDENT
         };
+        let last = match items.get(index + 1) {
+            Some(next) => matches!(next.kind, ItemKind::User(_)),
+            None => *cx.conversation.activity() != Activity::Working,
+        };
         let body = row
             .body
             .get_or_insert_with(|| Box::new(Body::new(item, cx)));
@@ -467,7 +546,7 @@ impl Thread {
         row.used = self.frame;
         let top = top + above;
         let visible = Rangef::new(-top, cx.screen - top);
-        let extent = body.lay_out(ui, item, self.width - inset, visible, open, cx);
+        let extent = body.lay_out(ui, item, self.width - inset, visible, open, last, cx);
         row.height = above + extent.height;
         row.above = above;
         extent.shift
@@ -608,6 +687,11 @@ impl Thread {
             };
             self.pending = scroll.or(self.pending.take());
         }
+        let pointer = ui.input(|input| input.pointer.hover_pos());
+        let covered = cx.covered.zip(pointer);
+        if covered.is_some_and(|(covered, at)| covered.contains(at)) {
+            return 0.0;
+        }
         if ui.rect_contains_pointer(rect) {
             ui.input(|input| input.smooth_scroll_delta().y)
         } else {
@@ -708,6 +792,7 @@ impl Thread {
         if !inner {
             self.move_by(wheel);
         }
+        self.go_near(source.items, cx.screen, cx.now);
         self.move_as_asked(cx.screen, cx.now, moves);
 
         let top_room = match source.older {
@@ -874,7 +959,32 @@ impl Thread {
             let Some(body) = row.body.as_mut() else {
                 continue;
             };
-            if body.paint(ui, item, origin, open, cx) {
+            let seek = self.seek.as_mut().filter(|seek| seek.item == item.id);
+            cx.seek = seek.as_ref().map(|seek| seek.target.clone());
+            cx.sought = None;
+            let toggled = body.paint(ui, item, origin, open, cx);
+            if let (Some(seek), Some(place)) = (seek, cx.sought.take()) {
+                seek.found += 1;
+                if let Target::Thing(_) = seek.target {
+                    self.mark = Some(Mark {
+                        item: item.id.clone(),
+                        rect: place.translate(-origin.to_vec2()),
+                        since: cx.now,
+                    });
+                }
+                // The words bring themselves on screen from now on.
+                if seek.found > 3 || matches!(seek.target, Target::Words { .. }) {
+                    self.seek = None;
+                }
+            }
+            if let Some(mark) = self.mark.as_ref().filter(|mark| mark.item == item.id) {
+                let place = mark.rect.translate(origin.to_vec2());
+                if !paint_mark(ui, place, cx.now - mark.since) {
+                    self.mark = None;
+                }
+            }
+            let row = &mut self.rows[*index];
+            if toggled {
                 row.fold = Fold {
                     open: !open,
                     from: if motion(ui.ctx()) {
@@ -891,6 +1001,10 @@ impl Thread {
                 self.glide = None;
                 ui.ctx().request_repaint();
             }
+        }
+        cx.seek = None;
+        if self.seek.is_some() {
+            ui.ctx().request_repaint();
         }
         ui.set_clip_rect(old);
         if let Some(first) = turned {
@@ -1125,6 +1239,28 @@ impl Thread {
             }
         }
     }
+}
+
+/// Lets a place shine for a moment. Returns whether it still does.
+fn paint_mark(ui: &Ui, rect: Rect, time: f64) -> bool {
+    let left = SHINE - time;
+    if left <= 0.0 {
+        return false;
+    }
+    let shown = if motion(ui.ctx()) {
+        ui.ctx().request_repaint();
+        (left / 0.5).min(1.0) as f32
+    } else {
+        let left = std::time::Duration::from_secs_f64(left + 0.005);
+        ui.ctx().request_repaint_after(left);
+        1.0
+    };
+    let stroke = Stroke::new(2.0, theme::ACCENT.gamma_multiply(shown));
+    let radius = CornerRadius::same(14);
+    let place = rect.expand(3.0);
+    ui.painter()
+        .rect_stroke(place, radius, stroke, StrokeKind::Middle);
+    true
 }
 
 /// The line for calls that only looked at something. Returns whether it was

@@ -10,7 +10,8 @@ use made_chat::{
 };
 
 use super::escape::{one_line, path, readable, reveal};
-use crate::theme::LineIcon;
+use crate::browser::PageKind;
+use crate::theme::{self, LineIcon};
 
 /// The line of a tool call: what is done, and to what.
 #[derive(Clone)]
@@ -361,6 +362,27 @@ pub(super) fn trouble(agent: &str, error: &ChatError) -> Trouble {
         detail: error.detail().map(|detail| readable(detail)),
         again,
         terminal,
+    }
+}
+
+/// How large a file is.
+pub(super) fn size(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    match bytes {
+        0..KB => format!("{bytes} B"),
+        // More than this would read as 1024 KB.
+        ..=1_048_063 => format!("{} KB", (bytes + KB / 2) / KB),
+        _ => theme::format_bytes(bytes),
+    }
+}
+
+/// What a file for the browser is.
+pub(super) fn page(kind: PageKind) -> &'static str {
+    match kind {
+        PageKind::Page => "Page",
+        PageKind::Video => "Video",
+        PageKind::Sound => "Sound",
+        PageKind::Pdf => "PDF",
     }
 }
 

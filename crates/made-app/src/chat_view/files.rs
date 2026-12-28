@@ -1,0 +1,240 @@
+//! The images, pages and other files that the items of a conversation show,
+//! and what is known of a file on disk.
+//!
+//! Nothing here reads or searches a folder: a file is looked for only by the
+//! name that the conversation gave it, on a thread of its own.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::Duration;
+
+use eframe::egui;
+use made_chat::{FileChangeKind, Image, ImageSource, Item, ItemId, ItemKind, ItemState};
+use made_explorer::media::{classify, MediaKind};
+
+use super::item::target;
+use crate::browser::{page_kind, PageKind};
+use crate::rendered_images::{data_address_bytes, Named};
+use crate::rendered_view::document::Document;
+
+/// A file is looked for again after this many seconds, when it is drawn.
+const AGAIN: f64 = 2.0;
+/// Items at the end that are looked at in every frame. Those before change no
+/// more.
+const LAST: usize = 64;
+
+/// Something that the agent made or showed.
+#[derive(Clone, PartialEq)]
+pub(super) enum Thing {
+    Image(Image),
+    File(PathBuf, PageKind),
+}
+
+/// The images that a text shows.
+pub(super) fn images_of(document: &Document, folder: &Path) -> Vec<Image> {
+    let images = document.images().map(|(image, alt)| {
+        let source = match image.named() {
+            Named::Web(address) => ImageSource::Remote(address.into()),
+            Named::File(Some(file)) => ImageSource::File(target(file, folder).into()),
+            Named::File(None) => ImageSource::Missing,
+            Named::Data(address) => {
+                data_address_bytes(address).map_or(ImageSource::Missing, |bytes| {
+                    ImageSource::Data {
+                        media_type: "image/*".into(),
+                        bytes: bytes.into(),
+                    }
+                })
+            }
+        };
+        let name = (!alt.is_empty()).then(|| alt.into());
+        Image { source, name }
+    });
+    images.collect()
+}
+
+/// The files for the browser that the links of a text lead to, each once.
+pub(super) fn files_of(document: &Document, folder: &Path) -> Vec<(PathBuf, PageKind)> {
+    let mut files: Vec<(PathBuf, PageKind)> = Vec::new();
+    for file in document.files() {
+        let path = target(file, folder);
+        if let Some(kind) = page_kind(&path) {
+            if !files.iter().any(|(known, _)| *known == path) {
+                files.push((path, kind));
+            }
+        }
+    }
+    files
+}
+
+/// Whether a text may name an image or a file, before it is parsed for that.
+fn may_name(text: &str) -> bool {
+    text.contains("](") || text.contains("![") || text.contains("]:") || text.contains('<')
+}
+
+/// What the agent made or showed with `item`. Images of the user and other
+/// files that changed are none of it.
+pub(super) fn things_of(item: &Item, folder: &Path) -> Vec<Thing> {
+    let mut things = Vec::new();
+    let mut add = |image: Image| {
+        let source = match image.source {
+            ImageSource::Missing => return,
+            ImageSource::File(path) => ImageSource::File(folder.join(path.as_path()).into()),
+            other => other,
+        };
+        things.push(Thing::Image(Image { source, ..image }));
+    };
+    match &item.kind {
+        ItemKind::Answer(answer) => {
+            answer.images.iter().cloned().for_each(&mut add);
+            if item.state != ItemState::Running && may_name(&answer.text) {
+                let document = Document::read(&answer.text);
+                images_of(&document, folder).into_iter().for_each(&mut add);
+                let files = files_of(&document, folder).into_iter();
+                things.extend(files.map(|(path, kind)| Thing::File(path, kind)));
+            }
+        }
+        ItemKind::Tool(tool) => {
+            tool.images.iter().cloned().for_each(&mut add);
+            if item.state == ItemState::Done {
+                for change in &tool.changes {
+                    if change.kind == FileChangeKind::Deleted {
+                        continue;
+                    }
+                    let path = folder.join(change.path.as_path());
+                    if let Some(kind) = page_kind(&path) {
+                        things.push(Thing::File(path, kind));
+                    } else if let Some(MediaKind::Image(_) | MediaKind::Svg) = classify(&path) {
+                        let source = ImageSource::File(path.into());
+                        things.push(Thing::Image(Image { source, name: None }));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    things
+}
+
+/// Tells which items of a list to look at again.
+#[derive(Default)]
+pub(super) struct Watch {
+    seen: Option<(ItemId, ItemId, usize)>,
+}
+
+impl Watch {
+    /// The first item that may be another one than last time. 0 when others
+    /// came or went than at the end.
+    pub(super) fn changed_from(&mut self, items: &VecDeque<Item>) -> usize {
+        let (Some(first), Some(last)) = (items.front(), items.back()) else {
+            self.seen = None;
+            return 0;
+        };
+        let from = match &self.seen {
+            Some((start, end, count))
+                if *start == first.id && items.get(count - 1).is_some_and(|it| it.id == *end) =>
+            {
+                (*count).min(items.len().saturating_sub(LAST))
+            }
+            _ => 0,
+        };
+        let same = self.seen.as_ref().is_some_and(|(start, end, count)| {
+            *count == items.len() && *start == first.id && *end == last.id
+        });
+        if !same {
+            self.seen = Some((first.id.clone(), last.id.clone(), items.len()));
+        }
+        from
+    }
+}
+
+/// What is known of a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FileLook {
+    Waiting,
+    Gone,
+    /// Its size.
+    Here(u64),
+}
+
+/// The files that were looked for.
+#[derive(Default)]
+pub(super) struct Files {
+    known: HashMap<PathBuf, (FileLook, f64)>,
+    wanted: Vec<(PathBuf, FileLook)>,
+    running: Option<Receiver<Vec<(PathBuf, FileLook)>>>,
+}
+
+impl Files {
+    /// What is known of `path`. It is looked for when that was long ago.
+    pub(super) fn look(&mut self, path: &Path, now: f64) -> FileLook {
+        let known = self.known.get(path).copied();
+        let look = known.map_or(FileLook::Waiting, |(look, _)| look);
+        let old = known.is_none_or(|(_, at)| now - at >= AGAIN);
+        if old && !self.wanted.iter().any(|(wanted, _)| wanted == path) {
+            self.wanted.push((path.to_path_buf(), look));
+        }
+        look
+    }
+
+    /// Looks for all of them again when they are drawn.
+    pub(super) fn forget_times(&mut self) {
+        for (_, at) in self.known.values_mut() {
+            *at = f64::NEG_INFINITY;
+        }
+    }
+
+    /// Takes what was found and looks for what is wanted, once a frame.
+    pub(super) fn step(&mut self, ctx: &egui::Context, now: f64) {
+        if let Some(running) = &self.running {
+            match running.try_recv() {
+                Ok(found) => {
+                    self.running = None;
+                    for (path, look) in found {
+                        let before = self.known.insert(path, (look, now));
+                        if before.is_none_or(|(before, _)| before != look) {
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+                Err(TryRecvError::Disconnected) => self.running = None,
+                Err(TryRecvError::Empty) => {
+                    if self
+                        .wanted
+                        .iter()
+                        .any(|(_, look)| *look == FileLook::Waiting)
+                    {
+                        ctx.request_repaint_after(Duration::from_millis(100));
+                    }
+                }
+            }
+        }
+        if self.wanted.is_empty() || self.running.is_some() {
+            return;
+        }
+        let wanted = std::mem::take(&mut self.wanted);
+        let (sender, found) = mpsc::channel();
+        let wake = crate::wake::ambient();
+        let started = std::thread::Builder::new()
+            .name("made-chat-files".to_owned())
+            .spawn(move || {
+                let mut changed = false;
+                let looks = wanted.into_iter().map(|(path, before)| {
+                    let look = match std::fs::metadata(&path) {
+                        Ok(known) if known.is_file() => FileLook::Here(known.len()),
+                        _ => FileLook::Gone,
+                    };
+                    changed |= look != before;
+                    (path, look)
+                });
+                let looks: Vec<_> = looks.collect();
+                // The chat may be gone already.
+                let _ = sender.send(looks);
+                // An idle window stays idle when nothing is new.
+                if changed {
+                    wake.wake();
+                }
+            });
+        self.running = started.is_ok().then_some(found);
+    }
+}
