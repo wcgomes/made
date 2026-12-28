@@ -395,6 +395,41 @@ impl Models {
         }
     }
 
+    /// The provider whose models stand at `top`.
+    fn provider_at(&self, top: f32) -> Option<usize> {
+        let before = self.lines.partition_point(|line| line.top <= top);
+        (0..before)
+            .rev()
+            .find(|at| matches!(self.lines[*at].what, What::Provider { .. }))
+    }
+
+    /// Keeps the name of the provider in sight whose models are at the top of
+    /// `view`, until the next one takes its place.
+    fn show_provider_over(&self, ui: &mut Ui, id: Id, view: Rect, option: &AgentOption) {
+        let Some(at) = self.provider_at(self.offset) else {
+            return;
+        };
+        let What::Provider { of, count } = self.lines[at].what else {
+            return;
+        };
+        if self.lines[at].top >= self.offset {
+            return;
+        }
+        let mut after = self.lines[at + 1..].iter();
+        let next = after.find(|line| matches!(line.what, What::Provider { .. }));
+        let pushed = next.map_or(0.0, |next| (next.top - self.offset - HEAD).min(0.0));
+        let size = egui::vec2(view.width(), HEAD);
+        let rect = Rect::from_min_size(view.min + egui::vec2(0.0, pushed), size);
+        let mut over = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+        over.shrink_clip_rect(view);
+        // A press on it is none on the model below.
+        over.interact(rect.intersect(view), id.with("provider"), Sense::CLICK);
+        over.painter().rect_filled(rect, 0.0, kit::MENU);
+        if let Some(provider) = &option.values[of].model.provider {
+            show_provider(&over, rect, provider, count, &self.query);
+        }
+    }
+
     /// Where the list has to be scrolled to for the marked line. A provider
     /// comes into view with its first model.
     fn offset_for_marked(&self, room: f32, whole: f32) -> f32 {
@@ -404,7 +439,9 @@ impl Models {
         let bottom = line.top + line.height;
         let before = self.marked.checked_sub(1).map(|at| &self.lines[at]);
         let head = before.filter(|line| matches!(line.what, What::Provider { .. }));
-        let top = head.map_or(line.top, |head| head.top);
+        // Otherwise the name of its provider stands over the lines above it.
+        let over = self.provider_at(line.top).map_or(0.0, |_| HEAD);
+        let top = head.map_or(line.top - over, |head| head.top);
         let offset = match self.reveal {
             Reveal::Opened if bottom <= room => 0.0,
             Reveal::Opened => (top + bottom - room) / 2.0,
@@ -497,6 +534,9 @@ impl Models {
             }
         });
         self.offset = shown.state.clamped_offset().y;
+        if long {
+            self.show_provider_over(ui, id, shown.inner_rect, option);
+        }
         picked
     }
 }

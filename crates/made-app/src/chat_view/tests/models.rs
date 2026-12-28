@@ -338,6 +338,12 @@ fn the_model_in_use_is_in_sight_and_the_keys_reach_every_other() {
         found.is_some_and(|item| item.seen == item.rect)
     };
     assert!(seen(&bench, row));
+    let Event::Options(options) = told(many(500), "p20/m241") else {
+        unreachable!()
+    };
+    let used = options[0].current_value().unwrap();
+    let provider = used.model.provider.as_ref().unwrap().name.to_string();
+    assert!(seen(&bench, &provider), "{provider} stands over its models");
     bench.key(Key::Enter);
     assert!(bench.intents.is_empty(), "it is in use already");
     bench.settle();
