@@ -46,6 +46,16 @@ Prototype on an Apple M4 Pro, release build, 2,000 messages, 20 KB of Markdown a
 | Chat, whole answer again | 18.8% | 18.9 ms |
 | Chat, unfinished end, 30 frames per second | 10.7% | 6.1 ms |
 
+The finished view in a release build, processor work per frame without the graphics card, same computer, 2,000 messages:
+
+| | Median | 95% | Worst |
+|---|---|---|---|
+| Scrolling, 120 points a frame | 0.09 ms | 0.32 ms | 0.58 ms |
+| Scrolling, a page a frame | 0.25 ms | 0.28 ms | 0.63 ms |
+| An answer of 20 KB in 10 seconds | 0.07 ms | 0.16 ms | 0.75 ms |
+
+Not measured in the finished app: its processor use against the terminal, and its memory.
+
 `RenderedView` cannot be used as it is: it waits 150 ms after the last change, which a steady answer never grants, parses the whole document on each change, and owns its scroll area. Its parser, highlighter, row layout and painting can be separated and shared.
 
 ## Switching
