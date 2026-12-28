@@ -34,7 +34,8 @@ pub(super) fn read(context: &ReadContext) -> Result<FoundSessions, SourceFailure
     // A title can be the whole first prompt; the database itself compares the
     // two, so the prompt is never read. Threads from before `thread_source`
     // have none, and only those of the interactive program are surely the
-    // user's.
+    // user's. A thread is stored before its first message, also when none
+    // follows.
     let query = format!(
         "SELECT id, {name}, {title},
            octet_length(title) = octet_length(first_user_message)
@@ -44,6 +45,7 @@ pub(super) fn read(context: &ReadContext) -> Result<FoundSessions, SourceFailure
          FROM threads
          WHERE archived IS NOT 1 AND source IS NOT 'exec'
            AND (thread_source = 'user' OR (thread_source IS NULL AND source = 'cli'))
+           AND (first_user_message IS NOT '' OR coalesce(preview, '') <> '')
            AND {valid_id} AND {listable}
          ORDER BY active DESC",
         name = text("name"),

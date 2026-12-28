@@ -1,0 +1,36 @@
+[package]
+name = "made-chat"
+description = "Conversation model and agent connections of Made's chat, without UI code"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Images travel inside JSON; OpenCode's service also takes basic
+# authentication.
+base64 = "0.22"
+# Identifiers of new conversations and messages, so that one sent twice
+# arrives once.
+getrandom = "0.4"
+# Times in stored conversations. The local time zone is not needed.
+jiff = { version = "1", default-features = false, features = ["std"] }
+# Processes that end with everything they started, and files opened without
+# waiting. No desktop integration.
+made-platform = { path = "../made-platform", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The shared local server of Codex speaks WebSocket over its Unix socket. The
+# same version the bridge already uses.
+tungstenite = "0.30"
+# `file:` addresses of attachments.
+url = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+# Test-only: stands in for an agent's program, driven by the test over a
+# loopback connection. Never packaged.
+[[bin]]
+name = "made-chat-scripted-agent"
+path = "scripted-agent/main.rs"
+test = false

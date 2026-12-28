@@ -129,6 +129,8 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod agent_child;
+pub use agent_child::{AgentChild, AgentPipes};
 mod pipe;
 pub use pipe::ChildPipe;
 mod piped_child;
@@ -3334,6 +3336,7 @@ mod spawn_gate;
 pub mod ssh;
 pub mod ssh_askpass;
 pub mod tcp_buffers;
+mod user_secret;
 mod windows_names;
 pub use detach::{
     create_private_directory_new, create_private_file_new, ensure_private_directory,
@@ -3345,7 +3348,7 @@ pub use detach::{kill_child_and_group, kill_reaped_child_group, own_process_grou
 pub use entry_state::{entry_state, EntryKind, EntryState};
 pub use file_lock::locked_by_another;
 pub use file_replace::{create_replacement_file, finish_replacement_file};
-pub use local_socket::LocalSocket;
+pub use local_socket::{LocalSocket, LocalStream};
 pub use open_regular::{
     is_sharing_violation, open_regular_nonblocking, open_writable_regular_nonblocking,
 };
@@ -3363,6 +3366,7 @@ pub use shell_integration::{
 };
 pub use spawn_gate::{no_more_spawns, spawning, Spawning};
 pub use ssh_askpass::askpass_file_name;
+pub use user_secret::read_user_secret;
 pub use windows_names::{means_something_else_on_windows, NAMES_RESOLVE_AS_ON_WINDOWS};
 
 #[cfg(test)]

@@ -14,7 +14,7 @@ use jiff::tz::TimeZone;
 use jiff::{Timestamp, ZonedDateTime};
 use made_platform::Platform;
 use made_remote::sessions::{
-    delete_session, read_active, read_sessions, ActiveList, ActiveStatus, DeletionStart,
+    delete_session, read_active, read_sessions_with_chats, ActiveList, ActiveStatus, DeletionStart,
     DirectoryState, SessionDeletion, SessionList, SessionProgram, SourceFailure, MAX_ACTIVE,
     MAX_SESSIONS,
 };
@@ -23,6 +23,7 @@ use crate::integrations::{IntegrationList, IntegrationRef};
 use crate::open_workspace::HostId;
 use crate::sanitize::sanitize_display;
 use crate::session_map::SessionActivity;
+use crate::tab_mode::TabModes;
 use crate::wake::AppWake;
 
 /// What a session without any title is called.
@@ -1016,9 +1017,11 @@ impl RecentSessions {
 }
 
 /// Read this computer's sessions on a worker thread, in the environment the
-/// programs' direct launches get. The window wakes once, with the answer.
+/// programs' direct launches get, those begun in the chat of `modes` included.
+/// The window wakes once, with the answer.
 pub(crate) fn spawn_local_read(
     programs: Vec<SessionProgram>,
+    modes: TabModes,
     wake: AppWake,
 ) -> Option<Receiver<SessionList>> {
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -1026,7 +1029,8 @@ pub(crate) fn spawn_local_read(
         .name("made-recent-sessions".to_owned())
         .spawn(move || {
             let environment = made_platform::host_platform().environment(&[], &[]);
-            let _ = sender.send(read_sessions(&programs, &environment));
+            let list = read_sessions_with_chats(&programs, &environment, modes.begun());
+            let _ = sender.send(list);
             wake.wake();
         })
         .ok()?;
@@ -1623,6 +1627,41 @@ mod tests {
         let text = sessions.failure_text().unwrap();
         assert!(text.contains("Codex"), "{text}");
         assert!(sessions.failure_reasons().contains("too long"));
+    }
+
+    #[test]
+    fn a_conversation_begun_in_the_chat_is_listed_after_a_restart() {
+        use crate::preferences::PreferenceStore;
+        if crate::isolated_home::isolated(
+            "recent_sessions::tests::a_conversation_begun_in_the_chat_is_listed_after_a_restart",
+        ) {
+            return;
+        }
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        let project = home.join(".claude/projects/-work");
+        std::fs::create_dir_all(&project).unwrap();
+        for id in ["chat", "script"] {
+            let line = serde_json::json!({
+                "type": "user", "cwd": home, "entrypoint": "sdk-cli",
+                "timestamp": "2026-01-01T00:00:00.000Z",
+                "message": {"role": "user", "content": "hello"},
+            });
+            std::fs::write(project.join(format!("{id}.jsonl")), format!("{line}\n")).unwrap();
+        }
+        let store = PreferenceStore::new(home.join("preferences"));
+        let list = |modes: &TabModes| -> Vec<String> {
+            let programs = vec![SessionProgram::Claude];
+            let answer = spawn_local_read(programs, modes.clone(), AppWake::default()).unwrap();
+            let list = answer.recv().unwrap();
+            assert_eq!(list.failures, []);
+            list.records.into_iter().map(|record| record.id).collect()
+        };
+        let modes = TabModes::stored(Some(store.clone()));
+        assert_eq!(list(&modes), [""; 0]);
+        let begun = (SessionProgram::Claude, "chat".to_owned());
+        modes.note_begun(begun).unwrap();
+        assert_eq!(list(&modes), ["chat"]);
+        assert_eq!(list(&TabModes::stored(Some(store))), ["chat"]);
     }
 
     #[cfg(unix)]

@@ -6,12 +6,14 @@ pub mod follow;
 pub mod launch;
 pub(crate) mod tab;
 
+use made_chat::OptionKind;
 use made_remote::sessions::SessionProgram;
 
 use super::{
-    AppInit, AppState, Descriptor, DiagnosticsDecl, EnvPolicy, FollowKind, FollowPolicy,
-    Integration, IntegrationList, Mark, OnUnusable, Rank, RowDecl, RowReport, Slots, TabInit,
-    TabState, WhileOutranked, CLAUDE_CODE,
+    AppInit, AppState, ChatDecl, ChatProcess, Descriptor, DiagnosticsDecl, EnvPolicy, FollowKind,
+    FollowPolicy, Integration, IntegrationList, Mark, OnUnusable, PermissionScope, Rank,
+    RecordedPermission, RowDecl, RowReport, SessionFolders, Slots, TabInit, TabState,
+    WhileOutranked, CLAUDE_CODE,
 };
 use crate::diagnostics::DiagnosticsPill;
 use crate::tui::TerminalTarget;
@@ -45,6 +47,38 @@ impl Integration for ClaudeCode {
 
     fn session_program(&self) -> Option<SessionProgram> {
         Some(SessionProgram::Claude)
+    }
+
+    /// Each process has a permission mode of its own, and one that is not told
+    /// begins in the user's configured mode.
+    fn chat(&self) -> Option<ChatDecl> {
+        Some(ChatDecl {
+            open: made_chat::claude::open,
+            process: ChatProcess::OfTab,
+            options: &[
+                (OptionKind::Model, "--model"),
+                (OptionKind::Effort, "--effort"),
+                (OptionKind::Permission, "--permission-mode"),
+            ],
+            permission: PermissionScope::Process,
+            recorded: Some(RecordedPermission {
+                length: made_chat::claude::stored_length,
+                nothing: made_chat::claude::is_not_stored,
+                since: made_chat::claude::permission_since,
+                strictest: "default",
+            }),
+        })
+    }
+
+    fn session_folders(&self) -> Option<SessionFolders> {
+        Some(SessionFolders {
+            ask: agents::trigger,
+            latest: |process| {
+                let snapshot = agents::latest()?;
+                let folder = agents::cwd_for_pid(&snapshot.entries, process)?;
+                Some((snapshot.started_at, folder.into()))
+            },
+        })
     }
 
     fn conversation_variable(&self) -> Option<&'static str> {

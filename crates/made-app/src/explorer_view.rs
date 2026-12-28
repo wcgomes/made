@@ -799,6 +799,8 @@ struct PreviewState {
     document: Option<PreviewDocument>,
     loading: bool,
     error: Option<String>,
+    /// An image that is no file; `path` is its name.
+    image: Option<MediaView>,
     pending_request: Option<u64>,
     last_applied: u64,
     next_request: u64,
@@ -811,6 +813,7 @@ impl PreviewState {
             self.document = None;
         }
         self.path = Some(path.to_path_buf());
+        self.image = None;
         self.loading = true;
         self.error = None;
         self.pending_request = Some(request);
@@ -819,6 +822,7 @@ impl PreviewState {
     /// An image or a font: the media view owns what is shown, so there is no
     /// text document to wait for.
     fn begin_media(&mut self, path: &Path) {
+        self.image = None;
         self.path = Some(path.to_path_buf());
         self.document = None;
         self.loading = false;
@@ -827,6 +831,7 @@ impl PreviewState {
     }
 
     fn begin_error(&mut self, path: PathBuf, error: impl Into<String>) {
+        self.image = None;
         if self.path.as_deref() != Some(path.as_path()) {
             self.document = None;
         }
@@ -1405,6 +1410,8 @@ pub struct ExplorerPane {
     link_notice: Option<String>,
     /// A heading to scroll to once the file a link opened is shown.
     pending_anchor: Option<(PathBuf, String)>,
+    /// The line to show of the file that is being opened.
+    pending_line: Option<(PathBuf, usize)>,
     /// A relative link being resolved on a worker.
     link_lookup: Option<LinkLookup>,
     /// Resolves one link at a time; of those that wait, only the newest.
@@ -1522,6 +1529,7 @@ impl ExplorerPane {
             modal_card: false,
             link_notice: None,
             pending_anchor: None,
+            pending_line: None,
             link_lookup: None,
             link_pool: Arc::new(Pool::new("made-link-lookup", 1)),
             reveal_requested: false,
@@ -1642,7 +1650,7 @@ impl ExplorerPane {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
         let editing = self.file.as_ref().is_some_and(|f| f.editing.is_some());
-        let media = self.file.as_ref().and_then(|f| f.media.as_ref());
+        let media = self.media();
         let markup_mode = self
             .file
             .as_ref()
@@ -2170,6 +2178,7 @@ impl ExplorerPane {
             self.conflicted_open = None;
         }
         self.pending_anchor = None;
+        self.pending_line = None;
         self.preview_opened = true;
         self.focus_preview();
         if self.preview_hidden
@@ -2191,6 +2200,12 @@ impl ExplorerPane {
             return;
         }
         self.request_intent(Intent::OpenFile(path));
+    }
+
+    /// Open a file in the file view at `line`, counted from one.
+    pub(crate) fn open_preview_at(&mut self, path: PathBuf, line: usize) {
+        self.open_preview(path.clone());
+        self.pending_line = Some((path, line));
     }
 
     /// Open a conflicted file from `Merge Changes`: a Markdown or HTML file
@@ -2266,6 +2281,45 @@ impl ExplorerPane {
     /// The ids of the commit list's widgets.
     pub fn history_ids(&self) -> CommitHistoryIds {
         CommitHistoryIds::new(self.ui_scope)
+    }
+
+    /// Open an image of a conversation that is no file in the file view.
+    pub(crate) fn open_image(&mut self, image: made_chat::Image) {
+        self.created_open = None;
+        self.conflicted_open = None;
+        self.pending_anchor = None;
+        self.pending_line = None;
+        self.preview_opened = true;
+        self.focus_preview();
+        self.request_intent(Intent::OpenImage(image));
+    }
+
+    fn start_image(&mut self, image: &made_chat::Image) {
+        let made_chat::ImageSource::Data { bytes, .. } = &image.source else {
+            return;
+        };
+        let _ambient = self.wake.enter();
+        self.view_serial += 1;
+        self.focus_preview();
+        self.diff = None;
+        self.pending_diff = None;
+        self.file = None;
+        let name = image.name.as_ref().map_or("Image", |name| name.as_str());
+        match crate::rendered_images::image_kind(bytes) {
+            Some(kind) => {
+                self.preview.begin_media(Path::new(name));
+                self.preview.image = Some(MediaView::from_remote(
+                    name,
+                    kind,
+                    made_remote::protocol::MediaState::Loaded,
+                    bytes.len() as u64,
+                    bytes.to_vec(),
+                ));
+            }
+            None => self
+                .preview
+                .begin_error(name.into(), "The image cannot be read."),
+        }
     }
 
     /// Replace the file view with the diff of `target`.
@@ -2592,6 +2646,7 @@ impl ExplorerPane {
             Intent::Close => self.close_ready = true,
             Intent::OpenFile(path) => self.start_file_view(path),
             Intent::OpenDiff(target) => self.start_diff(target),
+            Intent::OpenImage(image) => self.start_image(&image),
             Intent::Refresh => self.refresh_preview(),
             Intent::CloseTab => self.close_tab_ready = true,
         }
@@ -2831,20 +2886,20 @@ impl ExplorerPane {
     pub fn preview_loading(&self) -> bool {
         self.preview.loading
             || self
-                .file
-                .as_ref()
-                .and_then(|file| file.media.as_ref())
+                .media()
                 .is_some_and(|media| media.is_loading() || media.is_refreshing())
     }
 
     /// The media view of the open image, font or SVG.
     pub fn media(&self) -> Option<&MediaView> {
-        self.file.as_ref().and_then(|file| file.media.as_ref())
+        let file = self.file.as_ref().and_then(|file| file.media.as_ref());
+        file.or(self.preview.image.as_ref())
     }
 
     /// The media view of the open image, font or SVG, mutably.
     pub fn media_mut(&mut self) -> Option<&mut MediaView> {
-        self.file.as_mut().and_then(|file| file.media.as_mut())
+        let file = self.file.as_mut().and_then(|file| file.media.as_mut());
+        file.or(self.preview.image.as_mut())
     }
 
     /// The face the open SVG shows, when an SVG is open.
@@ -3167,6 +3222,9 @@ impl ExplorerPane {
         }
         if let Some(editing) = self.file.as_mut().and_then(|file| file.editing.as_mut()) {
             editing.editor.poll();
+        }
+        if let Some(image) = self.preview.image.as_mut() {
+            image.poll();
         }
         if let Some(file) = self.file.as_mut() {
             if let Some(media) = file.media.as_mut() {
@@ -4201,6 +4259,21 @@ impl ExplorerPane {
                 self.pending_anchor = None;
             }
         }
+        if let Some((path, line)) = self.pending_line.clone() {
+            let ready = self.file.as_mut().is_some_and(|file| {
+                let editing = file
+                    .editing
+                    .as_mut()
+                    .filter(|_| file.unsaved.path() == path.as_path());
+                editing
+                    .map(|editing| editing.editor.go_to_line(line))
+                    .is_some()
+            });
+            if ready {
+                self.pending_line = None;
+                self.set_doc_mode(DocMode::Source);
+            }
+        }
         let mut link_out = None;
         let (editor, file_size, read_only_label, interactive, notice, media, markup) =
             match self.file.as_mut() {
@@ -4228,7 +4301,10 @@ impl ExplorerPane {
                         None => (None, None, read_only, interactive, notice, media, markup),
                     }
                 }
-                None => (None, None, false, true, None, None, None),
+                None => {
+                    let image = self.preview.image.as_mut();
+                    (None, None, false, true, None, image, None)
+                }
             };
         let result = file_view_card_ui(
             ui,
@@ -6838,7 +6914,17 @@ pub(crate) fn paint_card_header(ui: &Ui, rect: egui::Rect, layout: &theme::Layou
 /// The image keeps the default white tint, so the upstream artwork is drawn
 /// exactly as shipped in every row state.
 pub(crate) fn paint_entry_icon(ui: &Ui, center: egui::Pos2, icon: explorer_icons::IconId) {
-    let rect = egui::Rect::from_center_size(center, egui::Vec2::splat(ENTRY_ICON_SIZE));
+    paint_entry_icon_sized(ui, center, ENTRY_ICON_SIZE, icon);
+}
+
+/// The same `side` points large.
+pub(crate) fn paint_entry_icon_sized(
+    ui: &Ui,
+    center: egui::Pos2,
+    side: f32,
+    icon: explorer_icons::IconId,
+) {
+    let rect = egui::Rect::from_center_size(center, egui::Vec2::splat(side));
     egui::Image::from_bytes(icon.uri(), icon.bytes()).paint_at(ui, rect);
 }
 
@@ -12243,6 +12329,47 @@ mod tests {
             "kept until answered"
         );
         assert!(pane.has_unsaved_edits());
+    }
+
+    #[test]
+    fn an_image_that_is_no_file_opens_after_unsaved_edits_were_answered_for() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut pane, mut log, _) = pane_with_open_file(temp.path(), "a.txt", "alpha\n");
+        type_into_editor(&mut pane, "mine");
+        let mut bitmap = b"BM".to_vec();
+        bitmap.extend(58_u32.to_le_bytes());
+        bitmap.extend([0; 4]);
+        bitmap.extend(54_u32.to_le_bytes());
+        bitmap.extend(40_u32.to_le_bytes());
+        bitmap.extend([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 24, 0]);
+        bitmap.resize(58, 0);
+        let image = |bytes: &[u8]| made_chat::Image {
+            source: made_chat::ImageSource::Data {
+                media_type: "image/bmp".into(),
+                bytes: bytes.into(),
+            },
+            name: Some("screen.bmp".into()),
+        };
+        pane.open_image(image(&bitmap));
+        assert!(pane.media().is_none() && pane.has_unsaved_edits());
+        assert!(matches!(pane.prompt_intent(), Some(Intent::OpenImage(_))));
+        pane.answer_prompt(Choice::DontSave);
+        let end = Instant::now() + Duration::from_secs(10);
+        while pane.preview_loading() {
+            assert!(Instant::now() < end);
+            pane.tick(&mut log);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let kind = pane.media().and_then(MediaView::kind);
+        assert_eq!(kind, Some(MediaKind::Image(media::ImageFormat::Bmp)));
+        assert_eq!(pane.file_tab_summary().unwrap().label, "screen.bmp");
+        assert!(pane.take_preview_opened());
+        // One that cannot be read says so, and a file takes its place.
+        pane.open_image(image(b"text"));
+        assert!(pane.media().is_none() && pane.preview.error.is_some());
+        pane.open_image(image(&bitmap));
+        pane.open_preview(temp.path().join("a.txt"));
+        assert!(pane.media().is_none());
     }
 
     fn pane_with_open_file(

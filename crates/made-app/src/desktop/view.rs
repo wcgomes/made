@@ -203,6 +203,11 @@ impl Workbench {
         self.desktop_view.card
     }
 
+    /// The card has the tab, unless the tab asks something of its own.
+    pub(crate) fn desktop_card_on_top(&self) -> bool {
+        self.desktop_card_open() && !self.tab_asks()
+    }
+
     /// Whether no other field has the keyboard than the card, or `also`.
     fn desktop_card_may_focus(&self, ctx: &egui::Context, also: &[Option<egui::Id>]) -> bool {
         let Some(focused) = ctx.memory(|memory| memory.focused()) else {
@@ -372,7 +377,7 @@ impl Workbench {
             None => {
                 let terminal = self.terminal.as_ref().and_then(|it| it.focus_id());
                 let control = opens.then(|| self.desktop_id("switch"));
-                let also = [terminal, control];
+                let also = [terminal, control, self.chat_field()];
                 (take || self.desktop_card_may_focus(ui.ctx(), &also)).then_some(1)
             }
         };

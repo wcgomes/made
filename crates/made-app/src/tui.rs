@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use crate::integrations::IntegrationRef;
 use made_platform::find_executable_on_path;
 use made_remote::protocol::AuthorityId;
-use made_remote::sessions::{attach_arguments, resume_arguments, SessionProgram};
+use made_remote::sessions::{attach_arguments, joins_run, resume_arguments, SessionProgram};
 use made_terminal::PtyOptions;
 
 /// A stored session a tab is opened for.
@@ -23,6 +23,14 @@ pub struct ResumeSession {
     /// What its program attaches to when the session is running elsewhere;
     /// without it the session is resumed.
     pub attach: Option<String>,
+}
+
+impl ResumeSession {
+    /// Whether the session runs where only its program's interface reaches it,
+    /// and no chat.
+    pub(crate) fn needs_interface(&self) -> bool {
+        self.attach.is_some() && !joins_run(self.program)
+    }
 }
 
 /// Which child process a workspace terminal starts.

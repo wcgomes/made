@@ -2174,6 +2174,7 @@ dependencies = [
  "image",
  "jiff",
  "made-bridge",
+ "made-chat",
  "made-explorer",
  "made-platform",
  "made-remote",
@@ -2201,6 +2202,21 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tungstenite",
+]
+
+[[package]]
+name = "made-chat"
+version = "0.0.0-dev"
+dependencies = [
+ "base64 0.22.1",
+ "getrandom 0.4.3",
+ "jiff",
+ "made-platform",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tungstenite",
+ "url",
 ]
 
 [[package]]
@@ -2293,6 +2309,7 @@ dependencies = [
  "icu_normalizer",
  "jiff",
  "made-bridge",
+ "made-chat",
  "made-codex-hook",
  "made-explorer",
  "made-platform",

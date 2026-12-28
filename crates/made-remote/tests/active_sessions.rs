@@ -553,6 +553,26 @@ fn codex_threads_have_the_status_of_the_server() {
 }
 
 #[test]
+fn a_codex_thread_in_which_nothing_was_said_is_not_active() {
+    let host = Host::new();
+    let thread = |at: usize, preview: &str, status: &str| {
+        json!({"id": uuid(at), "status": {"type": status}, "source": "appServer",
+               "cwd": host.work(), "preview": preview})
+    };
+    let threads = vec![
+        thread(0, "", "idle"),
+        thread(1, "First prompt", "idle"),
+        // Its first answer runs before the server knows what was asked.
+        thread(2, "", "active"),
+        thread(3, "", "idle"),
+    ];
+    let _server = CodexServer::start(&host, threads, 3);
+    let ids = [uuid(1), uuid(2)];
+    let expected = [(&*ids[0], Idle), (&*ids[1], Running)];
+    assert_eq!(host.statuses(Codex), pairs(&expected));
+}
+
+#[test]
 fn grok_sessions_have_the_status_their_process_reported() {
     let host = Host::new();
     let (live, dead) = (live(), dead());

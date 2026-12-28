@@ -8,11 +8,12 @@ Defines Made’s local and SSH Codex launch, session presentation, directory fol
 
 ### Requirement: Codex launch
 
-Made MUST offer Codex when the selected host exposes the `codex` executable. The launch action MUST open the native TUI directly in a new tab in the selected directory with normal Codex arguments, configuration, and backend selection. Closing the TUI MUST follow the existing workspace exit behavior, including the SSH-05 shell fallback.
+<!-- specs/codex-cli-session-follow.md -->
+Made MUST offer Codex when the selected host exposes the `codex` executable. In terminal mode (CV-01 of `specs/chat-view.md`) the launch action MUST open the native TUI directly in a new tab in the selected directory with normal Codex arguments, configuration, and backend selection. Closing the TUI MUST follow the existing workspace exit behavior, including the SSH-05 shell fallback.
 
 #### Scenario: Detected and undetected hosts
 
-- Given a local or saved SSH workspace with an available Codex executable
+- Given a local workspace in terminal mode, or a saved SSH workspace, with an available Codex executable
 - When the user opens a workspace with Codex
 - Then its PTY starts the executable in the selected directory and the existing tabs keep running
 - And a host where Codex is absent offers no Codex launch button

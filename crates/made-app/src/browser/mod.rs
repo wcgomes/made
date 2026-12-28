@@ -44,6 +44,8 @@ mod view;
 mod viewport;
 
 pub use address::normalize_address;
+use address::{opened_again, page_address};
+pub(crate) use address::{page_kind, PageKind};
 #[cfg(test)]
 pub(crate) use feedback::tests::two_elements;
 use feedback::{Elements, Feedback};
@@ -683,6 +685,19 @@ impl PaneBrowser {
         Ok(())
     }
 
+    /// Open the page or other file `path` of `folder` beside the agent, which nothing
+    /// but the user's own choice in the conversation does. `Err` tells why not.
+    pub(crate) fn open_page(&mut self, path: &Path, folder: &Path) -> Result<(), &'static str> {
+        const NONE: &str = "There is no browser for the page";
+        let address = page_address(path, folder)?;
+        let (pool, tab) = self.joined.as_ref().ok_or(NONE)?;
+        let browser = pool.obtain(*tab).map_err(|_| NONE)?;
+        browser.task(Task::Open(address));
+        self.problem = None;
+        self.set_layout(BrowserLayout::Split);
+        Ok(())
+    }
+
     /// Whether something is there that a tab without an agent must show too.
     pub(crate) fn needs_button(&self) -> bool {
         let page = self.page();
@@ -1289,6 +1304,96 @@ mod tests {
         std::thread::sleep(Duration::from_secs(2));
         assert!(!folder.is_alive(), "it stays ended");
         pool.end_all();
+    }
+
+    /// Its script runs there, and reads neither the file beside it nor what
+    /// another site would.
+    #[test]
+    #[ignore = "needs the staged agent-browser and an installed Chrome"]
+    fn live_page_of_a_file_runs_and_reads_no_other_file() {
+        const PAGE: &str = "<title>waits</title><script>
+            const seen = [];
+            const tell = text => { seen.push(text); document.title = 'ran ' + seen.join(' '); };
+            fetch('secret.txt').then(it => it.text()).then(tell, () => tell('refused'));
+            const frame = document.createElement('iframe');
+            frame.src = 'secret.txt';
+            frame.onload = () => {
+                try { tell(frame.contentDocument.body.innerText); } catch { tell('refused'); }
+            };
+            document.documentElement.append(frame);
+        </script>";
+        let temp = short_temp();
+        std::fs::create_dir(temp.path().join("notes")).unwrap();
+        std::fs::write(temp.path().join("notes/choice"), "installed").unwrap();
+        let work = temp.path().join("a work#1");
+        std::fs::create_dir(&work).unwrap();
+        std::fs::write(work.join("report.html"), PAGE).unwrap();
+        std::fs::write(work.join("secret.txt"), "MARKER").unwrap();
+        let pool = live_pool(temp.path(), temp.path());
+        let mut pane = pane(&pool);
+        pane.show(talk("page"));
+        pane.open_page(&work.join("report.html"), &work).unwrap();
+        assert_eq!(pane.layout(), BrowserLayout::Split);
+        pane.set_watching(true);
+        let browser = pane.browser().unwrap();
+        until("the page", || {
+            let page = pane.page();
+            assert_eq!(page.error, None);
+            page.url.starts_with("file:///").then_some(())
+        });
+        let title = until("the script", || {
+            let title = command(&browser, &["get", "title"]);
+            (title.trim().split(' ').count() == 3).then_some(title)
+        });
+        assert_eq!(title.trim(), "ran refused refused");
+        pane.quit();
+    }
+
+    /// One second of silence.
+    fn wav() -> Vec<u8> {
+        let mut wav = b"RIFF\x64\x1f\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+        wav.extend(b"\x40\x1f\0\0\x40\x1f\0\0\x01\0\x08\0data\x40\x1f\0\0");
+        wav.resize(wav.len() + 8000, 128);
+        wav
+    }
+
+    /// Nothing of it plays before the user asks for it there.
+    #[test]
+    #[ignore = "needs the staged agent-browser and an installed Chrome"]
+    fn live_media_shows_and_does_not_play_by_itself() {
+        let temp = short_temp();
+        std::fs::create_dir(temp.path().join("notes")).unwrap();
+        std::fs::write(temp.path().join("notes/choice"), "installed").unwrap();
+        let work = temp.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        std::fs::write(work.join("tone.wav"), wav()).unwrap();
+        let mut files = vec!["tone.wav"];
+        if let Some(video) = std::env::var_os("MADE_TEST_VIDEO") {
+            std::fs::copy(video, work.join("film.mp4")).unwrap();
+            files.push("film.mp4");
+        }
+        let pool = live_pool(temp.path(), temp.path());
+        let mut pane = pane(&pool);
+        pane.show(talk("media"));
+        for file in files {
+            pane.open_page(&work.join(file), &work).unwrap();
+            pane.set_watching(true);
+            let browser = pane.browser().unwrap();
+            until(file, || {
+                assert_eq!(pane.page().error, None);
+                pane.page().url.ends_with(file).then_some(())
+            });
+            std::thread::sleep(Duration::from_secs(2));
+            let state = command(
+                &browser,
+                &[
+                    "eval",
+                    "(m => `${m.readyState > 0} ${m.paused} ${m.currentTime} ${m.controls}`)(document.querySelector('video,audio'))",
+                ],
+            );
+            assert_eq!(state.trim_matches('"'), "true true 0 true", "{file}");
+        }
+        pane.quit();
     }
 
     #[test]

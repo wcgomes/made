@@ -21,7 +21,7 @@ It runs `agent-desktop`. Where a guide or a message says `agent-desktop`, always
 
 The message says why. Do what it says, and do not look for a way around the switch, the sandbox or the permission.
 
-- Exit code 75: the user can change it now. Usually they have to click **Agent Desktop** beside the terminal, to turn it on or to give the permission. Ask them, then run the command again.
+- Exit code 75: the user can change it now. Usually they have to click **Agent Desktop** at the top right of the tab, to turn it on or to give the permission. Ask them, then run the command again.
 - Exit code 77: trying again as it is does not help. Tell the user if they can change what the message says, and otherwise use another tool.
 - The message names the sandbox: ask the user to approve running this command outside the sandbox. If your settings do not let you ask, say so.
 

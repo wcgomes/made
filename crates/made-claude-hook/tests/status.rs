@@ -110,6 +110,59 @@ fn cwd_is_taken_from_every_event() {
     }
 }
 
+/// Compacting the context reports a session start under the session's own id,
+/// also when it is a subagent's context, and then with the subagent's directory.
+#[test]
+fn a_compacted_context_is_not_a_session_start() {
+    let spool = Spool::new();
+    for extra in [
+        vec![("source", json!("compact"))],
+        vec![
+            ("source", json!("compact")),
+            ("cwd", json!("/wt/agent-1")),
+            ("agent_id", json!("agent-1")),
+        ],
+    ] {
+        assert!(run_event(&spool, &event_json("SessionStart", &extra)).is_empty());
+    }
+    for source in ["startup", "resume", "clear", "fork"] {
+        let spool = Spool::new();
+        let record = one_record(
+            &spool,
+            &event_json("SessionStart", &[("source", json!(source))]),
+        );
+        assert_eq!(record["status"], "idle", "{source}");
+        assert_eq!(record["cwd"], "/work", "{source}");
+    }
+}
+
+/// An event inside a subagent carries the main session's id and the
+/// subagent's directory, which may be a worktree of its own.
+#[test]
+fn a_subagent_reports_its_status_but_no_directory() {
+    let spool = Spool::new();
+    let record = one_record(
+        &spool,
+        &event_json(
+            "PermissionRequest",
+            &[
+                ("cwd", json!("/wt/agent-1")),
+                ("agent_id", json!("agent-1")),
+                ("agent_type", json!("general-purpose")),
+            ],
+        ),
+    );
+    assert_eq!(record["status"], "attention");
+    assert_eq!(record["cwd"], "");
+    // A main session started with `--agent` has a type and no id.
+    let spool = Spool::new();
+    let record = one_record(
+        &spool,
+        &event_json("Stop", &[("agent_type", json!("reviewer"))]),
+    );
+    assert_eq!(record["cwd"], "/work");
+}
+
 #[test]
 fn session_id_falls_back_to_the_environment() {
     let spool = Spool::new();

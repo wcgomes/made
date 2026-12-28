@@ -5,12 +5,13 @@ pub(crate) mod follow;
 pub(crate) mod plugin;
 pub(crate) mod tab;
 
+use made_chat::OptionKind;
 use made_remote::sessions::SessionProgram;
 
 use super::{
-    AppInit, AppState, Descriptor, DiagnosticsDecl, FollowKind, FollowPolicy, Integration,
-    IntegrationList, Mark, OnUnusable, Rank, RowDecl, RowReport, Slots, TabInit, TabState,
-    WhileOutranked, ANTIGRAVITY,
+    AppInit, AppState, ChatDecl, ChatProcess, Descriptor, DiagnosticsDecl, FollowKind,
+    FollowPolicy, Integration, IntegrationList, Mark, OnUnusable, PermissionScope, Rank, RowDecl,
+    RowReport, Slots, TabInit, TabState, WhileOutranked, ANTIGRAVITY,
 };
 use crate::diagnostics::DiagnosticsPill;
 use crate::tui::TerminalTarget;
@@ -42,6 +43,21 @@ impl Integration for Antigravity {
 
     fn session_program(&self) -> Option<SessionProgram> {
         Some(SessionProgram::Antigravity)
+    }
+
+    /// Its `--mode` cannot name the default mode of its connection, so no
+    /// mode is passed on.
+    fn chat(&self) -> Option<ChatDecl> {
+        Some(ChatDecl {
+            open: made_chat::antigravity::open,
+            process: ChatProcess::OfTab,
+            options: &[
+                (OptionKind::Model, "--model"),
+                (OptionKind::Effort, "--effort"),
+            ],
+            permission: PermissionScope::Process,
+            recorded: None,
+        })
     }
 
     fn conversation_variable(&self) -> Option<&'static str> {

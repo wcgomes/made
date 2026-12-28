@@ -790,7 +790,8 @@ Diagnostics logs MUST be bounded and retained as one active log plus one previou
 
 ### Requirement: V1 Scope Boundary
 
-Made MUST support Antigravity (`specs/antigravity-cli-session-follow.md`), Claude Code (`specs/claude-code-session-follow.md`), Codex (`specs/codex-cli-session-follow.md`), Grok Build (`specs/grok-session-follow.md`), and OpenCode v2. The `+` menu MUST be where Antigravity, Claude Code, Codex, Grok Build, and OpenCode are offered, each only when it is detected on PATH. Made MUST NOT integrate with any other agent TUI. Made MUST NOT require remote, SSH, or WSL-hosted Antigravity, Claude Code, Codex, Grok, or OpenCode. Made MUST NOT provide an AI or chat UI that replaces any of these TUIs. Made MUST NOT create, remove, merge, or orchestrate worktrees. Made MUST NOT require a separate Antigravity, Claude Code, Codex, Grok, or OpenCode server process.
+<!-- specs/opencode-session-follow.md -->
+Made MUST support Antigravity (`specs/antigravity-cli-session-follow.md`), Claude Code (`specs/claude-code-session-follow.md`), Codex (`specs/codex-cli-session-follow.md`), Grok Build (`specs/grok-session-follow.md`), and OpenCode v2. The `+` menu MUST be where Antigravity, Claude Code, Codex, Grok Build, and OpenCode are offered, each only when it is detected on PATH. Made MUST NOT integrate with any other agent TUI. Made MUST NOT require remote, SSH, or WSL-hosted Antigravity, Claude Code, Codex, Grok, or OpenCode. Made MUST NOT provide an AI or chat UI other than the chat mode of `specs/chat-view.md`, which shows conversations of these agents only, uses the user's own installation of each, and leaves its TUI available in the same tab. Made MUST NOT create, remove, merge, or orchestrate worktrees. Made MUST NOT require a separate Antigravity, Claude Code, Codex, Grok, or OpenCode server process, apart from the agent's own process or shared service that a tab in chat mode uses.
 
 #### Scenario: Unsupported agent not offered
 
@@ -802,7 +803,7 @@ Made MUST support Antigravity (`specs/antigravity-cli-session-follow.md`), Claud
 
 - Given the Made interface
 - When the user looks for an AI or chat surface
-- Then no AI or chat UI replaces the Antigravity, Claude Code, Codex, Grok Build, or OpenCode TUI
+- Then the only one is the chat mode of an agent tab, and the same tab offers the TUI of its Antigravity, Claude Code, Codex, Grok Build, or OpenCode conversation
 
 #### Scenario: Worktree lifecycle remains outside Made
 

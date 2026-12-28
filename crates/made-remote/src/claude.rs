@@ -210,6 +210,166 @@ pub fn compose_plugin_dirs(existing: Option<&OsStr>, shipped: &Path, separator: 
     composed
 }
 
+// ---- the session's folder ------------------------------------------------------
+
+/// How long the folder that a hook names waits for a listing to confirm it.
+/// A burst's last run starts 2 s after its trigger.
+pub const LISTING_WAIT: Duration = Duration::from_secs(3);
+
+/// A folder that a listing did not confirm is asked about again after this
+/// long, when a hook still names it: the session may have moved there since,
+/// and Claude Code tells nothing of some of its moves.
+pub const ASKED_AGAIN: Duration = Duration::from_secs(30);
+
+/// Folders of commands that a session remembers.
+const MAX_REFUSED: usize = 8;
+
+/// What a [`SessionFolder`] dates its folders with.
+pub trait Moment: PartialOrd + Copy {
+    fn since(self, earlier: Self) -> Duration;
+}
+
+impl Moment for Instant {
+    fn since(self, earlier: Self) -> Duration {
+        self.saturating_duration_since(earlier)
+    }
+}
+
+/// Wall-clock milliseconds.
+impl Moment for u64 {
+    fn since(self, earlier: Self) -> Duration {
+        Duration::from_millis(self.saturating_sub(earlier))
+    }
+}
+
+/// The folder of one Claude Code session.
+///
+/// A hook names the folder of the shell in which Claude runs its commands. A
+/// `cd` in a command changes it and the session stays where it is, and no
+/// hook may tell of the way back. The agents listing names the folder of the
+/// session, so a hook that names another folder only asks for a listing,
+/// which decides. Without one within [`LISTING_WAIT`] the hook's folder
+/// counts, unless a listing refused it before.
+#[derive(Debug, Clone)]
+pub struct SessionFolder<P, T> {
+    current: Option<P>,
+    /// What a hook named and no listing has decided yet, and since when.
+    asked: Option<(P, T)>,
+    /// What hooks named and a listing did not confirm, and when they were last
+    /// asked about.
+    refused: Vec<(P, T)>,
+    /// What an older listing tells is outdated.
+    moved_at: Option<T>,
+}
+
+impl<P, T> Default for SessionFolder<P, T> {
+    fn default() -> Self {
+        Self {
+            current: None,
+            asked: None,
+            refused: Vec::new(),
+            moved_at: None,
+        }
+    }
+}
+
+impl<P: PartialEq + Clone, T: Moment> SessionFolder<P, T> {
+    pub fn current(&self) -> Option<&P> {
+        self.current.as_ref()
+    }
+
+    /// How long a folder still waits for a listing.
+    pub fn waits(&self, now: T) -> Option<Duration> {
+        let (_, since) = self.asked.as_ref()?;
+        Some(LISTING_WAIT.saturating_sub(now.since(*since)))
+    }
+
+    /// Whether a listing that is under way may still decide, also after
+    /// [`LISTING_WAIT`].
+    pub fn settles(&self, now: T) -> bool {
+        let moved = self.moved_at.as_ref();
+        self.asked.is_some() || moved.is_some_and(|at| now.since(*at) < 3 * LISTING_WAIT)
+    }
+
+    /// A hook named `folder`. The first one counts at once. Returns whether a
+    /// listing is needed now.
+    pub fn reported(&mut self, folder: P, now: T) -> bool {
+        if self.current.is_none() {
+            self.current = Some(folder);
+            self.moved_at = Some(now);
+            return false;
+        }
+        if self.current.as_ref() == Some(&folder) {
+            self.asked = None;
+            return false;
+        }
+        let waits = self.asked.as_ref();
+        if waits.is_some_and(|(asked, _)| *asked == folder) {
+            return false;
+        }
+        let mut refused = self.refused.iter();
+        let refused = refused.find(|(refused, _)| *refused == folder);
+        if refused.is_some_and(|(_, at)| now.since(*at) < ASKED_AGAIN) {
+            self.asked = None;
+            return false;
+        }
+        self.asked = Some((folder, now));
+        true
+    }
+
+    /// A listing whose run started at `started` names `folder`. One from
+    /// before the latest report does not count. Returns whether the session
+    /// moved.
+    pub fn listed(&mut self, folder: P, started: T) -> bool {
+        let asked_at = self.asked.as_ref().map(|(_, since)| *since);
+        let outdated = |at: Option<T>| at.is_some_and(|at| started <= at);
+        if outdated(self.moved_at) || outdated(asked_at) {
+            return false;
+        }
+        let moved = self.current.as_ref() != Some(&folder);
+        if moved {
+            self.refused.clear();
+        }
+        if let Some((asked, since)) = self.asked.take() {
+            if asked != folder {
+                self.refuse(asked, since);
+            }
+        }
+        if moved {
+            self.current = Some(folder);
+        }
+        moved
+    }
+
+    fn refuse(&mut self, folder: P, at: T) {
+        self.refused.retain(|(refused, _)| *refused != folder);
+        if self.refused.len() == MAX_REFUSED {
+            self.refused.remove(0);
+        }
+        self.refused.push((folder, at));
+    }
+
+    /// When no listing came in time, or none can come, the folder that waits
+    /// counts. A listing that started after it was named still decides.
+    /// Returns whether the session moved.
+    pub fn unlisted(&mut self, now: T, lists: bool) -> bool {
+        if self.waits(now).is_none_or(|left| lists && !left.is_zero()) {
+            return false;
+        }
+        let Some((folder, since)) = self.asked.take() else {
+            return false;
+        };
+        if self.refused.iter().any(|(refused, _)| *refused == folder) {
+            self.refuse(folder, since);
+            return false;
+        }
+        self.current = Some(folder);
+        self.refused.clear();
+        self.moved_at = Some(since);
+        true
+    }
+}
+
 // ---- agents listing ------------------------------------------------------------
 
 /// One running Claude Code session as `claude agents --json` reports it.
@@ -723,10 +883,8 @@ struct Session {
     anchor: u32,
     chain: Vec<u32>,
     id: String,
-    cwd: Option<RemotePath>,
-    /// Wall-clock milliseconds of the last hook record that changed `cwd`; a
-    /// listing counts only when its run started after this.
-    hook_moved_at: Option<u64>,
+    /// Dated in wall-clock milliseconds, as listings are.
+    folder: SessionFolder<RemotePath, u64>,
     hook: ClaudeActivity,
     title: String,
     recency: u64,
@@ -740,9 +898,11 @@ struct OwnedSessions {
     sessions: Vec<Session>,
     next_recency: u64,
     closed: Vec<String>,
-    /// The directory the latest counted listing gave for each owned pid and the
-    /// tab's own trigger it answered.
-    listed: Vec<(u32, RemotePath, Option<u64>)>,
+    /// A hook record named a folder that a listing has to confirm.
+    wants_listing: bool,
+    /// The process whose session ended last, and where that was: `/clear` ends
+    /// a session before it starts the next one there.
+    left: Option<(u32, SessionFolder<RemotePath, u64>)>,
 }
 
 impl OwnedSessions {
@@ -819,7 +979,8 @@ impl OwnedSessions {
             if let Some(index) =
                 existing.filter(|index| self.sessions[*index].id == record.session_id)
             {
-                self.sessions.remove(index);
+                let ended = self.sessions.remove(index);
+                self.left = Some((anchor, ended.folder));
             }
             return;
         }
@@ -827,18 +988,29 @@ impl OwnedSessions {
             Some(index) if self.sessions[index].id == record.session_id => index,
             replaced => {
                 // One current session per process: a new id replaces the old.
-                if let Some(index) = replaced {
-                    self.sessions.remove(index);
-                }
+                // The listing goes by the process, whose folder stays known.
+                let replaced = match replaced {
+                    Some(index) => Some(self.sessions.remove(index).folder),
+                    None => self
+                        .left
+                        .take_if(|(left, _)| *left == anchor)
+                        .map(|(_, folder)| folder),
+                };
                 if self.sessions.len() >= made_bridge::state::MAX_SESSIONS {
                     return;
                 }
+                // A record caught while its hook shell lives anchors there,
+                // beside the session it belongs to, and may name no directory.
+                let mut beside = self.sessions.iter();
+                let beside = beside.find(|session| session.id == record.session_id);
+                let known = replaced
+                    .or_else(|| beside.map(|session| session.folder.clone()))
+                    .unwrap_or_default();
                 self.sessions.push(Session {
                     anchor,
                     chain: Vec::new(),
                     id: record.session_id.clone(),
-                    cwd: None,
-                    hook_moved_at: None,
+                    folder: known,
                     hook: ClaudeActivity::Idle,
                     title: String::new(),
                     recency: 0,
@@ -848,17 +1020,14 @@ impl OwnedSessions {
                 last
             }
         };
-        let cwd = remote_dir(&record.cwd);
-        let moved = cwd.is_some() && self.sessions[index].cwd != cwd;
         let active = matches!(
             record.event.as_str(),
             "SessionStart" | "UserPromptSubmit" | "CwdChanged"
         );
         let session = &mut self.sessions[index];
         session.chain.clone_from(&record.pids);
-        if moved {
-            session.cwd = cwd;
-            session.hook_moved_at = Some(now_ms());
+        if let Some(folder) = remote_dir(&record.cwd) {
+            self.wants_listing |= session.folder.reported(folder, now_ms());
         }
         if let Some(status) = record.status {
             session.hook = activity(status);
@@ -866,8 +1035,18 @@ impl OwnedSessions {
         if !record.title.is_empty() {
             session.title = record.title;
         }
-        if moved || active {
+        if active {
             self.touch(index);
+        }
+    }
+
+    /// Count the folders for which no listing came in time, or at all when
+    /// nothing `lists`.
+    fn accept_unlisted(&mut self, now: u64, lists: bool) {
+        for index in 0..self.sessions.len() {
+            if self.sessions[index].folder.unlisted(now, lists) {
+                self.touch(index);
+            }
         }
     }
 
@@ -876,48 +1055,17 @@ impl OwnedSessions {
         self.sessions[index].recency = self.next_recency;
     }
 
-    /// The local counted-listing rule: a listing applies to an owned pid only
-    /// when its run started (`observed_ms`) after the last hook move, and then
-    /// at most once per trigger of this tab (`own_trigger`).
-    fn apply_listing(&mut self, entries: &[AgentCwd], observed_ms: u64, own_trigger: Option<u64>) {
-        let sessions = &self.sessions;
-        self.listed
-            .retain(|(pid, _, _)| sessions.iter().any(|session| session.anchor == *pid));
+    /// Apply the folders that a listing whose run started at `observed_ms`
+    /// gives for the owned processes.
+    fn apply_listing(&mut self, entries: &[AgentCwd], observed_ms: u64) {
         for index in 0..self.sessions.len() {
-            let anchor = self.sessions[index].anchor;
-            let Some(cwd) = cwd_for_pid(entries, anchor).and_then(remote_dir) else {
+            let session = &mut self.sessions[index];
+            let Some(cwd) = cwd_for_pid(entries, session.anchor).and_then(remote_dir) else {
                 continue;
             };
-            if self.sessions[index]
-                .hook_moved_at
-                .is_some_and(|at| observed_ms <= at)
-            {
-                continue;
+            if session.folder.listed(cwd, observed_ms) {
+                self.touch(index);
             }
-            let answers = own_trigger.filter(|own| observed_ms >= *own);
-            let changed = match self.listed.iter_mut().find(|(pid, _, _)| *pid == anchor) {
-                Some((_, seen, answered))
-                    if *seen == cwd && (answers.is_none() || *answered == answers) =>
-                {
-                    false
-                }
-                Some((_, seen, answered)) => {
-                    seen.clone_from(&cwd);
-                    if answers.is_some() {
-                        *answered = answers;
-                    }
-                    true
-                }
-                None => {
-                    self.listed.push((anchor, cwd.clone(), answers));
-                    true
-                }
-            };
-            if !changed || self.sessions[index].cwd.as_ref() == Some(&cwd) {
-                continue;
-            }
-            self.sessions[index].cwd = Some(cwd);
-            self.touch(index);
         }
     }
 
@@ -984,7 +1132,7 @@ impl OwnedSessions {
             .map(|session| ClaudeSessionInfo {
                 session_id: session.id.clone(),
                 pid: session.anchor,
-                cwd: session.cwd.clone(),
+                cwd: session.folder.current().cloned(),
                 activity: session.hook,
                 title: session.title.clone(),
                 recency: session.recency,
@@ -1014,7 +1162,6 @@ pub struct ClaudeTracker {
     worker: Option<ListingWorker>,
     parent_of: Box<ParentOf>,
     sessions: OwnedSessions,
-    own_trigger: Option<u64>,
     applied_listing: Option<u64>,
     pending_listing: Option<Vec<ClaudeBackgroundEntry>>,
     last_spool_poll: Option<Instant>,
@@ -1063,7 +1210,6 @@ impl ClaudeTracker {
             worker,
             parent_of,
             sessions: OwnedSessions::default(),
-            own_trigger: None,
             applied_listing: None,
             pending_listing: None,
             last_spool_poll: None,
@@ -1132,7 +1278,6 @@ impl ClaudeTracker {
         self.root = root.filter(|pid| *pid != 0);
         self.direct = direct;
         self.sessions = OwnedSessions::default();
-        self.own_trigger = None;
         self.pending_listing = None;
         self.pushed = None;
     }
@@ -1153,8 +1298,8 @@ impl ClaudeTracker {
         if self.sessions.sessions.is_empty() {
             return;
         }
-        if let Some(burst) = self.worker.as_ref().and_then(ListingWorker::trigger) {
-            self.own_trigger = Some(burst);
+        if let Some(worker) = &self.worker {
+            worker.trigger();
         }
     }
 
@@ -1190,7 +1335,12 @@ impl ClaudeTracker {
                 self.sessions
                     .check_liveness(root, self.direct, &mut *self.parent_of);
             }
+            if std::mem::take(&mut self.sessions.wants_listing) {
+                self.trigger();
+            }
             self.check_listing(now);
+            let lists = self.worker.as_ref().is_some_and(ListingWorker::can_list);
+            self.sessions.accept_unlisted(now_ms(), lists);
         }
         if !deliver {
             return Vec::new();
@@ -1278,7 +1428,7 @@ impl ClaudeTracker {
         }
         self.applied_listing = Some(listing.started_ms);
         self.sessions
-            .apply_listing(&listing.entries, listing.started_ms, self.own_trigger);
+            .apply_listing(&listing.entries, listing.started_ms);
         self.pending_listing = Some(
             listing
                 .entries
@@ -1457,6 +1607,11 @@ impl ListingWorker {
             }
         }
         Some(burst)
+    }
+
+    /// Whether claude was detected on the server.
+    fn can_list(&self) -> bool {
+        self.shared.claude.is_some()
     }
 
     /// The latest published listing unless it is too old.
@@ -1876,8 +2031,7 @@ mod tests {
             anchor,
             chain: vec![anchor],
             id: id.to_owned(),
-            cwd: None,
-            hook_moved_at: None,
+            folder: SessionFolder::default(),
             hook: ClaudeActivity::Idle,
             title: String::new(),
             recency,

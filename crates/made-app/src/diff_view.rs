@@ -982,7 +982,7 @@ pub(crate) struct DiffCard<'a> {
     pub(crate) scope: egui::Id,
 }
 
-fn tint_for(kind: CellKind) -> Option<Color32> {
+pub(crate) fn tint_for(kind: CellKind) -> Option<Color32> {
     match kind {
         CellKind::Added => Some(theme::SUCCESS_TINT),
         CellKind::Removed => Some(theme::ERROR_TINT),
@@ -992,7 +992,7 @@ fn tint_for(kind: CellKind) -> Option<Color32> {
     }
 }
 
-fn marker_color(kind: CellKind) -> Color32 {
+pub(crate) fn marker_color(kind: CellKind) -> Color32 {
     match kind {
         CellKind::Added => theme::SUCCESS,
         CellKind::Removed => theme::ERROR,
@@ -1000,7 +1000,7 @@ fn marker_color(kind: CellKind) -> Color32 {
     }
 }
 
-fn text_color(kind: CellKind) -> Color32 {
+pub(crate) fn text_color(kind: CellKind) -> Color32 {
     match kind {
         CellKind::Added | CellKind::Removed => theme::TEXT_PRIMARY,
         CellKind::Hunk => theme::TEXT_TERTIARY,

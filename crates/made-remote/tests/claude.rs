@@ -555,6 +555,50 @@ mod tracker {
     }
 
     #[test]
+    fn a_record_without_a_directory_changes_the_status_and_not_the_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let table = Table::with(&[(10, 1), (20, 10)]);
+        let (mut tracker, path) = shell_tab(temp.path(), &table);
+        let now = Instant::now();
+        tracker.tick(now, true);
+        let pids = [99, 20, 10];
+        append(
+            &path,
+            &record("s", "/work/a", "UserPromptSubmit", "working", &pids),
+        );
+        append(
+            &path,
+            &record("s", "", "PermissionRequest", "attention", &pids),
+        );
+        tracker.tick(now + Duration::from_millis(200), true);
+        let state = state(&mut tracker);
+        assert_eq!(state.sessions[0].activity, ClaudeActivity::Attention);
+        assert_eq!(cwd(&state, 0), "/work/a");
+    }
+
+    #[test]
+    fn a_record_without_a_directory_from_a_live_hook_shell_keeps_the_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        // The hook shell 21 is still alive when its record is read.
+        let table = Table::with(&[(10, 1), (20, 10), (21, 20)]);
+        let (mut tracker, path) = shell_tab(temp.path(), &table);
+        let now = Instant::now();
+        tracker.tick(now, true);
+        append(
+            &path,
+            &record("s", "/work/a", "UserPromptSubmit", "working", &[99, 20, 10]),
+        );
+        append(
+            &path,
+            &record("s", "", "PermissionRequest", "attention", &[21, 20, 10]),
+        );
+        tracker.tick(now + Duration::from_millis(200), true);
+        let state = state(&mut tracker);
+        assert_eq!(state.sessions.len(), 1);
+        assert_eq!(cwd(&state, 0), "/work/a");
+    }
+
+    #[test]
     fn foreign_tmux_exited_and_other_tab_processes_are_not_claimed() {
         let temp = tempfile::tempdir().unwrap();
         // Tab A's shell 10; tab B's shell 40 with Claude Code 41; a tmux server
@@ -908,6 +952,73 @@ mod tracker {
         assert_eq!(background.len(), 1);
         assert_eq!(background[0].name, "Spec task");
         assert_eq!(background[0].cwd.as_bytes(), b"/work/spec");
+    }
+
+    /// The folder of a command's `cd` never reaches the client, and one that
+    /// no listing answers for does after a while.
+    #[test]
+    fn a_hooks_folder_waits_for_the_listing() {
+        let _spawns = super::spawning();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        made_platform::ensure_private_directory(&dir.join("data/remote")).unwrap();
+        let program = listing_claude(&dir, r#"[{"pid":20,"cwd":"/work/a","kind":"interactive"}]"#);
+        let table = Table::with(&[(10, 1), (20, 10)]);
+        let path = spool(&dir);
+        let worker = made_remote::claude::ListingWorker::new(
+            Some(program.clone()),
+            dir.join("data/remote/claude"),
+        );
+        let mut tab = ClaudeTracker::with_parent(
+            Some(10),
+            false,
+            Some(path.clone()),
+            Some(worker),
+            table.parent_of(),
+        );
+        tab.tick(Instant::now(), true);
+        let hook = |cwd: &str| {
+            append(
+                &path,
+                &record("s1", cwd, "UserPromptSubmit", "working", &[99, 20]),
+            );
+        };
+        hook("/work/a");
+        std::thread::sleep(Duration::from_millis(60));
+        tab.tick(Instant::now(), true);
+        hook("/work/a/sub");
+        let shown = |seen: &[Operation], folder: &str| {
+            seen.iter()
+                .filter_map(|op| snapshot(std::slice::from_ref(op)))
+                .any(|state| cwd(&state, 0) == folder)
+        };
+        // Longer than the wait: the listing has answered by then.
+        let seen = tick_until(&mut tab, |_| false);
+        assert!(seen
+            .iter()
+            .any(|op| matches!(op, Operation::ClaudeListing { .. })));
+        assert!(!shown(&seen, "/work/a/sub"));
+
+        // Nor does a new conversation in the same process go there.
+        append(
+            &path,
+            &record("s1", "/work/a/sub", "SessionEnd", "ended", &[99, 20]),
+        );
+        append(
+            &path,
+            &record("s2", "/work/a/sub2", "SessionStart", "idle", &[99, 20]),
+        );
+        let seen = tick_until(&mut tab, |_| false);
+        assert!(!shown(&seen, "/work/a/sub2"));
+        assert_eq!(state(&mut tab).sessions[0].session_id, "s2");
+
+        std::fs::write(&program, "#!/bin/sh\nexit 1\n").unwrap();
+        append(
+            &path,
+            &record("s2", "/work/b", "UserPromptSubmit", "working", &[99, 20]),
+        );
+        let seen = tick_until(&mut tab, |seen| shown(seen, "/work/b"));
+        assert!(shown(&seen, "/work/b"));
     }
 
     /// A state reply is always a new snapshot revision, and listings count

@@ -1,6 +1,6 @@
 //! The panel while the user comments on a frozen page.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use eframe::egui::{
     self, Align, CornerRadius, EventFilter, FontId, Key, PointerButton, Pos2, Rect, Sense, Stroke,
@@ -8,7 +8,7 @@ use eframe::egui::{
 };
 
 use super::feedback::{
-    badge_center, Feedback, BADGE, CASING, MARK, MARK_CASING, MARK_EDGE, OUTLINE,
+    badge_center, Feedback, Saving, BADGE, CASING, MARK, MARK_CASING, MARK_EDGE, OUTLINE,
 };
 use super::view::{band, button, cut_to, image_rect, paint_page};
 use super::{BrowserLayout, PageState};
@@ -28,6 +28,14 @@ const WAITS: &str = "The page waits for an answer: finish here first";
 const HINT_FROM: f32 = 60.0;
 
 const ADD: &str = "Add to message";
+
+const REFUSED: &str = "The agent's message did not take the comments.";
+
+/// The picture, where it went.
+enum Drawn {
+    File(PathBuf),
+    Png(Vec<u8>),
+}
 
 /// What the user chose in this frame.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -130,7 +138,9 @@ impl Workbench {
 
     /// Whether an agent is there to get a message.
     fn takes_feedback(&self) -> bool {
-        if self.terminal_target.agent().is_some() {
+        if self.is_outside_terminal() {
+            self.chat_takes_comments()
+        } else if self.terminal_target.agent().is_some() {
             self.terminal().is_some_and(TerminalPane::is_running)
         } else {
             !self.displayed_conversations().is_empty()
@@ -165,6 +175,7 @@ impl Workbench {
         let folder = self.paths.as_ref().map(|paths| paths.temp_dir.clone());
         let wake = self.wake.clone();
         let on_server = self.terminal_target.is_remote();
+        let in_chat = self.is_outside_terminal();
         let Some(feedback) = &mut self.browser_mut().feedback else {
             return;
         };
@@ -172,10 +183,20 @@ impl Workbench {
         feedback.open = None;
         feedback.leaving = false;
         let picture = feedback.picture();
+        if in_chat {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            feedback.saving = Some(Saving::Memory(receiver));
+            std::thread::spawn(move || {
+                let png = picture.draw().and_then(|image| image.to_png());
+                let _ = sender.send(png.map_err(|error| error.to_string()));
+                wake.wake();
+            });
+            return;
+        }
         let (sender, receiver) = std::sync::mpsc::channel();
         if on_server {
             // The agent reads it there, as it does a pasted image.
-            feedback.saving = Some(receiver);
+            feedback.saving = Some(Saving::File(receiver));
             let (done, drawn) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 let png = picture.draw().and_then(|image| image.to_png());
@@ -192,7 +213,7 @@ impl Workbench {
             feedback.problem = Some("There is no folder for the image.".to_owned());
             return;
         };
-        feedback.saving = Some(receiver);
+        feedback.saving = Some(Saving::File(receiver));
         std::thread::spawn(move || {
             let saved = picture
                 .draw()
@@ -202,20 +223,28 @@ impl Workbench {
         });
     }
 
-    /// Put the saved picture and the text into the message.
+    /// Put the picture, once it is ready, and the text into the message.
     pub(crate) fn finish_feedback(&mut self, ctx: &egui::Context) {
         let Some(feedback) = &mut self.browser_mut().feedback else {
             return;
         };
-        let saved = match feedback.saving.as_ref().map(|saving| saving.try_recv()) {
-            None | Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return,
-            Some(Ok(saved)) => saved,
-            Some(Err(_)) => Err("Saving stopped.".to_owned()),
+        let saved = match &feedback.saving {
+            None => return,
+            Some(Saving::File(path)) => path.try_recv().map(|path| path.map(Drawn::File)),
+            Some(Saving::Memory(png)) => png.try_recv().map(|png| png.map(Drawn::Png)),
+        };
+        let saved = match saved {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Ok(saved) => saved,
+            Err(_) => Err("Saving stopped.".to_owned()),
         };
         feedback.saving = None;
         let added = saved
             .map_err(|error| format!("The image could not be saved: {error}"))
-            .and_then(|path| self.paste_feedback(&path));
+            .and_then(|drawn| match drawn {
+                Drawn::File(path) => self.paste_feedback(&path),
+                Drawn::Png(png) => self.attach_feedback(png),
+            });
         match added {
             Ok(()) => {
                 self.browser_mut().feedback = None;
@@ -237,9 +266,20 @@ impl Workbench {
         ctx.request_repaint();
     }
 
-    fn paste_feedback(&mut self, path: &Path) -> Result<(), String> {
-        const REFUSED: &str = "The agent's message did not take the comments.";
+    /// Into the chat's field, at its cursor.
+    fn attach_feedback(&mut self, png: Vec<u8>) -> Result<(), String> {
         if !self.takes_feedback() {
+            return Err(REFUSED.to_owned());
+        }
+        let feedback = self.browser().feedback.as_ref();
+        let text = feedback
+            .map(|feedback| feedback.text(true))
+            .ok_or(REFUSED)?;
+        self.put_comments(png, &text)
+    }
+
+    fn paste_feedback(&mut self, path: &Path) -> Result<(), String> {
+        if self.is_outside_terminal() || !self.takes_feedback() {
             return Err(REFUSED.to_owned());
         }
         let path = path.to_str().ok_or("The image has an unusable path.")?;

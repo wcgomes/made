@@ -831,7 +831,8 @@ impl IntegrationState {
 pub struct ScopeBoundary {
     /// Agent integrations offered by the app.
     pub agent_integrations: IntegrationList,
-    /// Whether a replacement AI/chat surface exists.
+    /// Whether a surface other than the terminal shows conversations: only the
+    /// chat mode of a tab of one of `agent_integrations`.
     pub chat_ui: bool,
     /// Whether worktree lifecycle management is exposed.
     pub worktree_management: bool,
@@ -842,7 +843,7 @@ pub struct ScopeBoundary {
 /// The v1 scope boundary.
 pub const V1_SCOPE: ScopeBoundary = ScopeBoundary {
     agent_integrations: PRODUCT,
-    chat_ui: false,
+    chat_ui: true,
     worktree_management: false,
     separate_opencode_server: false,
 };

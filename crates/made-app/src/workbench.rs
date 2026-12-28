@@ -6,6 +6,10 @@
 //! performs synchronous config/PTY setup (including shell policy preflight);
 //! callers must not mistake that remaining launch cost for background work.
 
+mod chat;
+mod chat_ui;
+mod files;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
@@ -49,6 +53,7 @@ use crate::sanitize::{sanitize_copy_text, sanitize_display};
 use crate::session_focus::{FocusErrorKind, FocusOutcome, FocusUpdate, SessionFocusController};
 use crate::session_follow::{SessionFollowCoordinator, SessionFollowUpdate};
 use crate::session_map::{SessionActivity, SessionMap};
+use crate::tab_mode::{TabMode, TabModes};
 use crate::terminal_view::{TerminalPane, DEFAULT_COLS, DEFAULT_ROWS};
 use crate::theme::EXPLORER_DEFAULT_WIDTH_WIDE;
 use crate::tui::{ResumeSession, TerminalTarget};
@@ -60,6 +65,10 @@ use crate::worktree::{
     WorktreeMetadata, DISCARD_PENDING_AFTER,
 };
 use crate::{APP_NAME, APP_VERSION};
+pub(crate) use chat::Content;
+use chat::Modes;
+pub use chat::{CardPlace, ModeSwitch, Reply, TabCard};
+pub use chat_ui::tab_mode_action_id;
 
 /// Default application title.
 const BASE_TITLE: &str = APP_NAME;
@@ -1182,6 +1191,10 @@ struct Origin {
     wake: AppWake,
     /// The stored session the tab is opened for.
     resume: Option<ResumeSession>,
+    /// What the tabs of the window share about their modes.
+    modes: TabModes,
+    /// How an agent opens. Ignored where there is no chat.
+    mode: TabMode,
 }
 
 impl Origin {
@@ -1190,6 +1203,8 @@ impl Origin {
             remote: None,
             wake: AppWake::new(),
             resume: None,
+            modes: TabModes::default(),
+            mode: TabMode::Terminal,
         }
     }
 }
@@ -1364,6 +1379,8 @@ pub struct Workbench {
     /// The conversations that the tab's programs showed last, the one the
     /// browser follows first.
     conversations: Vec<crate::browser::Conversation>,
+    /// Whether the agent runs in the terminal or the chat, and the chat.
+    pub(crate) modes: Modes,
 }
 
 /// `now` with the conversation used last first: one that was not there
@@ -1443,17 +1460,26 @@ impl Workbench {
         )
     }
 
-    /// [`Self::start_in`] for a tab opened for the stored session `resume`: its
-    /// program resumes it where the plan says and is never retried elsewhere.
-    pub(crate) fn start_resuming_in(
+    /// [`Self::start_in`] for a tab that shares its modes with the window's
+    /// other tabs and shows an agent in `mode` where its integration has a
+    /// chat. A tab opened for the stored session `resume` opens it where the
+    /// plan says and is never retried elsewhere.
+    #[doc(hidden)]
+    pub fn start_in_mode(
         integrations: IntegrationList,
         plan: LaunchPlan,
         terminal_target: TerminalTarget,
-        resume: ResumeSession,
+        resume: Option<ResumeSession>,
+        modes: TabModes,
+        mode: TabMode,
         started_at: Instant,
     ) -> Self {
-        // The folder may have gone since the plan was made.
-        let plan = LaunchPlan::for_session(&plan.explorer_root).unwrap_or(plan);
+        debug_assert_eq!(crate::integrations::validate(integrations), Ok(()));
+        // The folder of a session may have gone since the plan was made.
+        let plan = match &resume {
+            Some(_) => LaunchPlan::for_session(&plan.explorer_root).unwrap_or(plan),
+            None => plan,
+        };
         let cwd = plan.terminal_cwd().to_path_buf();
         Self::start_with(
             integrations,
@@ -1463,7 +1489,9 @@ impl Workbench {
             terminal_target,
             started_at,
             Origin {
-                resume: Some(resume),
+                resume,
+                modes,
+                mode,
                 ..Origin::local()
             },
         )
@@ -1523,6 +1551,7 @@ impl Workbench {
                 remote: Some(remote),
                 wake,
                 resume,
+                ..Origin::local()
             },
         ))
     }
@@ -1636,7 +1665,19 @@ impl Workbench {
             remote,
             wake,
             resume,
+            modes,
+            mode,
         } = origin;
+        let has_chat = match terminal_target {
+            TerminalTarget::Tui(tui) => tui.session_program().and(tui.chat()).is_some(),
+            _ => false,
+        };
+        let outside = resume.as_ref().is_some_and(ResumeSession::needs_interface);
+        let mode = if has_chat && !outside {
+            mode
+        } else {
+            TabMode::Terminal
+        };
         let is_remote = remote.is_some();
         let remote_sync = crate::git_sync::RemoteSyncTab::new(wake.clone());
         let platform = host_platform();
@@ -1818,6 +1859,7 @@ impl Workbench {
             browser: crate::browser::PaneBrowser::default(),
             desktop_view: crate::desktop::DesktopView::default(),
             conversations: Vec::new(),
+            modes: Modes::new(modes, mode),
         };
 
         if let Some(error) = path_error {
@@ -1909,8 +1951,13 @@ impl Workbench {
             );
             return workbench;
         }
-        workbench.start_integration();
-        workbench.start_terminal();
+        match mode {
+            TabMode::Terminal => {
+                workbench.start_integration();
+                workbench.start_terminal();
+            }
+            TabMode::Chat => workbench.start_chat(),
+        }
         workbench.refresh_shell_capability();
 
         if let Some(root) = workbench.explorer_root().map(Path::to_path_buf) {
@@ -2016,10 +2063,16 @@ impl Workbench {
         // a TUI resolves to the same executable for both.
         let path = std::env::var_os("PATH").unwrap_or_default();
         let cwd = self.terminal_cwd.clone();
+        let kept = self.kept_options();
         let options = match &self.resume {
             Some(session) => self.terminal_target.resume_pty_options(cwd, &path, session),
             None => self.terminal_target.pty_options(cwd, &path),
-        };
+        }
+        .map(|mut options| {
+            options.args.extend(kept.iter().cloned());
+            options
+        });
+        self.modes.note_switch_arguments(kept.len());
         let Some(options) = options else {
             let detail = format!(
                 "{} is not available on PATH",
@@ -2065,7 +2118,10 @@ impl Workbench {
                 // except for a session, whose folder was chosen just above.
                 let fallback = fallback_terminal_cwd();
                 if self.resume.is_none() && fallback != self.terminal_cwd {
-                    if let Some(retry) = self.terminal_target.pty_options(fallback.clone(), &path) {
+                    if let Some(mut retry) =
+                        self.terminal_target.pty_options(fallback.clone(), &path)
+                    {
+                        retry.args.extend(kept);
                         let retry =
                             launch_pty_options(&self.platform, retry, options.size, &contributions);
                         if let Ok(pane) = TerminalPane::spawn(&self.platform, retry) {
@@ -2140,21 +2196,23 @@ impl Workbench {
         // The core BROWSER contribution comes first, so it wins over any
         // integration's. Remote targets never receive local variables.
         if !target.is_remote() {
-            let helper = self.url_open.helper_path();
-            let inherited = std::env::var_os(made_platform::open_url::BROWSER_ENV);
-            let original = std::env::var_os(made_platform::open_url::ORIGINAL_BROWSER_ENV);
-            contributions.insert(
-                0,
-                self.url_open.launch_contribution(
-                    self.paths.as_ref(),
-                    helper.as_deref(),
-                    inherited.as_deref(),
-                    original.as_deref(),
-                    &self.wake,
-                ),
-            );
+            contributions.insert(0, self.browser_contribution());
         }
         (contributions, configured)
+    }
+
+    /// The variables with which a program of this tab opens a link in Made.
+    fn browser_contribution(&mut self) -> EnvContribution {
+        let helper = self.url_open.helper_path();
+        let inherited = std::env::var_os(made_platform::open_url::BROWSER_ENV);
+        let original = std::env::var_os(made_platform::open_url::ORIGINAL_BROWSER_ENV);
+        self.url_open.launch_contribution(
+            self.paths.as_ref(),
+            helper.as_deref(),
+            inherited.as_deref(),
+            original.as_deref(),
+            &self.wake,
+        )
     }
 
     /// Tell every integration state that the terminal child started.
@@ -2162,6 +2220,7 @@ impl Workbench {
         for state in self.tab_states.iter_mut() {
             state.on_spawned(pid);
         }
+        self.modes.note_launch();
         self.browser.set_root(pid);
     }
 
@@ -2228,6 +2287,7 @@ impl Workbench {
         );
         self.teardown_tab_states();
         self.terminal_target = TerminalTarget::Shell;
+        self.modes.leave_agent();
         self.resume = None;
         self.terminal_cwd = cwd;
         self.last_osc7_cwd = None;
@@ -2401,6 +2461,15 @@ impl Workbench {
     /// How the integration at `index` of this tab's list brands the tab, or
     /// `None` when it does not.
     pub(crate) fn presentation_of(&self, index: usize) -> Option<Presentation> {
+        if self.is_outside_terminal() {
+            return self.chat_presentation(index);
+        }
+        self.reported_presentation(index)
+            .or_else(|| self.kept_presentation(index))
+    }
+
+    /// The same, from what the terminal and its channels report.
+    fn reported_presentation(&self, index: usize) -> Option<Presentation> {
         let state = self.tab_states.get(index)?;
         let terminal = self.terminal.as_ref();
         state.presentation(&PresentationCtx {
@@ -2719,6 +2788,15 @@ impl Workbench {
     /// The conversations that the tab's programs show, as far as they reveal
     /// them. A shell can have run several.
     pub(crate) fn displayed_conversations(&self) -> Vec<crate::browser::Conversation> {
+        if self.is_outside_terminal() {
+            let shown = self.integrations.iter().filter_map(|entry| {
+                Some(crate::browser::Conversation {
+                    agent: entry.descriptor().key,
+                    id: self.held_session(entry.session_program()?)?,
+                })
+            });
+            return shown.collect();
+        }
         crate::integrations::rank_order(self.integrations)
             .into_iter()
             .filter_map(|index| {
@@ -2772,7 +2850,8 @@ impl Workbench {
         let enter = self
             .terminal
             .as_ref()
-            .and_then(TerminalPane::input_submitted_at);
+            .and_then(TerminalPane::input_submitted_at)
+            .max(self.chat_sent_at());
         self.browser.note(nameless, enter);
         if !shown.is_empty() {
             self.conversations = latest_first(&self.conversations, shown);
@@ -3036,6 +3115,7 @@ impl Workbench {
             .as_mut()
             .is_some_and(ExplorerPane::take_close_tab_ready)
             || std::mem::take(&mut self.remote_close_tab_ready)
+            || self.take_chat_close()
     }
 
     /// Start saving the document with unsaved edits for the quit prompt.
@@ -3319,6 +3399,9 @@ impl Workbench {
     /// live program last reported, or the one the tab was opened for while the
     /// program still runs without having reported another.
     pub(crate) fn open_session(&self, program: SessionProgram) -> Option<String> {
+        if self.is_outside_terminal() {
+            return self.held_session(program);
+        }
         self.reported_session(program).or_else(|| {
             let session = self.resume.as_ref()?;
             (session.program == program
@@ -3383,6 +3466,9 @@ impl Workbench {
         entry: crate::integrations::IntegrationRef,
         dots: usize,
     ) -> Option<usize> {
+        if self.is_outside_terminal() {
+            return (dots > 0).then_some(0);
+        }
         let index = self.integrations.iter().position(|known| *known == entry)?;
         self.tab_states.get(index)?.reported_dot(dots)
     }
@@ -8604,7 +8690,12 @@ impl Workbench {
 
         self.poll_shell_root_revalidation(now);
         self.sync_shell_root_watch();
-        self.poll_integrations(now);
+        if !self.is_outside_terminal() {
+            self.poll_integrations(now);
+        }
+        if self.tick_modes(ctx, now) {
+            active = true;
+        }
         // After the integrations applied what the TUI reported before it
         // exited.
         self.replace_cleanly_exited_tui();
@@ -8677,7 +8768,8 @@ impl Workbench {
             .explorer
             .as_ref()
             .is_none_or(|explorer| explorer.is_root_ready());
-        if !self.startup_recorded && self.terminal.is_some() && explorer_ready {
+        let content_ready = self.terminal.is_some() || self.mode() == TabMode::Chat;
+        if !self.startup_recorded && content_ready && explorer_ready {
             self.metrics.record_startup(self.started_at.elapsed());
             self.startup_recorded = true;
             self.diag.log_mut().record(
@@ -10065,6 +10157,7 @@ impl Workbench {
         self.shell_root_worker.shutdown();
         self.shell_root_watch = None;
 
+        self.shut_chat();
         if let Some(mut terminal) = self.terminal.take() {
             terminal.terminate(self.diag.log_mut());
         }
@@ -10258,6 +10351,7 @@ impl Workbench {
         for (key, report) in self.row_reports() {
             snapshot.set_row(key, report);
         }
+        snapshot.set_chats(self.chat_reports());
         snapshot
     }
 
@@ -10316,6 +10410,7 @@ impl Workbench {
                     .map(ToString::to_string)
                     .unwrap_or_else(|| "none".to_owned())
             ),
+            None if self.mode() == TabMode::Chat => "chat".to_owned(),
             None => "absent".to_owned(),
         };
         let explorer = match &self.explorer {
@@ -12308,9 +12403,15 @@ mod tests {
         for in_use in [true, false] {
             panel.bench.browser_mut().pretend.as_mut().unwrap().in_use = in_use;
             // It ends where it began, within one step.
-            let output = (0..90).map(|_| panel.idle()).last().unwrap();
-            let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
-            assert_eq!(delay <= crate::metrics::BUSY_REPAINT_INTERVAL, in_use);
+            let delays = (0..90).map(|_| {
+                let output = panel.idle();
+                output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+            });
+            let delays: Vec<Duration> = delays.collect();
+            // The dot asks for no frames besides those of the globe.
+            let turns = |delay: &Duration| *delay == crate::metrics::BUSY_REPAINT_INTERVAL;
+            assert_eq!(delays[60..].iter().all(turns), in_use, "{delays:?}");
+            assert_eq!(delays.last().is_some_and(turns), in_use);
         }
         // Who sees the page is told in words.
         let mut panel = Commenting::new(BrowserLayout::Split);
@@ -12320,7 +12421,8 @@ mod tests {
             let output = (0..90).map(|_| panel.idle()).last().unwrap();
             assert_eq!(text_rect(&output, "In use by the agent").is_some(), in_use);
             let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
-            assert_eq!(delay <= crate::metrics::BUSY_REPAINT_INTERVAL, in_use);
+            // The dot pulses.
+            assert_eq!(delay < Duration::from_millis(250), in_use);
         }
 
         // Before the first mark the button says why it waits, and F6 leaves it.
@@ -12400,6 +12502,286 @@ mod tests {
         panel.bench.terminal_target = TerminalTarget::Shell;
         assert_eq!(panel.add(), "");
         assert_eq!(panel.comments(), [""]);
+    }
+
+    fn chat_images() -> made_chat::ImageLimits {
+        made_chat::ImageLimits {
+            bytes: 1 << 20,
+            per_prompt: 1,
+            media_types: &["image/png"],
+        }
+    }
+
+    #[test]
+    fn comments_go_into_the_field_of_the_chat_and_are_not_sent() {
+        use crate::browser::BrowserLayout;
+        if crate::isolated_home::isolated(
+            "workbench::tests::comments_go_into_the_field_of_the_chat_and_are_not_sent",
+        ) {
+            return;
+        }
+        let mut panel = Commenting::new(BrowserLayout::Full);
+        let folder = panel._temp.path().to_path_buf();
+        let agent = panel
+            .bench
+            .pretend_chat(&folder, Some("one"), Some(chat_images()));
+        panel.bench.chat_view().insert_text("Please fix:");
+        assert_eq!(panel.add(), "", "nothing is marked");
+        assert_eq!(panel.bench.chat_view().image_count(), 0);
+        panel.click_page(10.0, 10.0);
+        panel.write("too low");
+        assert_eq!(panel.add(), "");
+
+        // The panel moves beside the chat, whose field has the keyboard.
+        assert!(panel.bench.browser().feedback.is_none());
+        assert_eq!(panel.bench.browser().layout(), BrowserLayout::Split);
+        panel.idle();
+        let expected =
+            "Please fix: [Image #1]\nComments on https://example.com/ (the numbers are in the \
+                        image):\n1. too low";
+        let field = panel.bench.chat_view().field_id();
+        assert!(panel.ctx.memory(|memory| memory.has_focus(field)));
+        let (text, images) = panel.bench.chat_view().draft();
+        assert_eq!(text, expected);
+        let [made_chat::Image {
+            source: made_chat::ImageSource::Data { media_type, bytes },
+            ..
+        }] = &images[..]
+        else {
+            panic!("{images:?}");
+        };
+        assert_eq!(media_type.as_str(), "image/png");
+        assert!(bytes.starts_with(b"\x89PNG"));
+        // Typing goes on after it. Nothing was sent, and no file was made.
+        panel.write(" now");
+        let (text, _) = panel.bench.chat_view().draft();
+        assert_eq!(text, format!("{expected} now"));
+        assert!(agent.taken().is_empty());
+        assert_eq!(panel.bench.chat_sent_at(), None, "not an Enter");
+        let temp = panel.bench.paths.as_ref().unwrap().temp_dir.clone();
+        assert!(!temp.join("clipboard-images").exists());
+        let report = panel.bench.sanitized_diagnostics_text();
+        for secret in ["too low", "Please fix", "example.com"] {
+            assert!(!report.contains(secret), "{secret} in {report}");
+        }
+
+        // Nothing is lost when the message does not take the image.
+        let tiny = made_chat::ImageLimits {
+            bytes: 8,
+            ..chat_images()
+        };
+        for (limits, why) in [
+            (Some(chat_images()), "takes at most 1 images"),
+            (Some(tiny), "too large"),
+            (None, "takes no images"),
+        ] {
+            let mut panel = Commenting::new(BrowserLayout::Split);
+            let _agent = panel.bench.pretend_chat(&folder, Some("one"), limits);
+            if why.contains("at most") {
+                panel.bench.chat_view().attach_image(images_of_one_pixel());
+            }
+            panel.click_page(10.0, 10.0);
+            panel.write("here");
+            let before = panel.bench.chat_view().image_count();
+            panel.add();
+            assert_eq!(panel.comments(), ["here"], "{why}");
+            assert!(text_rect(&panel.idle(), why).is_some(), "{why}");
+            let (text, images) = panel.bench.chat_view().draft();
+            assert_eq!(images.len(), before);
+            assert!(!text.contains("Comments"), "{text}");
+        }
+
+        // The agent ended.
+        let mut panel = Commenting::new(BrowserLayout::Split);
+        let agent = panel
+            .bench
+            .pretend_chat(&folder, Some("one"), Some(chat_images()));
+        panel.click_page(10.0, 10.0);
+        agent.say(made_chat::Event::Activity(made_chat::Activity::Ended(
+            made_chat::Reason::Ended.into(),
+        )));
+        panel.bench.tick(&panel.ctx.clone());
+        panel.add();
+        let feedback = panel.bench.browser().feedback.as_ref().unwrap();
+        assert!(feedback.problem.is_none(), "the button is disabled");
+        assert_eq!(panel.comments(), [""]);
+        assert_eq!(panel.bench.chat_view().image_count(), 0);
+    }
+
+    fn images_of_one_pixel() -> made_chat::Image {
+        let png = made_platform::ClipboardImage::new(1, 1, vec![255; 4]).unwrap();
+        made_chat::Image {
+            source: made_chat::ImageSource::Data {
+                media_type: "image/png".into(),
+                bytes: png.to_png().unwrap().into(),
+            },
+            name: None,
+        }
+    }
+
+    #[test]
+    fn a_page_and_an_image_open_from_the_conversation_when_the_user_asks() {
+        use crate::browser::BrowserLayout;
+        if crate::isolated_home::isolated(
+            "workbench::tests::a_page_and_an_image_open_from_the_conversation_when_the_user_asks",
+        ) {
+            return;
+        }
+        let (temp, mut bench, writes) = browser_workbench();
+        let folder = temp.path().join("work");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("report.html"), "<script>1</script>").unwrap();
+        std::fs::write(temp.path().join("other.html"), "<p>").unwrap();
+        bench.terminal_target = TerminalTarget::Tui(crate::integrations::CLAUDE_CODE);
+        let agent = bench.pretend_chat(&folder, Some("one"), None);
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut panel = Commenting {
+            _temp: temp,
+            ctx,
+            bench,
+            writes,
+            size: egui::vec2(1000.0, 600.0),
+        };
+        let wrote = |path: &str| {
+            let mut tool = made_chat::Tool::new(made_chat::ToolUse::Edit(vec![path.into()]));
+            tool.changes = vec![made_chat::FileChange {
+                path: path.into(),
+                kind: made_chat::FileChangeKind::Added,
+                diff: made_chat::Diff::Unknown,
+            }];
+            made_chat::Event::Item(made_chat::Item::new(
+                path,
+                made_chat::ItemKind::Tool(Box::new(tool)),
+                made_chat::ItemState::Done,
+            ))
+        };
+        let show = |panel: &mut Commenting, event| {
+            agent.say(event);
+            panel.bench.tick(&panel.ctx.clone());
+            for _ in 0..4 {
+                panel.idle();
+            }
+        };
+        // One outside of the agent's folder says so in its place.
+        show(&mut panel, wrote("../other.html"));
+        panel.press_text("Open beside chat");
+        assert_eq!(panel.bench.browser().layout(), BrowserLayout::Hidden);
+        assert!(text_rect(&panel.idle(), "outside the agent's folder").is_some());
+        show(
+            &mut panel,
+            made_chat::Event::History {
+                parent: None,
+                items: Vec::new(),
+                more: false,
+            },
+        );
+        show(&mut panel, wrote("report.html"));
+        assert!(
+            !panel.bench.browser().page().busy,
+            "nothing opens by itself"
+        );
+        panel.press_text("Open beside chat");
+        assert_eq!(panel.bench.browser().layout(), BrowserLayout::Split);
+        assert_eq!(panel.bench.left_surface(), LeftSurface::Terminal);
+        // There is no program behind it here, so it keeps what failed to open.
+        let started = Instant::now();
+        while panel.bench.browser().page().url.is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let url = panel.bench.browser().page().url;
+        assert!(url.starts_with("file:///") && url.ends_with("/work/report.html"));
+        let (pool, tab) = panel.bench.browser().joined().unwrap();
+        assert_eq!(pool.shown(*tab).unwrap().id, "one");
+        panel.press("terminal");
+
+        // An image on another server is asked for once, and tests reach none.
+        let address = "https://example.org/shot.png";
+        let answer = made_chat::AnswerText {
+            text: format!("![shot]({address})").as_str().into(),
+            images: Vec::new(),
+        };
+        show(
+            &mut panel,
+            made_chat::Event::Item(made_chat::Item::new(
+                "answer",
+                made_chat::ItemKind::Answer(answer),
+                made_chat::ItemState::Done,
+            )),
+        );
+        assert!(text_rect(&panel.idle(), "From example.org").is_some());
+        let wait = |panel: &mut Commenting, done: &dyn Fn(&egui::FullOutput) -> bool| {
+            let started = Instant::now();
+            loop {
+                panel.bench.tick(&panel.ctx.clone());
+                if done(&panel.idle()) {
+                    return;
+                }
+                assert!(started.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        panel.press_text("Load image");
+        wait(&mut panel, &|output| {
+            text_rect(output, "cannot be shown").is_some()
+        });
+        let made_chat::ImageSource::Data { bytes, .. } = images_of_one_pixel().source else {
+            unreachable!()
+        };
+        panel
+            .bench
+            .load_chat_image(address.to_owned(), move |asked| {
+                assert_eq!(asked, address);
+                Some(bytes.to_vec())
+            });
+        wait(&mut panel, &|output| {
+            text_rect(output, "cannot be shown").is_none()
+                && text_rect(output, "From example.org").is_none()
+        });
+    }
+
+    /// The conversation of a chat has the browser of its tab, whichever agent
+    /// it is with, and a command of another one reaches nothing.
+    #[test]
+    fn an_agent_in_the_chat_reaches_the_browser_of_its_tab() {
+        use crate::browser::{Conversation, Known};
+        if crate::isolated_home::isolated(
+            "workbench::tests::an_agent_in_the_chat_reaches_the_browser_of_its_tab",
+        ) {
+            return;
+        }
+        let mut chats = 0;
+        for entry in crate::integrations::PRODUCT.iter().copied() {
+            let (temp, mut bench, _writes) = browser_workbench();
+            bench.terminal_target = TerminalTarget::Tui(entry);
+            let agent = bench.pretend_chat(temp.path(), None, None);
+            bench.sync_browser();
+            let talk = |id: &str| Conversation {
+                agent: entry.descriptor().key,
+                id: id.to_owned(),
+            };
+            let (pool, tab) = bench.browser().joined().cloned().unwrap();
+            assert_eq!(pool.shown(tab), None);
+            agent.say(made_chat::Event::Identity("mine".into()));
+            bench.tick(&egui::Context::default());
+            // Some agents' stores are asked for its parent first, and then
+            // wake the tab.
+            let started = Instant::now();
+            while pool.shown(tab) != Some(talk("mine")) {
+                assert!(started.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(5));
+                bench.sync_browser();
+            }
+            let known = |id: &str| {
+                let browser = made_platform::browser_endpoint::Tool::Browser;
+                pool.known(browser, &talk(id), &[], Instant::now())
+            };
+            assert_ne!(known("mine"), Known::No);
+            assert_eq!(known("another"), Known::No);
+            chats += 1;
+        }
+        assert_eq!(chats, 5);
     }
 
     /// A tab whose desktop tool is never started, and what the system says.
@@ -12555,6 +12937,143 @@ mod tests {
         let index = all.position(|it| it.descriptor().key == claude).unwrap();
         *workbench.tab_states.iter_mut().nth(index).unwrap() = Box::new(Shows);
         assert_eq!(workbench.desktop_button_rect(card, None), Some(alone));
+    }
+
+    /// The chat has the control and its card like the terminal, and the card
+    /// keeps the keys from the message and from the agent.
+    #[test]
+    fn the_desktop_control_and_its_card_work_over_the_chat() {
+        use made_platform::desktop_access::Access;
+        if crate::isolated_home::isolated(
+            "workbench::tests::the_desktop_control_and_its_card_work_over_the_chat",
+        ) {
+            return;
+        }
+        let (temp, mut workbench, says, _) = desktop_workbench(Access::NeedsPermission);
+        let agent = workbench.pretend_chat(temp.path(), Some("a"), None);
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.enable_accesskit();
+        let size = egui::vec2(720.0, 480.0);
+        let frame = |workbench: &mut Workbench, events| {
+            workbench.tick(&ctx);
+            workbench_frame_sized(&ctx, workbench, size, events);
+            workbench_frame_sized(&ctx, workbench, size, Vec::new());
+            workbench_frame_sized(&ctx, workbench, size, Vec::new())
+        };
+        agent.say(made_chat::Event::Activity(made_chat::Activity::Working));
+        frame(&mut workbench, Vec::new());
+        workbench.request_terminal_focus(&ctx);
+        frame(&mut workbench, Vec::new());
+        let field = workbench.chat_field().unwrap();
+        let has_focus = |id| ctx.memory(|memory| memory.has_focus(id));
+        assert!(has_focus(field));
+
+        // Side by side: the switch, the computer and the globe.
+        let card = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        let computer = workbench.desktop_button_rect(card, None).unwrap();
+        let switch = workbench.mode_switch_rect(card).unwrap();
+        assert!(switch.right() < computer.left() && switch.top() == computer.top());
+        let (_browser_temp, mut with_browser, _) = browser_workbench();
+        with_browser.terminal_target = workbench.terminal_target;
+        let globe = with_browser.browser_button_rect(card).unwrap();
+        let switch = with_browser.mode_switch_rect(card).unwrap();
+        assert!(switch.right() < globe.left(), "beside the globe alone");
+
+        let control = workbench.desktop_id("switch");
+        let name = |output: &egui::FullOutput| accessible(output, control).unwrap().0;
+        let click = |workbench: &mut Workbench, id: egui::Id| {
+            let at = ctx.read_response(id).unwrap().rect.center();
+            frame(workbench, click_at(at))
+        };
+        click(&mut workbench, control);
+        crate::desktop::tests::until("asked", || {
+            says.asked() > 0 && workbench.browser().desktop().unwrap().0.is_checked()
+        });
+        let output = frame(&mut workbench, Vec::new());
+        assert!(text_rect(&output, "Allow Made").is_some());
+        assert_eq!(name(&output), "Agent Desktop (needs permission)");
+        let leave = workbench.desktop_id("Leave off");
+        assert!(has_focus(leave));
+        frame(&mut workbench, vec![egui::Event::Text("rm".to_owned())]);
+        // Another part of Made sends the keyboard to the chat.
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("a tab")));
+        workbench.request_terminal_focus(&ctx);
+        frame(&mut workbench, Vec::new());
+        assert!(has_focus(leave));
+
+        // Escape answers the card, and does not stop the agent.
+        let output = frame(&mut workbench, key_press(egui::Key::Escape));
+        assert_eq!(name(&output), "Agent Desktop (off)");
+        assert!(text_rect(&output, "Allow Made").is_none());
+        assert!(has_focus(field));
+        assert_eq!(workbench.chat_view().draft().0, "");
+        frame(&mut workbench, Vec::new());
+        assert!(agent.taken().is_empty());
+
+        // With the permission a click leaves the keyboard to the message.
+        says.set(Access::Ready);
+        let output = click(&mut workbench, control);
+        assert!(name(&output).starts_with("Agent Desktop ("));
+        assert!(has_focus(field));
+        frame(&mut workbench, vec![egui::Event::Text("go on".to_owned())]);
+        crate::desktop::tests::until("ready", || {
+            workbench.browser().desktop().unwrap().0.is_checked()
+        });
+        assert_eq!(
+            name(&frame(&mut workbench, Vec::new())),
+            "Agent Desktop (on)"
+        );
+        assert_eq!(workbench.chat_view().draft().0, "go on");
+
+        // A question of the tab covers the control like the others.
+        workbench.note_chat_input(Vec::new(), Some(crate::workbench::Reply::Toggle));
+        frame(&mut workbench, Vec::new());
+        assert!(workbench.tab_asks());
+        assert_eq!(name(&click(&mut workbench, control)), "Agent Desktop (on)");
+        frame(&mut workbench, key_press(egui::Key::Escape));
+        assert!(!workbench.tab_asks());
+    }
+
+    /// A page of the tab has the keyboard again after the card.
+    #[test]
+    fn the_desktop_card_gives_the_keyboard_back_to_a_page_of_the_tab() {
+        use made_platform::desktop_access::Access;
+        if crate::isolated_home::isolated(
+            "workbench::tests::the_desktop_card_gives_the_keyboard_back_to_a_page_of_the_tab",
+        ) {
+            return;
+        }
+        let (temp, mut workbench, says, _) = desktop_workbench(Access::NeedsPermission);
+        let agent = workbench.pretend_chat(temp.path(), None, None);
+        agent.say(made_chat::Event::Activity(made_chat::Activity::Ended(
+            made_chat::Reason::SignedOut.into(),
+        )));
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let size = egui::vec2(720.0, 480.0);
+        let frame = |workbench: &mut Workbench, events| {
+            workbench.tick(&ctx);
+            workbench_frame_sized(&ctx, workbench, size, events);
+            workbench_frame_sized(&ctx, workbench, size, Vec::new());
+            workbench_frame_sized(&ctx, workbench, size, Vec::new())
+        };
+        let focused = || ctx.memory(|memory| memory.focused());
+        let output = frame(&mut workbench, Vec::new());
+        assert!(text_rect(&output, "is not signed in").is_some());
+        let first = focused();
+        assert!(first.is_some());
+        let control = workbench.desktop_id("switch");
+        let at = ctx.read_response(control).unwrap().rect.center();
+        frame(&mut workbench, click_at(at));
+        crate::desktop::tests::until("asked", || {
+            says.asked() > 0 && workbench.browser().desktop().unwrap().0.is_checked()
+        });
+        frame(&mut workbench, Vec::new());
+        assert_eq!(focused(), Some(workbench.desktop_id("Leave off")));
+        let output = frame(&mut workbench, key_press(egui::Key::Escape));
+        assert!(text_rect(&output, "is not signed in").is_some());
+        assert_eq!(focused(), first);
     }
 
     #[test]
@@ -12824,6 +13343,19 @@ mod tests {
             workbench.sync_browser();
             assert_eq!(on_screen(&workbench), Some(talk("first")));
         }
+
+        // A message of the chat counts as one, also before the agent names it.
+        let (temp, mut workbench, _writes) = browser_workbench();
+        workbench.terminal_target = TerminalTarget::Tui(crate::integrations::CODEX);
+        let agent = workbench.pretend_chat(temp.path(), None, None);
+        workbench.carry_out(crate::chat_view::ChatIntent::Send(made_chat::Prompt {
+            text: "open the page".into(),
+            ..Default::default()
+        }));
+        assert_eq!(agent.taken().len(), 1);
+        workbench.sync_browser();
+        begin_turn("in-the-chat");
+        assert_ne!(known(&workbench, "in-the-chat"), Known::No);
     }
 
     #[test]
@@ -13625,7 +14157,10 @@ mod tests {
             .contains("reason: Focus is unavailable: OpenCode is not connected.\n"));
     }
 
-    fn idle_workbench(target: TerminalTarget, terminal: Option<TerminalPane>) -> Workbench {
+    pub(super) fn idle_workbench(
+        target: TerminalTarget,
+        terminal: Option<TerminalPane>,
+    ) -> Workbench {
         let cwd = std::env::temp_dir();
         let now = Instant::now();
         Workbench {
@@ -13638,6 +14173,7 @@ mod tests {
             paths: None,
             config_failure: None,
             diag: Diagnostics::unavailable("grok running probe"),
+            modes: Modes::new(TabModes::default(), TabMode::Terminal),
             metrics: Metrics::new(),
             integration: IntegrationState::new(None, cwd),
             follow: None,

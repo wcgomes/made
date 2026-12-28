@@ -19,6 +19,7 @@ The full notices have the license texts of each program and of all components in
 | [Iosevka](https://github.com/be5invis/Iosevka) | [OFL](https://github.com/wcgomes/made/blob/main/crates/made-app/assets/terminal-font/LICENSE-Iosevka) |
 | [DejaVu](https://github.com/dejavu-fonts/dejavu-fonts) | [Bitstream Vera and Arev](https://github.com/wcgomes/made/blob/main/crates/made-app/assets/terminal-font/LICENSE-DejaVu) |
 | [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme) | [MIT](https://github.com/wcgomes/made/blob/main/crates/made-app/assets/material-icons/LICENSE) |
+| Marks of model makers, drawn by [OpenCode](https://github.com/anomalyco/opencode) | [MIT](https://github.com/wcgomes/made/blob/main/crates/made-app/assets/model-marks/LICENSE) |
 | Grammars collected by [bat](https://github.com/sharkdp/bat) | [one for each grammar](https://github.com/wcgomes/made/blob/main/crates/made-explorer/assets/syntaxes/LICENSES.md) |
 
 ## Libraries

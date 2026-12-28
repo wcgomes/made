@@ -515,7 +515,7 @@ fn reason_codes_and_scope_are_enumerated() {
             "opencode-v2"
         ]
     );
-    const { assert!(!V1_SCOPE.chat_ui) };
+    const { assert!(V1_SCOPE.chat_ui) };
     const { assert!(!V1_SCOPE.worktree_management) };
     const { assert!(!V1_SCOPE.separate_opencode_server) };
 }

@@ -732,6 +732,41 @@ impl SessionFollowCoordinator {
         self.outcome(SessionFollowUpdate::NoActiveSession, switched)
     }
 
+    /// Follow the folder in which the conversation `id` works that `entry` has
+    /// open outside a terminal. The owner of the session channel then has no
+    /// peer, so its conversation counts as the active session.
+    pub(crate) fn follow_conversation(
+        &mut self,
+        entry: IntegrationRef,
+        id: &str,
+        directory: &Path,
+    ) -> SessionFollowOutcome {
+        if entry.follow() != FollowKind::SessionChannel {
+            return self.follow_directory(entry, Some(directory));
+        }
+        let Ok(canonical) = usable_directory(directory) else {
+            return self.outcome(SessionFollowUpdate::NoActiveSession, false);
+        };
+        if self.is_stand_in(&canonical) {
+            return self.outcome(SessionFollowUpdate::NoActiveSession, false);
+        }
+        self.clear_view_directory();
+        self.unavailable = None;
+        self.active_session = Some(FollowedSession {
+            session_id: id.to_owned(),
+            // The title is content of the conversation, and diagnostics print
+            // the active session.
+            title: String::new(),
+            requested_directory: Some(directory.to_path_buf()),
+            canonical_directory: Some(canonical.clone()),
+            subpath: None,
+            available: true,
+        });
+        let switched = self.move_root(&canonical);
+        self.last_known_active_root = Some(canonical);
+        self.outcome(SessionFollowUpdate::ActiveSession, switched)
+    }
+
     /// Release agent precedence on no-active, tabs-disabled or disconnection.
     ///
     /// The connected view directory belongs to the connection epoch, so it is

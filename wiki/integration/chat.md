@@ -1,0 +1,24 @@
+# Chat of an Agent Tab
+
+An agent tab shows its conversation as a chat or in the agent's own terminal interface. Contract: [`specs/chat-view.md`](../../specs/chat-view.md). How each agent is connected, measured facts about the five protocols, and CPU numbers: [design of the change](../../specs/changes/archive/20261228-add-chat-view/design.md).
+
+## Where things are
+
+- [`made-chat`](../../crates/made-chat/src/lib.rs) has no UI. One connection per agent (`claude`, `codex`, `opencode`, `acp` for Grok and Antigravity) turns its protocol into the events of [`event.rs`](../../crates/made-chat/src/event.rs), whose promises every connection keeps; `Conversation` applies them. A new agent means one more connection, not a change of the view.
+- [`chat_view/`](../../crates/made-app/src/chat_view/mod.rs) draws a `Conversation` and returns `ChatIntent`s. [`workbench/chat.rs`](../../crates/made-app/src/workbench/chat.rs) owns the connection, the switch of modes and the tab's status, folder and name.
+
+## Decisions
+
+- **Made is no harness.** The agent runs unmodified with its own sign-in, and the chat offers only functions that this agent has, under the agent's names. Nothing is made uniform, except Escape twice (take back), which the user wanted in all five.
+- **One mode at a time.** Two clients of one conversation cost memory and can write to it at once; the switch may take a moment instead.
+- **No single protocol.** ACP would need adapters for Claude Code and Codex that Made would have to ship, and a private server for OpenCode.
+- **MCP switches belong to the agent.** Made calls its function or command and never writes its configuration. How long it holds differs: Claude Code per project, OpenCode until its service restarts, Grok and Antigravity for all conversations. Codex has no such function. Antigravity applies it only to a conversation opened later and tells only on or off.
+- **Accepted costs.** Arriving lines glide at up to 60 frames per second, so the chat uses more CPU than the terminal; the user preferred it. Release builds use thin LTO and one codegen unit for less work per frame, at the price of a longer build.
+
+## Not visible in the code
+
+- Claude Code replays no messages on `--resume`, which is why the chat reads that transcript. It tells of rules it ignored only on its error output, and never of a changed MCP server, so the list is asked for again after answers and changes.
+- OpenCode's experimental path (`/api/experimental/mcp/{server}/connect`) switches servers; `/api/mcp/{server}/…` answers 404. A command's message may lack the words that were typed.
+- Grok refuses to switch a server of a folder that it does not trust, and shows it as off.
+- An egui popup measures itself in a first pass in which nothing can take the keyboard: ask for the focus again in the next one (`fresh` in [`servers.rs`](../../crates/made-app/src/chat_view/servers.rs)).
+- With the display off or the window covered nothing holds frames back, so a motion that asks for `request_repaint()` runs thousands of frames per second. Use `request_repaint_after` with an interval.

@@ -352,6 +352,21 @@ impl TabState for ClaudeTabState {
         launch_contribution(&launch)
     }
 
+    /// The plugin with its skills and hooks, without a spool: the connection
+    /// tells what the hooks would.
+    fn prepare_chat(&mut self, ctx: &mut LaunchCtx<'_>) -> EnvContribution {
+        self.plugin = ctx
+            .paths
+            .and_then(|paths| ready_claude_plugin_dir(shipped_claude_plugin_dir(paths).as_deref()));
+        let existing = std::env::var_os(CLAUDE_CODE_PLUGIN_DIRS_ENV);
+        launch_contribution(&claude_launch_env(
+            TerminalTarget::Tui(CLAUDE_CODE),
+            self.plugin.as_deref(),
+            existing.as_deref(),
+            None,
+        ))
+    }
+
     fn on_spawned(&mut self, pid: Option<u32>) {
         let Some(launching) = self.launching.take() else {
             return;
@@ -445,7 +460,10 @@ impl TabState for ClaudeTabState {
         if let Some(snapshot) = &snapshot {
             runtime
                 .tab
-                .apply_agent_cwds(&snapshot.entries, snapshot.started_at, snapshot.burst);
+                .apply_agent_cwds(&snapshot.entries, snapshot.started_at);
+        }
+        if let Some(left) = runtime.tab.accept_unlisted(now) {
+            crate::wake::ambient().wake_after(left);
         }
         // A background session opened from the agent view is named only by
         // the window title.
@@ -456,9 +474,11 @@ impl TabState for ClaudeTabState {
             terminal.title(),
         );
         // A `/cd` is submitted input, and an agent-view switch changes the
-        // title: only these and a session start start a burst of listings.
-        if listed && (!had_sessions || submitted || title_changed) {
-            runtime.tab.note_trigger(super::agents::trigger());
+        // title. A hook record may name a folder in which only a command ran.
+        // Only these and a session start start a burst of listings.
+        let unconfirmed = runtime.tab.take_wants_listing();
+        if listed && (!had_sessions || submitted || title_changed || unconfirmed) {
+            super::agents::trigger();
         }
         // A remote tab's listing runs on its server: the same triggers are
         // detected here and sent as a bounded trigger with no input or title.

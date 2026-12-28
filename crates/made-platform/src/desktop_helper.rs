@@ -54,7 +54,7 @@ const NO_OVERLAY: &str = "Made does not offer the cursor overlay of this tool: r
 const NO_TRACE: &str = "Made records no trace, because it would keep what applications show: run \
     the command without it, and put `--` before a text that is only the name of that option.";
 const NO_PROMPTS: &str = "Only the user opens Made's requests for permission: ask them to click \
-    Agent Desktop beside the terminal or, when an image of the screen lacks its permission, to \
+    Agent Desktop at the top right of the tab or, when an image of the screen lacks its permission, to \
     allow Made under Screen Recording in the system's settings.";
 const NO_DEBUGGING: &str =
     "Made does not launch an application with a debugging port, because any \
@@ -530,7 +530,7 @@ mod tests {
             let step = format!(r#"[{{"command":"permissions","args":{args}}}]"#);
             assert_eq!(batch(&step), refusal, "{args}");
         }
-        assert!(NO_PROMPTS.contains("Agent Desktop beside the terminal"));
+        assert!(NO_PROMPTS.contains("Agent Desktop at the top right of the tab"));
         assert!(NO_PROMPTS.contains("Screen Recording"));
         assert_eq!(line("permissions"), asks(None));
         let step = r#"[{"command":"permissions","args":{"request":false}}]"#;

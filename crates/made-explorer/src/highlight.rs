@@ -180,6 +180,29 @@ impl HighlightedFile {
     }
 }
 
+/// How far the highlighting of a text that comes in pieces got.
+#[derive(Debug, Clone)]
+pub struct HighlightProgress {
+    /// `None` for plain text.
+    grammar: Option<(ParseState, HighlightState)>,
+    in_time: bool,
+    parsed_bytes: usize,
+}
+
+impl HighlightProgress {
+    /// Bytes of source the grammar parsed so far.
+    #[must_use]
+    pub const fn parsed_bytes(&self) -> usize {
+        self.parsed_bytes
+    }
+}
+
+/// Whether `text` is of a size and kind that is highlighted.
+#[must_use]
+pub fn can_highlight(text: &str) -> bool {
+    !should_use_plain_text(text)
+}
+
 /// Reusable pure-Rust syntax highlighter.
 ///
 /// Construction loads the bundled default syntax set and Made's theme once. The value
@@ -263,38 +286,70 @@ impl Highlighter {
         let Some((syntax, shown)) = self.find_syntax(path) else {
             return self.plain(text);
         };
-
-        let theme = ThemeHighlighter::new(&self.theme);
-        let mut highlight_state = HighlightState::new(&theme, ScopeStack::new());
-        let mut parse_state = ParseState::new(syntax);
-        let mut lines = Vec::new();
-        let mut parsed_bytes = 0;
-        let mut in_time = true;
-        for line in source_lines(text) {
-            in_time = in_time && elapsed() <= self.time_limit;
-            if !in_time || line.len() > HIGHLIGHT_LINE_LIMIT {
-                lines.push(self.plain_line(line));
-                continue;
-            }
-            let mut source = String::with_capacity(line.len() + 1);
-            source.push_str(line);
-            source.push('\n');
-
-            let Ok(ops) = parse_state.parse_line(&source, &self.syntaxes) else {
-                return self.plain(text);
-            };
-            let spans =
-                HighlightIterator::new(&mut highlight_state, &ops, &source, &theme).collect();
-            lines.push(styled_line(spans));
-            parsed_bytes += line.len();
-        }
-
+        let mut progress = self.start(Some(syntax));
+        let Some(lines) = self.advance(&mut progress, text, &mut elapsed) else {
+            return self.plain(text);
+        };
         HighlightedFile {
             syntax: Some(shown.to_owned()),
             lines,
             plain_text: false,
-            parsed_bytes,
+            parsed_bytes: progress.parsed_bytes,
         }
+    }
+
+    /// Begins text for `path` that comes in pieces, for [`Highlighter::advance`].
+    /// Without a path, or when its name has no grammar, the text is plain.
+    #[must_use]
+    pub fn begin(&self, path: Option<&Path>) -> HighlightProgress {
+        let found = path.and_then(|path| self.find_syntax(path));
+        self.start(found.map(|(syntax, _)| syntax))
+    }
+
+    fn start(&self, syntax: Option<&SyntaxReference>) -> HighlightProgress {
+        let theme = ThemeHighlighter::new(&self.theme);
+        let style = || HighlightState::new(&theme, ScopeStack::new());
+        HighlightProgress {
+            grammar: syntax.map(|syntax| (ParseState::new(syntax), style())),
+            in_time: true,
+            parsed_bytes: 0,
+        }
+    }
+
+    /// Highlights the lines of `text`, which follow those `progress` has seen.
+    ///
+    /// The result is that of [`Highlighter::highlight`] for all of the text at
+    /// once, but for the limits on a whole text, which are the caller's: its
+    /// size and that it is text. The last line is taken as complete; for one
+    /// that is not, the caller advances a clone. `elapsed` is the time spent on
+    /// all of the text. `None` when the grammar fails: all of it is plain then.
+    pub fn advance(
+        &self,
+        progress: &mut HighlightProgress,
+        text: &str,
+        elapsed: &mut dyn FnMut() -> Duration,
+    ) -> Option<Vec<HighlightedLine>> {
+        let theme = ThemeHighlighter::new(&self.theme);
+        let mut lines = Vec::new();
+        for line in source_lines(text) {
+            progress.in_time = progress.in_time && elapsed() <= self.time_limit;
+            let grammar = progress.grammar.as_mut();
+            let grammar =
+                grammar.filter(|_| progress.in_time && line.len() <= HIGHLIGHT_LINE_LIMIT);
+            let Some((parse, style)) = grammar else {
+                lines.push(self.plain_line(line));
+                continue;
+            };
+            let mut source = String::with_capacity(line.len() + 1);
+            source.push_str(line);
+            source.push('\n');
+
+            let ops = parse.parse_line(&source, &self.syntaxes).ok()?;
+            let spans = HighlightIterator::new(style, &ops, &source, &theme).collect();
+            lines.push(styled_line(spans));
+            progress.parsed_bytes += line.len();
+        }
+        Some(lines)
     }
 
     /// Finds the grammar and the language name to show for `path`: exact file
@@ -439,5 +494,42 @@ fn text_style(style: Style) -> TextStyle {
         bold: style.font_style.contains(FontStyle::BOLD),
         italic: style.font_style.contains(FontStyle::ITALIC),
         underline: style.font_style.contains(FontStyle::UNDERLINE),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_in_pieces_is_highlighted_as_the_whole_and_each_line_once() {
+        let highlighter = Highlighter::new().with_time_limit(Duration::MAX);
+        let text = "/* a\nb */ fn f() {\n    let s = \"x\n y\";\n}\n\n// end\n".repeat(20);
+        let path = Path::new("a.rs");
+        let whole = highlighter.highlight(path, &text);
+        let mut now = || Duration::ZERO;
+        for size in [1, 3, 10] {
+            let mut progress = highlighter.begin(Some(path));
+            let mut found = Vec::new();
+            let lines: Vec<&str> = text.split_inclusive('\n').collect();
+            for piece in lines.chunks(size) {
+                let piece = piece.concat();
+                // Half a line is tried without going on from it.
+                let half = &piece[..piece.len() / 2];
+                let tried = highlighter.advance(&mut progress.clone(), half, &mut now);
+                assert!(tried.is_some());
+                let lines = highlighter.advance(&mut progress, &piece, &mut now);
+                found.extend(lines.expect("highlighted"));
+            }
+            assert_eq!(found, whole.lines, "{size} lines at a time");
+            assert_eq!(progress.parsed_bytes(), whole.parsed_bytes);
+        }
+        for path in [None, Some(Path::new("a.unknown-name"))] {
+            let mut progress = highlighter.begin(path);
+            let lines = highlighter.advance(&mut progress, &text, &mut now);
+            let plain = highlighter.highlight(Path::new("a.unknown-name"), &text);
+            assert_eq!(lines.as_ref(), Some(&plain.lines));
+            assert_eq!(progress.parsed_bytes(), 0);
+        }
     }
 }

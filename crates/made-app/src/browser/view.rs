@@ -211,6 +211,21 @@ impl Workbench {
         })
     }
 
+    /// Where the switch between terminal and chat goes: left of the desktop
+    /// control and the globe, or in the place of those that are hidden.
+    pub(crate) fn mode_switch_rect(&self, card: Rect) -> Option<Rect> {
+        self.mode_switch()?;
+        let globe = self.browser_button_rect(card);
+        let beside = self.desktop_button_rect(card, globe).or(globe);
+        let right = beside.map_or(card.right() - BUTTON_INSET, |it| it.left() - 2.0);
+        (card.width() > 120.0).then(|| {
+            Rect::from_min_size(
+                egui::pos2(right - BUTTON_SIDE, card.top() + BUTTON_INSET),
+                egui::Vec2::splat(BUTTON_SIDE),
+            )
+        })
+    }
+
     /// Whether the agent whose conversation the tab shows is at work, if known.
     pub(crate) fn agent_answers(&self) -> Option<bool> {
         use crate::session_map::SessionActivity;
@@ -373,6 +388,20 @@ impl Workbench {
         );
         right.spacing_mut().item_spacing.x = 4.0;
         let mut target = None;
+        let chat = self.mode() == crate::tab_mode::TabMode::Chat;
+        let (beside, alone, alone_running) = if chat {
+            (
+                "Chat and browser",
+                "Chat only",
+                "Chat only (the browser stays open)",
+            )
+        } else {
+            (
+                "Terminal and browser",
+                "Terminal only",
+                "Terminal only (the browser stays open)",
+            )
+        };
         for (part, glyph, label, layout) in [
             (
                 "full",
@@ -383,17 +412,17 @@ impl Workbench {
             (
                 "split",
                 theme::IconGlyph::SplitTerminal,
-                "Terminal and browser",
+                beside,
                 BrowserLayout::Split,
             ),
             (
                 "terminal",
-                theme::IconGlyph::Terminal,
-                if page.running {
-                    "Terminal only (the browser stays open)"
+                if chat {
+                    theme::IconGlyph::Comment
                 } else {
-                    "Terminal only"
+                    theme::IconGlyph::Terminal
                 },
+                if page.running { alone_running } else { alone },
                 BrowserLayout::Hidden,
             ),
         ] {

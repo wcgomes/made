@@ -28,6 +28,7 @@ use crate::integration_status::IntegrationStatus;
 use crate::integrations::{rank_order, IntegrationList, IntegrationRef, Mark, Presentation};
 use crate::sanitize::{sanitize_copy_text, sanitize_display};
 use crate::session_map::{truncate_end, SessionActivity, SessionRow};
+use crate::tab_mode::TabMode;
 use crate::tab_strip::{GroupId, Slot, SlotKey, TabMember};
 use crate::terminal_view::TerminalUiOutput;
 use crate::theme::{self, Layout};
@@ -3486,6 +3487,9 @@ const WORKSPACE_TAB_STATUS_DOT_RADIUS: f32 = 2.0;
 /// Gentle busy pulse: 1.8s period and a 0.35 minimum opacity.
 const WORKSPACE_TAB_BUSY_PULSE_PERIOD: f64 = 1.8;
 const WORKSPACE_TAB_BUSY_PULSE_MIN: f32 = 0.35;
+/// Steps from the dimmest to the brightest. The change in one is no greater
+/// than the greatest that a frame every 50 ms would show.
+const BUSY_PULSE_STEPS: f64 = 12.0;
 /// Crossfade time between the status dot and the close glyph.
 const WORKSPACE_TAB_CLOSE_FADE_TIME: f32 = 0.15;
 
@@ -3508,6 +3512,27 @@ fn workspace_busy_status_alpha(time: f64) -> u8 {
     let opacity = WORKSPACE_TAB_BUSY_PULSE_MIN
         + (1.0 - WORKSPACE_TAB_BUSY_PULSE_MIN) * (phase as f32 * 0.5 + 0.5);
     (opacity * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// The time until the pulse has changed by a step. Each step changes it as much:
+/// frames at even times would show almost nothing new where it turns, and one
+/// draws the whole window.
+fn next_busy_step(time: f64) -> std::time::Duration {
+    use std::f64::consts::PI;
+    // From where it is dimmest to where it is brightest, or back.
+    let half = WORKSPACE_TAB_BUSY_PULSE_PERIOD / 2.0;
+    let gone = (time + half / 2.0).rem_euclid(half);
+    let changed = (1.0 - (gone / half * PI).cos()) / 2.0;
+    // A frame that comes just before its step is taken for it.
+    let step = (changed * BUSY_PULSE_STEPS + 0.1).floor() + 1.0;
+    // After the last step comes the first one of the way back.
+    let (step, turn) = if step > BUSY_PULSE_STEPS {
+        (1.0, half)
+    } else {
+        (step, 0.0)
+    };
+    let at = turn + (1.0 - 2.0 * step / BUSY_PULSE_STEPS).acos() / PI * half;
+    std::time::Duration::from_secs_f64((at - gone).max(0.01))
 }
 
 /// A tab's width before the strip runs short. The status dot fits the room every
@@ -3738,9 +3763,15 @@ fn most_urgent_status(sessions: &[SessionActivity]) -> Option<SessionActivity> {
 
 /// The pulsing color of what is busy now, which keeps the window repainting.
 pub(crate) fn busy_dot_color(ui: &Ui) -> Color32 {
-    ui.ctx()
-        .request_repaint_after(crate::metrics::BUSY_REPAINT_INTERVAL);
-    let alpha = workspace_busy_status_alpha(ui.input(|input| input.time));
+    let time = ui.input(|input| input.time);
+    // Beside a turning globe it shows in the frames of that one.
+    let next = if theme::globe_turns(ui.ctx()) {
+        crate::metrics::BUSY_REPAINT_INTERVAL
+    } else {
+        next_busy_step(time)
+    };
+    ui.ctx().request_repaint_after(next);
+    let alpha = workspace_busy_status_alpha(time);
     fade_color(theme::ACCENT, f32::from(alpha) / 255.0)
 }
 
@@ -3900,13 +3931,14 @@ fn branded_session_title(
     entry: IntegrationRef,
     presentation: &Presentation,
 ) -> Option<String> {
-    let title = if entry.follow() == crate::integrations::FollowKind::SessionChannel {
+    let title = if workbench.lists_channel_sessions(entry) {
         let map = workbench.session_map();
         map.rows()
             .iter()
             .find(|row| Some(row.session_id.as_str()) == map.active_session_id())
             .map(|row| row.title.clone())
             .filter(|title| title != crate::session_map::UNTITLED)
+            .or_else(|| workbench.kept_title())
     } else {
         presentation.title.clone()
     };
@@ -3943,7 +3975,7 @@ pub(crate) fn other_active_sessions(
     let mut others = 0;
     for (entry, presentation) in tab_programs(workbench) {
         let own = entry.session_program() == Some(program);
-        others += if entry.follow() == crate::integrations::FollowKind::SessionChannel {
+        others += if workbench.lists_channel_sessions(entry) {
             let map = workbench.session_map();
             map.rows()
                 .iter()
@@ -3978,7 +4010,7 @@ pub(crate) fn tab_session_state(
         return (None, None);
     };
     let title = branded_session_title(workbench, entry, &presentation);
-    let status = if entry.follow() == crate::integrations::FollowKind::SessionChannel {
+    let status = if workbench.lists_channel_sessions(entry) {
         let map = workbench.session_map();
         map.rows()
             .iter()
@@ -5600,7 +5632,7 @@ fn drag_layer() -> egui::LayerId {
 }
 
 /// A duration for motion: zero when the style disables animation.
-fn motion_time(ctx: &egui::Context, seconds: f32) -> f32 {
+pub(crate) fn motion_time(ctx: &egui::Context, seconds: f32) -> f32 {
     if ctx.global_style().animation_time > 0.0 {
         seconds
     } else {
@@ -7253,6 +7285,20 @@ impl Clipboard for UiClipboard {
     }
 }
 
+/// Give `id` the keyboard back after a click in `area`.
+fn keep_focus(ui: &Ui, area: egui::Rect, id: egui::Id) {
+    let clicked = ui.input(|input| {
+        (input.pointer.any_pressed() || input.pointer.any_released() || input.pointer.any_down())
+            && input
+                .pointer
+                .interact_pos()
+                .is_some_and(|pos| area.contains(pos))
+    });
+    if clicked {
+        ui.ctx().memory_mut(|memory| memory.request_focus(id));
+    }
+}
+
 impl Workbench {
     /// Draw the complete workspace surface.
     pub fn ui(
@@ -7290,6 +7336,7 @@ impl Workbench {
             .data_mut(|data| data.remove::<egui::Rect>(terminal_hit_rect_id()));
         self.sync_terminal_visibility(ui.ctx());
         self.main_panels(ui, layout, native_backdrop_applied);
+        self.carry_out_chat_input(ui.ctx());
         self.apply_terminal_focus_boost(ui.ctx());
         let ctx = ui.ctx().clone();
         self.toast(&ctx, layout);
@@ -7311,6 +7358,15 @@ impl Workbench {
     /// new auto widget id.
     pub(crate) fn request_terminal_focus(&mut self, ctx: &egui::Context) {
         if ssh_field_held(ctx) {
+            return;
+        }
+        if self.chat_field().is_some() && self.desktop_card_open() {
+            // The card over the chat takes the keyboard in its place.
+            self.desktop_view.take_keyboard();
+            ctx.request_repaint();
+            return;
+        }
+        if self.focus_chat() {
             return;
         }
         ctx.data_mut(|data| {
@@ -7770,21 +7826,9 @@ impl Workbench {
 
     /// Give the terminal its keyboard focus back after a click in `area`.
     fn keep_terminal_focus(&self, ui: &Ui, area: egui::Rect) {
-        let clicked = ui.input(|input| {
-            (input.pointer.any_pressed()
-                || input.pointer.any_released()
-                || input.pointer.any_down())
-                && input
-                    .pointer
-                    .interact_pos()
-                    .is_some_and(|pos| area.contains(pos))
-        });
         let terminal = self.terminal.as_ref();
-        if let Some(id) = terminal
-            .and_then(|terminal| terminal.focus_id())
-            .filter(|_| clicked)
-        {
-            ui.ctx().memory_mut(|memory| memory.request_focus(id));
+        if let Some(id) = terminal.and_then(|terminal| terminal.focus_id()) {
+            keep_focus(ui, area, id);
         }
     }
 
@@ -7821,24 +7865,30 @@ impl Workbench {
             .terminal
             .as_ref()
             .is_some_and(|terminal| terminal.is_focused());
+        let chat_field = self
+            .chat_field()
+            .filter(|field| ui.memory(|memory| memory.has_focus(*field)));
         let terminal_error = self.terminal_error.clone();
+        let tab_card = self.tab_card();
+        let other_content = self.other_content_ui(&mut body_ui, body_rect);
         let mut terminal = self.terminal.take();
-        let browser_button = self.browser_button_rect(card_rect);
-        let desktop_button = self.desktop_button_rect(card_rect, browser_button);
+        // A panel of the chat may have the place of the controls too.
+        let covered = other_content && self.chat_is_filled();
+        let browser_button = self.browser_button_rect(card_rect).filter(|_| !covered);
+        let desktop_button = self
+            .desktop_button_rect(card_rect, browser_button)
+            .filter(|_| !covered);
+        let mode_switch = self.mode_switch_rect(card_rect).filter(|_| !covered);
+        let desktop_card = desktop_button.is_some() && self.desktop_card_on_top();
         if let Some(terminal) = terminal.as_mut() {
-            terminal.set_pointer_exclusion(
-                if url_card.is_some()
-                    || file_prompt_open
-                    || desktop_button.is_some() && self.desktop_card_open()
-                {
-                    Some(body_rect)
-                } else {
-                    match (browser_button, desktop_button) {
-                        (Some(browser), Some(desktop)) => Some(browser.union(desktop)),
-                        (one, other) => one.or(other),
-                    }
-                },
-            );
+            let covered =
+                url_card.is_some() || file_prompt_open || tab_card.is_some() || desktop_card;
+            terminal.set_pointer_exclusion(if covered {
+                Some(body_rect)
+            } else {
+                let controls = [browser_button, desktop_button, mode_switch];
+                controls.into_iter().flatten().reduce(egui::Rect::union)
+            });
         }
         let mut output = TerminalUiOutput::default();
         if self.is_remote()
@@ -7849,6 +7899,8 @@ impl Workbench {
                 || self.remote_can_reconnect())
         {
             remote_open_card(&mut body_ui, layout, self);
+        } else if other_content {
+            // The conversation, or the terminal that ended, is there already.
         } else if let Some(terminal) = terminal.as_mut() {
             let produced = terminal.ui(
                 &mut body_ui,
@@ -7882,15 +7934,35 @@ impl Workbench {
         }
         self.terminal = terminal;
 
-        if let Some(rect) = browser_button {
-            self.browser_button_ui(ui, rect);
+        self.switch_motion_ui(ui, body_rect, layout.card_radius);
+        if !covered {
+            self.artifacts_button_ui(ui, card_rect);
         }
+        if let Some(rect) = mode_switch {
+            self.mode_switch_ui(ui, rect);
+        }
+        // Under the questions of the tab, as the other controls are.
         if let Some(rect) = desktop_button {
             self.desktop_button_ui(ui, rect);
             if terminal_had_focus {
                 self.keep_terminal_focus(ui, rect);
             }
-            if url_card.is_none() {
+            if let Some(field) = chat_field {
+                keep_focus(ui, rect, field);
+            }
+        }
+        if let Some(rect) = browser_button {
+            self.browser_button_ui(ui, rect);
+        }
+        // One question at a time: the link waits, and the desktop's card goes
+        // before what the tab only tells.
+        if desktop_card {
+            self.forget_tab_card(ui);
+        } else if url_card.is_none() && !file_prompt_open {
+            self.tab_card_ui(ui, body_rect, layout);
+        }
+        if desktop_button.is_some() {
+            if url_card.is_none() && !self.tab_asks() {
                 self.desktop_card_ui(ui, body_rect, layout);
             }
         } else {
@@ -7999,8 +8071,13 @@ impl Workbench {
                 terminal.set_launch_folder(folder);
             }
             let label = self.terminal_target.program_label();
+            // Those of a switch hold for the launch that followed it only.
+            terminal.drop_last_arguments(self.modes.take_switch_arguments());
             match terminal.relaunch(&self.platform, self.diag.log_mut()) {
-                Ok(()) => self.set_notice(format!("{label} restarted.")),
+                Ok(()) => {
+                    self.modes.note_launch();
+                    self.set_notice(format!("{label} restarted."));
+                }
                 Err(error) => {
                     self.diag.log_mut().record(
                         crate::diagnostics::LogLevel::Error,
@@ -8914,6 +8991,7 @@ fn file_prompt_reason(intent: &Intent) -> &'static str {
     match intent {
         Intent::Close => "before closing it",
         Intent::OpenFile(_) | Intent::OpenDiff(_) => "before opening another file",
+        Intent::OpenImage(_) => "before opening an image",
         Intent::Refresh => "before reloading it from disk",
         Intent::CloseTab => "before closing this workspace",
     }
@@ -9044,6 +9122,92 @@ fn file_prompt_ui(
         choice = Some(Choice::Cancel);
     }
     choice
+}
+
+/// Stable id of a control of the first question about agent tabs: `chat`,
+/// `terminal`, or `cancel` for closing it without an answer.
+pub fn mode_question_action_id(action: &str) -> egui::Id {
+    egui::Id::unique(("made-mode-question", action))
+}
+
+/// The question before the first agent opens: in the chat or in the terminal.
+/// Escape opens nothing.
+pub(crate) fn mode_question_ui(model: &mut AppModel, ctx: &egui::Context) {
+    let Some(agent) = model.mode_question() else {
+        return;
+    };
+    let ids = ["chat", "terminal", "cancel"].map(mode_question_action_id);
+    let mut answer = None;
+    let modal = egui::Modal::new(mode_question_action_id("dialog"));
+    let modal = modal.frame(theme::floating_frame()).show(ctx, |ui| {
+        ui.set_width(400.0_f32.min(ctx.content_rect().width() - 48.0));
+        ui.label(
+            RichText::new(format!("How do you want to use {agent}?"))
+                .font(FontId::proportional(13.5))
+                .color(theme::TEXT_PRIMARY),
+        );
+        ui.add_space(4.0);
+        for (name, text) in [
+            (
+                "Chat",
+                "Made shows the conversation, with a message field, file changes and questions.",
+            ),
+            (
+                "Terminal",
+                "The agent's own interface runs in the terminal, as if you had started it there.",
+            ),
+        ] {
+            ui.label(
+                RichText::new(name)
+                    .font(FontId::proportional(12.0))
+                    .color(theme::TEXT_PRIMARY),
+            );
+            ui.add(egui::Label::new(theme::body(text)).wrap());
+            ui.add_space(2.0);
+        }
+        ui.add(
+            egui::Label::new(theme::micro(
+                "Agents open this way from now on. You can switch in the tab at any time.",
+            ))
+            .wrap(),
+        );
+        ui.add_space(4.0);
+        if !ids
+            .iter()
+            .any(|id| ctx.memory(|memory| memory.has_focus(*id)))
+        {
+            ctx.memory_mut(|memory| memory.request_focus(ids[0]));
+        }
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |row| {
+            row.spacing_mut().item_spacing.x = 8.0;
+            if theme::primary_action(row, ids[0], "Use the chat", 26.0, true, theme::BG_CARD)
+                .activated
+            {
+                answer = Some(Some(TabMode::Chat));
+            }
+            if theme::secondary_action(row, ids[1], "Use the terminal", 26.0, true, theme::BG_CARD)
+                .activated
+            {
+                answer = Some(Some(TabMode::Terminal));
+            }
+            if theme::ghost_action(row, ids[2], "Cancel", false, 26.0, theme::BG_CARD).activated {
+                answer = Some(None);
+            }
+        });
+    });
+    let escape = ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    if escape || modal.should_close() {
+        answer = Some(None);
+    }
+    if let Some(answer) = answer {
+        // Its keys were for it alone.
+        ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+        });
+        model.answer_mode_question(answer);
+        ctx.request_repaint();
+    }
 }
 
 /// Stable id of a control of the application's quit prompt: `save-all`,
@@ -10799,6 +10963,30 @@ mod tests {
             workspace_busy_status_alpha(sample + period),
             "the pulse must repeat with its period"
         );
+    }
+
+    #[test]
+    fn workspace_busy_status_pulse_asks_only_for_frames_that_show_it() {
+        let alpha = |time| i32::from(workspace_busy_status_alpha(time));
+        let even = (0..1800).map(|at| f64::from(at) / 1000.0);
+        let greatest = even
+            .map(|time| (alpha(time + 0.05) - alpha(time)).abs())
+            .max()
+            .unwrap();
+        // Frames come a little late, or as the display allows.
+        for late in [0.0, 0.002, 0.008] {
+            let (mut time, mut frames, mut seen) = (0.3, 0, (255, 0));
+            while time < 18.3 {
+                let next = time + next_busy_step(time).as_secs_f64() + late;
+                let changed = (alpha(next) - alpha(time)).abs();
+                assert!(changed <= greatest + 3, "{changed} at {time}");
+                time = next;
+                frames += 1;
+                seen = (seen.0.min(alpha(time)), seen.1.max(alpha(time)));
+            }
+            assert!((200..=245).contains(&frames), "{frames} in ten periods");
+            assert!(seen.0 <= 92 && seen.1 >= 252, "{seen:?}");
+        }
     }
 
     #[test]

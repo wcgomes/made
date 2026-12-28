@@ -156,8 +156,8 @@ fn agents_running(bin: &Path) -> bool {
 }
 
 #[test]
-fn agents_are_listed_only_after_input_or_a_title_change() {
-    if isolated("agents_are_listed_only_after_input_or_a_title_change") {
+fn agents_are_listed_only_when_the_folder_may_have_changed() {
+    if isolated("agents_are_listed_only_when_the_folder_may_have_changed") {
         return;
     }
     let home = made_platform::host_platform()
@@ -266,13 +266,31 @@ fn agents_are_listed_only_after_input_or_a_title_change() {
     assert_eq!(runs(&home), after_burst, "no listing while idle");
     assert_eq!(harness.directory(), Some(after_cd_text.clone()));
 
-    // Long after that burst a hook record moves the session back to the
-    // root, and nothing lists it. A `/cd` to the directory the last listing
-    // named still follows on Enter.
+    // A command ran in another folder: the record asks for a listing, which
+    // names the session's folder, and the explorer never moves.
     hook("UserPromptSubmit", &root);
-    harness.tick_until(Duration::from_secs(3), |workbench| {
-        workbench.explorer_root() == Some(root.as_path())
+    let until = Instant::now() + Duration::from_millis(3600);
+    while Instant::now() < until {
+        harness.workbench.tick(&harness.ctx);
+        assert_eq!(harness.directory(), Some(after_cd_text.clone()));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let after_record = runs(&home);
+    assert!(after_record > after_burst, "the record lists");
+    // The same folder again asks nothing.
+    hook("Stop", &root);
+    harness.tick_for(Duration::from_millis(1500));
+    assert_eq!(runs(&home), after_record);
+
+    // The session itself went there: the record is followed soon.
+    write_atomic(&listing, &format!("[{}]", interactive(&spec)));
+    hook("Stop", &spec);
+    let took = harness.tick_until(Duration::from_secs(3), |workbench| {
+        workbench.explorer_root() == Some(spec.as_path())
     });
+    assert!(took < Duration::from_secs(1), "followed it in {took:?}");
+
+    write_atomic(&listing, &format!("[{}]", interactive(&after_cd)));
     enter(&mut harness);
     let took = harness.tick_until(Duration::from_secs(3), |workbench| {
         workbench.explorer_root() == Some(after_cd.as_path())
@@ -283,7 +301,6 @@ fn agents_are_listed_only_after_input_or_a_title_change() {
     );
     harness.tick_for(Duration::from_millis(2600));
     let after_back = runs(&home);
-    assert!(after_back > after_burst, "{after_burst} -> {after_back}");
 
     // An agent-view switch names a background session in the title.
     write_atomic(
