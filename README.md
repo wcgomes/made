@@ -7,7 +7,7 @@
 <p align="center"><strong>Minimal Agentic Development Environment</strong></p>
 
 <p align="center">
-  A fast native terminal with a file explorer that follows you, and your coding agents.<br>
+  Your coding agents in a fast native terminal or in a chat. Switch whenever you like.<br>
   Local or over SSH. macOS, Linux and Windows.
 </p>
 
@@ -18,16 +18,28 @@
 </p>
 
 <p align="center">
-  <img src=".github/assets/readme/hero.png" alt="Made with OpenCode, Claude Code, Codex, Antigravity and Grok Build in tabs, some of them grouped, and the repository's changes and commit graph beside it" width="960">
+  <img src=".github/assets/readme/hero.gif" alt="OpenCode works in its terminal interface with two subagents. A click shows the same conversation as a chat, where two more subagents start, and another click opens the images and the page that the agent made. The repository's changes and commit graph stay beside it" width="960">
 </p>
 
-Made keeps the terminal at the center and puts what you need around it: files, git, worktrees and agent sessions. Run Claude Code, Codex, OpenCode or no agent at all.
+Made is for people who live in the terminal and for people who would rather have a UI. The terminal is native, fast and drawn on the GPU. The chat shows the same agent and the same conversation in a graphical interface. Around both you have what you need: files, git, worktrees and agent sessions. Run Claude Code, Codex, OpenCode or no agent at all.
 
 **Made is not another agent harness.** The harness is still the agent you installed, with its own account, settings, models and tools. Made is the environment around it: it helps with your day-to-day work and lets you get the most out of the agents you already use.
 
 ## Features
 
 <table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src=".github/assets/readme/chat.gif" alt="A click turns a chat into the agent's own terminal interface, with the same conversation, and another click turns it back into the chat">
+      <h3>Can't choose between terminal and UI? Yes, you can</h3>
+      Terminal hackers get the agent's own interface. UI lovers get a chat with subagents, approvals and artifacts. One click switches, and the conversation goes with you.
+    </td>
+    <td width="50%" valign="top">
+      <img src=".github/assets/readme/agents.png" alt="An agent tab with a yellow dot because the agent is asking for permission">
+      <h3>Know which agent needs you</h3>
+      One dot per tab: working, idle or waiting for you. The explorer follows the session's folder.
+    </td>
+  </tr>
   <tr>
     <td width="50%" valign="top">
       <img src=".github/assets/readme/terminal-explorer.gif" alt="The explorer changes folder as you cd in the terminal">
@@ -42,14 +54,14 @@ Made keeps the terminal at the center and puts what you need around it: files, g
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src=".github/assets/readme/agents.png" alt="An agent tab with a yellow dot because the agent is asking for permission">
-      <h3>Know which agent needs you</h3>
-      One dot per tab: working, idle or waiting for you. The explorer follows the session's folder.
-    </td>
-    <td width="50%" valign="top">
       <img src=".github/assets/readme/open-workspace.gif" alt="The Open workspace screen: expanding a folder shows its worktrees, and hovering a session shows its agent, folder, branch and date">
       <h3>Pick up where you left off</h3>
       Active and recent sessions of every agent in one list. Or pick a folder and launch one.
+    </td>
+    <td width="50%" valign="top">
+      <img src=".github/assets/readme/desktop.gif" alt="A click on the computer icon turns Agent Desktop on. The agent is asked to write in TextEdit, the icon says that TextEdit is in use by the agent, and the agent replies that the text is written">
+      <h3>Let your agent use your apps</h3>
+      Computer use for any of your agents. Ask, and it works in your native apps. What it can do varies between systems.
     </td>
   </tr>
   <tr>
@@ -62,18 +74,6 @@ Made keeps the terminal at the center and puts what you need around it: files, g
       <img src=".github/assets/readme/browser-feedback.gif" alt="Commenting on a button and on an area of a page, then sending both comments with a picture to the agent">
       <h3>Point at what is wrong</h3>
       Click an element or drag over an area and comment. Your agent gets the marked picture and your words.
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <img src=".github/assets/readme/desktop.gif" alt="A click on the computer icon turns Agent Desktop on. The agent is asked to write in TextEdit, the icon says that TextEdit is in use by the agent, and the agent replies that the text is written">
-      <h3>Let your agent use your apps</h3>
-      Computer use for any of your agents. Ask, and it works in your native apps. What it can do varies between systems.
-    </td>
-    <td width="50%" valign="top">
-      <img src=".github/assets/readme/desktop-permission.png" alt="The card that asks whether to allow Made to control applications, with the buttons Open settings and Leave off">
-      <h3>Only when you say so</h3>
-      Off until you turn it on, one session at a time. Made tells you what the permission means before you give it.
     </td>
   </tr>
   <tr>
@@ -128,7 +128,7 @@ Made keeps the terminal at the center and puts what you need around it: files, g
 
 ### Works with your agents
 
-Antigravity, Claude Code, Codex, Grok Build and OpenCode v2 are integrated: status, titles, sessions and folder follow. A button at the top right of the tab shows the same conversation as a chat or in the agent's own terminal interface, whichever you prefer. Any other terminal agent runs normally in a tab.
+Antigravity, Claude Code, Codex, Grok Build and OpenCode v2 are integrated: status, titles, sessions and folder follow. All five work in the terminal and in the chat. Any other terminal agent runs normally in a tab.
 
 To follow them, Made adds a small status plugin to Antigravity, Codex and Grok Build when it finds them. Codex asks you to approve it once.
 
