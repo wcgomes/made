@@ -86,6 +86,15 @@ impl Chat {
     }
 }
 
+/// The program puts one file back, in the words it uses.
+fn changes_files(chat: &mut Chat) {
+    chat.files(
+        true,
+        json!({ "canRewind": true, "filesChanged": ["/work/a.rs"], "insertions": 1, "deletions": 1 }),
+    );
+    chat.files(false, json!({ "canRewind": true, "skippedLinks": 0 }));
+}
+
 fn text(message: &Option<UserMessage>) -> &str {
     message.as_ref().unwrap().text.as_str()
 }
@@ -176,6 +185,47 @@ fn listing_and_a_preview_change_nothing() {
         Some(&words.into())
     );
     assert_eq!(chat.texts().len(), 8);
+}
+
+/// The program goes back only to what comes after its last summary.
+#[test]
+fn messages_before_a_compaction_keep_only_their_files() {
+    let mut store = Store::new();
+    store.user("u1", "One");
+    store.text("a1", "First");
+    store.user("u2", "Two");
+    store.text("a2", "Second");
+    store.after(
+        None,
+        "c1",
+        json!({ "type": "system", "subtype": "compact_boundary",
+            "content": "Conversation compacted", "logicalParentUuid": "a2" }),
+    );
+    store.add(
+        "c2",
+        json!({ "type": "user", "isCompactSummary": true, "message": { "content": "summary" } }),
+    );
+    store.user(
+        "u3",
+        "<command-name>/compact</command-name><command-args></command-args>",
+    );
+    store.user(
+        "o1",
+        "<local-command-stdout>Compacted</local-command-stdout>",
+    );
+    store.user("u4", "Three");
+    store.text("a4", "Third");
+    let mut chat = store.open();
+    let points = chat.list();
+    let told: Vec<_> = points
+        .iter()
+        .map(|point| (point.id.as_str(), &point.scopes[..]))
+        .collect();
+    let all = &[Scope::Both, Scope::Conversation, Scope::Files][..];
+    let files = &[Scope::Files][..];
+    assert_eq!(told, [("u1", files), ("u2", files), ("u4", all)]);
+    chat.take_back("u4", Scope::Conversation);
+    assert_eq!(chat.restart()[2..4], ["--resume-session-at", "o1"]);
 }
 
 #[test]
@@ -293,14 +343,14 @@ fn a_program_that_goes_on_with_the_messages_is_found_out() {
 fn files_go_back_first_and_then_the_conversation() {
     let mut chat = open();
     chat.take_back("u2", Scope::Both);
-    let can = json!({ "canRewind": true, "filesChanged": ["/work/a.rs"] });
-    chat.files(true, can.clone());
+    chat.files(
+        true,
+        json!({ "canRewind": true, "filesChanged": ["/work/a.rs"], "insertions": 1, "deletions": 1 }),
+    );
+    // Which files it does not say again.
     chat.files(
         false,
-        with(
-            can,
-            json!({ "skippedLinks": 2, "skippedForFailedBackup": 1 }),
-        ),
+        json!({ "canRewind": true, "skippedLinks": 2, "skippedForFailedBackup": 1 }),
     );
     assert_eq!(chat.restart()[2..4], ["--resume-session-at", "a1"]);
     chat.greet(json!({}));
@@ -318,17 +368,25 @@ fn files_go_back_first_and_then_the_conversation() {
 fn only_files_leave_the_conversation() {
     let mut chat = open();
     chat.take_back("u2", Scope::Files);
-    chat.files(true, json!({ "canRewind": true }));
-    chat.files(
-        false,
-        json!({ "canRewind": true, "filesChanged": ["/work/a.rs"] }),
-    );
+    changes_files(&mut chat);
     let rewound = chat.rewound();
     assert_eq!(
         (rewound.conversation, rewound.files),
         (Part::NotAsked, Part::Changed)
     );
+    assert_eq!(rewound.changed, ["/work/a.rs".into()]);
     assert_eq!(rewound.message, None);
+
+    // None was changed since.
+    chat.list();
+    chat.take_back("u2", Scope::Files);
+    chat.files(
+        true,
+        json!({ "canRewind": true, "filesChanged": [], "insertions": 0, "deletions": 0 }),
+    );
+    chat.files(false, json!({ "canRewind": true, "skippedLinks": 0 }));
+    let rewound = chat.rewound();
+    assert_eq!((rewound.files, rewound.error), (Part::Unchanged, None));
     assert_eq!(chat.texts().len(), 8);
     chat.ask("It goes on with the same program");
 }
@@ -380,17 +438,13 @@ fn files_that_went_back_are_told_when_the_conversation_did_not() {
     for how in ["result", "exit"] {
         let mut chat = open();
         chat.take_back("u2", Scope::Both);
-        chat.files(true, json!({ "canRewind": true }));
-        chat.files(
-            false,
-            json!({ "canRewind": true, "filesChanged": ["/work/a.rs"] }),
-        );
+        changes_files(&mut chat);
         chat.restart();
-        let words = "No message found with this identifier";
+        let words = "No message found with message.uuid of: a1";
         if how == "result" {
             chat.say(
-                json!({ "type": "result", "is_error": true, "errors": [words],
-                "startup_failure_reason": "resume_failed" }),
+                json!({ "type": "result", "subtype": "error_during_execution", "is_error": true,
+                "num_turns": 0, "errors": [words] }),
             );
             // The one that failed ends before the next one starts.
             assert_eq!(chat.hear()["request"]["subtype"], "initialize");
@@ -422,8 +476,7 @@ fn files_that_went_back_are_told_when_the_conversation_did_not() {
 fn a_program_that_starts_no_more_leaves_the_stored_conversation() {
     let mut chat = open();
     chat.take_back("u2", Scope::Both);
-    chat.files(true, json!({ "canRewind": true }));
-    chat.files(false, json!({ "canRewind": true }));
+    changes_files(&mut chat);
     chat.restart();
     chat.order("exit 1");
     chat.again();
@@ -667,9 +720,8 @@ fn no_content_of_it_reaches_debug() {
     let branched = chat.conversation.take_branched();
     told += &format!("{branched:?}");
     chat.take_back("u2", Scope::Both);
-    let can = json!({ "canRewind": true, "filesChanged": [MARKER] });
-    chat.files(true, can.clone());
-    chat.files(false, can);
+    chat.files(true, json!({ "canRewind": true, "filesChanged": [MARKER] }));
+    chat.files(false, json!({ "canRewind": true }));
     chat.restart();
     chat.greet(json!({}));
     let rewound = chat.rewound();

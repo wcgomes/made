@@ -16,6 +16,8 @@ use serde_json::{json, Value};
 pub const PASSWORD: &str = "MARKER-password-51c2";
 pub const SESSION: &str = "ses_1";
 pub const FOLDER: &str = if cfg!(windows) { "C:\\work" } else { "/work" };
+/// The top of the Git project around it.
+pub const TOP: &str = if cfg!(windows) { "C:\\" } else { "/" };
 
 #[derive(Debug, Clone)]
 pub struct Asked {
@@ -228,6 +230,10 @@ impl Server {
                     json!({ "location": { "directory": FOLDER }, "data": models }),
                 )
             }
+            "/api/location" => (
+                200,
+                json!({ "directory": FOLDER, "project": { "id": "p1", "directory": TOP } }),
+            ),
             "/api/model/default" => data(state.models.first().cloned().unwrap_or_default()),
             "/api/agent" => data(json!([
                 { "id": "build", "name": "Build", "mode": "primary" },

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use made_platform::LocalStream;
 use serde_json::Value;
-use tungstenite::protocol::frame::coding::{Control, Data, OpCode};
+use tungstenite::protocol::frame::coding::{Data, OpCode};
 use tungstenite::protocol::frame::Frame;
 use tungstenite::protocol::Role;
 use tungstenite::WebSocket;
@@ -56,11 +56,7 @@ impl Link {
         match self {
             Self::Own(process) => process.close_input(),
             Self::Shared(frames) => {
-                let goodbye = framed(Frame::message(
-                    Vec::new(),
-                    OpCode::Control(Control::Close),
-                    true,
-                ));
+                let goodbye = framed(Frame::close(None));
                 if let (Some(frames), Some(goodbye)) = (frames.take(), goodbye) {
                     let _ = frames.send(goodbye);
                 }
