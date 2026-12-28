@@ -1394,6 +1394,7 @@ pub(crate) enum LineIcon {
     Up,
     Back,
     ChevronDown,
+    ChevronUp,
     ChevronRight,
     Check,
     Close,
@@ -1455,6 +1456,7 @@ impl LineIcon {
                 Line(&[(11.0, 6.0), (5.0, 12.0), (11.0, 18.0)]),
             ],
             Self::ChevronDown => &[Line(&[(7.0, 10.0), (12.0, 15.0), (17.0, 10.0)])],
+            Self::ChevronUp => &[Line(&[(7.0, 14.0), (12.0, 9.0), (17.0, 14.0)])],
             Self::ChevronRight => &[Line(&[(10.0, 7.0), (15.0, 12.0), (10.0, 17.0)])],
             Self::Check => &[Line(&[(5.0, 12.5), (9.5, 17.0), (19.0, 7.5)])],
             Self::Close => &[

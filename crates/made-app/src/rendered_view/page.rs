@@ -35,9 +35,88 @@ use crate::render::{document_font, document_font_needs_synthetic_slant};
 use crate::rendered_images::{shown_size, DocumentImages, Look, Room};
 use crate::theme;
 
-const LINE_HEIGHT: f32 = 1.55;
-const TABLE_CELL_PAD_X: f32 = 13.0;
-const TABLE_CELL_PAD_Y: f32 = 6.0;
+/// What a document in a conversation has otherwise than one in the file view.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct DocumentStyle {
+    chat: bool,
+    color: Color32,
+    body: f32,
+    /// Height of a line of text, of its size.
+    line: f32,
+    cell_pad: Vec2,
+    code_pad: Vec2,
+    code_size: f32,
+    code_line: f32,
+    /// Room above a code block that names its language or its file.
+    code_head: f32,
+    code_ground: Color32,
+    inline_code: f32,
+    chip: Color32,
+}
+
+impl DocumentStyle {
+    pub(super) const FILE: Self = Self {
+        chat: false,
+        color: theme::TEXT_PRIMARY,
+        body: BODY_SIZE,
+        line: 1.55,
+        cell_pad: Vec2::new(13.0, 6.0),
+        code_pad: Vec2::new(10.0, 10.0),
+        code_size: 12.5,
+        code_line: 12.5 * 1.45,
+        code_head: 0.0,
+        code_ground: theme::BG_ELEVATED,
+        inline_code: 0.85,
+        chip: theme::BG_SELECTED,
+    };
+    pub(super) const CHAT: Self = Self {
+        chat: true,
+        body: 15.0,
+        line: 1.6,
+        cell_pad: Vec2::new(14.0, 7.5),
+        code_pad: Vec2::new(14.0, 11.0),
+        code_size: 13.0,
+        code_line: 21.5,
+        code_head: 40.0,
+        code_ground: Color32::from_rgb(0x14, 0x17, 0x1C),
+        inline_code: 0.87,
+        chip: Color32::from_rgb(0x23, 0x28, 0x30),
+        ..Self::FILE
+    };
+    /// What the agent thought.
+    pub(super) const QUIET: Self = Self {
+        color: theme::TEXT_TERTIARY,
+        body: 14.0,
+        ..Self::CHAT
+    };
+
+    /// Headings stand out less among messages than in a document.
+    fn scale(&self, scale: f32) -> f32 {
+        if self.chat && scale > 1.0 {
+            1.0 + (scale - 1.0) * 0.3
+        } else {
+            scale
+        }
+    }
+
+    /// Height of a line of text at `scale`.
+    pub(super) fn line_height(&self, scale: f32) -> f32 {
+        self.body * self.line * self.scale(scale).max(1.0)
+    }
+
+    fn head_of(&self, code: &Code) -> f32 {
+        if code.language.is_some() {
+            self.code_head
+        } else {
+            0.0
+        }
+    }
+
+    fn has_rule(&self, row: &Row) -> bool {
+        row.has(flag::RULE) && !self.chat
+    }
+}
+
 /// A cell has a border on its left and above it. The last ones of a table have
 /// one on their other sides as well.
 const TABLE_BORDER: f32 = 1.0;
@@ -56,17 +135,13 @@ const TABLE_SAMPLE_MAX: f32 = 2.0 * COLUMN_MAX_WIDTH;
 const TABLE_SAMPLE_MANY: f32 = 900.0;
 /// A table with more columns lays out only the ones on screen.
 const TABLE_COLUMNS_ALL: u32 = 16;
-const CODE_PAD: f32 = 10.0;
-const CODE_SIZE: f32 = 12.5;
-const CODE_LINE: f32 = CODE_SIZE * 1.45;
 const CODE_COPY_SIZE: f32 = 24.0;
 const CODE_COPY_INSET: f32 = 6.0;
 const CODE_COPY_FEEDBACK: Duration = Duration::from_millis(1500);
 /// Characters of a code line laid out as one piece; a longer line is laid out
 /// where it is visible only.
 const CODE_PIECE: usize = 128;
-/// Size of inline code and key caps relative to the text around them.
-const INLINE_CODE_SCALE: f32 = 0.85;
+/// Size of key caps relative to the text around them.
 const KEY_CAP_SCALE: f32 = 0.8;
 /// Space inside an inline code or key cap chip, at body size.
 const CHIP_PAD: f32 = 4.5;
@@ -152,6 +227,9 @@ pub(super) struct Page {
     /// The colors of the code blocks of a document that grows, by their index:
     /// its owner keeps them. Without it they are found by what the block holds.
     pub(super) growing: Option<HashMap<u32, Arc<CodeLines>>>,
+    pub(super) look: DocumentStyle,
+    /// The cells of a header are laid out or painted.
+    in_header: bool,
 }
 
 impl Page {
@@ -201,6 +279,8 @@ impl Page {
             images: None,
             painted_images: Vec::new(),
             growing: None,
+            look: DocumentStyle::FILE,
+            in_header: false,
         }
     }
 
@@ -820,7 +900,15 @@ impl Page {
 
     /// The size of the place of `slot` in `width`, and its image when that is
     /// loaded.
+    /// The chat shows the images of a text below it.
+    fn shown_below(&self, slot: &Slot) -> bool {
+        self.look.chat && self.images.is_none() && slot.image != NONE && slot.target == NONE
+    }
+
     fn slot_size(&self, slot: &Slot, width: f32) -> Vec2 {
+        if self.shown_below(slot) {
+            return Vec2::ZERO;
+        }
         let room = slot_room(slot, width);
         match &self.images {
             Some(images) => match images.natural(slot.image) {
@@ -992,10 +1080,10 @@ impl Page {
             let right = column.right();
             let offset = self.region_offsets.get(&region).copied().unwrap_or(0.0);
             if rect.left() < left {
-                let to = offset - (left - rect.left()) - TABLE_CELL_PAD_X;
+                let to = offset - (left - rect.left()) - self.look.cell_pad.x;
                 self.region_scroll = Some((region, to.max(0.0)));
             } else if rect.right() > right {
-                let to = offset + (rect.right() - right) + TABLE_CELL_PAD_X;
+                let to = offset + (rect.right() - right) + self.look.cell_pad.x;
                 self.region_scroll = Some((region, to));
             }
         } else if let Some(offsets) = self.placed_columns(table) {
@@ -1539,8 +1627,8 @@ impl Page {
             self.line_widths.clear();
             self.code_widths.clear();
             self.measured_codes.clear();
-            self.code_advance =
-                ui.fonts_mut(|fonts| fonts.glyph_width(&FontId::monospace(CODE_SIZE), 'm'));
+            self.code_advance = ui
+                .fonts_mut(|fonts| fonts.glyph_width(&FontId::monospace(self.look.code_size), 'm'));
             self.heights.width = 0.0;
         }
         let fresh = self.heights.extents.len() != flow.rows.len();
@@ -1572,9 +1660,10 @@ impl Page {
         let width = (width - row.left).max(20.0);
         let height = match row.kind {
             Kind::Text { .. } => {
-                let lines = (row.width * row.scale / width).ceil().max(1.0);
-                lines * line_height(row.scale)
-                    + if row.has(flag::RULE) {
+                let size = self.look.scale(row.scale) * self.look.body / BODY_SIZE;
+                let lines = (row.width * size / width).ceil().max(1.0);
+                lines * self.look.line_height(row.scale)
+                    + if self.look.has_rule(row) {
                         HEADING_RULE
                     } else {
                         0.0
@@ -1584,12 +1673,14 @@ impl Page {
                 ((end - start) as f32 * 72.0 / width).ceil().max(1.0) * 27.0
             }
             Kind::Code { code, first, lines } => {
-                code_height(&flow.codes[code as usize], first, lines)
+                code_height(&self.look, &flow.codes[code as usize], first, lines)
             }
             Kind::Rule => RULE_HEIGHT,
             Kind::Table { row, .. } => {
                 let row = &flow.table_rows[row as usize];
-                row.lines * line_height(1.0) + 2.0 * TABLE_CELL_PAD_Y + row_borders(row.last)
+                row.lines * self.look.line_height(1.0)
+                    + 2.0 * self.look.cell_pad.y
+                    + row_borders(row.last)
             }
         };
         row.gap + height
@@ -1641,20 +1732,15 @@ impl Page {
     }
 }
 
-/// Height of a line of text at `scale`.
-pub(super) fn line_height(scale: f32) -> f32 {
-    BODY_SIZE * LINE_HEIGHT * scale.max(1.0)
-}
-
 /// Height of `lines` lines of a code block from line `first`.
-fn code_height(code: &Code, first: u32, lines: u32) -> f32 {
+fn code_height(look: &DocumentStyle, code: &Code, first: u32, lines: u32) -> f32 {
     let total = code.lines.end - code.lines.start;
-    let mut height = lines as f32 * CODE_LINE;
+    let mut height = lines as f32 * look.code_line;
     if first == 0 {
-        height += CODE_PAD;
+        height += look.head_of(code) + look.code_pad.y;
     }
     if first + lines >= total {
-        height += CODE_PAD;
+        height += look.code_pad.y;
     }
     height
 }
@@ -1680,9 +1766,9 @@ impl Page {
                 let galley = self.text_galley(ui, flow, row, (start, end), inner);
                 let mut height = if start == end { 0.0 } else { galley.size().y };
                 if row.has(flag::LINE) {
-                    height = height.max(line_height(1.0));
+                    height = height.max(self.look.line_height(1.0));
                 }
-                if row.has(flag::RULE) {
+                if self.look.has_rule(row) {
                     height += HEADING_RULE;
                 }
                 (Laid::Text(galley), height)
@@ -1704,7 +1790,7 @@ impl Page {
             }
             Kind::Code { code, first, lines } => (
                 Laid::Code,
-                code_height(&flow.codes[code as usize], first, lines),
+                code_height(&self.look, &flow.codes[code as usize], first, lines),
             ),
             Kind::Rule => (Laid::Rule, RULE_HEIGHT),
             Kind::Table { table, row: index } => {
@@ -1726,7 +1812,9 @@ impl Page {
                 let tallest = cells.iter().map(|cell| cell.height).fold(0.0, f32::max);
                 let borders = row_borders(last);
                 let height = known.unwrap_or_else(|| {
-                    (tallest + 2.0 * TABLE_CELL_PAD_Y).max(line_height(1.0)) + borders + lane
+                    (tallest + 2.0 * self.look.cell_pad.y).max(self.look.line_height(1.0))
+                        + borders
+                        + lane
                 });
                 for cell in &mut cells {
                     let room = height - lane - borders - cell.height;
@@ -1756,7 +1844,8 @@ impl Page {
     ) -> Vec<LaidCell> {
         let info = &flow.table_rows[row as usize];
         let cells = info.cells.clone();
-        let align = info.header.then_some(ModelAlign::Center);
+        let align = (info.header && !self.look.chat).then_some(ModelAlign::Center);
+        let outer = std::mem::replace(&mut self.in_header, info.header);
         let mut laid = Vec::new();
         for (index, id) in cells.enumerate() {
             let (x, end) = (offsets[index], offsets[index + 1]);
@@ -1765,8 +1854,8 @@ impl Page {
             }
             let closed = index + 2 == offsets.len();
             let end = if closed { end - TABLE_BORDER } else { end };
-            let x = x + TABLE_BORDER + TABLE_CELL_PAD_X;
-            let width = (end - TABLE_CELL_PAD_X - x).max(20.0);
+            let x = x + TABLE_BORDER + self.look.cell_pad.x;
+            let width = (end - self.look.cell_pad.x - x).max(20.0);
             let range = flow.cells[id as usize].rows.clone();
             let rows = self.lay_rows(ui, flow, range, main, width, align);
             laid.push(LaidCell {
@@ -1778,6 +1867,7 @@ impl Page {
                 rows,
             });
         }
+        self.in_header = outer;
         laid
     }
 
@@ -1824,7 +1914,7 @@ impl Page {
             }
         }
         let needs = self.column_needs(ui, flow, table);
-        let offsets = place_columns(&needs, inner);
+        let offsets = place_columns(&needs, inner, self.look.chat);
         let placed = Some((inner, Arc::clone(&offsets)));
         self.table_widths.insert(table, Columns { needs, placed });
         offsets
@@ -1862,7 +1952,7 @@ impl Page {
         } else {
             TABLE_SAMPLE_MAX
         };
-        let around = TABLE_BORDER + 2.0 * TABLE_CELL_PAD_X + 1.0;
+        let around = TABLE_BORDER + 2.0 * self.look.cell_pad.x + 1.0;
         let mut advances = Vec::new();
         let mut needs = Vec::with_capacity(info.columns as usize);
         for cells in &info.samples {
@@ -1976,7 +2066,7 @@ impl Page {
                 }
             };
             let chip = if is_chip(span.style) {
-                2.0 * CHIP_PAD * row.scale
+                2.0 * CHIP_PAD * self.look.scale(row.scale)
             } else {
                 0.0
             };
@@ -2025,7 +2115,7 @@ impl Page {
                     let row = Row { align: None, ..row };
                     let galley = self.text_galley(ui, flow, &row, (start, end), f32::INFINITY);
                     let chips = chip_ranges(flow, (start, end));
-                    chip_lines(&galley, &chips, CHIP_PAD * row.scale)
+                    chip_lines(&galley, &chips, CHIP_PAD * self.look.scale(row.scale))
                         .iter()
                         .map(|line| line.right)
                         .fold(galley.size().x, f32::max)
@@ -2073,12 +2163,12 @@ impl Page {
         if let Some(face) = self.faces.get(&(key, scale.to_bits())) {
             return face.clone();
         }
-        let mut size = BODY_SIZE * scale;
+        let mut size = self.look.body * self.look.scale(scale);
         let mono = style.has(Style::CODE) || style.has(Style::KBD);
         if style.has(Style::KBD) {
             size *= KEY_CAP_SCALE;
         } else if style.has(Style::CODE) {
-            size *= INLINE_CODE_SCALE;
+            size *= self.look.inline_code;
         }
         if style.has(Style::SUB) || style.has(Style::SUP) {
             size *= 0.75;
@@ -2127,9 +2217,9 @@ impl Page {
         // The layout knows that space only within a line. Text with a line that
         // is too long with it is laid out again, in a width any line fits in.
         // Text of many lines has one such line anyway.
-        let pad = CHIP_PAD * row.scale;
+        let pad = CHIP_PAD * self.look.scale(row.scale);
         let narrower = (width - 2.0 * pad - 0.5).max(1.0);
-        if row.width * row.scale > CHIP_LINES * width {
+        if row.width * self.look.scale(row.scale) > CHIP_LINES * width {
             let galley = self.line_galley(ui, flow, row, range, narrower);
             let lines = chip_lines(&galley, &chips, pad);
             return shift_chip_lines(galley, &lines, to_align(row.align));
@@ -2159,7 +2249,7 @@ impl Page {
         // A line of nothing but inline code is lower than the others, as a
         // font that shares their baseline takes less than a line: the code is
         // then centered in its lines instead.
-        let line = line_height(row.scale);
+        let line = self.look.line_height(row.scale);
         if galley
             .rows
             .iter()
@@ -2184,7 +2274,7 @@ impl Page {
         let spans = &flow.spans[range.0 as usize..range.1 as usize];
         let base = spans.first().map_or(0, |span| span.start as usize);
         let bold = row.has(flag::BOLD);
-        let line = line_height(row.scale);
+        let line = self.look.line_height(row.scale);
         let body = self.face(ui, Style::default(), bold, row.scale);
         // Every font of a line shares one baseline, that of its body text.
         let baseline = body.ascent + 0.5 * (line - body.height);
@@ -2203,7 +2293,11 @@ impl Page {
         for span in spans {
             let chip = is_chip(span.style);
             let before = pad;
-            pad = if chip { CHIP_PAD * row.scale } else { 0.0 };
+            pad = if chip {
+                CHIP_PAD * self.look.scale(row.scale)
+            } else {
+                0.0
+            };
             let known = formats.iter().position(|(style, _)| *style == span.style);
             let format = match known {
                 Some(index) => formats[index].1.clone(),
@@ -2221,7 +2315,7 @@ impl Page {
                     let color = if span.style.has(Style::LINK) {
                         theme::ACCENT
                     } else {
-                        text_color(row)
+                        self.text_color(row)
                     };
                     let format = TextFormat {
                         font_id: face.id,
@@ -2401,15 +2495,22 @@ fn row_borders(last: bool) -> f32 {
 /// place, as they do on a web page: each has what it needs at least, and the
 /// rest goes to those that would need more. Where even that least does not fit,
 /// the table is wider than its place.
-fn place_columns(needs: &[Need], inner: f32) -> Arc<[f32]> {
+fn place_columns(needs: &[Need], inner: f32, fill: bool) -> Arc<[f32]> {
     let sum = |width: &dyn Fn(&Need) -> f32| needs.iter().map(width).sum::<f32>();
     let room = inner - TABLE_BORDER;
     let mut offsets = Vec::with_capacity(needs.len() + 1);
     let mut x = 0.0;
     offsets.push(x);
-    if sum(&|need| need.natural) <= room {
+    let natural = sum(&|need| need.natural);
+    if natural <= room {
+        // With `fill` the table takes the whole place.
+        let more = if fill && natural > 0.0 {
+            room / natural
+        } else {
+            1.0
+        };
         for need in needs {
-            x += need.natural;
+            x += need.natural * more;
             offsets.push(x);
         }
     } else if sum(&|need| need.least) <= room {
@@ -2442,11 +2543,15 @@ fn to_align(align: Option<ModelAlign>) -> Align {
     }
 }
 
-fn text_color(row: &Row) -> Color32 {
-    if row.has(flag::MUTED) {
-        theme::TEXT_TERTIARY
-    } else {
-        theme::TEXT_PRIMARY
+impl Page {
+    fn text_color(&self, row: &Row) -> Color32 {
+        if row.has(flag::MUTED) {
+            theme::TEXT_TERTIARY
+        } else if self.in_header && self.look.chat {
+            theme::TEXT_SECONDARY
+        } else {
+            self.look.color
+        }
     }
 }
 
@@ -2528,7 +2633,7 @@ impl Page {
             let content = match (&first.laid, first.row.kind) {
                 (Laid::Table(_, offsets), _) => offsets.last().copied().unwrap_or(0.0),
                 (_, Kind::Code { code, .. }) => {
-                    paint_code_background(ui, flow, group, inner);
+                    paint_code_background(ui, &self.look, flow, group, inner);
                     self.code_width(ui, flow, code)
                 }
                 _ => 0.0,
@@ -2627,8 +2732,8 @@ impl Page {
             );
         }
         let line = match row.kind {
-            Kind::Text { .. } => line_height(row.scale),
-            _ => line_height(1.0),
+            Kind::Text { .. } => self.look.line_height(row.scale),
+            _ => self.look.line_height(1.0),
         };
         let markers = row.markers as usize..row.markers as usize + usize::from(row.marker_count);
         for marker in &flow.markers[markers] {
@@ -2675,7 +2780,13 @@ impl Page {
         let block_top = inner.top + head.y;
         let block_bottom = inner.top + tail.y + tail.height - tail.lane;
         let size = CODE_COPY_SIZE.min((inner.width - 4.0).max(16.0));
-        let min_y = block_top + CODE_COPY_INSET;
+        let head = self.look.head_of(info);
+        let inset = if head > 0.0 {
+            (head - size) / 2.0
+        } else {
+            CODE_COPY_INSET
+        };
+        let min_y = block_top + inset;
         let max_y = (block_bottom - CODE_COPY_INSET - size).max(min_y);
         let y = (clip.top() + CODE_COPY_INSET).clamp(min_y, max_y);
         let x = inner.left + inner.width - CODE_COPY_INSET - size;
@@ -2722,13 +2833,16 @@ impl Page {
             theme::TEXT_SECONDARY
         };
         let painter = ui.painter();
-        painter.rect(
-            rect,
-            CornerRadius::same(4),
-            fill,
-            Stroke::new(1.0, stroke_color),
-            StrokeKind::Inside,
-        );
+        // In the line above the code it needs no ground of its own.
+        if head == 0.0 || hovered || y > min_y + 0.5 {
+            painter.rect(
+                rect,
+                CornerRadius::same(4),
+                fill,
+                Stroke::new(1.0, stroke_color),
+                StrokeKind::Inside,
+            );
+        }
         let glyph = if copied {
             theme::IconGlyph::Check
         } else {
@@ -2792,7 +2906,7 @@ impl Page {
             MarkerKind::Number(number) => {
                 let galley = painter.layout_no_wrap(
                     format!("{number}."),
-                    document_font(BODY_SIZE, false, false),
+                    document_font(self.look.body, false, false),
                     color,
                 );
                 let pos = Pos2::new(
@@ -2875,10 +2989,15 @@ impl Page {
             Pos2::new(area.left, area.top),
             egui::vec2(width, placed.height - placed.lane),
         );
-        if info.striped && !info.header {
-            ui.painter().rect_filled(rect, 0.0, theme::BG_ELEVATED);
+        if self.look.chat {
+            paint_chat_row(ui, rect, info);
+        } else {
+            if info.striped && !info.header {
+                ui.painter().rect_filled(rect, 0.0, theme::BG_ELEVATED);
+            }
+            paint_cell_borders(ui, rect, offsets, info);
         }
-        paint_cell_borders(ui, rect, offsets, info);
+        let in_header = std::mem::replace(&mut self.in_header, info.header);
         let outer = *part;
         for cell in cells {
             *part = cell_part(*part, outer, cell.index);
@@ -2892,7 +3011,7 @@ impl Page {
                 Pos2::new(area.left, rect.top()),
                 Pos2::new(area.left + area.width, rect.bottom()),
             );
-            let reach = egui::vec2(TABLE_CELL_PAD_X, 0.0);
+            let reach = egui::vec2(self.look.cell_pad.x, 0.0);
             let on_screen = around.expand2(reach).intersect(ui.clip_rect());
             let index = self.cells.len();
             let texts = self.texts.len();
@@ -2917,6 +3036,7 @@ impl Page {
             painted.texts.end = texts_end;
             painted.cells_end = cells_end;
         }
+        self.in_header = in_header;
     }
 
     fn paint_text(
@@ -2933,7 +3053,7 @@ impl Page {
             return;
         };
         let rule_top = area.top + placed.height - 1.0;
-        if row.has(flag::RULE) {
+        if self.look.has_rule(row) {
             ui.painter().rect_filled(
                 Rect::from_min_size(Pos2::new(area.left, rule_top), egui::vec2(area.width, 1.0)),
                 0.0,
@@ -2964,13 +3084,13 @@ impl Page {
                 marks.push((from, chars, mark));
             }
         }
-        let color = text_color(row);
+        let color = self.text_color(row);
         let mut lines = Vec::new();
         let mut pending: Option<(u32, Rect)> = None;
         let mut hits = Vec::new();
         let clip = ui.clip_rect();
         // Spans of one link that touch are one area, with the space a chip has.
-        let reach = egui::vec2(2.0 * CHIP_PAD * row.scale + 1.0, -1.0);
+        let reach = egui::vec2(2.0 * CHIP_PAD * self.look.scale(row.scale) + 1.0, -1.0);
         for_ranges(galley, &marks, &mut |mark, part| {
             let rect = part.rect.translate(origin.to_vec2());
             let baseline = part.baseline + origin.y;
@@ -2996,14 +3116,15 @@ impl Page {
             let text = rect.with_max_x(rect.right().min(end));
             let chip = text
                 .is_positive()
-                .then(|| chip_rect(text, baseline, &part, row.scale, area));
+                .then(|| chip_rect(text, baseline, &part, self.look.scale(row.scale), area));
             if mark.style.has(Style::KBD) {
                 if let Some(cap) = chip {
                     paint_key_cap(painter, cap);
                 }
             } else if mark.style.has(Style::CODE) {
                 if let Some(chip) = chip {
-                    painter.rect_filled(chip, CornerRadius::same(4), theme::BG_SELECTED);
+                    let radius = if self.look.chat { 5 } else { 4 };
+                    painter.rect_filled(chip, CornerRadius::same(radius), self.look.chip);
                 }
             }
             if link || mark.style.has(Style::UNDERLINE) {
@@ -3127,7 +3248,7 @@ impl Page {
             };
             for slot in line {
                 let rect = Rect::from_min_size(Pos2::new(at, y), self.slot_size(slot, width));
-                if rect.intersects(ui.clip_rect()) {
+                if rect.intersects(ui.clip_rect()) && !self.shown_below(slot) {
                     self.paint_slot(ui, rect, slot);
                 }
                 if slot.target != NONE {
@@ -3214,11 +3335,15 @@ impl Page {
         let code = &flow.codes[index as usize];
         let colors = self.code_colors(flow, index);
         let clip = ui.clip_rect();
-        let mut y = area.top + if first == 0 { CODE_PAD } else { 0.0 };
+        let look = self.look;
+        let mut y = area.top;
+        if first == 0 {
+            y += look.head_of(code) + look.code_pad.y;
+        }
         for line in first..first + lines {
             let own = *part;
             *part += 1;
-            if y + CODE_LINE >= clip.top() && y <= clip.bottom() {
+            if y + look.code_line >= clip.top() && y <= clip.bottom() {
                 let text = flow.code_line(code, line);
                 let runs = colors
                     .as_ref()
@@ -3227,13 +3352,13 @@ impl Page {
                 let line = CodeLine {
                     text,
                     key: (index, line),
-                    origin: Pos2::new(area.left + CODE_PAD, y),
+                    origin: Pos2::new(area.left + look.code_pad.x, y),
                     row: placed.main,
                     part: own,
                 };
                 self.paint_code_line(ui, &line, runs);
             }
-            y += CODE_LINE;
+            y += look.code_line;
         }
     }
 
@@ -3263,7 +3388,7 @@ impl Page {
             }
             width = width.max(self.code_widths.get(&code).copied().unwrap_or(0.0));
         }
-        width + 2.0 * CODE_PAD
+        width + 2.0 * self.look.code_pad.x
     }
 
     /// Paints the pieces of a code line that are on screen. `runs` are its
@@ -3271,7 +3396,8 @@ impl Page {
     fn paint_code_line(&mut self, ui: &Ui, line: &CodeLine<'_>, runs: &[(u32, Color32)]) {
         let clip = ui.clip_rect();
         if line.text.is_empty() {
-            let rect = Rect::from_min_size(line.origin, egui::vec2(EMPTY_WIDTH, CODE_LINE));
+            let rect =
+                Rect::from_min_size(line.origin, egui::vec2(EMPTY_WIDTH, self.look.code_line));
             self.remember_empty(ui, line.row, line.part, rect);
             return;
         }
@@ -3316,7 +3442,9 @@ impl Page {
                 .map(|end| end.x - at.x);
             let mut width = known.unwrap_or(estimate);
             if at.x + width >= left {
-                let galley = ui.painter().layout_job(code_job(piece, at.bytes, runs));
+                let galley = ui
+                    .painter()
+                    .layout_job(code_job(&self.look, piece, at.bytes, runs));
                 // What is laid out is exact, whatever font a character is in.
                 width = galley.size().x;
                 let origin = Pos2::new(line.origin.x + at.x, line.origin.y);
@@ -3361,7 +3489,9 @@ impl Page {
                 break;
             }
             self.stats.text_laid_out += piece.len();
-            let galley = ui.painter().layout_job(code_job(piece, at.bytes, runs));
+            let galley = ui
+                .painter()
+                .layout_job(code_job(&self.look, piece, at.bytes, runs));
             at = PieceEnd {
                 bytes: at.bytes + piece.len(),
                 chars: at.chars + piece.chars().count(),
@@ -3454,6 +3584,31 @@ fn paint_quote_bars(ui: &Ui, flow: &Flow, list: &[Placed], area: Area) {
     }
 }
 
+/// Paints the ground of a table row in a conversation: lines between the rows
+/// only, in a frame with round corners.
+fn paint_chat_row(ui: &Ui, rect: Rect, row: &flow::TableRow) {
+    let radius = CornerRadius::same(12);
+    let stroke = Stroke::new(1.0, CHAT_LINE);
+    // The frame goes on beyond the row where the table does.
+    let mut frame = rect;
+    if !row.header {
+        frame.min.y -= 24.0;
+    }
+    if !row.last {
+        frame.max.y += 24.0;
+    }
+    let clip = ui.clip_rect().intersect(rect);
+    let painter = ui.painter().with_clip_rect(clip);
+    if row.header {
+        painter.rect_filled(frame, radius, theme::BG_ELEVATED);
+    } else {
+        painter.hline(rect.x_range(), rect.top() + 0.5, stroke);
+    }
+    painter.rect_stroke(frame, radius, stroke, StrokeKind::Inside);
+}
+
+const CHAT_LINE: Color32 = Color32::from_rgb(0x28, 0x2E, 0x38);
+
 /// Paints the borders of the cells of a table row, as far as they are on
 /// screen. `rect` is the row and `offsets` are its columns.
 fn paint_cell_borders(ui: &Ui, rect: Rect, offsets: &[f32], row: &flow::TableRow) {
@@ -3491,11 +3646,12 @@ fn paint_cell_borders(ui: &Ui, rect: Rect, offsets: &[f32], row: &flow::TableRow
 }
 
 /// Paints the background of the rows `group` of one code block.
-fn paint_code_background(ui: &Ui, flow: &Flow, group: &[Placed], area: Area) {
+fn paint_code_background(ui: &Ui, look: &DocumentStyle, flow: &Flow, group: &[Placed], area: Area) {
     let (Some(head), Some(tail)) = (group.first(), group.last()) else {
         return;
     };
-    let rounding = |round: bool| if round { 6 } else { 0 };
+    let round = if look.chat { 12 } else { 6 };
+    let rounding = |is_end: bool| if is_end { round } else { 0 };
     let starts = rounding(matches!(head.row.kind, Kind::Code { first: 0, .. }));
     let ends = rounding(match tail.row.kind {
         Kind::Code { code, first, lines } => {
@@ -3516,8 +3672,57 @@ fn paint_code_background(ui: &Ui, flow: &Flow, group: &[Placed], area: Area) {
             Pos2::new(area.left + area.width, area.top + tail.y + tail.height),
         ),
         radius,
-        theme::BG_ELEVATED,
+        look.code_ground,
     );
+    if let Kind::Code { code, first: 0, .. } = head.row.kind {
+        paint_code_head(ui, look, &flow.codes[code as usize], area, head.y);
+    }
+}
+
+/// The line above the code in a conversation: the file it is from when the
+/// agent named one, or else its language.
+fn paint_code_head(ui: &Ui, look: &DocumentStyle, code: &Code, area: Area, y: f32) {
+    let height = look.head_of(code);
+    let Some(language) = code.language.as_deref().filter(|_| height > 0.0) else {
+        return;
+    };
+    let head = Rect::from_min_size(
+        Pos2::new(area.left, area.top + y),
+        egui::vec2(area.width, height),
+    );
+    if !head.intersects(ui.clip_rect()) {
+        return;
+    }
+    let radius = CornerRadius {
+        nw: 12,
+        ne: 12,
+        sw: 0,
+        se: 0,
+    };
+    ui.painter().rect_filled(head, radius, theme::BG_ELEVATED);
+    let file = super::file_of(language);
+    let name = match file {
+        Some(file) => file.to_owned(),
+        None => language_extension(language).map_or(String::new(), |known| format!("x.{known}")),
+    };
+    let mut left = head.left() + 13.0;
+    let last = name.rsplit(['/', '\\']).next().unwrap_or(&name);
+    let kind = made_explorer::tree::EntryKind::File;
+    if let Some(icon) =
+        crate::explorer_icons::resolve(last, kind, false).filter(|_| !last.is_empty())
+    {
+        let center = Pos2::new(left + 7.5, head.center().y);
+        crate::explorer_view::paint_entry_icon_sized(ui, center, 15.0, icon);
+        left += 23.0;
+    }
+    let (words, color) = match file {
+        Some(file) => (file, theme::TEXT_SECONDARY),
+        None => (language, theme::TEXT_TERTIARY),
+    };
+    let room = head.right() - 44.0 - left;
+    let font = FontId::monospace(12.0);
+    let center = head.center().y;
+    theme::paint_ellipsized_centered(ui.painter(), left, center, words, font, color, room);
 }
 
 /// The chip around inline code or a key cap, in the place its text has.
@@ -3566,7 +3771,7 @@ fn piece_len(rest: &str) -> usize {
     }
 }
 
-fn code_job(piece: &str, start: usize, runs: &[(u32, Color32)]) -> LayoutJob {
+fn code_job(look: &DocumentStyle, piece: &str, start: usize, runs: &[(u32, Color32)]) -> LayoutJob {
     let mut job = LayoutJob {
         wrap: TextWrapping {
             max_width: f32::INFINITY,
@@ -3574,11 +3779,11 @@ fn code_job(piece: &str, start: usize, runs: &[(u32, Color32)]) -> LayoutJob {
         },
         ..Default::default()
     };
-    let font = FontId::monospace(CODE_SIZE);
+    let font = FontId::monospace(look.code_size);
     let format = |color: Color32| TextFormat {
         font_id: font.clone(),
         color,
-        line_height: Some(CODE_LINE),
+        line_height: Some(look.code_line),
         ..Default::default()
     };
     let end = start + piece.len();

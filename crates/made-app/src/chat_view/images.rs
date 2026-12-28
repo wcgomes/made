@@ -35,12 +35,21 @@ enum Key {
 }
 
 enum State {
-    Waiting(Receiver<Option<ColorImage>>),
+    Waiting(Receiver<Option<Decoded>>),
     /// Decoded; the pixels may have left again.
-    Known(Vec2),
+    Known {
+        size: Vec2,
+        moves: bool,
+    },
     /// The user asked for it, and it is on its way.
     Asked,
     Missing,
+}
+
+/// The first picture of an image, and whether more follow.
+struct Decoded {
+    image: ColorImage,
+    moves: bool,
 }
 
 struct Entry {
@@ -225,7 +234,7 @@ impl Images {
         match &entry.state {
             State::Asked => Look::Waiting,
             State::Missing => Look::Missing,
-            State::Known(size) => {
+            State::Known { size, .. } => {
                 let size = *size;
                 let mut held = shelf.lock();
                 let mine = held
@@ -242,7 +251,7 @@ impl Images {
                 Look::Waiting
             }
             State::Waiting(result) => match result.try_recv() {
-                Ok(Some(image)) => {
+                Ok(Some(Decoded { image, moves })) => {
                     let size = Vec2::new(image.size[0] as f32, image.size[1] as f32);
                     let bytes = image.size[0] * image.size[1] * 4;
                     let texture =
@@ -257,7 +266,7 @@ impl Images {
                         bytes,
                         used: frame,
                     });
-                    entry.state = State::Known(size);
+                    entry.state = State::Known { size, moves };
                     Look::Shown(id, size)
                 }
                 Ok(None) | Err(TryRecvError::Disconnected) => {
@@ -267,6 +276,12 @@ impl Images {
                 Err(TryRecvError::Empty) => Look::Waiting,
             },
         }
+    }
+
+    /// Whether it is an animation, of which only the first picture shows here.
+    pub(super) fn moves(&self, source: &ImageSource) -> bool {
+        let entry = key(source).and_then(|key| self.entries.get(&key));
+        entry.is_some_and(|entry| matches!(entry.state, State::Known { moves: true, .. }))
     }
 
     /// The user asked for an image on another server.
@@ -342,7 +357,11 @@ fn start(key: &Key, bytes: Option<Arc<[u8]>>) -> State {
                 (None, Some(path)) => read(&path),
                 (None, None) => None,
             };
-            let image = bytes.and_then(|bytes| crate::rendered_images::site_icon(bytes, LONGEST));
+            let image = bytes.and_then(|bytes| {
+                let moves = moves(&bytes);
+                let image = crate::rendered_images::site_icon(bytes, LONGEST)?;
+                Some(Decoded { image, moves })
+            });
             // The chat may be gone already.
             let _ = sender.send(image);
             wake.wake();
@@ -353,9 +372,80 @@ fn start(key: &Key, bytes: Option<Arc<[u8]>>) -> State {
     }
 }
 
+/// Whether the bytes of a GIF or a WebP hold more than one picture.
+fn moves(bytes: &[u8]) -> bool {
+    if bytes.starts_with(b"RIFF") && bytes.get(8..16) == Some(b"WEBPVP8X") {
+        return bytes.get(20).is_some_and(|flags| flags & 0x02 != 0);
+    }
+    bytes.starts_with(b"GIF8") && count_pictures(bytes).is_some_and(|count| count > 1)
+}
+
+/// The pictures of a GIF, counted to two.
+fn count_pictures(bytes: &[u8]) -> Option<usize> {
+    let table = |flags: u8| {
+        if flags & 0x80 == 0 {
+            0
+        } else {
+            3_usize << ((flags & 0x07) + 1)
+        }
+    };
+    let mut at = 13 + table(*bytes.get(10)?);
+    let mut count = 0;
+    while count < 2 {
+        match bytes.get(at) {
+            // An extension: its label, then its blocks.
+            Some(0x21) => at += 2,
+            // A picture: its place, its colors and the size of its codes.
+            Some(0x2C) => {
+                count += 1;
+                at += 11 + table(*bytes.get(at + 9)?);
+            }
+            _ => break,
+        }
+        while let Some(length) = bytes.get(at) {
+            at += 1 + usize::from(*length);
+            if *length == 0 {
+                break;
+            }
+        }
+    }
+    Some(count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A GIF of one point with this many pictures.
+    pub(super) fn gif(pictures: usize) -> Vec<u8> {
+        let mut file = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff".to_vec();
+        for _ in 0..pictures {
+            file.extend(b"\x21\xf9\x04\x00\x0a\x00\x00\x00");
+            file.extend(b"\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00");
+        }
+        file.push(0x3B);
+        file
+    }
+
+    #[test]
+    fn an_animation_is_told_from_a_picture() {
+        assert!(!moves(&gif(1)) && moves(&gif(2)) && moves(&gif(9)));
+        assert!(!moves(&gif(2)[..24]), "cut off");
+        let webp = |flags: u8| {
+            let mut file = b"RIFF\x00\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00".to_vec();
+            file.push(flags);
+            file
+        };
+        assert!(moves(&webp(0x12)) && !moves(&webp(0x10)) && !moves(b"RIFF"));
+        let ctx = egui::Context::default();
+        let mut images = Images::new(1);
+        let source = ImageSource::Data {
+            media_type: "image/gif".into(),
+            bytes: gif(3).into(),
+        };
+        assert!(matches!(wait(&mut images, &ctx, &source), Look::Shown(..)));
+        assert!(images.moves(&source));
+    }
 
     fn wait(images: &mut Images, ctx: &egui::Context, source: &ImageSource) -> Look {
         for _ in 0..1000 {

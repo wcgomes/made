@@ -1,21 +1,27 @@
 //! What the chat says, in plain words.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use made_chat::{
-    Access, ChatError, Choice, Cover, Effect, FileChangeKind, Incomplete, ItemState, Lasts,
-    OptionKind, Permission, Reason, Subject, Task, TaskKind, TaskState, Tool, ToolUse,
+    Access, ChatError, Choice, Cover, Effect, FileChangeKind, Incomplete, Item, ItemKind,
+    ItemState, Lasts, OptionKind, Permission, Reason, Subject, Task, TaskKind, TaskState, Tool,
+    ToolUse,
 };
 
 use super::escape::{one_line, path, readable, reveal};
+use crate::theme::LineIcon;
 
 /// The line of a tool call: what is done, and to what.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub(super) struct Phrase {
+    pub(super) icon: LineIcon,
     pub(super) verb: &'static str,
     pub(super) object: String,
     /// The object is a command or a path.
     pub(super) code: bool,
+    /// The file or the folder that the object names.
+    pub(super) file: Option<String>,
     /// How it ended, when that is not the usual way.
     pub(super) end: String,
 }
@@ -111,8 +117,27 @@ pub(super) fn tool(tool: &Tool, state: ItemState, folder: &Path) -> Phrase {
         ),
         ToolUse::Other(name) => (say("Using", "Used", "Use"), one_line(name, 120), true),
     };
+    let (icon, file) = match &tool.what {
+        ToolUse::Command { .. } => (LineIcon::Prompt, None),
+        ToolUse::Read(_) => (LineIcon::Search, Some(object.clone())),
+        ToolUse::Edit(paths) => {
+            let moved = matches!(
+                tool.changes.as_slice(),
+                [only] if matches!(only.kind, FileChangeKind::Moved { .. })
+            );
+            let one = !moved && paths.len().max(tool.changes.len()) == 1;
+            (LineIcon::Pen, one.then(|| object.clone()))
+        }
+        ToolUse::List(_) => (LineIcon::Search, Some(format!("{object}/"))),
+        ToolUse::Search { .. } => (LineIcon::Search, None),
+        ToolUse::WebSearch(_) | ToolUse::Fetch(_) => (LineIcon::Globe, None),
+        ToolUse::Delegate(_) => (LineIcon::Agent, None),
+        ToolUse::Skill(_) => (LineIcon::Spark, None),
+        ToolUse::Other(_) => (LineIcon::Bolt, None),
+    };
     let end = match (state, tool.exit_code) {
-        (ItemState::Failed, Some(code)) if code != 0 => format!("failed, exit code {code}"),
+        // The mark and the color say that it failed.
+        (ItemState::Failed, Some(code)) if code != 0 => format!("exit code {code}"),
         (ItemState::Failed, _) => "failed".to_owned(),
         (ItemState::Refused, _) => "refused".to_owned(),
         (ItemState::Interrupted, _) => "interrupted".to_owned(),
@@ -120,11 +145,89 @@ pub(super) fn tool(tool: &Tool, state: ItemState, folder: &Path) -> Phrase {
         _ => String::new(),
     };
     Phrase {
+        icon,
         verb,
         object,
         code,
+        file,
         end,
     }
+}
+
+/// Whether a call only looked at something and all went well: such calls,
+/// one after the other, are told in one line.
+pub(super) fn is_quiet(item: &Item) -> bool {
+    let ItemKind::Tool(tool) = &item.kind else {
+        return false;
+    };
+    item.state == ItemState::Done
+        && matches!(
+            tool.what,
+            ToolUse::Read(_)
+                | ToolUse::List(_)
+                | ToolUse::Search { .. }
+                | ToolUse::WebSearch(_)
+                | ToolUse::Fetch(_)
+        )
+        && tool.exit_code.unwrap_or(0) == 0
+        && tool.error.is_none()
+        && tool.task.is_none()
+        && tool.images.is_empty()
+        && tool.changes.is_empty()
+}
+
+/// What quiet calls did, as `Read 6 files, searched twice`.
+pub(super) fn quiet_calls<'a>(items: impl Iterator<Item = &'a Item>) -> String {
+    let mut files = HashSet::new();
+    let mut folders = HashSet::new();
+    let (mut searches, mut web, mut pages) = (0, 0, 0);
+    for item in items {
+        let ItemKind::Tool(tool) = &item.kind else {
+            continue;
+        };
+        match &tool.what {
+            ToolUse::Read(file) => {
+                files.insert(file.as_path());
+            }
+            ToolUse::List(folder) => {
+                folders.insert(folder.as_path());
+            }
+            ToolUse::Search { .. } => searches += 1,
+            ToolUse::WebSearch(_) => web += 1,
+            _ => pages += 1,
+        }
+    }
+    let count = |count: usize, one: &str, many: &str| match count {
+        1 => format!("1 {one}"),
+        count => format!("{count} {many}"),
+    };
+    let times = |count: usize| match count {
+        1 => "once".to_owned(),
+        2 => "twice".to_owned(),
+        count => format!("{count} times"),
+    };
+    let mut parts = Vec::new();
+    if !files.is_empty() {
+        parts.push(format!("read {}", count(files.len(), "file", "files")));
+    }
+    if !folders.is_empty() {
+        let folders = count(folders.len(), "folder", "folders");
+        parts.push(format!("listed {folders}"));
+    }
+    if searches > 0 {
+        parts.push(format!("searched {}", times(searches)));
+    }
+    if web > 0 {
+        parts.push(format!("searched the web {}", times(web)));
+    }
+    if pages > 0 {
+        parts.push(format!("opened {}", count(pages, "page", "pages")));
+    }
+    let mut words = parts.join(", ");
+    if let Some(first) = words.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    words
 }
 
 /// Time as `8 s`, `3 min` or `2 h 5 min`, and seconds until it reads
@@ -384,14 +487,25 @@ mod tests {
         let mut failed = command.clone();
         failed.exit_code = Some(2);
         let words = tool(&failed, ItemState::Failed, folder);
-        assert_eq!(
-            (words.verb, words.end.as_str()),
-            ("Ran", "failed, exit code 2")
-        );
+        assert_eq!((words.verb, words.end.as_str()), ("Ran", "exit code 2"));
         let words = tool(&command, ItemState::Refused, folder);
         assert_eq!((words.verb, words.end.as_str()), ("Run", "refused"));
         let read = Tool::new(ToolUse::Read("/work/src/main.rs".into()));
         assert_eq!(tool(&read, ItemState::Done, folder).object, "src/main.rs");
+    }
+
+    #[test]
+    fn a_task_is_called_by_its_name_once() {
+        let mut task = Task::new("t", TaskKind::Subagent, "Check the fix");
+        // Without a name, what it does names it.
+        assert_eq!(task_title(&task), "Check the fix");
+        assert_eq!(task_purpose(&task), None);
+        task.name = Some("Check the fix".into());
+        assert_eq!(task_title(&task), "Check the fix");
+        assert_eq!(task_purpose(&task), None);
+        task.name = Some("reviewer".into());
+        assert_eq!(task_title(&task), "reviewer");
+        assert_eq!(task_purpose(&task).as_deref(), Some("Check the fix"));
     }
 
     #[test]

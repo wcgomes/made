@@ -380,10 +380,19 @@ fn collect_text<'a>(node: &'a AstNode<'a>, out: &mut String, single_line: bool) 
 }
 
 /// The language of a fenced block's info string: its first word, lowercased,
-/// without a trailing `,options`, a leading `.` or braces.
+/// without a trailing `,options`, a leading `.` or braces. A file that it names,
+/// as `rust:src/Main.rs` does, stays as written.
 fn language_tag(info: &str) -> Option<String> {
     let word = info.split_whitespace().next()?;
     let word = word.trim_start_matches(['{', '.']);
     let word = word.split([',', '}']).next()?;
-    (!word.is_empty()).then(|| word.to_lowercase())
+    if word.is_empty() {
+        return None;
+    }
+    let file = match word.find([':', '/', '\\']) {
+        Some(at) if word[at..].starts_with(':') => at,
+        Some(_) => 0,
+        None => word.len(),
+    };
+    Some(word[..file].to_lowercase() + &word[file..])
 }

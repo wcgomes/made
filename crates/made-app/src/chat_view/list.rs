@@ -5,16 +5,16 @@
 //! end while it follows the conversation, otherwise to the first item that is
 //! visible, so that nothing that the user reads moves when heights change.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use eframe::egui::{
     self, CornerRadius, EventFilter, Id, Key, Pos2, Rangef, Rect, Sense, Stroke, StrokeKind, Ui,
 };
-use made_chat::{Item, ItemId, Older, TaskId};
+use made_chat::{Item, ItemId, ItemKind, Older, StepState, TaskId};
 
-use super::item::{estimate, gap, row_button, small_button, Body, Cx};
-use super::{motion, ChatIntent};
-use crate::theme::{self, IconGlyph};
+use super::item::{estimate, gap, row_button, small_button, Body, Cx, HEAD, INDENT};
+use super::{kit, motion, words, ChatIntent};
+use crate::theme::{self, paint_line_icon, LineIcon};
 
 /// Widest column of a conversation.
 pub(super) const COLUMN: f32 = 760.0;
@@ -35,6 +35,11 @@ const FOLD: f64 = 0.16;
 /// From this far above the end the way back is offered.
 const FAR: f32 = 48.0;
 const BAR: f32 = 10.0;
+/// Calls that only looked at something are told in one line from this many on.
+const TOGETHER: usize = 3;
+/// Items at the end that are looked at in every frame. Those before change no
+/// more.
+const LAST: usize = 64;
 
 struct Fold {
     open: bool,
@@ -62,6 +67,18 @@ struct Row {
     fold: Fold,
     /// The frame that last showed it.
     used: u64,
+    place: Place,
+    /// The user opened the group that it is in.
+    shown: bool,
+}
+
+/// Where a row stands: alone, or in a group of calls under one line.
+#[derive(Clone, PartialEq, Eq)]
+enum Place {
+    Alone,
+    /// The first of so many calls, with the line for all of them.
+    First(usize, String),
+    Within,
 }
 
 impl Row {
@@ -78,6 +95,23 @@ impl Row {
                 since: f64::NEG_INFINITY,
             },
             used: 0,
+            place: Place::Alone,
+            shown: false,
+        }
+    }
+
+    /// The call is behind the line of its group.
+    fn hidden(&self) -> bool {
+        self.place != Place::Alone && !self.shown
+    }
+
+    /// The room above it, and that of the line of its group.
+    fn lead(&self, before: Option<&Item>, item: &Item) -> f32 {
+        match self.place {
+            Place::Alone => gap(before, item),
+            Place::First(..) => gap(before, item) + HEAD,
+            Place::Within if self.shown => gap(before, item),
+            Place::Within => 0.0,
         }
     }
 }
@@ -96,6 +130,8 @@ struct Glide {
 }
 
 pub(super) enum Scroll {
+    /// To the item at this place.
+    To(usize),
     By(f32),
     Page(f32),
     Start,
@@ -134,6 +170,11 @@ pub(super) struct Thread {
     past: f32,
     frame: u64,
     boxes: Vec<Rect>,
+    /// The last item with steps, and whether it is on screen.
+    steps: Option<usize>,
+    steps_seen: bool,
+    /// Tasks that stand in the conversation.
+    named: HashSet<TaskId>,
     /// Items laid out in the last frame.
     #[cfg(test)]
     pub(super) laid_out: usize,
@@ -159,6 +200,9 @@ impl Default for Thread {
             past: 0.0,
             frame: 0,
             boxes: Vec::new(),
+            steps: None,
+            steps_seen: false,
+            named: HashSet::new(),
             #[cfg(test)]
             laid_out: 0,
         }
@@ -173,6 +217,16 @@ impl Thread {
 
     pub(super) fn scroll(&mut self, scroll: Scroll) {
         self.pending = Some(scroll);
+    }
+
+    /// Where the steps of the agent are, while they are out of view.
+    pub(super) fn steps_away(&self) -> Option<usize> {
+        self.steps.filter(|_| !self.steps_seen)
+    }
+
+    /// Whether the call that started the task is in the conversation.
+    pub(super) fn names(&self, task: &TaskId) -> bool {
+        self.named.contains(task)
     }
 
     #[cfg(test)]
@@ -203,6 +257,105 @@ impl Thread {
 
     /// Makes the rows those of `items`, keeping what is known about each.
     fn sync(&mut self, items: &VecDeque<Item>) {
+        let from = if self.match_rows(items) {
+            self.steps = None;
+            self.named.clear();
+            0
+        } else {
+            items.len().saturating_sub(LAST)
+        };
+        self.look_at(items, from);
+    }
+
+    /// Finds the calls to tell together, the steps and the tasks among the
+    /// items from `from` on.
+    fn look_at(&mut self, items: &VecDeque<Item>, mut from: usize) {
+        while from > 0 && self.rows[from - 1].place != Place::Alone {
+            from -= 1;
+        }
+        let mut start = from;
+        while start < items.len() {
+            let item = &items[start];
+            match &item.kind {
+                ItemKind::Plan(plan) if !plan.steps.is_empty() => self.steps = Some(start),
+                ItemKind::Tool(tool) => {
+                    if let Some(task) = tool.task.as_ref().filter(|task| !self.names(task)) {
+                        self.named.insert(task.clone());
+                    }
+                }
+                _ => {}
+            }
+            let run = items
+                .range(start..)
+                .take_while(|item| words::is_quiet(item));
+            let count = run.count();
+            if count < TOGETHER {
+                for index in start..start + count.max(1) {
+                    self.put(items, index, Place::Alone);
+                }
+                start += count.max(1);
+                continue;
+            }
+            let same = matches!(&self.rows[start].place, Place::First(known, _) if *known == count);
+            if !same {
+                let shown = self.rows.range(start..start + count).any(|row| row.shown);
+                let line = words::quiet_calls(items.range(start..start + count));
+                self.rows[start].shown = shown;
+                self.put(items, start, Place::First(count, line));
+                for index in start + 1..start + count {
+                    self.rows[index].shown = shown;
+                    self.put(items, index, Place::Within);
+                }
+            }
+            start += count;
+        }
+    }
+
+    /// Puts a row where it stands now, with the height that it has there.
+    fn put(&mut self, items: &VecDeque<Item>, index: usize, place: Place) {
+        let row = &mut self.rows[index];
+        if row.place == place {
+            return;
+        }
+        let was = (row.hidden(), row.above);
+        row.place = place;
+        self.size(items, index, was);
+    }
+
+    /// Gives a row its height after its place changed from `was`: whether it
+    /// was hidden, and the room above it.
+    fn size(&mut self, items: &VecDeque<Item>, index: usize, was: (bool, f32)) {
+        let before = index.checked_sub(1).map(|before| &items[before]);
+        let row = &mut self.rows[index];
+        let above = row.lead(before, &items[index]);
+        if row.hidden() {
+            row.body = None;
+            row.height = above;
+        } else if was.0 {
+            row.height = above + estimate(&items[index], self.width);
+        } else {
+            row.height += above - was.1;
+        }
+        // The anchor holds on to the item, not to the room above it.
+        row.above = above;
+    }
+
+    /// Opens or closes the group that begins at `first`.
+    fn turn(&mut self, items: &VecDeque<Item>, first: usize) {
+        let Place::First(count, _) = self.rows[first].place else {
+            return;
+        };
+        let shown = !self.rows[first].shown;
+        for index in first..(first + count).min(self.rows.len()) {
+            let was = (self.rows[index].hidden(), self.rows[index].above);
+            self.rows[index].shown = shown;
+            self.size(items, index, was);
+        }
+    }
+
+    /// Makes the rows those of `items`. Returns whether there are other ones
+    /// than before.
+    fn match_rows(&mut self, items: &VecDeque<Item>) -> bool {
         let same = |row: Option<&Row>, item: Option<&Item>| match (row, item) {
             (Some(row), Some(item)) => row.id == item.id,
             (None, None) => true,
@@ -213,12 +366,12 @@ impl Thread {
             && same(self.rows.front(), items.front())
             && same(self.rows.back(), items.back())
         {
-            return;
+            return false;
         }
         if count == 0 {
             self.anchor = 0;
             self.append(items);
-            return;
+            return true;
         }
         // Earlier items came, later ones, or both.
         let first = &self.rows[0].id;
@@ -234,7 +387,7 @@ impl Thread {
             }
             self.anchor += start;
             self.append(items);
-            return;
+            return true;
         }
         // Another list. What is still there stays as it is, and the view
         // holds on to the item closest to where it was.
@@ -266,6 +419,7 @@ impl Thread {
                 items.len().saturating_sub(1)
             }
         };
+        true
     }
 
     fn append(&mut self, items: &VecDeque<Item>) {
@@ -287,11 +441,18 @@ impl Thread {
         cx: &mut Cx<'_>,
     ) -> f32 {
         let item = &items[index];
-        let above = gap(
-            index.checked_sub(1).map(|before| &items[before]),
-            &items[index],
-        );
         let row = &mut self.rows[index];
+        let above = row.lead(index.checked_sub(1).map(|before| &items[before]), item);
+        if row.hidden() {
+            row.above = above;
+            row.height = above;
+            return 0.0;
+        }
+        let inset = if row.place == Place::Alone {
+            0.0
+        } else {
+            INDENT
+        };
         let body = row
             .body
             .get_or_insert_with(|| Box::new(Body::new(item, cx)));
@@ -306,7 +467,7 @@ impl Thread {
         row.used = self.frame;
         let top = top + above;
         let visible = Rangef::new(-top, cx.screen - top);
-        let extent = body.lay_out(ui, item, self.width, visible, open, cx);
+        let extent = body.lay_out(ui, item, self.width - inset, visible, open, cx);
         row.height = above + extent.height;
         row.above = above;
         extent.shift
@@ -363,8 +524,8 @@ impl Thread {
         // When another item came before it, the item stays where it is, not
         // the room above it.
         let before = self.anchor.checked_sub(1).map(|at| &source.items[at]);
-        let above = gap(before, &source.items[self.anchor]);
         let row = &mut self.rows[self.anchor];
+        let above = row.lead(before, &source.items[self.anchor]);
         let moved = above - row.above;
         row.above = above;
         row.height += moved;
@@ -476,6 +637,11 @@ impl Thread {
                 self.anchor = 0;
                 self.offset = f32::MAX;
             }
+            Some(Scroll::To(index)) => {
+                self.move_by(1.0);
+                self.anchor = index.min(self.rows.len().saturating_sub(1));
+                self.offset = 16.0;
+            }
             Some(Scroll::End) => {
                 if !self.follow && moves {
                     let most = (screen / 2.0).min(OVER);
@@ -526,7 +692,11 @@ impl Thread {
             for (index, item) in source.items.iter().enumerate() {
                 if self.rows[index].body.is_none() {
                     let before = index.checked_sub(1).map(|before| &source.items[before]);
-                    self.rows[index].height = gap(before, item) + estimate(item, width);
+                    let row = &mut self.rows[index];
+                    row.height = row.lead(before, item);
+                    if !row.hidden() {
+                        row.height += estimate(item, width);
+                    }
                 }
             }
         }
@@ -546,6 +716,10 @@ impl Thread {
         };
         let placed = self.place_all(ui, source, top_room, moves, cx);
         let column = Pos2::new(left, rect.top());
+        self.steps_seen = placed.iter().any(|item| {
+            let bottom = item.top + self.rows[item.index].height;
+            Some(item.index) == self.steps && item.top < cx.screen - 40.0 && bottom > 40.0
+        });
         self.paint(ui, rect, column, source, &placed, cx);
         if inner && wheel != 0.0 {
             // What the box under the pointer left over.
@@ -671,13 +845,31 @@ impl Thread {
     ) {
         let old = ui.clip_rect();
         ui.set_clip_rect(old.intersect(rect));
+        let mut turned = None;
         for Placed { index, top } in placed {
             let item = &source.items[*index];
-            let above = gap(index.checked_sub(1).map(|at| &source.items[at]), item);
             let row = &mut self.rows[*index];
+            let above = row.lead(index.checked_sub(1).map(|at| &source.items[at]), item);
+            if let Place::First(_, line) = &row.place {
+                let at = column + egui::vec2(0.0, (top + above - HEAD).round());
+                let rect = Rect::from_min_size(at, egui::vec2(self.width, HEAD));
+                let id = Id::unique(("made-chat-group", cx.serial, item.id.as_str()));
+                if super::item::near(ui, rect) && paint_group(ui, rect, id, line, row.shown, cx) {
+                    turned = Some(*index);
+                }
+            }
+            if row.hidden() {
+                continue;
+            }
+            let row = &mut self.rows[*index];
+            let inset = if row.place == Place::Alone {
+                0.0
+            } else {
+                INDENT
+            };
             // What moves from frame to frame moves by whole points: text
             // stays sharp.
-            let origin = column + egui::vec2(0.0, (top + above).round());
+            let origin = column + egui::vec2(inset, (top + above).round());
             let open = row.fold.open;
             let Some(body) = row.body.as_mut() else {
                 continue;
@@ -701,6 +893,13 @@ impl Thread {
             }
         }
         ui.set_clip_rect(old);
+        if let Some(first) = turned {
+            self.turn(source.items, first);
+            self.follow = false;
+            self.loose = true;
+            self.glide = None;
+            ui.ctx().request_repaint();
+        }
     }
 
     /// Follows the keyboard and the selection.
@@ -756,14 +955,13 @@ impl Thread {
             // It was asked for and did not come.
             let words = "Load earlier messages";
             let id = Id::unique(("made-chat-older", cx.serial, source.parent));
-            let left = at - egui::vec2(70.0, 12.0);
-            if small_button(ui, left, words, id, cx).1 {
+            if small_button(ui, at, words, id, cx) {
                 cx.intents.push(ChatIntent::LoadOlder {
                     parent: source.parent.cloned(),
                 });
             }
         } else {
-            let font = crate::render::document_font(12.5, false, false);
+            let font = kit::font(12.5);
             let words = "Loading earlier messages…";
             let align = egui::Align2::CENTER_CENTER;
             ui.painter()
@@ -871,7 +1069,7 @@ impl Thread {
         } else {
             "Newest"
         };
-        let font = crate::render::document_font(12.5, false, false);
+        let font = kit::font(12.5);
         let color = theme::TEXT_PRIMARY;
         let galley = ui.painter().layout_no_wrap(words.to_owned(), font, color);
         let size = egui::vec2(galley.size().x + 44.0, 28.0);
@@ -880,9 +1078,9 @@ impl Thread {
         let (response, pressed) = row_button(ui, place, id, words, cx);
         let radius = CornerRadius::same(14);
         let fill = if response.hovered() {
-            theme::BG_SELECTED
+            kit::SOFT
         } else {
-            theme::BG_ELEVATED
+            kit::MENU
         };
         let painter = ui.painter();
         painter.add(theme::SHADOW_FLOAT.as_shape(place, radius));
@@ -890,14 +1088,13 @@ impl Thread {
         let line = if self.unseen {
             theme::ACCENT
         } else {
-            theme::BORDER_CONTROL
+            kit::MENU_LINE
         };
         painter.rect_stroke(place, radius, Stroke::new(1.0, line), StrokeKind::Inside);
         let at = egui::pos2(place.left() + 14.0, center.y - galley.size().y / 2.0);
         let icon = egui::pos2(place.right() - 18.0, center.y);
         painter.galley(at, galley, color);
-        let icon = Rect::from_center_size(icon, egui::Vec2::splat(14.0));
-        theme::paint_icon(painter, icon, IconGlyph::ChevronDown, color);
+        paint_line_icon(painter, icon, 15.0, LineIcon::ChevronDown, color);
         if response.has_focus() {
             theme::paint_focus_ring(ui, place, radius, theme::BG_CARD);
         }
@@ -927,6 +1124,71 @@ impl Thread {
                 self.rows[*index].body = None;
             }
         }
+    }
+}
+
+/// The line for calls that only looked at something. Returns whether it was
+/// activated.
+fn paint_group(ui: &Ui, rect: Rect, id: Id, line: &str, open: bool, cx: &mut Cx<'_>) -> bool {
+    let name = format!("{line}. {}", if open { "Close" } else { "Open" });
+    let reach = rect.expand2(egui::vec2(8.0, 0.0));
+    let (response, pressed) = row_button(ui, reach, id, &name, cx);
+    let radius = CornerRadius::same(8);
+    let lit = response.hovered() || response.has_focus();
+    if lit {
+        ui.painter().rect_filled(reach, radius, kit::PANEL);
+    }
+    let color = if lit {
+        theme::TEXT_PRIMARY
+    } else {
+        theme::TEXT_TERTIARY
+    };
+    let mark = egui::pos2(rect.left() + 8.0, rect.center().y);
+    let quiet = theme::TEXT_TERTIARY;
+    paint_line_icon(ui.painter(), mark, 16.0, LineIcon::Layers, quiet);
+    let at = egui::pos2(rect.left() + INDENT, rect.center().y);
+    let room = rect.width() - INDENT - 24.0;
+    let end = kit::text(ui, at, line, kit::font(14.0), color, room);
+    let icon = if open {
+        LineIcon::ChevronDown
+    } else {
+        LineIcon::ChevronRight
+    };
+    let at = egui::pos2(end + 15.0, at.y);
+    paint_line_icon(ui.painter(), at, 15.0, icon, quiet);
+    if response.has_focus() {
+        theme::paint_inside_focus_ring(ui.painter(), reach, radius);
+    }
+    pressed
+}
+
+/// The step that the agent is at, for the line above the message field.
+pub(super) struct Now {
+    pub(super) index: usize,
+    pub(super) words: String,
+    pub(super) done: usize,
+    pub(super) all: usize,
+    pub(super) running: bool,
+}
+
+impl Now {
+    /// `None` when all steps are done.
+    pub(super) fn of(items: &VecDeque<Item>, index: usize) -> Option<Self> {
+        let ItemKind::Plan(plan) = &items.get(index)?.kind else {
+            return None;
+        };
+        let find = |state| plan.steps.iter().find(|step| step.state == state);
+        let running = find(StepState::Running);
+        let step = running.or_else(|| find(StepState::Open))?;
+        let states = plan.steps.iter().map(|step| step.state);
+        let (done, all) = super::item::count_steps(states);
+        Some(Self {
+            index,
+            words: super::escape::one_line(&step.text, 200),
+            done,
+            all,
+            running: running.is_some(),
+        })
     }
 }
 

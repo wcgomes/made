@@ -33,11 +33,12 @@ use made_chat::{
 use composer::{Composer, Given};
 use images::Images;
 use item::Cx;
-use list::{Scroll, Source, Thread, COLUMN, SIDE};
+use list::{Now, Scroll, Source, Thread, COLUMN, SIDE};
 use request::Requests;
 use tasks::{OpenTask, Strip};
 
 use crate::integrations::Mark;
+use crate::theme;
 
 /// New text shows at most this often. The tab wakes the window at this pace
 /// when the connection tells of text.
@@ -196,6 +197,7 @@ impl ChatView {
         self.take_dropped(ui, context, &mut intents);
         let mut cx = Cx {
             conversation,
+            busy: theme::ACCENT,
             folder: context.folder,
             browser: context.browser,
             mark: context.mark,
@@ -237,6 +239,7 @@ impl ChatView {
         let below_corner = above.with_min_y((rect.top() + top).min(above.bottom()));
         let items = conversation.items(None);
         let mut back = false;
+        let mut to_steps = None;
         if let Some(open) = self.tasks.last_mut() {
             if let Some(task) = conversation.task(&open.id) {
                 back = open.show(ui, above, base, task, &mut cx);
@@ -275,7 +278,15 @@ impl ChatView {
                         let empty = items.is_empty();
                         status::show_line(ui, empty, self.note.as_deref(), &cx);
                     }
-                    self.strip.show(ui, base, &mut cx);
+                    // While the agent works, its step stays in sight.
+                    let working = *conversation.activity() == Activity::Working;
+                    let away = self.thread.steps_away();
+                    let away = away.filter(|_| working && self.tasks.is_empty());
+                    let now = away.and_then(|index| Now::of(items, index));
+                    let thread = &self.thread;
+                    if self.strip.show(ui, base, now.as_ref(), thread, &mut cx) {
+                        to_steps = now.map(|now| now.index);
+                    }
                     // What is asked for gets the room that the controls leave:
                     // they must be in sight with it.
                     let rest = self.dock - self.requests.content_height();
@@ -309,6 +320,10 @@ impl ChatView {
                 });
                 ui.min_rect().height()
             });
+        if let Some(index) = to_steps {
+            self.thread.scroll(Scroll::To(index));
+            ui.ctx().request_repaint();
+        }
         if (shown.inner - self.dock).abs() > 0.5 {
             self.dock = shown.inner;
             ui.ctx()

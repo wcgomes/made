@@ -60,6 +60,15 @@ pub(super) fn build(diff: &Diff) -> Option<Changed> {
     })
 }
 
+/// Finds the colors of the code in `block` in this thread.
+pub(super) fn color_here(block: &mut TextBlock, path: &Path) {
+    if made_explorer::highlight::can_highlight(block.text()) {
+        let parts: Vec<_> = block.parts().collect();
+        let colors = find_colors(block.text(), &parts, path);
+        block.color(colors);
+    }
+}
+
 /// Finds the colors of the code in `block`, a change to the file `path`, on a
 /// thread of its own: the text shows without them until they come. `None` when
 /// it stays so.

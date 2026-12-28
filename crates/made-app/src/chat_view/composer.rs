@@ -1224,10 +1224,10 @@ fn lay_out_text(
         let range = mention.at;
         job.append(&text[at..range.start], 0.0, plain.clone());
         job.append(&text[range.start..range.start + 1], 4.0, sign.clone());
-        job.append(&text[range.start + 1..range.end], 4.0, file.clone());
+        job.append(&text[range.start + 1..range.end], 7.0, file.clone());
         at = range.end;
     }
-    let after = if at > 0 { 5.0 } else { 0.0 };
+    let after = if at > 0 { AFTER_FILE } else { 0.0 };
     let word = typed.filter(|word| word.kind == Kind::File && word.at.start >= at);
     let word = word.and_then(|word| {
         let end = text[word.at.start.min(text.len())..].find(char::is_whitespace);
@@ -1245,6 +1245,9 @@ fn lay_out_text(
     }
     job
 }
+
+/// Room between the name of a file and what follows it.
+const AFTER_FILE: f32 = 7.0;
 
 /// Puts the files that the text names on a ground of their own, with their
 /// icons.
@@ -1274,7 +1277,13 @@ fn paint_named(
             let first = row.top() < from.top() + 1.0;
             let last = row.bottom() > to.bottom() - 1.0;
             let left = if first { from.left() + 3.0 } else { row.left() };
-            let right = if last { to.left() + 4.0 } else { row.right() };
+            // What follows the name keeps away from it.
+            let end = if mention.at.end < text.len() {
+                to.left() - AFTER_FILE
+            } else {
+                to.left()
+            };
+            let right = if last { end + 5.0 } else { row.right() };
             let ground = Rect::from_min_max(
                 egui::pos2(left - 3.0, row.top() + 0.5),
                 egui::pos2(right, row.bottom() - 0.5),

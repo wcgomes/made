@@ -3,23 +3,30 @@
 
 use std::time::{Duration, SystemTime};
 
-use eframe::egui::{self, CornerRadius, FontId, Id, Rangef, Rect, Sense, Ui};
-use made_chat::{ItemState, Task, TaskId, TaskKind, TaskState};
+use eframe::egui::{self, Color32, CornerRadius, Id, Rangef, Rect, Response, Sense, Stroke, Ui};
+use made_chat::{ItemKind, ItemState, Task, TaskId, TaskKind, TaskState};
 
-use super::escape::reveal;
+use super::escape::{one_line, reveal};
 use super::item::{
-    fill_output, lines_height, named, paint_lines, paint_state, row_button, scroll_by_keyboard,
-    small_button, Cx, Doc,
+    fill_output, last_line, lines_height, paint_lines, paint_state, row_button, scroll_by_keyboard,
+    Cx, Doc,
 };
-use super::kit::icon_button;
-use super::list::{Source, Thread, COLUMN, SIDE};
+use super::kit::{self, icon_button, Button, Kind};
+use super::list::{Now, Source, Thread, COLUMN, SIDE};
 use super::text_block::{Style, TextBlock};
 use super::{words, ChatIntent};
-use crate::theme::{self, IconGlyph};
+use crate::theme::{self, paint_line_icon, LineIcon};
 
-const ROW: f32 = 28.0;
-const SHOWN: usize = 3;
-const BAR: f32 = 40.0;
+/// Height of a card.
+pub(super) const CARD: f32 = 62.0;
+const CARD_GAP: f32 = 6.0;
+/// Cards that show at once above the message field.
+const CARDS: f32 = 3.4;
+const PILLS: f32 = 38.0;
+const PILL: f32 = 30.0;
+/// Widest name in a pill.
+const NAME: f32 = 200.0;
+const BAR: f32 = 52.0;
 
 fn state(state: TaskState) -> ItemState {
     match state {
@@ -30,138 +37,475 @@ fn state(state: TaskState) -> ItemState {
     }
 }
 
-/// State and time of a task in words. Asks for a frame when they change.
-fn told(ui: &Ui, task: &Task) -> String {
+/// How long a task took or has been at work. Asks for a frame when that
+/// changes.
+fn time(ui: &Ui, task: &Task) -> Option<String> {
     let running = task.state == TaskState::Running;
     let end = if running {
         Some(SystemTime::now())
     } else {
         task.ended
     };
-    let time = task.started.zip(end);
-    let time = time.and_then(|(from, to)| to.duration_since(from).ok());
-    let words = words::task_state(task.state);
-    let Some(time) = time else {
-        return words.to_owned();
-    };
+    let time = end?.duration_since(task.started?).ok()?;
     let (time, next) = words::elapsed(time.as_secs());
     if running {
         ui.ctx().request_repaint_after(Duration::from_secs(next));
-        return time;
     }
-    format!("{words}, {time}")
+    Some(time)
 }
 
-#[derive(Default)]
-pub(super) struct Strip {
-    all: bool,
-}
-
-impl Strip {
-    /// Draws the tasks that run, and the way to the finished ones.
-    pub(super) fn show(&mut self, ui: &mut Ui, base: Id, cx: &mut Cx<'_>) {
-        let tasks = cx.conversation.tasks();
-        if tasks.is_empty() {
-            return;
-        }
-        let running = tasks.iter().filter(|task| task.state == TaskState::Running);
-        let count = running.clone().count();
-        let mut rows: Vec<&Task> = running.collect();
-        if self.all {
-            let ended = tasks.iter().rev();
-            rows.extend(ended.filter(|task| task.state != TaskState::Running));
-        } else {
-            rows.truncate(SHOWN);
-        }
-        let hidden = tasks.len() - rows.len();
-        ui.spacing_mut().item_spacing.y = 0.0;
-        egui::ScrollArea::vertical()
-            .id_salt(base.with("tasks"))
-            .auto_shrink([false, true])
-            .max_height(5.5 * ROW)
-            .show(ui, |ui| {
-                for task in rows {
-                    show_row(ui, base.with(("task", task.id.as_str())), task, cx);
-                }
-            });
-        if hidden > 0 || self.all {
-            let more = if self.all {
-                "Show fewer tasks".to_owned()
-            } else if count > SHOWN {
-                format!("Show all {} tasks", tasks.len())
-            } else if hidden == 1 {
-                "1 finished task".to_owned()
-            } else {
-                format!("{hidden} finished tasks")
-            };
-            let id = base.with("more-tasks");
-            let gap = theme::BG_CARD;
-            ui.horizontal(|ui| {
-                ui.add_space(6.0);
-                let action = theme::ghost_action(ui, id, &more, false, 24.0, gap);
-                if named(action, &more, cx).activated {
-                    self.all = !self.all;
-                    ui.ctx().request_repaint();
-                }
-            });
-        }
-        ui.add_space(6.0);
+/// State and time of a task in words.
+fn told(ui: &Ui, task: &Task) -> String {
+    let words = words::task_state(task.state);
+    match time(ui, task) {
+        Some(time) if task.state == TaskState::Running => time,
+        Some(time) => format!("{words}, {time}"),
+        None => words.to_owned(),
     }
 }
 
-fn show_row(ui: &mut Ui, id: Id, task: &Task, cx: &mut Cx<'_>) {
-    let size = egui::vec2(ui.available_width(), ROW);
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let told = told(ui, task);
-    let name = words::task_name(task);
-    let kind = words::task_kind(task);
-    let mut line = rect;
-    // The end of the column of the conversation.
-    let mut inset = 14.0;
-    let running = task.state == TaskState::Running;
-    if running && task.can_stop {
-        let at = egui::pos2(rect.right() - 58.0, rect.center().y - 12.0);
-        let id = id.with("stop");
-        if small_button(ui, at, "Stop", id, cx).1 {
-            cx.intents.push(ChatIntent::StopTask(task.id.clone()));
-        }
-        line.max.x = at.x - 4.0;
-        inset = 6.0;
+/// The same where a mark shows the state: only what the mark does not say.
+fn told_short(ui: &Ui, task: &Task) -> String {
+    match task.state {
+        TaskState::Running | TaskState::Done => time(ui, task).unwrap_or_default(),
+        state => words::task_state(state).to_owned(),
     }
-    let label = format!("{kind}: {name}, {told}. Open");
-    let (response, pressed) = row_button(ui, line, id, &label, cx);
+}
+
+/// The color of a task: a subagent has that of its name.
+fn color(task: &Task) -> Color32 {
+    match task.kind {
+        TaskKind::Subagent => kit::color_of(&words::task_title(task)),
+        TaskKind::Command(_) => theme::TEXT_SECONDARY,
+    }
+}
+
+/// What a subagent or a command is called: a command by itself.
+fn title(task: &Task) -> String {
+    match &task.kind {
+        TaskKind::Subagent => words::task_title(task),
+        TaskKind::Command(command) => one_line(&reveal(first(command)).text, 300),
+    }
+}
+
+/// As much of a command as one line may hold.
+fn first(command: &str) -> &str {
+    let end = command.char_indices().nth(900);
+    &command[..end.map_or(command.len(), |(at, _)| at)]
+}
+
+/// What a screen reader says of a task.
+fn spoken(ui: &Ui, task: &Task) -> String {
+    let mut name = format!("{}: {}", words::task_kind(task), words::task_title(task));
+    let more = match &task.kind {
+        TaskKind::Subagent => words::task_purpose(task),
+        TaskKind::Command(_) => Some(title(task)).filter(|title| !name.ends_with(title.as_str())),
+    };
+    for part in [more, model(task), effort(task)].into_iter().flatten() {
+        name.push_str(", ");
+        name.push_str(&part);
+    }
+    format!("{name}, {}. Open", told(ui, task))
+}
+
+fn model(task: &Task) -> Option<String> {
+    let model = task.model.as_ref().map(|model| one_line(model, 60));
+    model.filter(|model| !model.is_empty())
+}
+
+fn effort(task: &Task) -> Option<String> {
+    let effort = task.effort.as_ref().map(|effort| one_line(effort, 30));
+    effort.filter(|effort| !effort.is_empty())
+}
+
+/// What a subagent does right now, when it tells.
+fn activity(task: &Task, cx: &Cx<'_>) -> Option<String> {
+    if task.state != TaskState::Running {
+        return None;
+    }
+    let item = cx.conversation.items(Some(&task.id)).back()?;
+    let ItemKind::Tool(tool) = &item.kind else {
+        return None;
+    };
+    if item.state != ItemState::Running {
+        return None;
+    }
+    let phrase = words::tool(tool, item.state, cx.folder);
+    Some(format!("{} {}", phrase.verb, phrase.object))
+}
+
+/// Paints the mark and the name of a task with what is known of it, from
+/// `left` on.
+fn paint_name(ui: &Ui, left: egui::Pos2, task: &Task, room: f32) {
+    let end = left.x + room;
+    let quiet = theme::TEXT_TERTIARY;
+    let mut at = left;
+    if let TaskKind::Command(_) = task.kind {
+        kit::text(
+            ui,
+            at,
+            &title(task),
+            kit::mono(13.0),
+            theme::TEXT_PRIMARY,
+            room,
+        );
+        return;
+    }
+    let model = model(task);
+    let effort = effort(task);
+    // The name comes first where there is little room.
+    let color = color(task);
+    at.x = kit::text(ui, at, &title(task), kit::bold(14.0), color, room);
+    if let Some(model) = model.filter(|_| end - at.x > 50.0) {
+        at.x += 9.0;
+        at.x = kit::text(ui, at, &model, kit::font(12.5), quiet, end - at.x);
+    }
+    if let Some(effort) = effort.filter(|_| end - at.x > 40.0) {
+        at.x += 7.0;
+        match kit::effort_level(&effort) {
+            Some(level) => {
+                kit::bars(ui, at, level, quiet);
+                let place = Rect::from_center_size(
+                    at + egui::vec2(kit::BARS.x / 2.0, 0.0),
+                    kit::BARS + egui::vec2(6.0, 6.0),
+                );
+                let id = Id::unique(("made-chat-effort", place.min.x.to_bits(), task.id.as_str()));
+                let response = ui.interact(place, id, Sense::hover());
+                response.on_hover_text(format!("Effort: {effort}"));
+                at.x += kit::BARS.x;
+            }
+            None => at.x = kit::text(ui, at, &effort, kit::font(12.5), quiet, end - at.x),
+        }
+    }
+    if task.background && end - at.x > 104.0 {
+        at.x += 9.0;
+        let color = theme::TEXT_SECONDARY;
+        let words = "background".to_owned();
+        let words = ui.painter().layout_no_wrap(words, kit::font(11.5), color);
+        let size = egui::vec2(words.size().x + 33.0, 18.0);
+        let place = Rect::from_min_size(egui::pos2(at.x, at.y - 9.0), size);
+        let ground = Color32::from_rgb(0x26, 0x2C, 0x35);
+        ui.painter()
+            .rect_filled(place, CornerRadius::same(6), ground);
+        let mark = egui::pos2(at.x + 14.0, at.y);
+        paint_line_icon(ui.painter(), mark, 13.0, LineIcon::Layers, color);
+        let at = egui::pos2(at.x + 25.0, at.y - words.size().y / 2.0);
+        ui.painter().galley(at, words, color);
+    }
+}
+
+fn paint_tile(ui: &Ui, slot: Rect, task: &Task) {
+    let icon = match task.kind {
+        TaskKind::Subagent => LineIcon::Agent,
+        TaskKind::Command(_) => LineIcon::Prompt,
+    };
+    kit::tile(ui, slot, icon, color(task));
+}
+
+/// The mark of the state of a task, in its color while it is at work.
+fn paint_task_state(ui: &Ui, center: egui::Pos2, task: &Task) {
+    match (&task.kind, task.state) {
+        (TaskKind::Subagent, TaskState::Running) => kit::pulse(ui, center, color(task)),
+        (_, known) => paint_state(ui, center, state(known)),
+    }
+}
+
+/// Draws a task as a card that opens it.
+pub(super) fn show_card(ui: &Ui, rect: Rect, id: Id, task: &Task, cx: &mut Cx<'_>) {
+    let (response, pressed) = row_button(ui, rect, id, &spoken(ui, task), cx);
     if pressed {
         cx.follow = Some(task.id.clone());
     }
-    let radius = CornerRadius::same(6);
+    let radius = CornerRadius::same(12);
     let lit = response.hovered() || response.has_focus();
-    if lit {
-        ui.painter().rect_filled(line, radius, theme::BG_HOVER);
-    }
+    let fill = if lit { kit::CARD } else { kit::PANEL };
+    ui.painter().rect_filled(rect, radius, fill);
     if response.has_focus() {
-        theme::paint_inside_focus_ring(ui.painter(), line, radius);
+        theme::paint_inside_focus_ring(ui.painter(), rect, radius);
     }
     let center = rect.center().y;
-    let mark = egui::pos2(rect.left() + 22.0, center);
-    paint_state(ui, mark, state(task.state));
-    let font = FontId::proportional(12.5);
+    let slot = Rect::from_center_size(
+        egui::pos2(rect.left() + 29.0, center),
+        egui::Vec2::splat(34.0),
+    );
+    paint_tile(ui, slot, task);
+    let quiet = theme::TEXT_TERTIARY;
+    let chevron = egui::pos2(rect.right() - 25.0, center);
+    paint_line_icon(ui.painter(), chevron, 16.0, LineIcon::ChevronRight, quiet);
+    let right = egui::pos2(rect.right() - 51.0, center);
+    let begins = kit::text_before(ui, right, &told_short(ui, task), kit::font(12.5), quiet);
+    let mark = egui::pos2((right.x - 61.0).min(begins - 16.0), center);
+    paint_task_state(ui, mark, task);
+    let left = rect.left() + 58.0;
+    let room = mark.x - 16.0 - left;
+    let mut below = Vec::new();
+    match &task.kind {
+        TaskKind::Subagent => {
+            if let Some(purpose) = words::task_purpose(task) {
+                below.push((purpose, kit::font(13.5), theme::TEXT_SECONDARY));
+            }
+            if let Some(activity) = activity(task, cx) {
+                let words = if below.is_empty() {
+                    activity
+                } else {
+                    format!("\u{b7} {activity}")
+                };
+                below.push((words, kit::font(12.5), quiet));
+            }
+        }
+        TaskKind::Command(_) => {
+            let line = last_line(&task.output);
+            let color = if task.state == TaskState::Failed {
+                theme::ERROR
+            } else {
+                quiet
+            };
+            if !line.is_empty() {
+                below.push((line, kit::mono(12.0), color));
+            }
+        }
+    }
+    let first = if below.is_empty() {
+        center
+    } else {
+        center - 11.0
+    };
+    paint_name(ui, egui::pos2(left, first), task, room);
+    let mut at = egui::pos2(left, center + 11.0);
+    for (words, font, color) in below {
+        let end = left + room;
+        at.x = kit::text(ui, at, &words, font, color, end - at.x) + 6.0;
+    }
+}
+
+/// What works beside the conversation: the step the agent is at, and what
+/// runs in the background.
+#[derive(Default)]
+pub(super) struct Strip {
+    open: bool,
+}
+
+impl Strip {
+    /// Draws one line, and more when the user opened it. Returns whether the
+    /// user goes to the steps.
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        base: Id,
+        now: Option<&Now>,
+        thread: &Thread,
+        cx: &mut Cx<'_>,
+    ) -> bool {
+        let tasks = cx.conversation.tasks();
+        let beside: Vec<&Task> = tasks
+            .iter()
+            .filter(|task| is_beside(task, thread, cx))
+            .collect();
+        let is_running = |task: &&&Task| task.state == TaskState::Running;
+        let running: Vec<&Task> = beside.iter().filter(is_running).copied().collect();
+        // What ended and is told in the conversation needs no line here.
+        let ended = beside
+            .iter()
+            .filter(|task| task.state != TaskState::Running && !thread.names(&task.id));
+        let ended = ended.count();
+        if running.is_empty() && ended == 0 {
+            self.open = false;
+            if now.is_none() {
+                return false;
+            }
+        }
+        let width = ui.available_width();
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, PILLS), Sense::hover());
+        let center = rect.top() + PILL / 2.0;
+        let mut right = rect.right() - 4.0;
+        if !beside.is_empty() && (!running.is_empty() || ended > 0) {
+            let name = if self.open {
+                "Hide details"
+            } else {
+                "Show details"
+            };
+            let icon = if self.open {
+                LineIcon::ChevronUp
+            } else {
+                LineIcon::ChevronDown
+            };
+            let side = egui::Vec2::splat(26.0);
+            let place = Rect::from_center_size(egui::pos2(right - 13.0, center), side);
+            if icon_button(ui, place, base.with("details"), icon, name, cx) {
+                self.open = !self.open;
+                ui.ctx().request_repaint();
+            }
+            right -= 34.0;
+            // Beside the steps there is less room, and the pills say it.
+            if now.is_none() || self.open {
+                let words = if running.is_empty() {
+                    format!("{ended} finished")
+                } else {
+                    format!("{} in background", running.len())
+                };
+                let at = egui::pos2(right, center);
+                right = kit::text_before(ui, at, &words, kit::font(12.5), theme::TEXT_TERTIARY);
+                right -= 10.0;
+            }
+        }
+        let mut at = egui::pos2(rect.left() + 4.0, center);
+        let mut to_steps = false;
+        if let Some(now) = now {
+            let (end, pressed) = show_now(ui, at, right, base.with("step"), now, cx);
+            to_steps = pressed;
+            at.x = end + CARD_GAP;
+        }
+        if !self.open {
+            for task in &running {
+                let id = base.with(("pill", task.id.as_str()));
+                match show_pill(ui, at, right, id, task, cx) {
+                    Some(end) => at.x = end + CARD_GAP,
+                    None => break,
+                }
+            }
+            return to_steps;
+        }
+        let finished = beside.iter().rev().copied();
+        let finished = finished.filter(|task| task.state != TaskState::Running);
+        let cards: Vec<&Task> = running.iter().copied().chain(finished).collect();
+        egui::ScrollArea::vertical()
+            .id_salt(base.with("tasks"))
+            .auto_shrink([false, true])
+            .max_height(CARDS * (CARD + CARD_GAP))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = CARD_GAP;
+                for task in cards {
+                    let size = egui::vec2(ui.available_width(), CARD);
+                    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                    let id = base.with(("task", task.id.as_str()));
+                    show_card(ui, rect, id, task, cx);
+                }
+            });
+        ui.add_space(8.0);
+        to_steps
+    }
+}
+
+/// Whether a task stands above the message field. A subagent that its agent
+/// waits for stands in the conversation, when the agent told where.
+fn is_beside(task: &Task, thread: &Thread, cx: &Cx<'_>) -> bool {
+    if task.background || matches!(task.kind, TaskKind::Command(_)) {
+        return true;
+    }
+    let Some(parent) = &task.parent else {
+        return !thread.names(&task.id);
+    };
+    let of_parent = cx.conversation.items(Some(parent));
+    !of_parent.iter().any(
+        |item| matches!(&item.kind, ItemKind::Tool(tool) if tool.task.as_ref() == Some(&task.id)),
+    )
+}
+
+/// The ground of a pill, which acts.
+fn pill(ui: &Ui, rect: Rect, id: Id, name: &str, cx: &mut Cx<'_>) -> (Response, bool) {
+    let (response, pressed) = row_button(ui, rect, id, name, cx);
+    let radius = CornerRadius::same(9);
+    let lit = response.hovered() || response.has_focus();
+    let fill = if lit {
+        kit::SOFT
+    } else {
+        Color32::from_rgb(0x1F, 0x24, 0x2C)
+    };
+    ui.painter().rect_filled(rect, radius, fill);
+    if response.has_focus() {
+        theme::paint_inside_focus_ring(ui.painter(), rect, radius);
+    }
+    (response, pressed)
+}
+
+/// Draws the step that the agent is at. Returns where it ends and whether the
+/// user goes to the steps.
+fn show_now(
+    ui: &Ui,
+    left: egui::Pos2,
+    right: f32,
+    id: Id,
+    now: &Now,
+    cx: &mut Cx<'_>,
+) -> (f32, bool) {
+    const PARTS: f32 = 52.0;
+    let count = format!("{} of {}", now.done, now.all);
     let color = theme::TEXT_TERTIARY;
-    let painter = ui.painter();
-    let time = painter.layout_no_wrap(told, font.clone(), color);
-    let right = line.right() - inset - time.size().x;
-    let at = egui::pos2(right, center - time.size().y / 2.0);
-    painter.galley(at, time, color);
-    let left = rect.left() + 38.0;
-    let verb = painter.layout_no_wrap(kind.to_owned(), font.clone(), color);
-    let from = left + verb.size().x + 8.0;
-    painter.galley(egui::pos2(left, center - verb.size().y / 2.0), verb, color);
-    let color = if lit {
-        theme::TEXT_PRIMARY
+    let count = ui.painter().layout_no_wrap(count, kit::font(13.0), color);
+    let around = 11.0 + PARTS + 9.0 + 9.0 + count.size().x + 11.0;
+    let room = (right - left.x - around).min(300.0);
+    let color = theme::TEXT_PRIMARY;
+    let job = theme::ellipsized_job(now.words.as_str(), kit::font(13.0), color, room.max(40.0));
+    let words = ui.painter().layout_job(job);
+    let size = egui::vec2(around + words.size().x, PILL);
+    let rect = Rect::from_min_size(egui::pos2(left.x, left.y - PILL / 2.0), size);
+    let name = format!(
+        "Step at work: {}, {} of {} done. Show all",
+        now.words, now.done, now.all
+    );
+    let (_, pressed) = pill(ui, rect, id, &name, cx);
+    let bar = Rect::from_min_size(
+        egui::pos2(rect.left() + 11.0, left.y - 2.0),
+        egui::vec2(PARTS, 4.0),
+    );
+    kit::progress(ui, bar, now.done, now.running, now.all);
+    let at = egui::pos2(bar.right() + 9.0, left.y - words.size().y / 2.0);
+    let after = at.x + words.size().x + 9.0;
+    ui.painter().galley(at, words, color);
+    let at = egui::pos2(after, left.y - count.size().y / 2.0);
+    ui.painter().galley(at, count, theme::TEXT_TERTIARY);
+    (rect.right(), pressed)
+}
+
+/// Draws what runs in the background in few words. Returns where it ends, or
+/// `None` when there is no room for it.
+fn show_pill(
+    ui: &Ui,
+    left: egui::Pos2,
+    right: f32,
+    id: Id,
+    task: &Task,
+    cx: &mut Cx<'_>,
+) -> Option<f32> {
+    let (font, tone, icon) = match task.kind {
+        TaskKind::Subagent => (kit::bold(13.0), color(task), LineIcon::Agent),
+        TaskKind::Command(_) => (kit::mono(12.5), theme::TEXT_PRIMARY, LineIcon::Prompt),
+    };
+    let job = theme::ellipsized_job(title(task), font, tone, NAME);
+    let name = ui.painter().layout_job(job);
+    let quiet = theme::TEXT_TERTIARY;
+    let time = ui
+        .painter()
+        .layout_no_wrap(told_short(ui, task), kit::font(13.0), quiet);
+    let gap = if time.size().x > 0.0 { 7.0 } else { 0.0 };
+    let width = 34.0 + name.size().x + gap + time.size().x + 10.0;
+    if left.x + width > right {
+        return None;
+    }
+    let rect = Rect::from_min_size(
+        egui::pos2(left.x, left.y - PILL / 2.0),
+        egui::vec2(width, PILL),
+    );
+    let (response, pressed) = pill(ui, rect, id, &spoken(ui, task), cx);
+    if pressed {
+        cx.follow = Some(task.id.clone());
+    }
+    if let Some(purpose) = words::task_purpose(task) {
+        response.on_hover_text(purpose);
+    }
+    let mark = egui::pos2(rect.left() + 18.0, left.y);
+    let shade = if task.kind == TaskKind::Subagent {
+        tone
     } else {
         theme::TEXT_SECONDARY
     };
-    let room = right - from - 12.0;
-    theme::paint_ellipsized_centered(painter, from, center, name, font, color, room);
+    paint_line_icon(ui.painter(), mark, 16.0, icon, shade);
+    let at = egui::pos2(rect.left() + 33.0, left.y - name.size().y / 2.0);
+    let after = at.x + name.size().x + gap;
+    ui.painter().galley(at, name, tone);
+    let at = egui::pos2(after, left.y - time.size().y / 2.0);
+    ui.painter().galley(at, time, quiet);
+    Some(rect.right())
 }
 
 /// The view of one task.
@@ -201,7 +545,11 @@ impl OpenTask {
     fn sync(&mut self, task: &Task, cx: &mut Cx<'_>) {
         let length = task.prompt.as_ref().map_or(0, |text| text.len());
         if let Some(text) = task.prompt.as_ref().filter(|_| length != self.prompt_len) {
-            let style = Style::small(theme::TEXT_SECONDARY);
+            let style = Style {
+                font: kit::font(14.0),
+                row: 22.0,
+                ..Style::small(theme::TEXT_SECONDARY)
+            };
             let text = super::escape::readable(text.trim());
             self.prompt = Some(TextBlock::of(style, &text));
         }
@@ -244,13 +592,21 @@ impl OpenTask {
             egui::pos2(left + width, rect.bottom()),
         );
         let back = show_bar(ui, column, rect, base, task, cx);
-        let mut top = rect.top() + BAR + 8.0;
+        let mut top = rect.top() + BAR + 16.0;
         if let Some(prompt) = &mut self.prompt {
             let most = (rect.height() * 0.2).clamp(40.0, 120.0);
-            let height = lines_height(ui, prompt, width, most);
-            let place = Rect::from_min_size(egui::pos2(left, top), egui::vec2(width, height));
-            paint_lines(ui, prompt, place, base.with("prompt"), "Task", false, cx);
-            top += height + 8.0;
+            let whole = prompt.lay_out(ui, width);
+            // Words of the conversation have no ground; many of them scroll.
+            if whole <= most {
+                let at = egui::pos2(left, top);
+                super::item::paint_block(ui, prompt, at, base.with("prompt"), cx);
+                top += whole + 6.0;
+            } else {
+                let height = lines_height(ui, prompt, width, most);
+                let place = Rect::from_min_size(egui::pos2(left, top), egui::vec2(width, height));
+                paint_lines(ui, prompt, place, base.with("prompt"), "Task", false, cx);
+                top += height + 8.0;
+            }
         }
         match &task.kind {
             TaskKind::Subagent => {
@@ -266,7 +622,7 @@ impl OpenTask {
                     } else {
                         "The agent does not show its steps"
                     };
-                    let font = FontId::proportional(13.0);
+                    let font = kit::font(13.5);
                     let align = egui::Align2::LEFT_TOP;
                     let at = egui::pos2(left, top + 8.0);
                     let color = theme::TEXT_TERTIARY;
@@ -278,7 +634,11 @@ impl OpenTask {
                     parent: Some(&task.id),
                 };
                 let id = base.with("list");
+                if task.kind == TaskKind::Subagent {
+                    cx.busy = color(task);
+                }
                 self.thread.show(ui, place, id, &source, cx);
+                cx.busy = theme::ACCENT;
             }
             TaskKind::Command(_) => {
                 if let Some(command) = &mut self.command {
@@ -292,7 +652,7 @@ impl OpenTask {
                 }
                 let most = (rect.bottom() - 12.0 - top).max(60.0);
                 if self.output.rows() == 0 && self.output.text().is_empty() {
-                    let font = FontId::proportional(13.0);
+                    let font = kit::font(13.5);
                     let align = egui::Align2::LEFT_TOP;
                     let color = theme::TEXT_TERTIARY;
                     let at = egui::pos2(left, top + 4.0);
@@ -322,12 +682,12 @@ impl OpenTask {
             egui::pos2(column.right(), column.bottom() - 8.0),
         );
         let title = place.top() - 22.0;
-        let font = FontId::proportional(12.5);
+        let font = kit::font(12.5);
         let align = egui::Align2::LEFT_TOP;
         let color = theme::TEXT_TERTIARY;
         let at = egui::pos2(column.left(), title);
         ui.painter().text(at, align, "Result", font, color);
-        let line = egui::Stroke::new(1.0, theme::BORDER);
+        let line = egui::Stroke::new(1.0, kit::DIVIDER);
         ui.painter().hline(column.x_range(), title - 8.0, line);
         let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(place));
         inner.set_clip_rect(ui.clip_rect().intersect(place));
@@ -355,39 +715,52 @@ impl OpenTask {
 /// The name of the task with the way back and, where it can, the way to stop
 /// it.
 fn show_bar(ui: &mut Ui, column: Rect, rect: Rect, base: Id, task: &Task, cx: &mut Cx<'_>) -> bool {
-    let center = rect.top() + BAR / 2.0;
+    let bar = rect.with_max_y(rect.top() + BAR);
+    ui.painter().rect_filled(bar, 0.0, kit::PANEL);
+    let line = Stroke::new(1.0, kit::DIVIDER);
+    ui.painter().hline(rect.x_range(), bar.bottom(), line);
+    let center = bar.center().y;
     let place = Rect::from_center_size(
-        egui::pos2(column.left() + 12.0, center),
-        egui::Vec2::splat(24.0),
+        egui::pos2(column.left() + 14.0, center),
+        egui::Vec2::splat(28.0),
     );
     let id = base.with("back");
     let name = "Back to the conversation";
-    let back = icon_button(ui, place, id, crate::theme::LineIcon::Back, name, cx);
+    let back = icon_button(ui, place, id, LineIcon::Back, name, cx);
     // The corner belongs to the tab.
-    let mut right = column.right().min(rect.right() - super::CORNER.x);
+    let right = column.right().min(rect.right() - super::CORNER.x);
+    let mut right = egui::pos2(right, center);
     if task.state == TaskState::Running && task.can_stop {
-        let at = egui::pos2(right - 44.0, center - 12.0);
-        if small_button(ui, at, "Stop", base.with("stop"), cx).1 {
+        let button = Button::new("Stop", Kind::Soft);
+        let (end, pressed) = button.before(ui, right, base.with("stop"), cx);
+        if pressed {
             cx.intents.push(ChatIntent::StopTask(task.id.clone()));
         }
-        right = at.x - 10.0;
+        right.x = end - 12.0;
     }
-    let font = FontId::proportional(12.5);
-    let color = theme::TEXT_TERTIARY;
-    let told = told(ui, task);
-    let painter = ui.painter();
-    let time = painter.layout_no_wrap(told, font, color);
-    right -= time.size().x;
-    painter.galley(egui::pos2(right, center - time.size().y / 2.0), time, color);
-    let mark = egui::pos2(column.left() + 38.0, center);
-    paint_state(ui, mark, state(task.state));
-    let left = column.left() + 52.0;
-    let font = FontId::proportional(15.0);
-    let color = theme::TEXT_PRIMARY;
-    let room = right - left - 12.0;
-    let name = words::task_name(task);
-    theme::paint_ellipsized_centered(ui.painter(), left, center, name, font, color, room);
-    let line = egui::Stroke::new(1.0, theme::BORDER);
-    ui.painter().hline(rect.x_range(), rect.top() + BAR, line);
+    let quiet = theme::TEXT_TERTIARY;
+    let words = told_short(ui, task);
+    right.x = kit::text_before(ui, right, &words, kit::font(12.5), quiet);
+    if !words.is_empty() {
+        right.x -= 9.0;
+    }
+    right.x -= 7.0;
+    paint_task_state(ui, right, task);
+    let tile = Rect::from_center_size(
+        egui::pos2(column.left() + 57.0, center),
+        egui::Vec2::splat(30.0),
+    );
+    paint_tile(ui, tile, task);
+    let left = egui::pos2(column.left() + 83.0, center);
+    let room = right.x - 16.0 - left.x;
+    paint_name(ui, left, task, room);
+    let place = Rect::from_min_size(
+        egui::pos2(left.x, bar.top()),
+        egui::vec2(room.max(1.0), BAR),
+    );
+    let response = ui.interact(place, base.with("name"), Sense::hover());
+    let name = spoken(ui, task);
+    let name = name.trim_end_matches(". Open");
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, name));
     back
 }

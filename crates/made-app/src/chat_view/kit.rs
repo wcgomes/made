@@ -224,6 +224,35 @@ pub(super) fn bars(ui: &Ui, left: Pos2, level: usize, color: Color32) {
     }
 }
 
+/// Parts of a whole in `rect`: done, at work, and left.
+pub(super) fn progress(ui: &Ui, rect: Rect, done: usize, running: bool, all: usize) {
+    let left = Color32::from_rgb(0x2F, 0x36, 0x42);
+    let radius = CornerRadius::from(rect.height() / 2.0);
+    let color = |index: usize| {
+        if index < done {
+            theme::ACCENT
+        } else if running && index == done {
+            theme::ACCENT.gamma_multiply(0.4)
+        } else {
+            left
+        }
+    };
+    let part = (rect.width() + 3.0) / all.max(1) as f32 - 3.0;
+    if part < 3.0 {
+        // Too many to tell apart.
+        ui.painter().rect_filled(rect, radius, left);
+        let share = done as f32 / all.max(1) as f32;
+        let lit = rect.with_max_x(rect.left() + rect.width() * share);
+        ui.painter().rect_filled(lit, radius, theme::ACCENT);
+        return;
+    }
+    for index in 0..all {
+        let at = egui::pos2(rect.left() + index as f32 * (part + 3.0), rect.top());
+        let place = Rect::from_min_size(at, egui::vec2(part, rect.height()));
+        ui.painter().rect_filled(place, radius, color(index));
+    }
+}
+
 /// The dot of what is at work. It pulses unless motion is off.
 pub(super) fn pulse(ui: &Ui, center: Pos2, color: Color32) {
     // One that nobody sees asks for no frames.

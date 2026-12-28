@@ -1037,10 +1037,25 @@ pub(crate) fn line_colors(line: &HighlightedLine) -> Vec<(u32, Color32)> {
         .collect()
 }
 
+/// The file that a fenced code block names, as `rust:src/main.rs` or
+/// `src/main.rs`.
+fn file_of(language: &str) -> Option<&str> {
+    let file = language
+        .split_once(':')
+        .map_or(language, |(_, file)| file)
+        .trim_start_matches(':');
+    // Without a folder it may be a language, as `asp.net`.
+    let named = file.contains(['/', '\\']) || (language.contains(':') && file.contains('.'));
+    named.then_some(file)
+}
+
 /// The file extension whose grammar a fenced code block's language names.
 fn language_extension(language: &str) -> Option<String> {
+    if let Some((_, extension)) = file_of(language).and_then(|file| file.rsplit_once('.')) {
+        return language_extension(extension);
+    }
     let name = language
-        .split([',', ' ', '{', '\t'])
+        .split([',', ' ', '{', '\t', ':'])
         .next()?
         .to_ascii_lowercase();
     let mapped = match name.as_str() {

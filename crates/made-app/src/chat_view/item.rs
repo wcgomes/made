@@ -11,17 +11,19 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
 use eframe::egui::{
-    self, Color32, CornerRadius, FontId, Id, Key, Pos2, Rangef, Rect, Sense, Stroke, StrokeKind, Ui,
+    self, Color32, CornerRadius, FontId, Id, Key, Pos2, Rangef, Rect, Sense, Shape, Stroke,
+    StrokeKind, Ui,
 };
 use made_chat::{
     Conversation, Diff, FileChangeKind, Image, ImageSource, Item, ItemKind, ItemState, NoticeKind,
-    Output, QuestionRecord, StepState, TaskId, ToolUse, Written,
+    Output, QuestionRecord, StepState, TaskId, TaskKind, TaskState, ToolUse, Written,
 };
 use made_explorer::markup::links::{FileRef, PathBase};
 
 use super::changes::{self, Changed};
 use super::escape::{one_line, path, plain, readable, reveal, Shown};
 use super::images::{Images, Look};
+use super::kit::{self, Button, Kind, Notice};
 use super::text_block::{Style, TextBlock};
 use super::words::{self, Phrase};
 use super::{ChatIntent, TEXT_INTERVAL};
@@ -30,27 +32,40 @@ use crate::diff_view::CellKind;
 use crate::rendered_images::{data_address_bytes, Named};
 use crate::rendered_view::document::{Document, DocumentOutput};
 use crate::rendered_view::{LinkActivation, RenderedParams};
-use crate::theme::{self, IconGlyph};
+use crate::theme::{self, paint_line_icon, LineIcon};
 
 pub(super) const HEAD: f32 = 26.0;
 /// Where the words of a line begin, and with them what opens below it.
-pub(super) const INDENT: f32 = 24.0;
-const PAD: egui::Vec2 = egui::vec2(12.0, 8.0);
+pub(super) const INDENT: f32 = 25.0;
+const PAD: egui::Vec2 = egui::vec2(13.0, 11.0);
+const BUBBLE: Color32 = Color32::from_rgb(0x24, 0x2A, 0x33);
+const BUBBLE_PAD: egui::Vec2 = egui::vec2(15.0, 10.0);
+const BUBBLE_WIDTH: f32 = 540.0;
 /// Controls this far outside of the screen can be reached with Tab.
 pub(super) const REACH: f32 = 160.0;
 /// Lines of an error that show without opening the call.
 const ERROR_LINES: usize = 6;
 /// Largest place of an image.
-const IMAGE: egui::Vec2 = egui::vec2(420.0, 280.0);
+const IMAGE: egui::Vec2 = egui::vec2(480.0, 320.0);
+/// The same for one that the user sent, and for one beside another.
+const IMAGE_SENT: egui::Vec2 = egui::vec2(190.0, 150.0);
+const IMAGE_BESIDE: f32 = 244.0;
+const CAPTION: f32 = 26.0;
+/// Lines of a card in the conversation.
+const CARD_LINE: f32 = 62.0;
 const IMAGE_WAITING: egui::Vec2 = egui::vec2(180.0, 96.0);
 /// Text of a change that is compared in the frame; more goes to a thread.
 const COMPARE_HERE: usize = 48 * 1024;
 /// How often an output that lost its middle is read again while it grows.
 const CUT_OUTPUT: f64 = 0.25;
 const ROW: f32 = 24.0;
+const STEP: f32 = 37.0;
+const STEPS_TOP: f32 = 60.0;
 
 /// What the parts of a frame share.
 pub(super) struct Cx<'a> {
+    /// Color of the mark of a call at work.
+    pub(super) busy: Color32,
     pub(super) conversation: &'a Conversation,
     pub(super) folder: &'a Path,
     pub(super) browser: bool,
@@ -210,6 +225,8 @@ const PLAIN_NOTE: f32 = 22.0;
 enum Content {
     Doc(Box<Doc>),
     Block(TextBlock),
+    /// The end of what a failed command said, while the call is closed.
+    Tail(TextBlock),
     /// A message of the user, as wide as its text.
     Bubble(TextBlock),
     /// Lines on a dark ground, in a box that scrolls when they are many.
@@ -233,12 +250,24 @@ enum Content {
     File {
         path: PathBuf,
         name: String,
-        note: String,
+        counts: Option<(usize, usize)>,
+        note: &'static str,
     },
     Page(PathBuf),
     Follow(TaskId),
     Steps(Vec<(StepState, String)>),
-    Chosen(Vec<(bool, String)>),
+    /// What was asked, and what the user chose.
+    Answered(Vec<(String, Vec<(bool, String)>)>),
+    Told {
+        icon: LineIcon,
+        tone: Color32,
+        /// Said before the words to who does not see the mark.
+        kind: &'static str,
+        title: String,
+        text: Option<TextBlock>,
+    },
+    /// A subagent that the agent waited for.
+    Agent(TaskId),
     Comparing(Receiver<Changed>),
 }
 
@@ -250,6 +279,9 @@ struct Part {
     top: f32,
     height: f32,
     known: bool,
+    hidden: bool,
+    /// The same change with the colors of its code.
+    colored: Option<Receiver<Changed>>,
 }
 
 fn part(content: Content, gap: f32, indent: f32) -> Part {
@@ -260,6 +292,8 @@ fn part(content: Content, gap: f32, indent: f32) -> Part {
         top: 0.0,
         height: 0.0,
         known: false,
+        hidden: false,
+        colored: None,
     }
 }
 
@@ -270,7 +304,10 @@ fn label(words: impl Into<String>, color: Color32) -> Content {
 /// The line of an item that opens.
 struct Head {
     words: Phrase,
-    thinking: bool,
+    /// Shows that it opens, also while nobody points at it.
+    chevron: bool,
+    /// Its steps are all done.
+    steps: bool,
     state: ItemState,
     /// Lines added and removed by it.
     counts: Option<(usize, usize)>,
@@ -292,6 +329,8 @@ pub(super) struct Body {
     folded: bool,
     rest: Vec<Part>,
     can_open: bool,
+    /// The subagent that is shown in place of the call that started it.
+    agent: Option<TaskId>,
     fold_height: f32,
     /// How far the fold is open.
     open: f32,
@@ -312,11 +351,13 @@ pub(super) fn estimate(item: &Item, width: f32) -> f32 {
         (bytes as f32 / characters).ceil().max(1.0) * row
     };
     match &item.kind {
-        ItemKind::User(user) => lines(user.text.len(), 14.0, 21.0) + 2.0 * PAD.y,
-        ItemKind::Answer(answer) => lines(answer.text.len(), 14.0, 24.0),
+        ItemKind::User(user) => lines(user.text.len(), 15.0, 23.0) + 2.0 * BUBBLE_PAD.y,
+        ItemKind::Answer(answer) => lines(answer.text.len(), 15.0, 24.0),
         ItemKind::Thinking(_) | ItemKind::Unknown(_) => HEAD,
         ItemKind::Tool(tool) => HEAD + if tool.error.is_some() { 22.0 } else { 0.0 },
-        ItemKind::Plan(plan) => lines(plan.text.len(), 14.0, 24.0) + plan.steps.len() as f32 * ROW,
+        ItemKind::Plan(plan) => {
+            lines(plan.text.len(), 15.0, 24.0) + plan.steps.len() as f32 * STEP + STEPS_TOP
+        }
         ItemKind::Question(record) => record.questions.len() as f32 * 60.0,
         ItemKind::Notice(notice) => lines(notice.text.len(), 12.5, 18.0),
     }
@@ -329,10 +370,23 @@ pub(super) fn gap(before: Option<&Item>, item: &Item) -> f32 {
         None => 0.0,
         Some(_) if matches!(item.kind, ItemKind::User(_)) => 28.0,
         Some(before) if matches!(before.kind, ItemKind::User(_)) => 20.0,
-        Some(before) if line(before) && line(item) => 0.0,
-        Some(before) if line(before) || line(item) => 10.0,
+        Some(before) if line(before) && line(item) => 3.0,
+        Some(before) if line(before) || line(item) => 13.0,
         Some(_) => 16.0,
     }
+}
+
+/// The subagent to show in place of the call that started it: one that the
+/// agent waits for, or one that is done. One at work in the background stands
+/// above the message field.
+fn agent_of(item: &Item, conversation: &Conversation) -> Option<TaskId> {
+    let ItemKind::Tool(tool) = &item.kind else {
+        return None;
+    };
+    let id = tool.task.as_ref()?;
+    let task = conversation.task(id)?;
+    let here = !task.background || task.state != TaskState::Running;
+    (task.kind == TaskKind::Subagent && here).then(|| id.clone())
 }
 
 pub(super) fn part_id(serial: u64, item: &str, place: &str, index: usize) -> Id {
@@ -351,6 +405,7 @@ impl Body {
             folded: false,
             rest: Vec::new(),
             can_open: false,
+            agent: agent_of(item, cx.conversation),
             fold_height: 0.0,
             open: 0.0,
             width: 0.0,
@@ -361,6 +416,12 @@ impl Body {
 
     /// Takes what changed in the item since the last frame.
     fn update(&mut self, item: &Item, cx: &mut Cx<'_>) {
+        let agent = agent_of(item, cx.conversation);
+        if agent != self.agent {
+            self.agent = agent;
+            self.folded = false;
+            self.build(item, cx);
+        }
         if self.revision != item.revision() {
             if cx.may_feed() {
                 self.revision = item.revision();
@@ -374,7 +435,7 @@ impl Body {
         if self.state != item.state {
             self.state = item.state;
             // Only words about the item change: what is laid out stays.
-            self.head = head(item, cx.folder);
+            self.head = head(item, cx);
             self.set_ending(item);
         }
         match &item.kind {
@@ -400,7 +461,7 @@ impl Body {
                 } else if cx.may_feed() {
                     self.output = output_len(item);
                     self.read = cx.now;
-                    self.head = head(item, cx.folder);
+                    self.head = head(item, cx);
                     self.grow_output(&tool.output);
                 }
             }
@@ -431,6 +492,8 @@ impl Body {
             .retain(|part| !matches!(part.content, Content::Ending(..)));
         let words = match (&item.kind, item.state) {
             (ItemKind::Tool(_) | ItemKind::Thinking(_), _) => None,
+            // The marks of its steps tell it.
+            (ItemKind::Plan(plan), ItemState::Interrupted) if plan.text.is_empty() => None,
             (_, ItemState::Interrupted) => Some(("Interrupted", theme::TEXT_TERTIARY)),
             (_, ItemState::Failed) => Some(("Failed", theme::ERROR)),
             (ItemKind::Plan(_), ItemState::Refused) => Some(("Not approved", theme::TEXT_TERTIARY)),
@@ -443,9 +506,15 @@ impl Body {
     }
 
     fn build(&mut self, item: &Item, cx: &mut Cx<'_>) {
-        self.head = head(item, cx.folder);
+        self.head = head(item, cx);
         self.can_open = matches!(item.kind, ItemKind::Tool(_));
         self.rest.clear();
+        if let Some(task) = &self.agent {
+            let card = part(Content::Agent(task.clone()), 3.0, 0.0);
+            self.rest.push(card);
+            self.head = None;
+            self.can_open = false;
+        }
         match &item.kind {
             ItemKind::User(user) => {
                 let mut text = String::new();
@@ -456,12 +525,13 @@ impl Body {
                     text = format!("/{} ", name.trim_start_matches('/'));
                 }
                 text.push_str(&user.text);
+                self.add_images(&user.images, true);
                 let text = readable(text.trim_end());
                 if !text.is_empty() {
                     let block = TextBlock::of(Style::reading(theme::TEXT_PRIMARY), &text);
-                    self.rest.push(part(Content::Bubble(block), 0.0, 0.0));
+                    let gap = if self.rest.is_empty() { 0.0 } else { 7.0 };
+                    self.rest.push(part(Content::Bubble(block), gap, 0.0));
                 }
-                self.add_images(&user.images, true);
             }
             ItemKind::Answer(answer) => {
                 if !answer.text.is_empty() || answer.images.is_empty() {
@@ -487,28 +557,30 @@ impl Body {
                     if lines.next().is_some() {
                         block.push_line(CellKind::Context, [None, None], "…");
                     }
-                    self.rest.push(part(Content::Block(block), 2.0, INDENT));
+                    self.rest.push(part(boxed(block), 4.0, INDENT));
+                } else if item.state == ItemState::Failed && !tool.output.is_empty() {
+                    let block = tail_of(&tool.output);
+                    self.rest.push(part(Content::Tail(block), 4.0, INDENT));
                 }
                 self.add_images(&tool.images, false);
                 for change in &tool.changes {
                     if is_page(&change.path) && change.kind != FileChangeKind::Deleted {
                         let page = Content::Page(cx.folder.join(change.path.as_path()));
-                        self.rest.push(part(page, 5.0, INDENT));
+                        self.rest.push(part(page, 5.0, 0.0));
                     }
                 }
             }
             ItemKind::Plan(plan) => {
-                self.rest
-                    .push(part(label("Plan", theme::TEXT_TERTIARY), 0.0, 0.0));
                 if !plan.text.is_empty() {
+                    let color = theme::TEXT_TERTIARY;
+                    self.rest.push(part(label("Plan", color), 0.0, 0.0));
                     let doc = Box::new(Doc::of(&plan.text));
                     self.rest.push(part(Content::Doc(doc), 6.0, 0.0));
                 }
-                if !plan.steps.is_empty() {
-                    let steps = plan.steps.iter();
-                    let steps = steps.map(|step| (step.state, one_line(&step.text, 400)));
-                    self.rest
-                        .push(part(Content::Steps(steps.collect()), 2.0, 0.0));
+                self.can_open = self.head.is_some();
+                if !plan.steps.is_empty() && self.head.is_none() {
+                    let gap = if plan.text.is_empty() { 0.0 } else { 10.0 };
+                    self.rest.push(part(steps(plan), gap, 0.0));
                 }
             }
             ItemKind::Question(record) => self.build_question(record, item.state),
@@ -524,7 +596,7 @@ impl Body {
 
     fn build_notice(&mut self, notice: &made_chat::Notice) {
         let text = readable(notice.text.trim());
-        let (color, mark) = match notice.kind {
+        let (icon, tone, kind) = match notice.kind {
             NoticeKind::Compaction => {
                 let words = if text.is_empty() {
                     "Earlier messages were summarized".to_owned()
@@ -534,23 +606,47 @@ impl Body {
                 self.rest.push(part(Content::Rule(words), 0.0, 0.0));
                 return;
             }
-            NoticeKind::Information => (theme::TEXT_TERTIARY, ""),
-            NoticeKind::Warning => (theme::WARNING, "Warning: "),
-            NoticeKind::Limit => (theme::WARNING, "Limit: "),
-            NoticeKind::Error => (theme::ERROR, "Error: "),
+            NoticeKind::Information => {
+                let block = TextBlock::of(Style::small(theme::TEXT_TERTIARY), &text);
+                self.rest.push(part(Content::Block(block), 0.0, 0.0));
+                return;
+            }
+            NoticeKind::Warning => (LineIcon::Warning, theme::WARNING, "Warning"),
+            NoticeKind::Limit => (LineIcon::Clock, theme::WARNING, "Limit"),
+            NoticeKind::Error => (LineIcon::Warning, theme::ERROR, "Error"),
         };
-        let block = TextBlock::of(Style::small(color), &format!("{mark}{text}"));
-        self.rest.push(part(Content::Block(block), 0.0, 0.0));
+        // Its first line is its title while it is one.
+        let (first, rest) = text.split_once('\n').unwrap_or((&text, ""));
+        let short = notice.kind != NoticeKind::Error
+            && (rest.trim().is_empty() || first.chars().count() <= 60);
+        let (title, rest) = if short {
+            (first.trim().to_owned(), rest.trim())
+        } else {
+            (kind.to_owned(), text.as_str())
+        };
+        let block = (!rest.is_empty()).then(|| {
+            let style = Style {
+                font: kit::font(13.0),
+                row: 19.0,
+                ..Style::small(theme::TEXT_SECONDARY)
+            };
+            TextBlock::of(style, rest)
+        });
+        let told = Content::Told {
+            icon,
+            tone,
+            kind,
+            title,
+            text: block,
+        };
+        self.rest.push(part(told, 0.0, 0.0));
     }
 
     fn build_question(&mut self, record: &QuestionRecord, state: ItemState) {
-        for (index, question) in record.questions.iter().enumerate() {
+        let mut answered = Vec::new();
+        for question in &record.questions {
             let mut replies = record.replies.iter();
             let reply = replies.find(|reply| reply.question == question.id);
-            let style = Style::reading(theme::TEXT_PRIMARY);
-            let block = TextBlock::of(style, &readable(&question.text));
-            let gap = if index == 0 { 0.0 } else { 12.0 };
-            self.rest.push(part(Content::Block(block), gap, 0.0));
             let mut chosen: Vec<(bool, String)> = Vec::new();
             if let Some(reply) = reply {
                 let options = question.options.iter();
@@ -576,7 +672,11 @@ impl Body {
                 };
                 chosen.push((false, words.to_owned()));
             }
-            self.rest.push(part(Content::Chosen(chosen), 2.0, 0.0));
+            answered.push((readable(question.text.trim()), chosen));
+        }
+        if !answered.is_empty() {
+            let card = part(Content::Answered(answered), 0.0, 0.0);
+            self.rest.push(card);
         }
     }
 
@@ -598,9 +698,11 @@ impl Body {
         let mut fold = Vec::new();
         match &item.kind {
             ItemKind::Thinking(thinking) => {
-                let doc = Box::new(Doc::of(&thinking.text));
+                let mut doc = Box::new(Doc::of(&thinking.text));
+                doc.document.make_quiet();
                 fold.push(part(Content::Doc(doc), 2.0, INDENT));
             }
+            ItemKind::Plan(plan) => fold.push(part(steps(plan), 6.0, 0.0)),
             ItemKind::Tool(tool) => self.build_call(tool, item.state, &mut fold, cx),
             _ => {}
         }
@@ -627,18 +729,20 @@ impl Body {
                     fold.push(part(label(words, theme::TEXT_TERTIARY), 2.0, INDENT));
                 }
             }
-            ToolUse::Read(file) => fold.push(file_part(file, String::new(), cx.folder)),
+            ToolUse::Read(file) => fold.push(file_part(file, None, "", cx.folder)),
             _ => {}
         }
         for change in &tool.changes {
-            let note = match changes::counts(&change.diff) {
-                // The line of the call says it already.
-                Some(_) if tool.changes.len() == 1 => String::new(),
-                Some((added, removed)) => format!("+{added} -{removed}"),
-                None => "The agent did not say what changed".to_owned(),
+            let counts = changes::counts(&change.diff);
+            let note = if counts.is_none() {
+                "The agent did not say what changed"
+            } else {
+                ""
             };
-            fold.push(file_part(&change.path, note, cx.folder));
-            fold.extend(change_part(&change.diff));
+            // The line of the call has them already.
+            let counts = counts.filter(|_| tool.changes.len() > 1);
+            fold.push(file_part(&change.path, counts, note, cx.folder));
+            fold.extend(change_part(&change.diff, &change.path));
         }
         if let Some(input) = tool.input.as_ref().filter(|text| !text.trim().is_empty()) {
             fold.push(lines("Input", reveal(input)));
@@ -713,8 +817,14 @@ impl Body {
             self.fold_height += 6.0;
         }
         stack.y = fold_top + (self.fold_height * open).round();
+        for part in &mut self.rest {
+            // What it shows is in the open call as well.
+            if let Content::Tail(_) = part.content {
+                part.hidden = open > 0.0;
+            }
+        }
         stack.lay_out(&mut self.rest, ui, cx);
-        if self.head.is_some() && !self.rest.is_empty() {
+        if self.head.is_some() && self.rest.iter().any(|part| !part.hidden) {
             stack.y += 6.0;
         }
         Extent {
@@ -734,7 +844,7 @@ impl Body {
                 return;
             }
             doc.searched = doc.fed;
-            for image in doc.document.images() {
+            for (image, alt) in doc.document.images() {
                 let source = match image.named() {
                     Named::Web(address) => ImageSource::Remote(address.into()),
                     Named::File(Some(file)) => ImageSource::File(target(file, cx.folder).into()),
@@ -748,7 +858,8 @@ impl Body {
                         })
                     }
                 };
-                found.push(Image { source, name: None });
+                let name = (!alt.is_empty()).then(|| alt.into());
+                found.push(Image { source, name });
             }
         }
         if found.is_empty() {
@@ -820,6 +931,9 @@ impl Body {
         }
         for (index, part) in self.rest.iter_mut().enumerate() {
             let part_id = part_id(cx.serial, id, "rest", index);
+            if part.hidden {
+                continue;
+            }
             part.paint(ui, origin, self.width, part_id, cx);
         }
         toggled
@@ -855,7 +969,7 @@ struct Stack {
 
 impl Stack {
     fn lay_out(&mut self, parts: &mut [Part], ui: &mut Ui, cx: &mut Cx<'_>) {
-        for part in parts {
+        for part in parts.iter_mut().filter(|part| !part.hidden) {
             self.y += part.gap;
             let before = (part.known && self.same).then_some(part.height);
             part.top = self.y;
@@ -916,13 +1030,73 @@ fn lines(name: &'static str, shown: Shown) -> Part {
     part(content, 6.0, INDENT)
 }
 
-fn file_part(file: &Path, note: String, folder: &Path) -> Part {
+fn file_part(
+    file: &Path,
+    counts: Option<(usize, usize)>,
+    note: &'static str,
+    folder: &Path,
+) -> Part {
     let content = Content::File {
         path: folder.join(file),
         name: path(file, folder),
+        counts,
         note,
     };
     part(content, 4.0, INDENT)
+}
+
+fn steps(plan: &made_chat::Plan) -> Content {
+    let steps = plan.steps.iter();
+    let steps = steps.map(|step| (step.state, one_line(&step.text, 400)));
+    Content::Steps(steps.collect())
+}
+
+/// Lines that show whole, on a ground of their own.
+fn boxed(block: TextBlock) -> Content {
+    Content::Lines {
+        block,
+        name: "Error",
+        follow: false,
+    }
+}
+
+/// The end of an output, with the lines that tell of an error in its color.
+fn tail_of(output: &Output) -> TextBlock {
+    let text = if output.tail().is_empty() {
+        output.head()
+    } else {
+        output.tail()
+    };
+    let text = plain(end_of(text));
+    let lines: Vec<&str> = text.trim_end().lines().collect();
+    let mut block = TextBlock::new(Style {
+        color: theme::TEXT_TERTIARY,
+        ..Style::code()
+    });
+    if lines.len() > ERROR_LINES {
+        block.push_line(CellKind::Context, [None, None], "…");
+    }
+    for line in &lines[lines.len().saturating_sub(ERROR_LINES)..] {
+        block.push_line(CellKind::Context, [None, None], &one_line(line, 600));
+    }
+    let of_error = |line: &str| {
+        let line = line.trim_start();
+        line.starts_with("error") || line.starts_with("Error") || line.contains("FAILED")
+    };
+    let parts: Vec<_> = block.parts().map(|(_, range)| range).collect();
+    // What follows an error tells of it.
+    let mut told = false;
+    let mut colors = Vec::new();
+    for range in parts {
+        if of_error(&block.text()[range.clone()]) {
+            told = true;
+            colors.push((range, theme::ERROR));
+        } else if told {
+            colors.push((range, theme::TEXT_PRIMARY));
+        }
+    }
+    block.color(colors);
+    block
 }
 
 fn changed(changed: Changed) -> Content {
@@ -933,31 +1107,33 @@ fn changed(changed: Changed) -> Content {
     }
 }
 
-fn change_part(diff: &Diff) -> Option<Part> {
+fn change_part(diff: &Diff, path: &Path) -> Option<Part> {
     let size = match diff {
         Diff::Patch(text) => text.len(),
         Diff::Texts { before, after } => before.len() + after.len(),
         Diff::Unknown => return None,
     };
-    if size > COMPARE_HERE {
-        let (sender, result) = mpsc::channel();
-        let wake = crate::wake::ambient();
-        let owned = diff.clone();
-        let started = std::thread::Builder::new()
-            .name("made-chat-diff".to_owned())
-            .spawn(move || {
-                if let Some(changed) = changes::build(&owned) {
-                    // The item may be closed already.
-                    let _ = sender.send(changed);
-                }
-                drop(sender);
-                wake.wake();
-            });
-        if started.is_ok() {
-            return Some(part(Content::Comparing(result), 2.0, INDENT));
-        }
+    let (sender, result) = mpsc::channel();
+    let wake = crate::wake::ambient();
+    let (owned, path) = (diff.clone(), path.to_path_buf());
+    let started = std::thread::Builder::new()
+        .name("made-chat-diff".to_owned())
+        .spawn(move || {
+            if let Some(mut changed) = changes::build(&owned) {
+                changes::color_here(&mut changed.block, &path);
+                // The item may be closed already.
+                let _ = sender.send(changed);
+            }
+            drop(sender);
+            wake.wake();
+        });
+    if started.is_ok() && size > COMPARE_HERE {
+        return Some(part(Content::Comparing(result), 2.0, INDENT));
     }
-    changes::build(diff).map(|found| part(changed(found), 2.0, INDENT))
+    // A small one shows at once, and in its colors when they are there.
+    let mut found = part(changed(changes::build(diff)?), 2.0, INDENT);
+    found.colored = started.is_ok().then_some(result);
+    Some(found)
 }
 
 /// Writes an output into its block, from the first line that may differ.
@@ -991,17 +1167,25 @@ pub(super) fn fill_output(block: &mut TextBlock, output: &Output) {
     }
 }
 
-fn head(item: &Item, folder: &Path) -> Option<Head> {
+fn head(item: &Item, cx: &Cx<'_>) -> Option<Head> {
     let mut head = Head {
-        words: Phrase::default(),
-        thinking: false,
+        words: Phrase {
+            icon: LineIcon::Brain,
+            verb: "",
+            object: String::new(),
+            code: false,
+            file: None,
+            end: String::new(),
+        },
+        chevron: false,
+        steps: false,
         state: item.state,
         counts: None,
         last: String::new(),
     };
     match &item.kind {
         ItemKind::Thinking(_) => {
-            head.thinking = true;
+            head.chevron = true;
             head.words.verb = match item.state {
                 ItemState::Running => "Thinking",
                 ItemState::Interrupted => "Thinking, interrupted",
@@ -1009,7 +1193,12 @@ fn head(item: &Item, folder: &Path) -> Option<Head> {
             };
         }
         ItemKind::Tool(tool) => {
-            head.words = words::tool(tool, item.state, folder);
+            head.words = words::tool(tool, item.state, cx.folder);
+            let task = tool.task.as_ref().and_then(|id| cx.conversation.task(id));
+            if let Some(task) = task.filter(|task| task.kind == TaskKind::Subagent) {
+                head.words.object = words::task_title(task);
+                head.words.verb = "Started in the background:";
+            }
             for change in &tool.changes {
                 if let Some((added, removed)) = changes::counts(&change.diff) {
                     let sum = head.counts.get_or_insert((0, 0));
@@ -1017,27 +1206,46 @@ fn head(item: &Item, folder: &Path) -> Option<Head> {
                 }
             }
             if item.state == ItemState::Running {
-                let tail = tool.output.tail();
-                let end = if tail.is_empty() {
-                    tool.output.head()
-                } else {
-                    tail
-                };
-                head.last = last_line(end);
+                head.last = last_line(&tool.output);
             }
+        }
+        ItemKind::Plan(plan) => {
+            let ended = |step: &made_chat::PlanStep| {
+                matches!(step.state, StepState::Done | StepState::Dropped)
+            };
+            let done = plan.steps.iter();
+            let done = done.filter(|step| step.state == StepState::Done).count();
+            if done == 0 || !plan.steps.iter().all(ended) {
+                return None;
+            }
+            head.steps = true;
+            head.chevron = true;
+            head.words.verb = "";
+            head.words.object = if done == 1 {
+                "1 task done".to_owned()
+            } else {
+                format!("{done} tasks done")
+            };
         }
         _ => return None,
     }
     Some(head)
 }
 
-/// The last line with something in it, from the end of an output.
-fn last_line(text: &str) -> String {
+/// The end of a text that may be long.
+fn end_of(text: &str) -> &str {
     let mut from = text.len().saturating_sub(2048);
     while !text.is_char_boundary(from) {
         from += 1;
     }
-    let text = plain(&text[from..]);
+    &text[from..]
+}
+
+/// The last line of an output with something in it.
+pub(super) fn last_line(output: &Output) -> String {
+    let tail = output.tail();
+    let text = if tail.is_empty() { output.head() } else { tail };
+    let text = plain(end_of(text));
     let last = text.lines().rev().find(|line| !line.trim().is_empty());
     one_line(last.unwrap_or_default(), 200)
 }
@@ -1045,39 +1253,31 @@ fn last_line(text: &str) -> String {
 /// The mark of a state. Each has its own shape.
 pub(super) fn paint_state(ui: &Ui, center: Pos2, state: ItemState) {
     let painter = ui.painter();
-    let slot = Rect::from_center_size(center, egui::Vec2::splat(14.0));
     match state {
         ItemState::Running => paint_busy(ui, center),
         ItemState::Done => {
-            theme::paint_icon(painter, slot, IconGlyph::Check, theme::TEXT_DISABLED);
+            paint_line_icon(painter, center, 16.0, LineIcon::Check, theme::TEXT_TERTIARY);
         }
-        ItemState::Failed => theme::paint_icon(painter, slot, IconGlyph::Close, theme::ERROR),
+        ItemState::Failed => {
+            paint_line_icon(painter, center, 16.0, LineIcon::Close, theme::ERROR);
+        }
         ItemState::Refused => {
             let stroke = Stroke::new(1.5, theme::WARNING);
-            painter.circle_stroke(center, 4.5, stroke);
-            let reach = egui::vec2(3.2, -3.2);
+            painter.circle_stroke(center, 5.5, stroke);
+            let reach = egui::vec2(3.9, -3.9);
             painter.line_segment([center - reach, center + reach], stroke);
         }
         ItemState::Interrupted => {
-            let square = Rect::from_center_size(center, egui::Vec2::splat(7.0));
+            let square = Rect::from_center_size(center, egui::Vec2::splat(8.0));
             let stroke = Stroke::new(1.5, theme::TEXT_TERTIARY);
-            painter.rect_stroke(square, CornerRadius::same(1), stroke, StrokeKind::Middle);
+            painter.rect_stroke(square, CornerRadius::same(2), stroke, StrokeKind::Middle);
         }
     }
 }
 
 /// The dot of what is at work. It pulses unless motion is off.
 pub(super) fn paint_busy(ui: &Ui, center: Pos2) {
-    // One that nobody sees asks for no frames.
-    if !ui.clip_rect().contains(center) {
-        return;
-    }
-    let color = if super::motion(ui.ctx()) {
-        crate::ui::busy_dot_color(ui)
-    } else {
-        theme::ACCENT
-    };
-    ui.painter().circle_filled(center, 3.5, color);
+    kit::pulse(ui, center, theme::ACCENT);
 }
 
 /// On screen, or close enough that Tab may lead there.
@@ -1124,37 +1324,44 @@ impl Line<'_> {
         let mut lit = false;
         if self.can_open {
             let mut name = format!("{} {}", head.words.verb, head.words.object);
+            if self.head.state == ItemState::Failed {
+                name.push_str(", failed");
+            }
             if !head.words.end.is_empty() {
                 name.push_str(", ");
                 name.push_str(&head.words.end);
             }
             name.push_str(if self.open { ". Close" } else { ". Open" });
+            let name = name.trim_start();
             let reach = rect.expand2(egui::vec2(8.0, 0.0));
-            let (response, pressed) = row_button(ui, reach, self.id, &name, cx);
+            let (response, pressed) = row_button(ui, reach, self.id, name, cx);
             activated = pressed;
             lit = response.hovered() || response.has_focus();
-            let radius = CornerRadius::same(6);
+            let radius = CornerRadius::same(8);
             if lit {
-                ui.painter().rect_filled(reach, radius, theme::BG_HOVER);
+                ui.painter().rect_filled(reach, radius, kit::PANEL);
             }
             if response.has_focus() {
                 theme::paint_inside_focus_ring(ui.painter(), reach, radius);
             }
         }
-        self.paint_mark(ui, rect, lit);
+        self.paint_mark(ui, rect, cx.busy);
         let right = self.paint_end(ui, rect);
         self.paint_words(ui, rect, right, lit);
         activated
     }
 
-    fn paint_mark(&self, ui: &Ui, rect: Rect, lit: bool) {
+    fn paint_mark(&self, ui: &Ui, rect: Rect, busy: Color32) {
+        if self.head.steps {
+            let slot = Rect::from_min_size(rect.min, egui::Vec2::splat(HEAD));
+            return kit::tile(ui, slot, LineIcon::Check, theme::ACCENT);
+        }
         let mark = egui::pos2(rect.left() + 8.0, rect.center().y);
-        let quiet = matches!(self.head.state, ItemState::Done | ItemState::Running);
-        if self.can_open && quiet && (lit || self.open) && self.head.state == ItemState::Done {
-            theme::paint_disclosure(ui.painter(), mark, self.open, theme::TEXT_SECONDARY);
-        } else if self.head.thinking && self.head.state != ItemState::Running {
-            let slot = Rect::from_center_size(mark, egui::Vec2::splat(14.0));
-            theme::paint_icon(ui.painter(), slot, IconGlyph::More, theme::TEXT_DISABLED);
+        if self.head.state == ItemState::Done {
+            let color = theme::TEXT_TERTIARY;
+            paint_line_icon(ui.painter(), mark, 16.0, self.head.words.icon, color);
+        } else if self.head.state == ItemState::Running {
+            kit::pulse(ui, mark, busy);
         } else {
             paint_state(ui, mark, self.head.state);
         }
@@ -1162,74 +1369,78 @@ impl Line<'_> {
 
     /// The words at the right end. Returns where they begin.
     fn paint_end(&self, ui: &Ui, rect: Rect) -> f32 {
-        let painter = ui.painter();
-        let mut right = rect.right();
-        let mut put = |text: String, font: FontId, color: Color32, gap: f32| {
-            let galley = painter.layout_no_wrap(text, font, color);
-            right -= galley.size().x;
-            let at = egui::pos2(right, rect.center().y - galley.size().y / 2.0);
-            painter.galley(at, galley, color);
-            right -= gap;
+        let end = self.head.words.end.as_str();
+        if end.is_empty() {
+            return rect.right();
+        }
+        let color = match self.head.state {
+            ItemState::Failed => theme::ERROR,
+            ItemState::Refused => theme::WARNING,
+            _ => theme::TEXT_TERTIARY,
         };
-        if !self.head.words.end.is_empty() {
-            let color = match self.head.state {
-                ItemState::Failed => theme::ERROR,
-                ItemState::Refused => theme::WARNING,
-                _ => theme::TEXT_TERTIARY,
-            };
-            let font = crate::render::document_font(12.0, false, false);
-            put(self.head.words.end.clone(), font, color, 12.0);
-        }
-        if let Some((added, removed)) = self.head.counts {
-            let font = FontId::monospace(11.5);
-            put(format!("-{removed}"), font.clone(), theme::ERROR, 8.0);
-            put(format!("+{added}"), font, theme::SUCCESS, 12.0);
-        }
-        right
+        let at = rect.right_center();
+        kit::text_before(ui, at, end, kit::font(12.5), color) - 12.0
     }
 
     fn paint_words(&self, ui: &Ui, rect: Rect, right: f32, lit: bool) {
-        let painter = ui.painter();
-        let center = rect.center().y;
-        let font = crate::render::document_font(13.0, false, false);
         let words = &self.head.words;
-        let color = if lit {
-            theme::TEXT_SECONDARY
+        let indent = if self.head.steps { 36.0 } else { INDENT };
+        let mut at = egui::pos2(rect.left() + indent, rect.center().y);
+        let running = self.head.state == ItemState::Running;
+        let strong = lit || (running && !words.object.is_empty());
+        let color = if strong {
+            theme::TEXT_PRIMARY
         } else {
             theme::TEXT_TERTIARY
         };
-        let left = rect.left() + INDENT;
-        let verb = painter.layout_no_wrap(words.verb.to_owned(), font.clone(), color);
-        let from = left + verb.size().x + 7.0;
-        painter.galley(egui::pos2(left, center - verb.size().y / 2.0), verb, color);
-        let room = right - from;
-        if words.object.is_empty() || room < 8.0 {
-            return;
+        if !words.verb.is_empty() {
+            at.x = kit::text(ui, at, words.verb, kit::font(14.0), color, right - at.x);
         }
-        let font = if words.code {
-            FontId::monospace(12.0)
-        } else {
-            font
-        };
-        let color = if lit {
-            theme::TEXT_PRIMARY
-        } else {
-            theme::TEXT_SECONDARY
-        };
-        let object = words.object.as_str();
-        let galley =
-            theme::paint_ellipsized_centered(painter, from, center, object, font, color, room);
-        let rest = room - galley.size().x - 14.0;
+        // Room for what follows the object.
+        let mut after = 0.0;
+        if self.head.counts.is_some() {
+            after += 74.0;
+        }
+        let chevron = self.can_open && (self.head.chevron || lit || self.open);
+        if chevron {
+            after += 24.0;
+        }
+        if !words.object.is_empty() && right - at.x > 24.0 {
+            if !words.verb.is_empty() {
+                at.x += 9.0;
+            }
+            if let Some(file) = &words.file {
+                kit::file_icon(ui, at + egui::vec2(8.0, 0.0), 16.0, file);
+                at.x += 21.0;
+            }
+            let (font, color) = if words.code {
+                (kit::mono(13.0), theme::TEXT_PRIMARY)
+            } else if self.head.steps {
+                (kit::font(14.0), theme::TEXT_SECONDARY)
+            } else {
+                (kit::font(14.0), theme::TEXT_PRIMARY)
+            };
+            at.x = kit::text(ui, at, &words.object, font, color, right - at.x - after);
+        }
+        if let Some((added, removed)) = self.head.counts {
+            at.x += 9.0;
+            at.x = super::request::paint_counts(ui, at, added, removed);
+        }
+        if chevron && right - at.x > 18.0 {
+            let icon = if self.open {
+                LineIcon::ChevronDown
+            } else {
+                LineIcon::ChevronRight
+            };
+            let place = at + egui::vec2(15.0, 0.0);
+            paint_line_icon(ui.painter(), place, 15.0, icon, theme::TEXT_TERTIARY);
+            at.x += 24.0;
+        }
+        let rest = right - at.x - 14.0;
         if !self.head.last.is_empty() && rest > 80.0 {
-            theme::paint_ellipsized_centered(
-                painter,
-                right - rest,
-                center,
-                self.head.last.as_str(),
-                FontId::monospace(11.0),
-                theme::TEXT_DISABLED,
-                rest,
-            );
+            let at = egui::pos2(at.x + 14.0, at.y);
+            let color = theme::TEXT_TERTIARY;
+            kit::text(ui, at, &self.head.last, kit::mono(12.0), color, rest);
         }
     }
 }
@@ -1245,26 +1456,58 @@ impl Part {
                 Err(TryRecvError::Empty) => {}
             }
         }
+        if let Some(Ok(found)) = self.colored.as_ref().map(Receiver::try_recv) {
+            self.colored = None;
+            self.content = changed(found);
+        }
         let height = match &mut self.content {
             Content::Doc(doc) => return doc.lay_out(ui, width, visible),
             Content::Block(block) => block.lay_out(ui, width),
             Content::Bubble(block) => {
-                block.lay_out(ui, (width * 0.86 - 2.0 * PAD.x).max(60.0)) + 2.0 * PAD.y
+                let most = (width * 0.86).min(BUBBLE_WIDTH) - 2.0 * BUBBLE_PAD.x;
+                block.lay_out(ui, most.max(60.0)) + 2.0 * BUBBLE_PAD.y
             }
+            Content::Tail(block) => block.lay_out(ui, width - 2.0 * PAD.x) + 2.0 * PAD.y,
             Content::Lines { block, .. } => {
                 lines_height(ui, block, width, (cx.screen * 0.6).clamp(120.0, 420.0))
             }
-            Content::Images { images, .. } => {
-                let mut rows = Rows::new(width);
-                for image in images.iter() {
-                    rows.place(image_size(cx.images.look(ui.ctx(), &image.source), width));
-                }
-                rows.at.y + rows.row
+            Content::Images { images, right } => {
+                place_images(ui.ctx(), images, width, *right, cx.images).1
             }
             Content::Label(..) | Content::Ending(..) => 20.0,
-            Content::Page(_) => 28.0,
-            Content::Steps(steps) => steps.len() as f32 * ROW,
-            Content::Chosen(chosen) => chosen.len() as f32 * ROW,
+            Content::Page(_) => CARD_LINE,
+            Content::Agent(_) => super::tasks::CARD,
+            Content::Steps(steps) => STEPS_TOP + steps.len() as f32 * STEP + 8.0,
+            Content::Answered(answered) => {
+                let of = |(question, chosen): &(String, Vec<_>)| {
+                    asked(ui, question, width).size().y + 5.0 + chosen.len() as f32 * 20.0
+                };
+                let all: f32 = answered.iter().map(of).sum();
+                (all + (answered.len() - 1) as f32 * 12.0).max(30.0) + 22.0
+            }
+            Content::Told {
+                icon,
+                tone,
+                title,
+                text,
+                ..
+            } => {
+                let notice = Notice {
+                    icon: *icon,
+                    tone: *tone,
+                    title,
+                    text: "",
+                };
+                let text = text.as_mut();
+                let text = text.map_or(0.0, |text| {
+                    text.lay_out(ui, width - Notice::INDENT - 13.0) + 2.0
+                });
+                if text > 0.0 {
+                    (TOLD_TEXT + text + 11.0).max(notice.height(ui, width, 0.0))
+                } else {
+                    notice.height(ui, width, 0.0)
+                }
+            }
             Content::Rule(_)
             | Content::File { .. }
             | Content::Follow(_)
@@ -1291,12 +1534,20 @@ impl Part {
             Content::Doc(_) => {}
             Content::Block(block) => paint_block(ui, block, rect.min, id, cx),
             Content::Bubble(block) => {
-                let size = egui::vec2(block.used_width() + 2.0 * PAD.x, rect.height());
+                let size = egui::vec2(block.used_width() + 2.0 * BUBBLE_PAD.x, rect.height());
                 let bubble =
                     Rect::from_min_size(egui::pos2(rect.right() - size.x, rect.top()), size);
+                let radius = CornerRadius {
+                    se: 5,
+                    ..CornerRadius::same(16)
+                };
+                ui.painter().rect_filled(bubble, radius, BUBBLE);
+                paint_block(ui, block, bubble.min + BUBBLE_PAD, id, cx);
+            }
+            Content::Tail(block) => {
                 let radius = CornerRadius::same(10);
-                ui.painter().rect_filled(bubble, radius, theme::BG_ELEVATED);
-                paint_block(ui, block, bubble.min + PAD, id, cx);
+                ui.painter().rect_filled(rect, radius, kit::CODE);
+                paint_block(ui, block, rect.min + PAD, id, cx);
             }
             Content::Lines {
                 block,
@@ -1304,37 +1555,34 @@ impl Part {
                 follow,
             } => paint_lines(ui, block, rect, id, name, *follow, cx),
             Content::Images { images, right } => {
-                let mut rows = Rows::new(rect.width());
-                let placed: Vec<(Look, Rect)> = images
-                    .iter()
-                    .map(|image| {
-                        let look = cx.images.look(ui.ctx(), &image.source);
-                        let size = image_size(look, rect.width());
-                        (look, Rect::from_min_size(rows.place(size), size))
-                    })
-                    .collect();
+                let (placed, _) = place_images(ui.ctx(), images, rect.width(), *right, cx.images);
                 for (index, (image, (look, place))) in images.iter().zip(&placed).enumerate() {
-                    let mut at = place.translate(rect.min.to_vec2());
-                    if *right {
-                        let row = placed.iter().filter(|(_, of)| of.top() == place.top());
-                        let end = row.map(|(_, of)| of.right()).fold(0.0, f32::max);
-                        at = at.translate(egui::vec2(rect.width() - end, 0.0));
-                    }
-                    paint_image(ui, image, *look, at, id.with(index), cx);
+                    let at = place.translate(rect.min.to_vec2());
+                    paint_image(ui, image, *look, at, *right, id.with(index), cx);
                 }
             }
             Content::Label(words, color) => {
-                let font = crate::render::document_font(12.5, false, false);
-                paint_words(ui, rect, words, font, *color);
+                paint_words(ui, rect, words, kit::font(12.5), *color);
             }
             Content::Ending(words, color) => {
-                let font = crate::render::document_font(12.5, false, false);
-                paint_words(ui, rect, words, font, *color);
+                paint_words(ui, rect, words, kit::font(12.5), *color);
             }
             Content::Rule(words) => paint_rule(ui, rect, words),
-            Content::File { path, name, note } => {
+            Content::File {
+                path,
+                name,
+                counts,
+                note,
+            } => {
                 let action = format!("Open {name}");
-                if link_row(ui, rect, id, name, note, &action, cx) {
+                let (end, pressed) = link_row(ui, rect, id, Some(name), name, &action, cx);
+                let mut at = egui::pos2(end + 9.0, rect.center().y);
+                if let Some((added, removed)) = counts {
+                    at.x = super::request::paint_counts(ui, at, *added, *removed);
+                }
+                let color = theme::TEXT_TERTIARY;
+                kit::text(ui, at, note, kit::font(12.5), color, rect.right() - at.x);
+                if pressed {
                     cx.intents.push(ChatIntent::OpenFile {
                         path: path.clone(),
                         line: None,
@@ -1345,42 +1593,69 @@ impl Part {
             Content::Follow(task) => {
                 let state = cx.conversation.task(task).map(|task| task.state);
                 let note = state.map_or("", words::task_state);
-                if link_row(ui, rect, id, "Show its work", note, "Show its work", cx) {
+                let words = "Show its work";
+                let (end, pressed) = link_row(ui, rect, id, None, words, words, cx);
+                let at = egui::pos2(end + 9.0, rect.center().y);
+                kit::text(ui, at, note, kit::font(12.5), theme::TEXT_TERTIARY, 200.0);
+                if pressed {
                     cx.follow = Some(task.clone());
                 }
             }
-            Content::Steps(steps) => {
-                for (row, (state, words)) in rows(rect).zip(steps.iter()) {
-                    paint_step(ui, row, *state, words);
+            Content::Agent(task) => {
+                if let Some(task) = cx.conversation.task(task) {
+                    super::tasks::show_card(ui, rect, id, task, cx);
                 }
             }
-            Content::Chosen(chosen) => {
-                for (mut row, (answered, words)) in rows(rect).zip(chosen.iter()) {
-                    let mut color = theme::TEXT_TERTIARY;
-                    if *answered {
-                        let at = egui::pos2(row.left() + 8.0, row.center().y);
-                        let mark = Rect::from_center_size(at, egui::Vec2::splat(14.0));
-                        theme::paint_icon(ui.painter(), mark, IconGlyph::Check, theme::ACCENT);
-                        color = theme::TEXT_SECONDARY;
-                        row.min.x += INDENT;
-                    }
-                    let font = crate::render::document_font(13.5, false, false);
-                    paint_words(ui, row, words, font, color);
+            Content::Steps(steps) => paint_steps(ui, rect, id, steps),
+            Content::Answered(answered) => paint_answered(ui, rect, id, answered),
+            Content::Told {
+                icon,
+                tone,
+                kind,
+                title,
+                text,
+            } => {
+                let notice = Notice {
+                    icon: *icon,
+                    tone: *tone,
+                    title,
+                    text: "",
+                };
+                Notice::paint_ground(ui, rect, *tone);
+                let mut first = rect;
+                if text.is_some() {
+                    let tile = Rect::from_min_size(
+                        rect.min + egui::vec2(13.0, 13.0),
+                        egui::Vec2::splat(34.0),
+                    );
+                    kit::tile(ui, tile, *icon, *tone);
+                    first.max.y = rect.top() + TOLD_TEXT;
+                    let at = rect.min + egui::vec2(Notice::INDENT, 21.0);
+                    let color = theme::TEXT_PRIMARY;
+                    let room = rect.right() - 13.0 - at.x;
+                    kit::text(ui, at, title, kit::bold(14.0), color, room);
+                } else {
+                    notice.paint(ui, first, 0.0);
+                }
+                let response = ui.interact(first, id.with("told"), Sense::hover());
+                let words = format!("{kind}: {title}");
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &words));
+                if let Some(text) = text {
+                    let at = rect.min + egui::vec2(Notice::INDENT, TOLD_TEXT);
+                    paint_block(ui, text, at, id, cx);
                 }
             }
             Content::Comparing(_) => {
-                let font = crate::render::document_font(12.5, false, false);
-                paint_words(ui, rect, "Comparing…", font, theme::TEXT_TERTIARY);
+                paint_words(
+                    ui,
+                    rect,
+                    "Comparing…",
+                    kit::font(12.5),
+                    theme::TEXT_TERTIARY,
+                );
             }
         }
     }
-}
-
-fn rows(rect: Rect) -> impl Iterator<Item = Rect> {
-    (0..).map(move |index| {
-        let at = rect.min + egui::vec2(0.0, index as f32 * ROW);
-        Rect::from_min_size(at, egui::vec2(rect.width(), ROW))
-    })
 }
 
 fn paint_words(ui: &Ui, rect: Rect, words: &str, font: FontId, color: Color32) {
@@ -1389,98 +1664,196 @@ fn paint_words(ui: &Ui, rect: Rect, words: &str, font: FontId, color: Color32) {
     theme::paint_ellipsized_centered(ui.painter(), left, center, words, font, color, width);
 }
 
-/// Places sizes beside and below each other.
-struct Rows {
+type PlacedImages = Vec<(Look, Rect)>;
+
+/// Places images beside and below each other, and tells how tall that is.
+fn place_images(
+    ctx: &egui::Context,
+    images: &[Image],
     width: f32,
-    at: Pos2,
-    row: f32,
-}
-
-impl Rows {
-    const GAP: f32 = 8.0;
-
-    fn new(width: f32) -> Self {
-        Self {
-            width,
-            at: Pos2::ZERO,
-            row: 0.0,
-        }
-    }
-
-    fn place(&mut self, size: egui::Vec2) -> Pos2 {
-        if self.at.x > 0.0 && self.at.x + size.x > self.width {
-            self.at = egui::pos2(0.0, self.at.y + self.row + Self::GAP);
-            self.row = 0.0;
-        }
-        let place = self.at;
-        self.at.x += size.x + Self::GAP;
-        self.row = self.row.max(size.y);
-        place
-    }
-}
-
-fn image_size(look: Look, width: f32) -> egui::Vec2 {
-    match look {
-        Look::Shown(_, size) => {
-            let most = IMAGE.x.min(width) / size.x;
-            let scale = most.min(IMAGE.y / size.y).min(1.0);
-            (size * scale).max(egui::Vec2::splat(24.0))
-        }
-        Look::Unasked => egui::vec2(IMAGE.x.min(width), 40.0),
-        Look::Missing => egui::vec2(IMAGE.x.min(width), 32.0),
-        Look::Waiting => egui::vec2(IMAGE_WAITING.x.min(width), IMAGE_WAITING.y),
-    }
-}
-
-fn paint_image(ui: &mut Ui, image: &Image, look: Look, rect: Rect, id: Id, cx: &mut Cx<'_>) {
-    let radius = CornerRadius::same(6);
-    let name = image.name.as_ref().map(|name| one_line(name, 80));
-    let words = |ui: &Ui, text: &str, rect: Rect| {
-        ui.painter().rect_filled(rect, radius, theme::BG_DEEP);
-        let font = crate::render::document_font(12.5, false, false);
-        let rect = rect.shrink2(egui::vec2(10.0, 0.0));
-        paint_words(ui, rect, text, font, theme::TEXT_TERTIARY);
+    sent: bool,
+    known: &mut Images,
+) -> (PlacedImages, f32) {
+    let gap = if sent { 8.0 } else { 16.0 };
+    let looks: Vec<Look> = images
+        .iter()
+        .map(|image| known.look(ctx, &image.source))
+        .collect();
+    let shown = looks
+        .iter()
+        .filter(|look| matches!(look, Look::Shown(..) | Look::Waiting))
+        .count();
+    let most = if sent {
+        IMAGE_SENT
+    } else if shown > 1 {
+        egui::vec2((width - gap) / 2.0, IMAGE_BESIDE)
+    } else {
+        IMAGE
     };
+    let most = most.min(egui::vec2(width, f32::INFINITY));
+    let mut placed: PlacedImages = Vec::with_capacity(images.len());
+    let mut at = Pos2::ZERO;
+    let mut row = 0.0_f32;
+    let mut first = 0;
+    // What the user sent stands at the right.
+    let end_row = |placed: &mut PlacedImages, first: usize, end: f32| {
+        if sent {
+            for (_, rect) in &mut placed[first..] {
+                *rect = rect.translate(egui::vec2(width - end, 0.0));
+            }
+        }
+    };
+    for (image, look) in images.iter().zip(looks) {
+        let mut size = match look {
+            Look::Shown(_, size) => {
+                let scale = (most.x / size.x).min(most.y / size.y).min(1.0);
+                (size * scale).max(egui::Vec2::splat(24.0))
+            }
+            Look::Unasked => egui::vec2(width, CARD_LINE),
+            Look::Missing => egui::vec2(most.x.max(width.min(360.0)), 44.0),
+            Look::Waiting => IMAGE_WAITING.min(most),
+        };
+        if matches!(look, Look::Shown(..)) && !sent && image_name(image).is_some() {
+            size.y += CAPTION;
+        }
+        if at.x > 0.0 && at.x + size.x > width + 0.5 {
+            end_row(&mut placed, first, at.x - gap);
+            first = placed.len();
+            at = egui::pos2(0.0, at.y + row + gap);
+            row = 0.0;
+        }
+        placed.push((look, Rect::from_min_size(at, size)));
+        at.x += size.x + gap;
+        row = row.max(size.y);
+    }
+    end_row(&mut placed, first, at.x - gap);
+    (placed, at.y + row)
+}
+
+/// The name of an image: what the agent calls it, or its file.
+fn image_name(image: &Image) -> Option<String> {
+    if let Some(name) = &image.name {
+        return Some(one_line(name, 80));
+    }
+    match &image.source {
+        ImageSource::File(path) => {
+            let name = path.file_name()?;
+            Some(one_line(&name.to_string_lossy(), 80))
+        }
+        _ => None,
+    }
+}
+
+fn paint_image(
+    ui: &mut Ui,
+    image: &Image,
+    look: Look,
+    mut rect: Rect,
+    sent: bool,
+    id: Id,
+    cx: &mut Cx<'_>,
+) {
+    let radius = CornerRadius::same(12);
+    let name = image_name(image);
+    let line = Stroke::new(1.0, kit::LINE);
     match look {
-        Look::Waiting => words(ui, "Loading image…", rect),
+        Look::Waiting => {
+            ui.painter().rect_filled(rect, radius, kit::PANEL);
+            let inner = rect.shrink2(egui::vec2(12.0, 0.0));
+            let color = theme::TEXT_TERTIARY;
+            paint_words(ui, inner, "Loading image…", kit::font(12.5), color);
+        }
         Look::Missing => {
             let text = name.map_or("An image cannot be shown".to_owned(), |name| {
                 format!("The image {name} cannot be shown")
             });
-            words(ui, &text, rect);
+            ui.painter().rect_filled(rect, radius, kit::PANEL);
+            let mark = egui::pos2(rect.left() + 21.0, rect.center().y);
+            let color = theme::TEXT_TERTIARY;
+            paint_line_icon(ui.painter(), mark, 17.0, LineIcon::Image, color);
+            let inner = rect.with_min_x(rect.left() + 39.0);
+            paint_words(ui, inner, &text, kit::font(13.0), color);
         }
         Look::Unasked => {
             let ImageSource::Remote(address) = &image.source else {
                 return;
             };
-            words(ui, "", rect);
+            paint_dashed(ui, rect);
+            let tile = Rect::from_min_size(
+                egui::pos2(rect.left() + 14.0, rect.center().y - 17.0),
+                egui::Vec2::splat(34.0),
+            );
+            kit::tile(ui, tile, LineIcon::Image, theme::TEXT_SECONDARY);
+            let button = Button::new("Load image", Kind::Soft);
+            let at = egui::pos2(rect.right() - 14.0, rect.center().y);
+            let (end, pressed) = button.before(ui, at, id, cx);
+            if pressed {
+                cx.images.ask(address);
+                cx.intents.push(ChatIntent::LoadImage(address.to_string()));
+            }
             let rest = address
                 .split_once("://")
                 .map_or(&**address, |(_, rest)| rest);
             let host = rest.split('/').next().unwrap_or_default();
-            let mut left = rect;
-            left.max.x -= 96.0;
-            words(ui, &format!("Image from {}", one_line(host, 80)), left);
-            let at = egui::pos2(left.right(), rect.center().y - 12.0);
-            if small_button(ui, at, "Load image", id, cx).1 {
-                cx.images.ask(address);
-                cx.intents.push(ChatIntent::LoadImage(address.to_string()));
-            }
+            let title = name.unwrap_or_else(|| "An image from the web".to_owned());
+            let from = format!("From {}", one_line(host, 80));
+            let at = egui::pos2(tile.right() + 13.0, rect.center().y);
+            two_lines(ui, at, &title, kit::font(14.0), &from, end - 12.0 - at.x);
         }
         Look::Shown(texture, _) => {
-            let label = name.map_or("Open image".to_owned(), |name| format!("Open image {name}"));
+            let label = name
+                .as_ref()
+                .map_or("Open image".to_owned(), |name| format!("Open image {name}"));
+            if let Some(name) = name.as_ref().filter(|_| !sent) {
+                rect.max.y -= CAPTION;
+                let at = egui::pos2(rect.left() + 2.0, rect.bottom() + 15.0);
+                kit::file_icon(ui, at + egui::vec2(7.0, 0.0), 15.0, name);
+                let color = theme::TEXT_SECONDARY;
+                let room = rect.width() - 22.0;
+                let at = at + egui::vec2(20.0, 0.0);
+                kit::text(ui, at, name, kit::mono(12.0), color, room);
+            }
+            let moves = cx.images.moves(&image.source);
+            let label = if moves {
+                format!("{label}. It is an animation, which plays there")
+            } else {
+                label
+            };
             let (response, open) = row_button(ui, rect, id, &label, cx);
             egui::Image::new((texture, rect.size()))
                 .corner_radius(radius)
                 .paint_at(ui, rect);
-            let line = if response.hovered() {
-                theme::BORDER_CONTROL
+            let lit = response.hovered() || response.has_focus();
+            let line = if lit {
+                Stroke::new(1.0, theme::BORDER_CONTROL)
             } else {
-                theme::BORDER
+                line
             };
-            let stroke = Stroke::new(1.0, line);
             ui.painter()
-                .rect_stroke(rect, radius, stroke, StrokeKind::Inside);
+                .rect_stroke(rect, radius, line, StrokeKind::Inside);
+            let ground = Color32::from_rgba_unmultiplied(20, 23, 28, 209);
+            if moves {
+                let color = theme::TEXT_PRIMARY;
+                let words =
+                    ui.painter()
+                        .layout_no_wrap("Animation".to_owned(), kit::font(11.5), color);
+                let size = words.size() + egui::vec2(14.0, 6.0);
+                let at = rect.left_bottom() + egui::vec2(8.0, -8.0 - size.y);
+                let place = Rect::from_min_size(at, size);
+                ui.painter()
+                    .rect_filled(place, CornerRadius::same(7), ground);
+                ui.painter().galley(at + egui::vec2(7.0, 3.0), words, color);
+            }
+            if !sent && rect.width() > 110.0 && rect.height() > 70.0 {
+                let place = Rect::from_min_size(
+                    rect.right_bottom() - egui::Vec2::splat(36.0),
+                    egui::Vec2::splat(28.0),
+                );
+                ui.painter()
+                    .rect_filled(place, CornerRadius::same(8), ground);
+                let color = theme::TEXT_PRIMARY;
+                paint_line_icon(ui.painter(), place.center(), 16.0, LineIcon::Expand, color);
+            }
             if response.has_focus() {
                 theme::paint_inside_focus_ring(ui.painter(), rect, radius);
             }
@@ -1497,120 +1870,239 @@ fn paint_image(ui: &mut Ui, image: &Image, look: Look, rect: Rect, id: Id, cx: &
     }
 }
 
-/// Names a shared control for a screen reader and puts it into the Tab order.
-pub(super) fn named(
-    action: theme::ActionResponse,
-    name: &str,
-    cx: &mut Cx<'_>,
-) -> theme::ActionResponse {
-    let enabled = action.response.enabled();
-    action
-        .response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
-    cx.stop(action.response.id);
-    action
+/// The frame of something that is not here.
+fn paint_dashed(ui: &Ui, rect: Rect) {
+    const RADIUS: f32 = 12.0;
+    let rect = rect.shrink(0.5);
+    let mut points = Vec::with_capacity(33);
+    for (corner, from) in [
+        (rect.left_top() + egui::vec2(RADIUS, RADIUS), 180.0_f32),
+        (rect.right_top() + egui::vec2(-RADIUS, RADIUS), 270.0),
+        (rect.right_bottom() - egui::vec2(RADIUS, RADIUS), 0.0),
+        (rect.left_bottom() + egui::vec2(RADIUS, -RADIUS), 90.0),
+    ] {
+        for step in 0..=6_u8 {
+            let angle = (from + f32::from(step) * 15.0).to_radians();
+            points.push(corner + RADIUS * egui::Vec2::angled(angle));
+        }
+    }
+    points.push(points[0]);
+    let stroke = Stroke::new(1.0, kit::UNLIT);
+    ui.painter()
+        .extend(Shape::dashed_line(&points, stroke, 4.0, 3.0));
 }
 
-/// A quiet button. Returns its width and whether it was activated.
-pub(super) fn small_button(
-    ui: &mut Ui,
-    at: Pos2,
-    words: &str,
-    id: Id,
-    cx: &mut Cx<'_>,
-) -> (f32, bool) {
-    let rect = Rect::from_min_size(at, egui::vec2(400.0, 24.0));
-    let layout = egui::Layout::left_to_right(egui::Align::Min);
-    let mut place = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
-    let gap = theme::BG_CARD;
-    let action = theme::quiet_secondary_action(&mut place, id, words, 24.0, true, gap);
-    let action = named(action, words, cx);
-    if action.response.gained_focus() && !action.response.clicked() {
-        cx.reveal = Some((action.response.rect.y_range(), false));
-    }
-    (place.min_rect().width(), action.activated)
+/// Two lines of text around the height of `left`.
+fn two_lines(ui: &Ui, left: Pos2, title: &str, font: FontId, below: &str, room: f32) {
+    let first = left - egui::vec2(0.0, 9.0);
+    kit::text(ui, first, title, font, theme::TEXT_PRIMARY, room);
+    let second = left + egui::vec2(0.0, 10.0);
+    let color = theme::TEXT_TERTIARY;
+    kit::text(ui, second, below, kit::font(12.5), color, room);
+}
+
+/// A quiet button. Returns whether it was activated.
+pub(super) fn small_button(ui: &Ui, center: Pos2, words: &str, id: Id, cx: &mut Cx<'_>) -> bool {
+    let button = Button::new(words, Kind::Soft);
+    let size = egui::vec2(button.width(ui), 28.0);
+    button.press(ui, Rect::from_center_size(center, size), id, cx)
 }
 
 fn paint_page(ui: &mut Ui, path: &Path, rect: Rect, id: Id, cx: &mut Cx<'_>) {
-    let mut at = rect.min;
+    let radius = CornerRadius::same(12);
+    ui.painter().rect_filled(rect, radius, kit::PANEL);
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    let name = one_line(&name.to_string_lossy(), 120);
+    let icon = egui::pos2(rect.left() + 27.0, rect.center().y);
+    kit::file_icon(ui, icon, 28.0, &name);
+    let mut right = egui::pos2(rect.right() - 13.0, rect.center().y);
     if cx.browser {
-        let (width, pressed) = small_button(ui, at, "Open page", id.with("page"), cx);
-        at.x += width + 6.0;
+        let button = Button::new("Open beside chat", Kind::Soft).icon(LineIcon::Globe);
+        let (end, pressed) = button.before(ui, right, id.with("page"), cx);
+        right.x = end - 4.0;
         if pressed {
             cx.pages.remove(path);
             cx.intents.push(ChatIntent::OpenPage(path.to_path_buf()));
         }
     }
-    let (width, pressed) = small_button(ui, at, "Open source", id.with("source"), cx);
-    at.x += width + 10.0;
+    let source = Button::new("Open source", Kind::Ghost);
+    let (end, pressed) = source.before(ui, right, id.with("source"), cx);
     if pressed {
         cx.intents.push(ChatIntent::OpenFile {
             path: path.to_path_buf(),
             line: None,
         });
     }
-    if let Some(why) = cx.pages.get(path) {
-        let place = rect.with_min_x(at.x.min(rect.right()));
-        let font = FontId::proportional(12.5);
-        let job = theme::ellipsized_job(*why, font, theme::WARNING, place.width());
-        let galley = ui.painter().layout_job(job);
-        let height = galley.size().y;
-        let at = egui::pos2(place.left(), place.top() + (24.0 - height) / 2.0);
-        ui.painter().galley(at, galley, theme::WARNING);
+    let at = egui::pos2(rect.left() + 54.0, rect.center().y);
+    let room = end - 8.0 - at.x;
+    let title = kit::mono(13.5);
+    if let Some(why) = cx.pages.get(path).copied() {
+        two_lines(ui, at, &name, title, "", room);
+        let place = Rect::from_min_size(at + egui::vec2(0.0, 1.0), egui::vec2(room, 18.0));
+        let color = theme::WARNING;
+        kit::text(ui, place.left_center(), why, kit::font(12.5), color, room);
         let response = ui.interact(place, id.with("why"), Sense::hover());
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, *why));
-        response.on_hover_text(*why);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, why));
+        response.on_hover_text(why);
+        return;
     }
+    let below = if cx.browser {
+        "Comment on the page and send it back to the agent"
+    } else {
+        "A page that the agent wrote"
+    };
+    two_lines(ui, at, &name, title, below, room);
 }
 
+/// A name that opens what it names. Returns where it ends, and whether it was
+/// activated.
 fn link_row(
     ui: &Ui,
     rect: Rect,
     id: Id,
+    file: Option<&str>,
     words: &str,
-    note: &str,
     name: &str,
     cx: &mut Cx<'_>,
-) -> bool {
-    let font = FontId::monospace(12.0);
-    let room = (rect.width() - if note.is_empty() { 0.0 } else { 90.0 }).max(40.0);
-    let job = theme::ellipsized_job(words, font, theme::TEXT_SECONDARY, room);
+) -> (f32, bool) {
+    let indent = if file.is_some() { 21.0 } else { 0.0 };
+    let room = (rect.width() - indent - 90.0).max(40.0);
+    let job = theme::ellipsized_job(words, kit::mono(12.5), theme::TEXT_SECONDARY, room);
     let galley = ui.painter().layout_job(job);
     let size = galley.size();
-    let place = Rect::from_min_size(rect.min, egui::vec2(size.x + 4.0, rect.height()));
+    let place = Rect::from_min_size(rect.min, egui::vec2(indent + size.x, rect.height()));
     let (response, activated) = row_button(ui, place, id, name, cx);
-    let color = if response.hovered() || response.has_focus() {
+    let lit = response.hovered() || response.has_focus();
+    let color = if lit {
         theme::ACCENT
     } else {
         theme::TEXT_SECONDARY
     };
-    let at = egui::pos2(rect.left(), rect.center().y - size.y / 2.0);
+    if let Some(file) = file {
+        kit::file_icon(ui, rect.left_center() + egui::vec2(8.0, 0.0), 15.0, file);
+    }
+    let at = egui::pos2(rect.left() + indent, rect.center().y - size.y / 2.0);
     ui.painter()
         .galley_with_override_text_color(at, galley, color);
     let line = [at + egui::vec2(0.0, size.y), at + size];
-    let stroke = Stroke::new(1.0, color.gamma_multiply(0.5));
+    let stroke = Stroke::new(1.0, color.gamma_multiply(if lit { 1.0 } else { 0.35 }));
     ui.painter().line_segment(line, stroke);
     if response.has_focus() {
         let radius = CornerRadius::same(4);
         theme::paint_inside_focus_ring(ui.painter(), place.expand(2.0), radius);
     }
-    if !note.is_empty() {
-        let mut rest = rect;
-        rest.min.x = place.right() + 8.0;
-        let font = crate::render::document_font(12.0, false, false);
-        paint_words(ui, rest, note, font, theme::TEXT_TERTIARY);
+    (place.right(), activated)
+}
+
+/// The question of a record, as wide as its card lets it be.
+fn asked(ui: &Ui, question: &str, width: f32) -> std::sync::Arc<egui::Galley> {
+    let color = theme::TEXT_TERTIARY;
+    let room = (width - ASKED - 13.0).max(60.0);
+    ui.painter()
+        .layout(question.to_owned(), kit::font(13.0), color, room)
+}
+
+/// Where the words below the title of a notice begin.
+const TOLD_TEXT: f32 = 31.0;
+
+/// Where the words of a record begin.
+const ASKED: f32 = 55.0;
+
+fn paint_answered(ui: &Ui, rect: Rect, id: Id, answered: &[(String, Vec<(bool, String)>)]) {
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(12), kit::PANEL);
+    let slot = Rect::from_min_size(rect.min + egui::vec2(13.0, 13.0), egui::Vec2::splat(30.0));
+    kit::tile(ui, slot, LineIcon::Ask, theme::VIOLET);
+    let mut at = rect.min + egui::vec2(ASKED, 11.0);
+    let mut name = String::new();
+    for (question, chosen) in answered {
+        let galley = asked(ui, question, rect.width());
+        let height = galley.size().y;
+        ui.painter().galley(at, galley, theme::TEXT_TERTIARY);
+        at.y += height + 5.0;
+        name.push_str(question);
+        for (is_answer, words) in chosen {
+            let (font, color) = if *is_answer {
+                (kit::bold(14.0), theme::TEXT_PRIMARY)
+            } else {
+                (kit::font(14.0), theme::TEXT_TERTIARY)
+            };
+            let line = at + egui::vec2(0.0, 8.0);
+            kit::text(ui, line, words, font, color, rect.right() - 13.0 - at.x);
+            at.y += 20.0;
+            name.push_str(". ");
+            name.push_str(words);
+        }
+        at.y += 12.0;
     }
-    activated
+    let response = ui.interact(rect, id, Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &name));
+}
+
+/// How many steps are done and how many there are. A step that was dropped is
+/// none.
+pub(super) fn count_steps(states: impl Iterator<Item = StepState>) -> (usize, usize) {
+    states
+        .filter(|state| *state != StepState::Dropped)
+        .fold((0, 0), |(done, all), state| {
+            (done + usize::from(state == StepState::Done), all + 1)
+        })
+}
+
+/// The steps of the agent, with how far it is.
+fn paint_steps(ui: &Ui, rect: Rect, id: Id, steps: &[(StepState, String)]) {
+    const SIDE: f32 = 20.0;
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(14), kit::PANEL);
+    let (done, all) = count_steps(steps.iter().map(|(state, _)| *state));
+    let running = steps.iter().any(|(state, _)| *state == StepState::Running);
+    let head = rect.top() + 24.5;
+    let mark = egui::pos2(rect.left() + SIDE + 9.0, head);
+    paint_line_icon(painter, mark, 17.0, LineIcon::List, theme::ACCENT);
+    let at = egui::pos2(rect.left() + SIDE + 28.0, head);
+    let color = theme::TEXT_PRIMARY;
+    kit::text(ui, at, "Tasks", kit::bold(14.5), color, 200.0);
+    let words = format!("{done} of {all}");
+    let at = egui::pos2(rect.right() - SIDE, head);
+    kit::text_before(ui, at, &words, kit::font(13.0), theme::TEXT_TERTIARY);
+    let bar = Rect::from_min_size(
+        egui::pos2(rect.left() + SIDE, rect.top() + 46.0),
+        egui::vec2(rect.width() - 2.0 * SIDE, 4.0),
+    );
+    kit::progress(ui, bar, done, running, all);
+    let response = ui.interact(rect.with_max_y(bar.bottom()), id, Sense::hover());
+    let name = format!("Tasks, {words} done");
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &name));
+    for (index, (state, words)) in steps.iter().enumerate() {
+        let at = rect.min + egui::vec2(10.0, STEPS_TOP + index as f32 * STEP);
+        let row = Rect::from_min_size(at, egui::vec2(rect.width() - 20.0, STEP - 2.0));
+        if near(ui, row) {
+            paint_step(ui, row, *state, words);
+            let told = match state {
+                StepState::Open => "to do",
+                StepState::Running => "at work",
+                StepState::Done => "done",
+                StepState::Dropped => "dropped",
+            };
+            let response = ui.interact(row, id.with(index), Sense::hover());
+            let role = egui::Role::ListItem;
+            let name = format!("{words}, {told}");
+            response.widget_info(|| egui::WidgetInfo::labeled(role, true, &name));
+            // It may not fit in its line.
+            if words.chars().count() as f32 * 6.0 > row.width() {
+                response.on_hover_text(words);
+            }
+        }
+    }
 }
 
 fn paint_rule(ui: &Ui, rect: Rect, words: &str) {
-    let font = crate::render::document_font(12.0, false, false);
     let room = rect.width() - 60.0;
-    let job = theme::ellipsized_job(words, font, theme::TEXT_TERTIARY, room);
+    let job = theme::ellipsized_job(words, kit::font(12.5), theme::TEXT_TERTIARY, room);
     let galley = ui.painter().layout_job(job);
     let size = galley.size();
     let at = rect.center() - size / 2.0;
-    let stroke = Stroke::new(1.0, theme::BORDER);
+    let stroke = Stroke::new(1.0, kit::LINE);
     let y = rect.center().y;
     let left = Rangef::new(rect.left(), at.x - 12.0);
     let right = Rangef::new(at.x + size.x + 12.0, rect.right());
@@ -1620,34 +2112,37 @@ fn paint_rule(ui: &Ui, rect: Rect, words: &str) {
 }
 
 fn paint_step(ui: &Ui, rect: Rect, state: StepState, words: &str) {
-    let mark = egui::pos2(rect.left() + 8.0, rect.center().y);
+    let mark = egui::pos2(rect.left() + 19.0, rect.center().y);
     let painter = ui.painter();
+    let mut font = kit::font(14.0);
     let mut color = theme::TEXT_TERTIARY;
     match state {
         StepState::Open => {
-            painter.circle_stroke(mark, 4.5, Stroke::new(1.25, theme::BORDER_CONTROL));
+            let ring = Stroke::new(1.5, theme::BORDER_CONTROL);
+            painter.circle_stroke(mark, 8.25, ring);
             color = theme::TEXT_SECONDARY;
         }
         StepState::Running => {
-            painter.circle_stroke(mark, 4.5, Stroke::new(1.25, theme::ACCENT));
-            painter.circle_filled(mark, 2.0, theme::ACCENT);
+            let ground = Color32::from_rgb(0x23, 0x29, 0x32);
+            painter.rect_filled(rect, CornerRadius::same(9), ground);
+            painter.circle_stroke(mark, 8.0, Stroke::new(2.0, theme::ACCENT));
+            painter.circle_filled(mark, 3.5, theme::ACCENT);
+            font = kit::bold(14.0);
             color = theme::TEXT_PRIMARY;
         }
         StepState::Done => {
-            let slot = Rect::from_center_size(mark, egui::Vec2::splat(14.0));
-            theme::paint_icon(painter, slot, IconGlyph::Check, theme::TEXT_TERTIARY);
+            painter.circle_filled(mark, 9.0, theme::ACCENT.gamma_multiply(0.16));
+            paint_line_icon(painter, mark, 13.0, LineIcon::Check, theme::ACCENT);
         }
         StepState::Dropped => {
-            let line = Rangef::new(mark.x - 4.0, mark.x + 4.0);
-            painter.hline(line, mark.y, Stroke::new(1.5, theme::TEXT_DISABLED));
+            let line = Rangef::new(mark.x - 4.5, mark.x + 4.5);
+            painter.hline(line, mark.y, Stroke::new(1.75, theme::TEXT_DISABLED));
         }
     }
-    let left = rect.left() + INDENT;
-    let font = crate::render::document_font(13.5, false, false);
-    let width = rect.right() - left;
-    let galley = theme::paint_ellipsized_centered(painter, left, mark.y, words, font, color, width);
+    let at = egui::pos2(rect.left() + 39.0, mark.y);
+    let end = kit::text(ui, at, words, font, color, rect.right() - 10.0 - at.x);
     if state == StepState::Dropped {
-        let line = Rangef::new(left, left + galley.size().x);
+        let line = Rangef::new(at.x, end);
         painter.hline(line, mark.y, Stroke::new(1.0, theme::TEXT_TERTIARY));
     }
 }
@@ -1690,8 +2185,8 @@ pub(super) fn paint_lines(
     follow: bool,
     cx: &mut Cx<'_>,
 ) {
-    let radius = CornerRadius::same(6);
-    ui.painter().rect_filled(rect, radius, theme::BG_DEEP);
+    let radius = CornerRadius::same(10);
+    ui.painter().rect_filled(rect, radius, kit::CODE);
     let inner = rect.shrink2(egui::vec2(0.0, PAD.y));
     let mut place = ui.new_child(egui::UiBuilder::new().max_rect(inner));
     place.set_clip_rect(ui.clip_rect().intersect(rect));
@@ -1777,18 +2272,17 @@ fn paint_copy(ui: &Ui, block: &TextBlock, rect: Rect, id: Id, name: &str, cx: &m
     let radius = CornerRadius::same(6);
     ui.painter().rect_filled(corner, radius, theme::BG_ELEVATED);
     let copied = ui.ctx().data(|data| data.get_temp::<f64>(id));
-    let glyph = if copied.is_some_and(|at| cx.now - at < 1.2) {
-        IconGlyph::Check
+    let icon = if copied.is_some_and(|at| cx.now - at < 1.2) {
+        LineIcon::Check
     } else {
-        IconGlyph::Copy
+        LineIcon::Copy
     };
     let color = if response.hovered() || focused {
         theme::TEXT_PRIMARY
     } else {
         theme::TEXT_TERTIARY
     };
-    let slot = Rect::from_center_size(corner.center(), egui::Vec2::splat(16.0));
-    theme::paint_icon(ui.painter(), slot, glyph, color);
+    paint_line_icon(ui.painter(), corner.center(), 15.0, icon, color);
     if focused {
         theme::paint_inside_focus_ring(ui.painter(), corner, radius);
     }
