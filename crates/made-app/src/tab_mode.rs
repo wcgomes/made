@@ -1,15 +1,16 @@
 //! What the agent tabs of a window share about their modes: the one the user
-//! last chose (CV-02), the folders trusted in the chat (CV-11), and which tab
-//! has which conversation open, so that none runs in two processes (CV-03).
+//! last chose (CV-02), the folders trusted in the chat (CV-11), which tab has
+//! which conversation open, so that none runs in two processes (CV-03), and the
+//! conversations begun in the chat, for the session list (CV-14).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use made_chat::Connection;
-use made_remote::sessions::SessionProgram;
+use made_remote::sessions::{records_chat_as_run, Conversation};
 
 use crate::folder_trust::{Coverage, TrustedFolder};
 use crate::preferences::PreferenceStore;
@@ -53,7 +54,7 @@ pub(crate) const CLOSE_LIMIT: Duration = Duration::from_secs(4);
 pub(crate) const CLOSED_BY: Duration = Duration::from_secs(5);
 
 /// A conversation as the agent names it.
-pub(crate) type Key = (SessionProgram, String);
+pub(crate) type Key = Conversation;
 
 /// Shared by the window and its tabs; clones are the same.
 #[derive(Clone)]
@@ -70,6 +71,8 @@ struct Shared {
 struct State {
     mode: Option<TabMode>,
     trusted: Vec<TrustedFolder>,
+    /// Begun in the chat since Made started, as far as the list needs them.
+    begun: HashSet<Key>,
     /// The conversations each tab has open.
     open: HashMap<String, Vec<Key>>,
     /// Those whose processes are still ending.
@@ -124,6 +127,7 @@ impl TabModes {
             state: Mutex::new(State {
                 mode,
                 trusted,
+                begun: HashSet::new(),
                 open: HashMap::new(),
                 ending: Vec::new(),
                 closing: 0,
@@ -173,6 +177,33 @@ impl TabModes {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Keeps a conversation that began in the chat when the session list could
+    /// not tell it from a run without an interface. An error says that it
+    /// holds only until Made ends.
+    pub(crate) fn note_begun(&self, key: Key) -> Result<(), String> {
+        if !records_chat_as_run(key.0) {
+            return Ok(());
+        }
+        let is_new = self.state().begun.insert(key.clone());
+        match &self.0.store {
+            Some(store) if is_new => store.add_chat_conversation(&key),
+            _ => Ok(()),
+        }
+    }
+
+    /// The conversations of [`Self::note_begun`], also of earlier runs of
+    /// Made. Reads a file.
+    pub(crate) fn begun(&self) -> HashSet<Key> {
+        let mut begun = self.state().begun.clone();
+        let store = self.0.store.as_ref();
+        begun.extend(
+            store
+                .into_iter()
+                .flat_map(PreferenceStore::chat_conversations),
+        );
+        begun
     }
 
     pub(crate) fn note_chat(&self, agent: &'static str, state: Result<String, String>) {
@@ -322,6 +353,7 @@ impl Drop for Ending {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use made_remote::sessions::SessionProgram;
 
     fn key(id: &str) -> Key {
         (SessionProgram::Codex, id.to_owned())

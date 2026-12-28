@@ -1,9 +1,10 @@
-//! Persistent user preferences (REL-10, CV-02, CV-11).
+//! Persistent user preferences (REL-10, CV-02, CV-11, CV-14).
 //!
 //! They are whether automatic update checks run, the mode in which agent tabs
-//! open, and the folders that the user trusts in the chat. They live in
-//! private, user-writable app data beside the SSH server registry, never in
-//! the install directory, so installing or updating Made never resets them.
+//! open, and the folders that the user trusts in the chat. Beside them stand
+//! the identifiers of conversations begun in the chat. They live in private,
+//! user-writable app data beside the SSH server registry, never in the install
+//! directory, so installing or updating Made never resets them.
 //!
 //! Each choice is read by itself. A missing file means a new install (checks
 //! on, no mode, no folder); of an unreadable or corrupt file the same holds,
@@ -12,6 +13,7 @@
 
 use std::path::{Path, PathBuf};
 
+use made_remote::sessions::Conversation;
 use serde_json::{Map, Value};
 
 use crate::folder_trust::{Reach, TrustedFolder};
@@ -26,6 +28,9 @@ const SCHEMA: &str = "schema";
 const AUTOMATIC_CHECKS: &str = "automatic_update_checks";
 const TAB_MODE: &str = "agent_tab_mode";
 const TRUSTED: &str = "chat_trusted_folders";
+const CHATS: &str = "chat_conversations";
+/// Most conversations kept, the latest: five times what the list shows.
+const MAX_CHATS: usize = 1000;
 
 /// The loaded update preference.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,6 +148,33 @@ impl PreferenceStore {
                     entries.push(entry);
                 }
             }
+        })
+        .map_err(|()| FAILED.to_owned())
+    }
+
+    /// The conversations begun in the chat that the session list has to be
+    /// told about. An entry that cannot be read is left out.
+    pub fn chat_conversations(&self) -> Vec<Conversation> {
+        let Ok(Some(document)) = self.read() else {
+            return Vec::new();
+        };
+        let entries = document.get(CHATS).and_then(Value::as_array);
+        let entries = entries.into_iter().flatten();
+        entries
+            .filter_map(|entry| serde_json::from_value(entry.clone()).ok())
+            .collect()
+    }
+
+    /// Add a conversation begun in the chat.
+    pub fn add_chat_conversation(&self, conversation: &Conversation) -> Result<(), String> {
+        const FAILED: &str = "the identifier of the conversation could not be saved";
+        let mut kept = self.chat_conversations();
+        kept.retain(|known| known != conversation);
+        kept.push(conversation.clone());
+        kept.drain(..kept.len().saturating_sub(MAX_CHATS));
+        let kept = serde_json::to_value(kept).map_err(|_| FAILED.to_owned())?;
+        self.change(|document| {
+            document.insert(CHATS.to_owned(), kept);
         })
         .map_err(|()| FAILED.to_owned())
     }

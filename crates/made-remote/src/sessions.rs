@@ -8,10 +8,11 @@
 //! programs themselves ([`read_active`]). Everything a store or a program says
 //! is untrusted: identifiers are checked, text is sanitized and cut, and reads
 //! are bounded in size and time.
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use made_platform::{Environment, PlatformFamily};
@@ -29,7 +30,7 @@ mod opencode;
 mod sqlite;
 
 pub use active::{
-    attach_arguments, read_active, read_active_within, read_codex_status, ActiveList,
+    attach_arguments, joins_run, read_active, read_active_within, read_codex_status, ActiveList,
     ActiveSession, ActiveStatus, MAX_ACTIVE,
 };
 pub use delete::{delete_session, DeletionStart, SessionDeletion, DELETE_DEADLINE};
@@ -246,6 +247,34 @@ pub fn read_sessions_within(
     environment: &Environment,
     limit: Duration,
 ) -> SessionList {
+    read_all(programs, environment, limit, HashSet::new())
+}
+
+/// A conversation by its program and identifier.
+pub type Conversation = (SessionProgram, String);
+
+/// [`read_sessions`] where `chats` are conversations that the user began in
+/// Made's chat, which are listed although [`records_chat_as_run`].
+pub fn read_sessions_with_chats(
+    programs: &[SessionProgram],
+    environment: &Environment,
+    chats: HashSet<Conversation>,
+) -> SessionList {
+    read_all(programs, environment, SOURCE_DEADLINE, chats)
+}
+
+/// Whether `program` stores a conversation of Made's chat like a run without
+/// an interface, so that only its identifier tells it from one.
+pub fn records_chat_as_run(program: SessionProgram) -> bool {
+    program == SessionProgram::Claude
+}
+
+fn read_all(
+    programs: &[SessionProgram],
+    environment: &Environment,
+    limit: Duration,
+    chats: HashSet<Conversation>,
+) -> SessionList {
     let now_ms = to_ms(SystemTime::now()).unwrap_or(0);
     let home = home_directory(environment);
     let mut list = SessionList {
@@ -270,8 +299,9 @@ pub fn read_sessions_within(
         home,
         deadline: Instant::now() + limit,
     };
-    let results = on_own_threads(&context, programs.to_vec(), |program, context| {
-        read_program(*program, context)
+    let chats = Arc::new(chats);
+    let results = on_own_threads(&context, programs.to_vec(), move |program, context| {
+        read_program(*program, context, &chats)
     });
     for (program, result) in programs.iter().zip(results) {
         match result {
@@ -367,10 +397,14 @@ fn on_own_threads<S: Send + 'static, T: Send + 'static>(
 
 type ProgramResult = Result<(Vec<SessionRecord>, bool), SourceFailure>;
 
-fn read_program(program: SessionProgram, context: &ReadContext) -> ProgramResult {
+fn read_program(
+    program: SessionProgram,
+    context: &ReadContext,
+    chats: &HashSet<Conversation>,
+) -> ProgramResult {
     let found = match program {
         SessionProgram::Antigravity => antigravity::read(context),
-        SessionProgram::Claude => claude::read(context),
+        SessionProgram::Claude => claude::read(context, chats),
         SessionProgram::Codex => codex::read(context),
         SessionProgram::Grok => grok::read(context),
         SessionProgram::OpenCode => opencode::read(context),

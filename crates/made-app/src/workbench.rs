@@ -1671,10 +1671,8 @@ impl Workbench {
             TerminalTarget::Tui(tui) => tui.session_program().and(tui.chat()).is_some(),
             _ => false,
         };
-        let attached = resume
-            .as_ref()
-            .is_some_and(|session| session.attach.is_some());
-        let mode = if has_chat && !attached {
+        let outside = resume.as_ref().is_some_and(ResumeSession::needs_interface);
+        let mode = if has_chat && !outside {
             mode
         } else {
             TabMode::Terminal

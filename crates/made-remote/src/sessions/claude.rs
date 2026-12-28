@@ -9,7 +9,10 @@ use serde::Deserialize;
 use super::sqlite::{
     confined, data_root, open_file, parse_time, read_small, stored_files, FileTally, StoredFile,
 };
-use super::{FoundSession, FoundSessions, ReadContext, SessionDeletion, SourceFailure};
+use super::{
+    Conversation as ChatConversation, FoundSession, FoundSessions, ReadContext, SessionDeletion,
+    SessionProgram, SourceFailure,
+};
 
 /// Part of a conversation file read from its start.
 const HEAD_BYTES: u64 = 1024 * 1024;
@@ -137,13 +140,15 @@ impl Metadata {
         self.relocated = line.relocated_cwd.or(self.relocated.take());
     }
 
-    /// Whether the session is one no user resumes from this list.
-    fn left_out(&self) -> bool {
+    /// Whether the session is one no user resumes from this list. One begun
+    /// in Made's chat has the entrypoint of a run without an interface.
+    fn left_out(&self, in_chat: bool) -> bool {
         self.sidechain
-            || self
-                .entrypoint
-                .as_deref()
-                .is_some_and(|entrypoint| entrypoint.starts_with("sdk-"))
+            || !in_chat
+                && self
+                    .entrypoint
+                    .as_deref()
+                    .is_some_and(|entrypoint| entrypoint.starts_with("sdk-"))
     }
 }
 
@@ -155,7 +160,10 @@ enum Conversation {
     Malformed,
 }
 
-pub(super) fn read(context: &ReadContext) -> Result<FoundSessions, SourceFailure> {
+pub(super) fn read(
+    context: &ReadContext,
+    chats: &HashSet<ChatConversation>,
+) -> Result<FoundSessions, SourceFailure> {
     context.check_time()?;
     let mut found = FoundSessions::default();
     let Some(root) = data_root(&context.data_directory("CLAUDE_CONFIG_DIR", ".claude"))? else {
@@ -172,7 +180,8 @@ pub(super) fn read(context: &ReadContext) -> Result<FoundSessions, SourceFailure
         if seen.contains(&file.id) {
             continue;
         }
-        let session = match read_conversation(&root, &file) {
+        let in_chat = chats.contains(&(SessionProgram::Claude, file.id.clone()));
+        let session = match read_conversation(&root, &file, in_chat) {
             Ok(Conversation::Listed(session)) => session,
             Ok(Conversation::LeftOut) => {
                 tally.recognized = true;
@@ -242,7 +251,7 @@ pub(super) fn delete(context: &ReadContext, id: &str) -> SessionDeletion {
     }
 }
 
-fn read_conversation(root: &Path, file: &StoredFile) -> io::Result<Conversation> {
+fn read_conversation(root: &Path, file: &StoredFile, in_chat: bool) -> io::Result<Conversation> {
     let mut content = open_file(root, &file.path)?;
     let bytes = content.metadata()?.len();
     if bytes == 0 {
@@ -251,11 +260,11 @@ fn read_conversation(root: &Path, file: &StoredFile) -> io::Result<Conversation>
     let mut head = Metadata::default();
     // The first message alone tells most sessions that are left out.
     let read = read_head(&content, 0, &mut head, |head, _| !head.has_message)?;
-    if head.left_out() {
+    if head.left_out(in_chat) {
         return Ok(Conversation::LeftOut);
     }
     let tail = read_tail(&mut content, bytes)?;
-    if !head.has_message && tail.left_out() {
+    if !head.has_message && tail.left_out(in_chat) {
         return Ok(Conversation::LeftOut);
     }
     let shown = |title: &Option<String>| title.as_ref().is_some_and(|t| !t.trim().is_empty());
@@ -270,7 +279,7 @@ fn read_conversation(root: &Path, file: &StoredFile) -> io::Result<Conversation>
             || std::str::from_utf8(line)
                 .is_ok_and(|line| line.contains("-title\"") || line.contains("\"relocated"))
     })?;
-    if head.left_out() {
+    if head.left_out(in_chat) {
         return Ok(Conversation::LeftOut);
     }
     if !head.has_message && !tail.has_message {

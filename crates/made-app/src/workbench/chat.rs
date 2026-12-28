@@ -686,6 +686,12 @@ impl Workbench {
             return;
         };
         if self.resume.as_ref().is_none_or(|known| known.id != id) {
+            // One that was opened here began elsewhere.
+            if chat.wanted.as_ref() != Some(&id) {
+                if let Err(note) = self.modes.shared.note_begun((program, id.clone())) {
+                    self.diag.log_mut().record(LogLevel::Warn, note);
+                }
+            }
             self.resume = Some(ResumeSession {
                 program,
                 id,
@@ -901,7 +907,7 @@ impl Workbench {
         if self
             .resume
             .as_ref()
-            .is_some_and(|session| session.attach.is_some())
+            .is_some_and(ResumeSession::needs_interface)
         {
             return Err("This conversation runs in a process outside the tab.".to_owned());
         }
