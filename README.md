@@ -126,7 +126,7 @@ Made keeps the terminal at the center and puts what you need around it: files, g
 
 ### Works with your agents
 
-Antigravity, Claude Code, Codex, Grok Build and OpenCode v2 are integrated: status, titles, sessions and folder follow. A button beside the globe shows the same conversation as a chat or in the agent's own terminal interface, whichever you prefer. Any other terminal agent runs normally in a tab.
+Antigravity, Claude Code, Codex, Grok Build and OpenCode v2 are integrated: status, titles, sessions and folder follow. A button at the top right of the tab shows the same conversation as a chat or in the agent's own terminal interface, whichever you prefer. Any other terminal agent runs normally in a tab.
 
 To follow them, Made adds a small status plugin to Antigravity, Codex and Grok Build when it finds them. Codex asks you to approve it once.
 
@@ -208,7 +208,7 @@ Made is built on the work of others. Thank you to:
 - **Code in the file view:** [syntect](https://github.com/trishume/syntect) highlights it, with grammars collected by [bat](https://github.com/sharkdp/bat).
 - **Interface, terminal and updates:** [egui](https://github.com/emilk/egui), [Alacritty](https://github.com/alacritty/alacritty)'s terminal library and [Velopack](https://github.com/velopack/velopack).
 
-Their licenses are in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). The names and logos of the agents belong to their owners, and Made is not affiliated with them.
+Their licenses are in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). The names and logos of the agents, and of the makers and providers of models, belong to their owners, and Made is not affiliated with them.
 
 ## License
 

@@ -146,11 +146,18 @@ impl Workbench {
         }
     }
 
+    /// Something else has the place of the card, which takes the keyboard again
+    /// when it returns.
+    pub(crate) fn forget_tab_card(&self, ui: &Ui) {
+        let shown_id = tab_mode_action_id(self.pane_id(), "card");
+        ui.data_mut(|data| data.remove::<String>(shown_id));
+    }
+
     /// The question, failure or state of the tab over its content.
     pub(crate) fn tab_card_ui(&mut self, ui: &mut Ui, body: Rect, layout: &Layout) {
         let shown_id = tab_mode_action_id(self.pane_id(), "card");
         let Some(card) = self.tab_card() else {
-            ui.data_mut(|data| data.remove::<String>(shown_id));
+            self.forget_tab_card(ui);
             return;
         };
         let new = ui.data_mut(|data| {

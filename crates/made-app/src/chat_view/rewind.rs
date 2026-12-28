@@ -208,7 +208,13 @@ impl Rewind {
             Some(Function::Restore) => Some(("Bringing back…", true)),
             Some(Function::Branch) => Some(("Making a copy…", true)),
             None if self.escape.is_some() => {
-                Some(("Press Escape again to go back to a message", false))
+                let here = conversation.capabilities().own.take_back.is_some();
+                let words = if here {
+                    "Press Escape again to go back to a message"
+                } else {
+                    "Press Escape again to see how to go back to a message"
+                };
+                Some((words, false))
             }
             None => None,
         }
@@ -327,6 +333,10 @@ impl Rewind {
     /// Draws the list or the question over `card`, the message field. Returns
     /// whether it was closed, so that the field gets the keyboard again.
     pub(super) fn show(&mut self, ui: &mut Ui, base: Id, card: Rect, cx: &mut Cx<'_>) -> bool {
+        if !cx.active {
+            // What covers the chat has the keys.
+            self.open = None;
+        }
         let Some(open) = &mut self.open else {
             return false;
         };

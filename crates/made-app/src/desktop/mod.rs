@@ -27,9 +27,9 @@ const TOOLS_DIR: &str = "desktop";
 const STATE_DIR: &str = "agent-desktop";
 
 const OFF: &str = "Agent Desktop is off in this conversation, and only the user can turn it on: \
-    ask them to click Agent Desktop beside the terminal, then run the command again.";
+    ask them to click Agent Desktop at the top right of the tab, then run the command again.";
 const NEEDS_PERMISSION: &str = "The system does not let Made control applications yet: ask the \
-    user to click Agent Desktop beside the terminal, which says how to allow it, then run the \
+    user to click Agent Desktop at the top right of the tab, which says how to allow it, then run the \
     command again.";
 /// When the state of a closed conversation is removed, after its tab closed. A
 /// command that was allowed before can still run then and write it again.

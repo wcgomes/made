@@ -433,6 +433,23 @@ fn escape_twice_opens_the_list_where_the_command_acts_at_once() {
     assert!(bench.has("since messages were taken back is lost for good"));
 }
 
+/// Something over the chat has the keys, and the list does not wait below it.
+#[test]
+fn the_list_closes_when_something_covers_the_chat() {
+    let mut bench = with_own(codex());
+    bench.key(Key::Escape);
+    bench.key(Key::Escape);
+    bench.say(points([&[Scope::Conversation]; 3]));
+    bench.frames(3);
+    assert!(bench.has("Go back to a message"));
+    bench.active = false;
+    bench.frames(1);
+    bench.key(Key::Enter);
+    bench.frames(2);
+    assert!(!bench.has("Go back to"));
+    assert_eq!(bench.taken(), [Action::ListPoints]);
+}
+
 /// Where only the terminal takes back, the key says so like the command.
 #[test]
 fn escape_twice_offers_the_terminal_where_only_that_takes_back() {
@@ -442,6 +459,8 @@ fn escape_twice_offers_the_terminal_where_only_that_takes_back() {
         ..OwnFunctions::default()
     });
     bench.key(Key::Escape);
+    bench.frames(2);
+    assert!(bench.has("Escape again to see how"));
     assert!(!bench.has("works only in the terminal"));
     bench.key(Key::Escape);
     bench.frames(3);

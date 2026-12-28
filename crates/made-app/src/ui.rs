@@ -7941,14 +7941,7 @@ impl Workbench {
         if let Some(rect) = mode_switch {
             self.mode_switch_ui(ui, rect);
         }
-        if let Some(rect) = browser_button {
-            self.browser_button_ui(ui, rect);
-        }
-        // One question at a time: the link waits, and the desktop's card goes
-        // before what the tab only tells.
-        if url_card.is_none() && !file_prompt_open && !desktop_card {
-            self.tab_card_ui(ui, body_rect, layout);
-        }
+        // Under the questions of the tab, as the other controls are.
         if let Some(rect) = desktop_button {
             self.desktop_button_ui(ui, rect);
             if terminal_had_focus {
@@ -7957,6 +7950,18 @@ impl Workbench {
             if let Some(field) = chat_field {
                 keep_focus(ui, rect, field);
             }
+        }
+        if let Some(rect) = browser_button {
+            self.browser_button_ui(ui, rect);
+        }
+        // One question at a time: the link waits, and the desktop's card goes
+        // before what the tab only tells.
+        if desktop_card {
+            self.forget_tab_card(ui);
+        } else if url_card.is_none() && !file_prompt_open {
+            self.tab_card_ui(ui, body_rect, layout);
+        }
+        if desktop_button.is_some() {
             if url_card.is_none() && !self.tab_asks() {
                 self.desktop_card_ui(ui, body_rect, layout);
             }

@@ -13025,6 +13025,55 @@ mod tests {
             "Agent Desktop (on)"
         );
         assert_eq!(workbench.chat_view().draft().0, "go on");
+
+        // A question of the tab covers the control like the others.
+        workbench.note_chat_input(Vec::new(), Some(crate::workbench::Reply::Toggle));
+        frame(&mut workbench, Vec::new());
+        assert!(workbench.tab_asks());
+        assert_eq!(name(&click(&mut workbench, control)), "Agent Desktop (on)");
+        frame(&mut workbench, key_press(egui::Key::Escape));
+        assert!(!workbench.tab_asks());
+    }
+
+    /// A page of the tab has the keyboard again after the card.
+    #[test]
+    fn the_desktop_card_gives_the_keyboard_back_to_a_page_of_the_tab() {
+        use made_platform::desktop_access::Access;
+        if crate::isolated_home::isolated(
+            "workbench::tests::the_desktop_card_gives_the_keyboard_back_to_a_page_of_the_tab",
+        ) {
+            return;
+        }
+        let (temp, mut workbench, says, _) = desktop_workbench(Access::NeedsPermission);
+        let agent = workbench.pretend_chat(temp.path(), None, None);
+        agent.say(made_chat::Event::Activity(made_chat::Activity::Ended(
+            made_chat::Reason::SignedOut.into(),
+        )));
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let size = egui::vec2(720.0, 480.0);
+        let frame = |workbench: &mut Workbench, events| {
+            workbench.tick(&ctx);
+            workbench_frame_sized(&ctx, workbench, size, events);
+            workbench_frame_sized(&ctx, workbench, size, Vec::new());
+            workbench_frame_sized(&ctx, workbench, size, Vec::new())
+        };
+        let focused = || ctx.memory(|memory| memory.focused());
+        let output = frame(&mut workbench, Vec::new());
+        assert!(text_rect(&output, "is not signed in").is_some());
+        let first = focused();
+        assert!(first.is_some());
+        let control = workbench.desktop_id("switch");
+        let at = ctx.read_response(control).unwrap().rect.center();
+        frame(&mut workbench, click_at(at));
+        crate::desktop::tests::until("asked", || {
+            says.asked() > 0 && workbench.browser().desktop().unwrap().0.is_checked()
+        });
+        frame(&mut workbench, Vec::new());
+        assert_eq!(focused(), Some(workbench.desktop_id("Leave off")));
+        let output = frame(&mut workbench, key_press(egui::Key::Escape));
+        assert!(text_rect(&output, "is not signed in").is_some());
+        assert_eq!(focused(), first);
     }
 
     #[test]
