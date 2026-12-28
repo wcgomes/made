@@ -1106,8 +1106,8 @@ impl Workbench {
                 // What never opened had no permission mode to keep.
                 if !known && chat.conversation.version().is_some() {
                     lines.push(format!(
-                        "{label} does not tell its permission mode. In the terminal it begins \
-                         in the one you configured, which may ask for less than now."
+                        "The permission mode of {label} cannot be kept. In the terminal it \
+                         begins in the one you configured, which may ask for less than now."
                     ));
                 }
             }
@@ -1275,6 +1275,7 @@ impl Workbench {
         let chat = self.modes.chat.as_mut()?;
         self.modes.carried = chat.options_in_use();
         chat.keep = self.modes.carried.clone();
+        chat.view.leave();
         if let Some(stop) = chat.conversation.stop() {
             chat.dispatch(stop);
         }

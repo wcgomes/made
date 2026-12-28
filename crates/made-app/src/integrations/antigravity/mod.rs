@@ -5,6 +5,7 @@ pub(crate) mod follow;
 pub(crate) mod plugin;
 pub(crate) mod tab;
 
+use made_chat::OptionKind;
 use made_remote::sessions::SessionProgram;
 
 use super::{
@@ -44,13 +45,16 @@ impl Integration for Antigravity {
         Some(SessionProgram::Antigravity)
     }
 
-    /// Its options name models and modes differently from its connection, so
-    /// none is passed on.
+    /// Its `--mode` cannot name the default mode of its connection, so no
+    /// mode is passed on.
     fn chat(&self) -> Option<ChatDecl> {
         Some(ChatDecl {
             open: made_chat::antigravity::open,
             process: ChatProcess::OfTab,
-            options: &[],
+            options: &[
+                (OptionKind::Model, "--model"),
+                (OptionKind::Effort, "--effort"),
+            ],
             permission: PermissionScope::Process,
             recorded: None,
         })

@@ -482,6 +482,9 @@ fn a_command_of_the_terminal_offers_the_terminal() {
     assert_eq!(bench.view.draft().0, "/rewind", "the text stays");
     bench.press("Use terminal");
     assert_eq!(bench.intents.last(), Some(&ChatIntent::UseTerminal));
+    bench.view.leave();
+    bench.frames(2);
+    assert!(!bench.has("/rewind works only in the terminal"));
 }
 
 /// *Branch*, as far as this tab has a part in it.

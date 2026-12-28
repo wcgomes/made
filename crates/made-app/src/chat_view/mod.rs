@@ -661,6 +661,11 @@ impl ChatView {
         }
     }
 
+    /// The conversation goes on in the terminal: what was told is over.
+    pub(crate) fn leave(&mut self) {
+        self.rewind.go_on();
+    }
+
     /// Says why there is no branch.
     pub fn branch_failed(&mut self, error: &ChatError) {
         self.rewind.branch_failed(error);
