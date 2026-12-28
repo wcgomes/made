@@ -7334,6 +7334,13 @@ impl Workbench {
         if boost == 0 {
             return;
         }
+        if self.desktop_card_open() {
+            // The card over the terminal takes the keyboard in its place.
+            ctx.data_mut(|data| data.remove::<u8>(boost_id));
+            self.desktop_view.take_keyboard();
+            ctx.request_repaint();
+            return;
+        }
         if let Some(focus_id) = self
             .terminal
             .as_ref()
@@ -7761,6 +7768,26 @@ impl Workbench {
         }
     }
 
+    /// Give the terminal its keyboard focus back after a click in `area`.
+    fn keep_terminal_focus(&self, ui: &Ui, area: egui::Rect) {
+        let clicked = ui.input(|input| {
+            (input.pointer.any_pressed()
+                || input.pointer.any_released()
+                || input.pointer.any_down())
+                && input
+                    .pointer
+                    .interact_pos()
+                    .is_some_and(|pos| area.contains(pos))
+        });
+        let terminal = self.terminal.as_ref();
+        if let Some(id) = terminal
+            .and_then(|terminal| terminal.focus_id())
+            .filter(|_| clicked)
+        {
+            ui.ctx().memory_mut(|memory| memory.request_focus(id));
+        }
+    }
+
     pub(crate) fn terminal_card(&mut self, ui: &mut Ui, layout: &Layout, file_prompt_open: bool) {
         let card_rect = ui.available_rect_before_wrap();
         ui.ctx()
@@ -7797,12 +7824,21 @@ impl Workbench {
         let terminal_error = self.terminal_error.clone();
         let mut terminal = self.terminal.take();
         let browser_button = self.browser_button_rect(card_rect);
+        let desktop_button = self.desktop_button_rect(card_rect, browser_button);
         if let Some(terminal) = terminal.as_mut() {
-            terminal.set_pointer_exclusion(if url_card.is_some() || file_prompt_open {
-                Some(body_rect)
-            } else {
-                browser_button
-            });
+            terminal.set_pointer_exclusion(
+                if url_card.is_some()
+                    || file_prompt_open
+                    || desktop_button.is_some() && self.desktop_card_open()
+                {
+                    Some(body_rect)
+                } else {
+                    match (browser_button, desktop_button) {
+                        (Some(browser), Some(desktop)) => Some(browser.union(desktop)),
+                        (one, other) => one.or(other),
+                    }
+                },
+            );
         }
         let mut output = TerminalUiOutput::default();
         if self.is_remote()
@@ -7849,6 +7885,18 @@ impl Workbench {
         if let Some(rect) = browser_button {
             self.browser_button_ui(ui, rect);
         }
+        if let Some(rect) = desktop_button {
+            self.desktop_button_ui(ui, rect);
+            if terminal_had_focus {
+                self.keep_terminal_focus(ui, rect);
+            }
+            if url_card.is_none() {
+                self.desktop_card_ui(ui, body_rect, layout);
+            }
+        } else {
+            // A card goes with its control.
+            self.desktop_view = Default::default();
+        }
 
         // Drawn over the terminal body after it, so it is on top: showing or
         // hiding it never changes the terminal grid, so the child gets no
@@ -7868,24 +7916,8 @@ impl Workbench {
             // A click on the dialog or its scrim must not cost the terminal
             // its keyboard focus: the dialog's controls take it only for the
             // click, and typing keeps going to the terminal.
-            let dialog_pointer = ui.input(|input| {
-                (input.pointer.any_pressed()
-                    || input.pointer.any_released()
-                    || input.pointer.any_down())
-                    && input
-                        .pointer
-                        .interact_pos()
-                        .is_some_and(|pos| body_rect.contains(pos))
-            });
-            if terminal_had_focus && dialog_pointer {
-                if let Some(terminal_id) = self
-                    .terminal
-                    .as_ref()
-                    .and_then(|terminal| terminal.focus_id())
-                {
-                    ui.ctx()
-                        .memory_mut(|memory| memory.request_focus(terminal_id));
-                }
+            if terminal_had_focus {
+                self.keep_terminal_focus(ui, body_rect);
             }
         }
 
@@ -9131,7 +9163,7 @@ const URL_DIALOG_URL_MAX_HEIGHT: f32 = 180.0;
 /// Inner padding of the full-URL block.
 const URL_DIALOG_URL_PADDING: f32 = 8.0;
 /// Dims the pane behind the dialog, like the floating shadows' black.
-const URL_DIALOG_SCRIM: Color32 = Color32::from_black_alpha(120);
+pub(crate) const URL_DIALOG_SCRIM: Color32 = Color32::from_black_alpha(120);
 const URL_DIALOG_REASON: &str = "Widen the pane to review this link";
 
 /// The laid-out dialog for one frame.

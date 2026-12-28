@@ -77,6 +77,16 @@ class CheckWindowsImportsTest(unittest.TestCase):
         sample = dumpbin("agent-browser.exe", "msvcrt.dll").replace("\n", "\r\n")
         self.assertEqual(check.violations(sample), [])
 
+    def test_the_scaling_api_set_is_only_for_the_pinned_desktop_tool(self) -> None:
+        dll = "api-ms-win-shcore-scaling-l1-1-1.dll"
+        for binary, bad in (("agent-desktop.exe", []), ("made-desktop.exe", [dll]), ("agent-browser.exe", [dll])):
+            with self.subTest(binary=binary):
+                sample = dumpbin(binary, "KERNEL32.dll", dll)
+                self.assertEqual(check.violations(sample), bad)
+                self.assertEqual(self.run_cli(sample).returncode, 1 if bad else 0)
+        also = dumpbin("agent-desktop.exe", dll, "msvcrt.dll", "VCRUNTIME140.dll")
+        self.assertEqual(check.violations(also), ["msvcrt.dll", "VCRUNTIME140.dll"])
+
     def test_unknown_dll_fails(self) -> None:
         sample = dumpbin("made-askpass.exe", "kernel32.dll", "libssl-3-x64.dll")
         self.assertEqual(check.violations(sample), ["libssl-3-x64.dll"])

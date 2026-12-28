@@ -8,7 +8,7 @@ Because the CLI is pinned, the agent's [skill](../../plugins/made-browser/SKILL.
 
 1. Read the [changelog](https://github.com/vercel-labs/agent-browser/blob/main/CHANGELOG.md) from the pinned version on. Look for changes to the commands in the skill and to the [undocumented details](#undocumented-details-made-relies-on) below.
 2. Set `version` and the hashes in that file. GitHub publishes each asset's digest: `gh api repos/vercel-labs/agent-browser/releases/tags/v<version> --jq '.assets[] | .name + " " + .digest'`.
-3. Regenerate the licenses with [`browser-notices.py`](../../.github/scripts/browser-notices.py), whose header has the command, and commit [`THIRD-PARTY-NOTICES-browser.txt`](../../THIRD-PARTY-NOTICES-browser.txt). `check-versions.py` fails while it names another version. Look at the components printed as having no license text.
+3. Regenerate the licenses with [`browser-notices.py`](../../.github/scripts/browser-notices.py), whose header has the command, and commit [`third-party/agent-browser.txt`](../../third-party/agent-browser.txt), with the new version in [`THIRD-PARTY-NOTICES.md`](../../THIRD-PARTY-NOTICES.md). `check-versions.py` fails while it names another version. Look at the components printed as having no license text.
 4. Build the workspace, run `scripts/stage-browser.sh`, then the tests, including the ones that drive the real CLI and Chrome: `cargo test -p made-app --lib browser -- --include-ignored`.
 5. Review the skill:
    - Run every command it contains against a local page that logs to the console, throws, has a form and makes a failing request. Compare with `--help` for renamed flags.

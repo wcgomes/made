@@ -162,7 +162,9 @@ mod macos {
 
     pub fn a_script_without_an_interpreter_line_runs_with_sh() {
         let temp = tempfile::tempdir().unwrap();
-        let path = script(temp.path(), "echo \"ran $1\"\n");
+        // It stays until it was read: what a child that ended wrote was once
+        // gone on a runner.
+        let path = script(temp.path(), "echo \"ran $1\"\nexec sleep 60\n");
         let session = host_platform().spawn_pty(&request(&path, &["it"])).unwrap();
         Output::of(&*session).until("ran it");
         session.terminate().unwrap();
@@ -179,10 +181,13 @@ mod macos {
     pub fn a_child_still_starts_when_the_own_program_is_gone_or_another() {
         let own = std::env::current_exe().unwrap();
         let starts = || {
+            // It stays, as the script above.
+            let program = "$| = 1; print \"started\"; sleep 60";
             let session = host_platform()
-                .spawn_pty(&request(Path::new("/bin/echo"), &["started"]))
+                .spawn_pty(&request(Path::new("/usr/bin/perl"), &["-e", program]))
                 .unwrap();
             Output::of(&*session).until("started");
+            session.terminate().unwrap();
         };
         std::fs::remove_file(&own).unwrap();
         starts();

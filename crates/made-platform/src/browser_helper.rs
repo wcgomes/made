@@ -1,83 +1,24 @@
 //! The `made-browser` helper, which an agent runs to use the browser of its
 //! conversation.
 //!
-//! It comes with the skill of each agent and trusts nothing that the
-//! environment says about a browser: it names its conversation to the running
-//! Mades ([`crate::browser_endpoint`]) and becomes the browser CLI with the
-//! settings that the right one answers. Arguments, streams and exit codes are
-//! those of the CLI. When there is no answer to act on, it prints one sentence
-//! for the agent and exits with [`EXIT_TRY_AGAIN`] or [`EXIT_REFUSED`].
-//!
-//! The file [`AGENT_FILE`] beside the executable has two words: the key of the
-//! agent's integration, and the variable that names the conversation. No other
-//! agent's variable is looked at, because a program can inherit one.
-use crate::browser_endpoint::{
-    instances, is_browser_variable, nobody_listens, Answer, Claim, Instance, Received, Request,
-};
-use crate::process::process_ancestors;
-use crate::{AppPaths, PathsInputs, PlatformFamily};
+//! What it does with a command is in [`crate::agent_helper`]. Here is what is
+//! said about a browser, which commands need none, and what Chrome needs.
+#[cfg(windows)]
+use crate::agent_helper::{run_to_end, Launch};
+use crate::agent_helper::{try_again, Helper, Need, Stop, Texts};
+use crate::browser_endpoint::Tool;
 use std::{
     ffi::{OsStr, OsString},
-    io::{self, Write},
+    io,
     path::{Path, PathBuf},
     process::{Command, Output},
-    sync::mpsc,
-    thread,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, SystemTime},
 };
 
-/// Beside the helper: which agent it belongs to.
-pub const AGENT_FILE: &str = "agent";
-/// Not now: Made waits for the user or did not answer.
-pub const EXIT_TRY_AGAIN: i32 = 75;
-/// This command gets no browser.
-pub const EXIT_REFUSED: i32 = 77;
-/// How long a Made has to answer with its claim.
-pub const CLAIM_LIMIT: Duration = Duration::from_secs(5);
+pub use crate::agent_helper::{AGENT_FILE, CLAIM_LIMIT, EXIT_REFUSED, EXIT_TRY_AGAIN};
 
 /// How long after its start a browser can still drop a page.
 const STARTING: Duration = Duration::from_secs(5);
-const MAX_ANCESTORS: usize = 32;
-const MAX_CONVERSATION_BYTES: usize = 512;
-/// Most of a reason from Made that is shown, in characters.
-const MAX_REASON: usize = 500;
-
-/// How long the helper waits.
-struct Limits {
-    /// For the claims of all Mades.
-    claim: Duration,
-    /// For the other claims, once a Made that knows the conversation answered.
-    others: Duration,
-    /// For everything, so that the agent's own limit does not end the command.
-    total: Duration,
-}
-
-const LIMITS: Limits = Limits {
-    claim: CLAIM_LIMIT,
-    others: Duration::from_millis(300),
-    total: Duration::from_secs(90),
-};
-
-/// Why the CLI does not run: what the agent reads, and the exit code.
-#[derive(Debug, PartialEq, Eq)]
-struct Stop {
-    code: i32,
-    message: String,
-}
-
-fn refused(message: &str) -> Stop {
-    Stop {
-        code: EXIT_REFUSED,
-        message: message.to_owned(),
-    }
-}
-
-fn try_again(message: &str) -> Stop {
-    Stop {
-        code: EXIT_TRY_AGAIN,
-        message: message.to_owned(),
-    }
-}
 
 const NO_MADE: &str = "This session has no browser: it needs a running Made that shows this \
     conversation in a tab.";
@@ -102,76 +43,41 @@ const NOT_SENT: &str =
 const NO_ANSWER: &str = "Made did not answer: run this command again, and tell the user if it \
     keeps failing.";
 
-/// The CLI to run and the variables it gets.
-#[derive(Debug, PartialEq, Eq)]
-struct Launch {
-    cli: PathBuf,
-    env: Vec<(OsString, OsString)>,
-}
+const BROWSER: Helper = Helper {
+    tool: Tool::Browser,
+    texts: Texts {
+        no_made: NO_MADE,
+        unknown: UNKNOWN,
+        unnamed: UNNAMED,
+        sandbox: SANDBOX,
+        other_version: OTHER_VERSION,
+        incomplete: INCOMPLETE,
+        no_cli: NO_CLI,
+        not_ready: NOT_READY,
+        // Only the Made of an SSH tab may lack it.
+        absent: || try_again(NOT_SENT),
+        no_answer: NO_ANSWER,
+    },
+    // With it the CLI turns Chrome's sandbox off.
+    removed: &["CI"],
+    rules,
+    allowed: || Ok(()),
+    #[cfg(windows)]
+    run: run_cli,
+};
 
 /// The whole program. Returns its exit code, unless the CLI took its place.
 #[must_use]
 pub fn run() -> i32 {
-    let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let stop = match launch(&arguments) {
-        Ok(launch) => match become_cli(&launch, &arguments) {
-            Ok(code) => return code,
-            Err(_) => refused(NO_CLI),
-        },
-        Err(stop) => stop,
-    };
-    let _ = writeln!(io::stderr(), "{}", stop.message);
-    stop.code
+    BROWSER.run()
 }
 
-fn launch(arguments: &[OsString]) -> Result<Launch, Stop> {
-    let data_dir = data_dir().ok_or_else(|| refused(NO_MADE))?;
-    if needs_no_browser(arguments) {
-        return any_cli(&data_dir, LIMITS.claim);
-    }
-    let started = Instant::now();
-    let (agent, variable) = std::env::current_exe()
-        .ok()
-        .and_then(|own| std::fs::read_to_string(own.with_file_name(AGENT_FILE)).ok())
-        .and_then(|content| parse_agent(&content))
-        .ok_or_else(|| refused(INCOMPLETE))?;
-    let request = Request {
-        agent,
-        conversation: std::env::var_os(variable)
-            .and_then(conversation)
-            .ok_or_else(|| refused(UNNAMED))?,
-        ancestors: process_ancestors(std::process::id(), MAX_ANCESTORS),
-    };
-    ask(&data_dir, &request, started, &LIMITS)
-}
-
-/// The data folder of Made. A plugin folder for development has no part in it
-/// and could make the whole answer fail.
-fn data_dir() -> Option<PathBuf> {
-    let mut inputs = PathsInputs::from_env(PlatformFamily::current());
-    inputs.plugin_override = None;
-    AppPaths::resolve(&inputs).ok().map(|paths| paths.data_dir)
-}
-
-fn parse_agent(content: &str) -> Option<(String, String)> {
-    let mut words = content.split_whitespace();
-    let (agent, variable) = (words.next()?, words.next()?);
-    let plain = |word: &str, extra: u8| {
-        word.len() <= 128
-            && word
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == extra)
-    };
-    (words.next().is_none() && plain(agent, b'-') && plain(variable, b'_'))
-        .then(|| (agent.to_owned(), variable.to_owned()))
-}
-
-fn conversation(value: OsString) -> Option<String> {
-    let value = value.into_string().ok()?;
-    (!value.is_empty()
-        && value.len() <= MAX_CONVERSATION_BYTES
-        && !value.chars().any(char::is_control))
-    .then_some(value)
+fn rules(arguments: &[OsString]) -> Result<Need, Stop> {
+    Ok(if needs_no_browser(arguments) {
+        Need::Cli
+    } else {
+        Need::Conversation { application: None }
+    })
 }
 
 /// Whether the CLI answers this without a browser. In doubt it does not: then
@@ -192,163 +98,20 @@ fn needs_no_browser(arguments: &[OsString]) -> bool {
         .any(|pair| asks(&pair[1]) && !pair[0].as_encoded_bytes().starts_with(b"-"))
 }
 
-/// The CLI of any running Made, for a command that needs no browser.
-fn any_cli(data_dir: &Path, timeout: Duration) -> Result<Launch, Stop> {
-    let mut mades = instances(data_dir).map_err(|error| unreadable(&error))?;
-    mades.retain(|made| !made.has_ended(timeout));
-    let running = !mades.is_empty();
-    mades
-        .into_iter()
-        .find(|made| made.cli.is_file())
-        .map(|made| Launch {
-            cli: made.cli,
-            env: Vec::new(),
-        })
-        // Only the Made of an SSH tab may lack it.
-        .ok_or_else(|| {
-            if running {
-                try_again(NOT_SENT)
-            } else {
-                refused(NO_MADE)
-            }
-        })
-}
-
-fn unreadable(error: &io::Error) -> Stop {
-    if error.kind() == io::ErrorKind::PermissionDenied {
-        refused(SANDBOX)
-    } else {
-        refused(NO_MADE)
-    }
-}
-
-/// Find the Made that knows the conversation best, and ask it.
-fn ask(
-    data_dir: &Path,
-    request: &Request,
-    started: Instant,
-    limits: &Limits,
-) -> Result<Launch, Stop> {
-    let mades = instances(data_dir).map_err(|error| unreadable(&error))?;
-    let best = best_claim(&claims(&mades, request, limits))?;
-    let left = limits.total.saturating_sub(started.elapsed());
-    match mades[best].command(request, left) {
-        Ok(Received::Answer(Answer::Run { cli, env })) => Ok(Launch { cli, env }),
-        Ok(Received::Answer(Answer::Refused(reason))) => Err(refused(&one_line(&reason))),
-        Ok(Received::Answer(Answer::NotReady(reason))) => Err(try_again(&one_line(&reason))),
-        Ok(Received::Answer(Answer::Unknown)) => Err(refused(UNKNOWN)),
-        Ok(Received::OtherVersion) => Err(refused(OTHER_VERSION)),
-        Err(error) => Err(match error.kind() {
-            io::ErrorKind::PermissionDenied => refused(SANDBOX),
-            io::ErrorKind::TimedOut => try_again(NOT_READY),
-            _ => try_again(NO_ANSWER),
-        }),
-    }
-}
-
-/// Text of Made as one bounded line of the terminal.
-fn one_line(reason: &str) -> String {
-    reason
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .take(MAX_REASON)
-        .collect()
-}
-
-type Claimed = io::Result<Received<Claim>>;
-
-/// Ask all `mades` at once. One that knows the conversation answers at once,
-/// and one that does not may wait for it to appear: so the first claim of the
-/// former kind leaves the others little time.
-fn claims(mades: &[Instance], request: &Request, limits: &Limits) -> Vec<Claimed> {
-    let mut claims: Vec<Claimed> = mades
-        .iter()
-        .map(|_| Err(io::ErrorKind::TimedOut.into()))
-        .collect();
-    let (sender, answers) = mpsc::channel();
-    for (index, made) in mades.iter().enumerate() {
-        let (sender, made, request) = (sender.clone(), made.clone(), request.clone());
-        let limit = limits.claim;
-        thread::spawn(move || {
-            let _ = sender.send((index, made.claim(&request, limit)));
-        });
-    }
-    drop(sender);
-    let mut until = Instant::now() + limits.claim;
-    while let Ok((index, claim)) =
-        answers.recv_timeout(until.saturating_duration_since(Instant::now()))
-    {
-        if matches!(
-            claim,
-            Ok(Received::Answer(Claim::HasBrowser | Claim::Shown { .. }))
-        ) {
-            until = until.min(Instant::now() + limits.others);
-        }
-        claims[index] = claim;
-    }
-    claims
-}
-
-/// The place of the strongest claim, the first of equal ones.
-fn best_claim(claims: &[Claimed]) -> Result<usize, Stop> {
-    // A Made that may not be asked could be the right one. No other route is
-    // tried around a sandbox.
-    let blocked = |claim: &Claimed| matches!(claim, Err(error) if error.kind() == io::ErrorKind::PermissionDenied);
-    if claims.iter().any(blocked) {
-        return Err(refused(SANDBOX));
-    }
-    let strength = |claim: &Claimed| match claim {
-        Ok(Received::Answer(Claim::HasBrowser)) => Some((0, Duration::ZERO, 0)),
-        Ok(Received::Answer(Claim::Shown { ago })) => Some((1, *ago, 0)),
-        Ok(Received::Answer(Claim::Ancestor { distance })) => Some((2, Duration::ZERO, *distance)),
-        _ => None,
-    };
-    let best = claims
-        .iter()
-        .enumerate()
-        .filter_map(|(index, claim)| Some((strength(claim)?, index)))
-        .min();
-    if let Some((_, index)) = best {
-        return Ok(index);
-    }
-    let any = |test: fn(&Claimed) -> bool| claims.iter().any(test);
-    Err(
-        if any(|claim| matches!(claim, Ok(Received::OtherVersion))) {
-            refused(OTHER_VERSION)
-        } else if any(|claim| matches!(claim, Err(error) if !nobody_listens(error))) {
-            try_again(NO_ANSWER)
-        } else if any(Result::is_ok) {
-            refused(UNKNOWN)
-        } else {
-            refused(NO_MADE)
-        },
-    )
-}
-
-/// Run the CLI in place of this process. Returns only when that failed.
-#[cfg(unix)]
-fn become_cli(launch: &Launch, arguments: &[OsString]) -> io::Result<i32> {
-    use std::os::unix::process::CommandExt;
-    Err(command(launch, arguments).exec())
-}
-
-/// Run the CLI and return its exit code.
 #[cfg(windows)]
-fn become_cli(launch: &Launch, arguments: &[OsString]) -> io::Result<i32> {
-    keep_own_streams();
-    let mut command = command(launch, arguments);
+fn run_cli(launch: &Launch, arguments: &[OsString], mut command: Command) -> io::Result<i32> {
+    use std::io::Write;
     let opens = |argument: &OsString| ["open", "goto", "navigate"].iter().any(|it| argument == it);
-    if arguments.iter().any(opens) {
-        let output = output_with_repeat(
-            command.stdin(std::process::Stdio::inherit()),
-            folder(launch),
-        )?;
-        let _ = io::stdout().write_all(&output.stdout);
-        let _ = io::stderr().write_all(&output.stderr);
-        return Ok(output.status.code().unwrap_or(EXIT_TRY_AGAIN));
+    if !arguments.iter().any(opens) {
+        return run_to_end(command);
     }
-    let status = command.status()?;
-    Ok(status.code().unwrap_or(EXIT_TRY_AGAIN))
+    let output = output_with_repeat(
+        command.stdin(std::process::Stdio::inherit()),
+        folder(launch),
+    )?;
+    let _ = io::stdout().write_all(&output.stdout);
+    let _ = io::stderr().write_all(&output.stderr);
+    Ok(output.status.code().unwrap_or(EXIT_TRY_AGAIN))
 }
 
 /// The folder of the browser of `launch`.
@@ -403,44 +166,12 @@ pub fn output_with_repeat(command: &mut Command, folder: &Path) -> io::Result<Ou
     Ok(output)
 }
 
-/// The CLI gets copies of this process's streams. The originals must not reach
-/// it as well: it would pass them on to its background process, and an agent
-/// that reads the output would wait until the browser closes.
-#[cfg(windows)]
-fn keep_own_streams() {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
-    let streams = [
-        io::stdin().as_raw_handle(),
-        io::stdout().as_raw_handle(),
-        io::stderr().as_raw_handle(),
-    ];
-    for stream in streams.into_iter().filter(|stream| !stream.is_null()) {
-        // SAFETY: the handle is this process's own and stays open. When it
-        // fails, the stream is only passed on as before.
-        unsafe {
-            SetHandleInformation(stream.cast(), HANDLE_FLAG_INHERIT, 0);
-        }
-    }
-}
-
-fn command(launch: &Launch, arguments: &[OsString]) -> Command {
-    let mut command = Command::new(&launch.cli);
-    command.args(arguments);
-    for (name, _) in std::env::vars_os().filter(|(name, _)| is_browser_variable(name)) {
-        command.env_remove(name);
-    }
-    // With it the CLI turns Chrome's sandbox off.
-    command.env_remove("CI");
-    command.envs(launch.env.iter().map(|(name, value)| (name, value)));
-    command
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::browser_endpoint::{Endpoint, Incoming};
-    use std::sync::Arc;
+    use crate::agent_helper::{conversation, parse_agent, refused, Claimed, Launch, Limits};
+    use crate::browser_endpoint::{Answer, Claim, Endpoint, Incoming, Received, Request};
+    use std::{sync::mpsc, sync::Arc, thread, time::Instant};
 
     /// For questions that are all answered, however busy the machine is.
     const PATIENT: Limits = Limits {
@@ -458,7 +189,8 @@ mod tests {
 
     impl Made {
         fn start(data_dir: &Path, claim: Option<Claim>, answer: Option<Answer>) -> Self {
-            let endpoint = Arc::new(Endpoint::publish(data_dir, Path::new("/cli")).unwrap());
+            let endpoint =
+                Arc::new(Endpoint::publish(data_dir, Tool::Browser, Path::new("/cli")).unwrap());
             let (asked, commands) = mpsc::channel();
             let own = Arc::clone(&endpoint);
             thread::spawn(move || {
@@ -497,8 +229,26 @@ mod tests {
         Request {
             agent: "claude-code".to_owned(),
             conversation: "abc-123".to_owned(),
+            application: None,
             ancestors: vec![30, 20],
         }
+    }
+
+    fn ask(
+        data_dir: &Path,
+        request: &Request,
+        started: Instant,
+        limits: &Limits,
+    ) -> Result<Launch, Stop> {
+        BROWSER.ask(data_dir, request, started, limits)
+    }
+
+    fn any_cli(data_dir: &Path, timeout: Duration) -> Result<Launch, Stop> {
+        BROWSER.any_cli(data_dir, timeout)
+    }
+
+    fn best_claim(claims: &[Claimed]) -> Result<usize, Stop> {
+        BROWSER.best_claim(claims)
     }
 
     fn run_with(name: &str) -> Answer {
@@ -525,11 +275,11 @@ mod tests {
         ];
         for (answer, stop) in cases {
             let data = tempfile::tempdir().unwrap();
-            let _made = Made::start(data.path(), Some(Claim::HasBrowser), Some(answer));
+            let _made = Made::start(data.path(), Some(Claim::InUse), Some(answer));
             assert_eq!(ask_all(data.path()), Err(stop));
         }
         let data = tempfile::tempdir().unwrap();
-        let made = Made::start(data.path(), Some(Claim::HasBrowser), Some(run_with("a")));
+        let made = Made::start(data.path(), Some(Claim::InUse), Some(run_with("a")));
         assert_eq!(session(ask_all(data.path())), "a");
         assert_eq!(made.commands.try_iter().collect::<Vec<_>>(), [request()]);
     }
@@ -550,7 +300,7 @@ mod tests {
         };
         let above = |distance| Claim::Ancestor { distance };
         let order = [
-            Claim::HasBrowser,
+            Claim::InUse,
             shown(1),
             shown(60),
             above(0),
@@ -591,7 +341,7 @@ mod tests {
         let ask = |limits| ask(data.path(), &request(), Instant::now(), limits);
         assert_eq!(ask(&short), Err(try_again(NO_ANSWER)));
         assert_eq!(nobody.asked(), 0);
-        let _knows = Made::start(data.path(), Some(Claim::HasBrowser), Some(run_with("a")));
+        let _knows = Made::start(data.path(), Some(Claim::InUse), Some(run_with("a")));
         let started = Instant::now();
         let launch = ask(&Limits {
             others: Duration::from_millis(100),
@@ -612,7 +362,7 @@ mod tests {
     #[test]
     fn a_command_that_stays_open_ends_at_the_limit_and_made_notices() {
         let data = tempfile::tempdir().unwrap();
-        let endpoint = Endpoint::publish(data.path(), Path::new("/cli")).unwrap();
+        let endpoint = Endpoint::publish(data.path(), Tool::Browser, Path::new("/cli")).unwrap();
         let short = Limits {
             total: Duration::from_millis(1500),
             ..PATIENT
@@ -623,7 +373,7 @@ mod tests {
             let Some(Incoming::Claim(_, reply)) = endpoint.next() else {
                 panic!("no claim is asked");
             };
-            reply.send(Claim::HasBrowser);
+            reply.send(Claim::InUse);
             let Some(Incoming::Command(_, open)) = endpoint.next() else {
                 panic!("no command is asked");
             };
@@ -648,11 +398,11 @@ mod tests {
     #[test]
     fn a_made_that_quits_while_a_command_waits_ends_the_wait() {
         let data = tempfile::tempdir().unwrap();
-        let endpoint = Endpoint::publish(data.path(), Path::new("/cli")).unwrap();
+        let endpoint = Endpoint::publish(data.path(), Tool::Browser, Path::new("/cli")).unwrap();
         thread::scope(|scope| {
             let helper = scope.spawn(|| ask_all(data.path()));
             if let Some(Incoming::Claim(_, reply)) = endpoint.next() {
-                reply.send(Claim::HasBrowser);
+                reply.send(Claim::InUse);
             }
             drop(endpoint.next());
             assert_eq!(helper.join().unwrap(), Err(try_again(NO_ANSWER)));
@@ -664,8 +414,8 @@ mod tests {
     fn a_forbidden_connection_or_folder_is_the_sandbox() {
         use std::os::unix::fs::PermissionsExt;
         let data = tempfile::tempdir().unwrap();
-        let knows = Made::start(data.path(), Some(Claim::HasBrowser), Some(run_with("a")));
-        let blocked = Made::start(data.path(), Some(Claim::HasBrowser), Some(run_with("b")));
+        let knows = Made::start(data.path(), Some(Claim::InUse), Some(run_with("a")));
+        let blocked = Made::start(data.path(), Some(Claim::InUse), Some(run_with("b")));
         let forbid = |path: &Path, mode| {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
         };
@@ -701,8 +451,8 @@ mod tests {
             answer(&[
                 Ok(Received::OtherVersion),
                 ended(),
-                Ok(Received::Answer(Claim::HasBrowser)),
-                Ok(Received::Answer(Claim::HasBrowser)),
+                Ok(Received::Answer(Claim::InUse)),
+                Ok(Received::Answer(Claim::InUse)),
             ]),
             Ok(2)
         );

@@ -1,15 +1,18 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   BROWSER_ENTRY,
+  DESKTOP_ENTRY,
   browserInstruction,
   createBrowserNote,
   createIntegration,
+  desktopInstruction,
   findBrowserSkill,
+  findDesktopSkill,
   type BrowserClient,
   type TuiPluginContext,
 } from "../src/integration.ts";
@@ -88,6 +91,93 @@ test("the integration tells each conversation once, when it is on screen", async
     );
   } finally {
     dispose();
+  }
+});
+
+const DESKTOP = "/made/plugins/opencode-made/skills/made-desktop/SKILL.md";
+
+/** Starts the integration of one conversation on screen, without a bridge. */
+function onScreen(
+  create: typeof createIntegration,
+  session: ReturnType<typeof fake>["session"],
+  files: { browserSkill?: string; desktopSkill?: string },
+): () => void {
+  const context = {
+    client: { session },
+    options: {
+      made: {
+        bridgeUrl: "ws://127.0.0.1:9",
+        token: "x".repeat(64),
+        paneId: "pane-1",
+        protocolVersion: PROTOCOL_VERSION,
+        appVersion: "0.1.0-test",
+      },
+    },
+    ui: {
+      tabs: { enabled: () => true, list: () => [{ sessionID: "ses_a", title: "A", active: true }] },
+      toast: { show: () => {} },
+    },
+    data: { session: { get: () => undefined } },
+  } as unknown as TuiPluginContext;
+  return create(context, (fn) => fn(), {}, files);
+}
+
+test("a package with both skills tells the conversation of each", () => {
+  const { puts, session } = fake();
+  onScreen(createIntegration, session, { browserSkill: SKILL, desktopSkill: DESKTOP })();
+  assert.deepEqual(puts, [
+    { sessionID: "ses_a", key: BROWSER_ENTRY, value: browserInstruction(SKILL) },
+    { sessionID: "ses_a", key: DESKTOP_ENTRY, value: desktopInstruction(DESKTOP) },
+  ]);
+  assert.equal(DESKTOP_ENTRY, "made-desktop");
+  const text = desktopInstruction(DESKTOP);
+  assert.ok(text.includes(JSON.stringify(DESKTOP)));
+  assert.ok(text.split(/(?<=\.)\s+(?=[A-Z])/).length <= 3);
+});
+
+test("a package with only the browser's skill says nothing of the desktop", () => {
+  const { puts, session } = fake();
+  onScreen(createIntegration, session, { browserSkill: SKILL })();
+  assert.deepEqual(
+    puts.map((put) => put.key),
+    [BROWSER_ENTRY],
+  );
+});
+
+test("a failing call for one entry does not stop the other", async () => {
+  for (const outcome of ["reject", "throw"] as const) {
+    const { puts, session } = fake([outcome]);
+    const dispose = onScreen(createIntegration, session, {
+      browserSkill: SKILL,
+      desktopSkill: DESKTOP,
+    });
+    await wait(0);
+    assert.deepEqual(
+      puts.map((put) => put.key),
+      [BROWSER_ENTRY, DESKTOP_ENTRY],
+    );
+    dispose();
+  }
+});
+
+test("the integration finds the desktop skill of its own package", async () => {
+  const root = mkdtempSync(join(tmpdir(), "made-plugin-"));
+  try {
+    assert.equal(findDesktopSkill(pathToFileURL(join(root, "tui.ts")).href), undefined);
+    cpSync(new URL("../src/", import.meta.url), join(root, "src"), { recursive: true });
+    const folder = join(root, "skills", "made-desktop");
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, "SKILL.md"), "");
+    const packaged = await import(pathToFileURL(join(root, "src", "integration.ts")).href);
+    const { puts, session } = fake();
+    onScreen(packaged.createIntegration, session, {})();
+    assert.deepEqual(
+      puts.map((put) => put.key),
+      [DESKTOP_ENTRY],
+    );
+    assert.ok(String(puts[0]?.value).includes("made-desktop"));
+  } finally {
+    rmSync(root, { recursive: true });
   }
 });
 

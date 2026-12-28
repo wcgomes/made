@@ -64,6 +64,18 @@ Made keeps the terminal at the center and puts what you need around it: files, g
   </tr>
   <tr>
     <td width="50%" valign="top">
+      <img src=".github/assets/readme/desktop.gif" alt="A click on the computer icon turns Agent Desktop on. The agent is asked to write in TextEdit, the icon says that TextEdit is in use by the agent, and the agent replies that the text is written">
+      <h3>Let your agent use your apps</h3>
+      Computer use for any of your agents. Ask, and it works in your native apps. What it can do varies between systems.
+    </td>
+    <td width="50%" valign="top">
+      <img src=".github/assets/readme/desktop-permission.png" alt="The card that asks whether to allow Made to control applications, with the buttons Open settings and Leave off">
+      <h3>Only when you say so</h3>
+      Off until you turn it on, one session at a time. Made tells you what the permission means before you give it.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
       <img src=".github/assets/readme/tabs-reorder.gif" alt="Switching between an agent tab and a terminal tab, and dragging the terminal to a new position">
       <h3>Tabs in the order you like</h3>
       Switch with a click and drag to reorder. The explorer switches with the tab.
@@ -117,14 +129,6 @@ Made keeps the terminal at the center and puts what you need around it: files, g
 Antigravity, Claude Code, Codex, Grok Build and OpenCode v2 are integrated: status, titles, sessions and folder follow. Any other terminal agent runs normally in a tab.
 
 To follow them, Made adds a small status plugin to Antigravity, Codex and Grok Build when it finds them. Codex asks you to approve it once.
-
-### A browser you share with your agent
-
-Every agent conversation can have its own browser, beside the terminal. The agent opens and tests pages in it, and you see and use the same page. Nothing to configure: it starts when first used, and Made asks before it downloads Chrome for Testing, or uses the Chrome you have.
-
-In an SSH tab the browser runs on the server, so `localhost` is the server's. It uses the Chrome or Chromium installed there or, if there is none, Made asks before the server downloads Chrome for Testing. No port is opened: the page comes through the same SSH connection.
-
-To show what is wrong, comment on the page: click an element or drag over an area, write what you want, and Made adds one marked image and your comments to the message. You send it.
 
 ### Also nice to have
 
@@ -196,13 +200,14 @@ Linux needs a few system packages first. See [BUILDING.md](BUILDING.md) for thos
 
 Made is built on the work of others. Thank you to:
 
-- **Browser:** [agent-browser](https://github.com/vercel-labs/agent-browser) by Vercel Labs (Apache-2.0), with its [notices](THIRD-PARTY-NOTICES-browser.txt).
-- **File icons:** [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme) by Material Extensions ([MIT](crates/made-app/assets/material-icons/LICENSE)).
-- **Fonts:** [Inter](https://github.com/rsms/inter) ([OFL](crates/made-app/assets/document-fonts/LICENSE-Inter)), [Iosevka](https://github.com/be5invis/Iosevka) ([OFL](crates/made-app/assets/terminal-font/LICENSE-Iosevka)) and [DejaVu](https://github.com/dejavu-fonts/dejavu-fonts) ([license](crates/made-app/assets/terminal-font/LICENSE-DejaVu)).
-- **Code in the file view:** [syntect](https://github.com/trishume/syntect) highlights it, with grammars collected by [bat](https://github.com/sharkdp/bat) ([licenses](crates/made-explorer/assets/syntaxes/LICENSES.md)).
+- **Browser:** [agent-browser](https://github.com/vercel-labs/agent-browser) by Vercel Labs.
+- **Desktop control:** [agent-desktop](https://github.com/vercel-labs/agent-desktop) by Vercel Labs.
+- **File icons:** [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme) by Material Extensions.
+- **Fonts:** [Inter](https://github.com/rsms/inter), [Iosevka](https://github.com/be5invis/Iosevka) and [DejaVu](https://github.com/dejavu-fonts/dejavu-fonts).
+- **Code in the file view:** [syntect](https://github.com/trishume/syntect) highlights it, with grammars collected by [bat](https://github.com/sharkdp/bat).
 - **Interface, terminal and updates:** [egui](https://github.com/emilk/egui), [Alacritty](https://github.com/alacritty/alacritty)'s terminal library and [Velopack](https://github.com/velopack/velopack).
 
-[Cargo.lock](Cargo.lock) lists every Rust library. The names and logos of the agents belong to their owners, and Made is not affiliated with them.
+Their licenses are in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). The names and logos of the agents belong to their owners, and Made is not affiliated with them.
 
 ## License
 

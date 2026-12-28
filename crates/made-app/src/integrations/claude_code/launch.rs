@@ -97,3 +97,25 @@ pub const fn claude_plugin_dirs_separator(family: PlatformFamily) -> char {
         PlatformFamily::Windows => ';',
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Claude Code loads the package where it is, so its `skills/` folder needs
+    /// nothing more from Made.
+    #[test]
+    fn the_launch_names_the_whole_package() {
+        // Absolute on every system.
+        let package = std::env::temp_dir().join("plugins/claude-code-made");
+        let target = TerminalTarget::Tui(CLAUDE_CODE);
+        let launch = claude_launch_env(target, Some(&package), None, None);
+        assert_eq!(
+            launch.env,
+            [(
+                OsString::from(CLAUDE_CODE_PLUGIN_DIRS_ENV),
+                package.into_os_string()
+            )]
+        );
+    }
+}

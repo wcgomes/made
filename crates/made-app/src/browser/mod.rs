@@ -19,6 +19,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine as _;
 use eframe::egui;
+use made_platform::browser_endpoint::Tool;
 use made_platform::browser_folder::Folder;
 use made_platform::{AppPaths, PlatformFamily};
 use made_remote::browser_link::{BrowserInfo, Door, PanelLink};
@@ -52,13 +53,13 @@ use pages::*;
 pub(crate) use pool::Known;
 #[cfg(test)]
 pub(crate) use pool::Places;
-use pool::TabId;
-pub(crate) use pool::{end_all, Conversation, Pool};
+pub(crate) use pool::{end_all, Conversation, Pool, TabId};
 pub(crate) use server::ServerQuestion;
 use server::{Host, Line, ServerBrowser};
 use session::*;
 use stream::*;
 use tasks::*;
+pub(crate) use view::{BUTTON_INSET, BUTTON_SIDE, DOT_RADIUS};
 #[cfg(test)]
 pub(crate) use viewport::VIEWPORT_SETTLE;
 use viewport::*;
@@ -284,6 +285,24 @@ fn still_in_use(since: Duration, answering: bool) -> bool {
     since < if answering { IN_USE_ANSWERING } else { IN_USE }
 }
 
+/// Whether an agent still uses what its last command came to at `used`.
+/// `answering` tells whether it is at work, if known. Also returns that command
+/// once its answer ended, to be passed as `answered` from then on: a later
+/// answer may not use it.
+pub(crate) fn in_use(
+    used: Option<Instant>,
+    answered: Option<Instant>,
+    answering: impl FnOnce() -> Option<bool>,
+) -> (bool, Option<Instant>) {
+    let Some(used) = used.filter(|at| at.elapsed() < IN_USE_ANSWERING) else {
+        return (false, None);
+    };
+    let answering = answering();
+    let same = answered != Some(used) && answering == Some(true);
+    let ended = (answering == Some(false)).then_some(used);
+    (still_in_use(used.elapsed(), same), ended)
+}
+
 /// Whether the page is there to be commented on.
 pub(crate) fn can_comment(page: &PageState) -> bool {
     page.running && page.dialog.is_none() && page.setup.is_none() && page.size.x >= 1.0
@@ -330,7 +349,7 @@ pub struct PaneBrowser {
     layout: BrowserLayout,
     /// UI state of the panel, kept while it is hidden.
     pub(crate) view: view::BrowserView,
-    failure: Option<String>,
+    failures: Vec<String>,
     /// Why the last address was not opened, when there is no page to say it.
     problem: Option<String>,
     /// Made's window is minimized or covered.
@@ -371,9 +390,10 @@ impl PaneBrowser {
         let (None, Some(paths)) = (&self.joined, paths) else {
             return;
         };
-        match Pool::of_process(paths, wake) {
-            Ok(pool) => self.join_pool(pool),
-            Err(reason) => self.failure = Some(reason),
+        let (pool, failures) = Pool::of_process(paths, wake);
+        self.failures = failures;
+        if let Some(pool) = pool {
+            self.join_pool(pool);
         }
     }
 
@@ -474,23 +494,29 @@ impl PaneBrowser {
         let used = self
             .browser()
             .and_then(|browser| *lock(&browser.shared.used));
-        let Some(used) = used.filter(|at| at.elapsed() < IN_USE_ANSWERING) else {
-            return (false, None);
-        };
-        let answering = answering();
-        let same = self.view.answered != Some(used) && answering == Some(true);
-        let ended = (answering == Some(false)).then_some(used);
-        (still_in_use(used.elapsed(), same), ended)
+        in_use(used, self.view.answered, answering)
     }
 
-    /// Why browsers are not available, once.
-    pub(crate) fn take_failure(&mut self) -> Option<String> {
-        self.failure.take()
+    /// Why browsers or desktop control are not available, once.
+    pub(crate) fn take_failures(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.failures)
+    }
+
+    /// The switches for desktop control and this tab's place among them, where
+    /// it is offered.
+    pub(crate) fn desktop(&self) -> Option<(&crate::desktop::Desktops, TabId)> {
+        let (pool, tab) = self.joined.as_ref()?;
+        Some((
+            pool.desktops().filter(|_| pool.offers(Tool::Desktop))?,
+            *tab,
+        ))
     }
 
     /// Whether this tab can have a browser at all.
     pub fn is_available(&self) -> bool {
-        self.joined.is_some()
+        self.joined
+            .as_ref()
+            .is_some_and(|(pool, _)| pool.offers(Tool::Browser))
     }
 
     pub fn layout(&self) -> BrowserLayout {
@@ -1116,7 +1142,7 @@ mod tests {
     /// A pool of the staged tools that keeps downloads in `home`.
     fn live_pool(run: &Path, home: &Path) -> Arc<Pool> {
         let places = pool::Places {
-            tools: BrowserTools::in_dir(&build_dir().join(TOOLS_DIR)).unwrap(),
+            tools: BrowserTools::in_dir(&build_dir().join(TOOLS_DIR)),
             run: run.to_path_buf(),
             notes: home.join("notes"),
             home: home.to_path_buf(),
@@ -2099,13 +2125,21 @@ mod tests {
     /// Places where no browser can start.
     pub(crate) fn places_in(folder: &Path) -> pool::Places {
         pool::Places {
-            tools: BrowserTools {
+            tools: Some(BrowserTools {
                 cli: folder.join("agent-browser"),
-            },
+            }),
             run: folder.join("run"),
             notes: folder.join("notes"),
             home: folder.join("home"),
         }
+    }
+
+    #[test]
+    fn an_ssh_tab_has_no_desktop_control() {
+        let mut pane = PaneBrowser::default();
+        let wake = AppWake::new();
+        pane.join_pool(Pool::of_server("server".to_owned(), "cli".into(), &wake));
+        assert!(pane.is_available() && pane.desktop().is_none());
     }
 
     #[test]
@@ -2157,12 +2191,15 @@ mod tests {
         let started = of("b", &[]).unwrap().unwrap();
         assert!(Arc::ptr_eq(&started.shared, &other.shared));
         let now = Instant::now();
-        assert_eq!(pool.known(&talk("b"), &[], now), pool::Known::HasBrowser);
+        assert_eq!(
+            pool.known(Tool::Browser, &talk("b"), &[], now),
+            pool::Known::InUse
+        );
         // Not that of a tab which shows another conversation.
         assert!(of("unknown", &[10]).is_none());
         // A tab that has not reported yet takes the command's.
         pool.set_root(two, Some(20));
-        let known = pool.known(&talk("c"), &[5, 20], now);
+        let known = pool.known(Tool::Browser, &talk("c"), &[5, 20], now);
         assert_eq!(known, pool::Known::Ancestor(1));
         let started = of("c", &[5, 20]).unwrap().unwrap();
         let shown = pool.browser(two).unwrap();
@@ -2235,7 +2272,7 @@ mod tests {
         let find = |id: &str, turn: f32| {
             let began = SystemTime::now() - Duration::from_secs_f32(turn);
             pool.find_tab_with(&talk(id), |_| Some(began));
-            pool.known(&talk(id), &[], Instant::now()) != pool::Known::No
+            pool.known(Tool::Browser, &talk(id), &[], Instant::now()) != pool::Known::No
         };
         let (one, two) = (pool.open_tab(), pool.open_tab());
         pool.note(one, Some(agent), None);
@@ -2321,7 +2358,7 @@ mod tests {
         assert_eq!(ask(Some("one"), &["open", "about:blank"]).0, Some(77));
 
         let pool = live_pool(&run, &home);
-        pool.serve(&data).unwrap();
+        assert_eq!(pool.serve(&data), Vec::<String>::new());
         let (one, two) = (pane(&pool), pane(&pool));
         let claude = |id: &str| Conversation {
             agent: crate::integrations::CLAUDE_CODE.descriptor().key,
@@ -2380,12 +2417,12 @@ mod tests {
             tools: BrowserTools { cli: "cli".into() },
             folder: Folder("b".into()),
             chrome: pool::Places {
-                tools: BrowserTools { cli: "cli".into() },
+                tools: Some(BrowserTools { cli: "cli".into() }),
                 run: "run".into(),
                 notes: "notes".into(),
                 home: "home".into(),
             }
-            .chrome(),
+            .chrome(&BrowserTools { cli: "cli".into() }),
             started: Arc::default(),
         };
         let command = local.command(Vec::new(), &["open"]);

@@ -219,6 +219,23 @@ mod tests {
         assert!(current(&[1, 2, 3]));
     }
 
+    /// `agy` takes the whole package, so its `skills/` folder needs nothing
+    /// more from Made.
+    #[cfg(unix)]
+    #[test]
+    fn the_install_hands_over_the_whole_package() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (program, package) = (dir.path().join("agy"), dir.path().join("package"));
+        std::fs::write(&program, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(install_shipped_plugin(&program, &package));
+        assert_eq!(
+            std::fs::read_to_string(program.with_extension("args")).unwrap(),
+            format!("plugin\ninstall\n{}\n", package.display())
+        );
+    }
+
     #[test]
     fn manifest_version_requires_matching_name() {
         let dir = tempfile::tempdir().unwrap();

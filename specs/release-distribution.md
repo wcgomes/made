@@ -422,3 +422,22 @@ Every release package MUST carry the pinned `agent-browser` for each companion p
 - Given a release package of any desktop platform
 - When its companion folders are listed
 - Then each of the three has `agent-browser` with the pinned hash
+
+### Requirement: Desktop control files in the package (REL-14)
+
+Each release package MUST contain, for its target and beside the application executable, the `agent-desktop` executable of the version and SHA-256 pinned in the repository, with the helper executable that its release brings for that system, unchanged except for what the package's signature requires; the `made-desktop` skill with its helper inside each of the five plugin packages; and the notices that the licenses of `agent-desktop` and its components require. A download that does not match the pinned hash MUST fail the release. Made MUST NOT download any of these at runtime, and the installed `agent-desktop` MUST NOT be put on the user's `PATH`. The files sent to servers MUST NOT include them. Before a release is published, the check of REL-03 MUST also confirm that the packaged tool runs and reports the pinned version, and that the skill and notices are present.
+
+#### Scenario: Packaged tool
+- Given the packaged build of each target
+- When it is launched from its installed layout
+- Then the tool reports the pinned version from there, the helper, skill and notices are present, and on macOS the bundle's signature verifies
+
+#### Scenario: Wrong hash
+- Given a fetched `agent-desktop` archive that does not match the pinned hash
+- When the release is built
+- Then the release fails
+
+#### Scenario: Servers unchanged
+- Given an SSH server that Made prepares
+- When the plugin packages are sent there
+- Then they carry no `made-desktop` skill

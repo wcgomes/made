@@ -10,8 +10,9 @@ and the workspace version. Committed sources carry the development placeholder
 `v<version>` and a stable semantic version, and the workspace version must
 equal it: prerelease and build-metadata tags are refused, and a checkout that
 release CI has not stamped with the tag's version (scripts/bump-version.sh)
-fails. The third-party notices of the browser must be those of the pinned
-agent-browser version, which is not Made's.
+fails. The third-party notices of the browser and of the desktop tool must be
+those of the pinned agent-browser and agent-desktop versions, which are not
+Made's, and THIRD-PARTY-NOTICES.md must name these versions.
 """
 
 from __future__ import annotations
@@ -34,8 +35,13 @@ PROTOCOL = "plugins/opencode-made/src/protocol.ts"
 GROK = "plugins/grok-made/plugin.json"
 ANTIGRAVITY = "plugins/antigravity-made/plugin.json"
 CODEX = "plugins/codex-made/plugins/made-codex/plugin.json"
-BROWSER_PINS = ".github/scripts/agent-browser.json"
-BROWSER_NOTICES = "THIRD-PARTY-NOTICES-browser.txt"
+# Each tool that the packages carry: its name, its pins and its notices.
+TOOLS = (
+    ("agent-browser", ".github/scripts/agent-browser.json", "third-party/agent-browser.txt", "browser-notices.py"),
+    ("agent-desktop", ".github/scripts/agent-desktop.json", "third-party/agent-desktop.txt",
+     "browser-notices.py --tool agent-desktop"),
+)
+NOTICES = "THIRD-PARTY-NOTICES.md"
 DEV_VERSION = "0.0.0-dev"
 
 
@@ -90,9 +96,12 @@ def check(root: Path, tag: str | None = None) -> list[str]:
     try:
         version = workspace_version(root)
         found = sites(root)
-        browser = json_file(root, BROWSER_PINS).get("version")
-        with (root / BROWSER_NOTICES).open(encoding="utf-8") as notices:
-            noticed = notices.readline().rsplit(" ", 1)[-1].strip()
+        noticed = []
+        listed = (root / NOTICES).read_text(encoding="utf-8")
+        for tool, pins, name, script in TOOLS:
+            pinned = json_file(root, pins).get("version")
+            with (root / name).open(encoding="utf-8") as notices:
+                noticed.append((tool, pinned, name, notices.readline().rsplit(" ", 1)[-1].strip(), script))
     except (OSError, VersionError) as error:
         return [str(error)]
     problems = []
@@ -101,10 +110,11 @@ def check(root: Path, tag: str | None = None) -> list[str]:
     for label, value in found:
         if value != version:
             problems.append(f"{label} version {value} differs from the workspace version {version}")
-    if noticed != browser:
-        problems.append(
-            f"{BROWSER_NOTICES} is for agent-browser {noticed}, not the pinned {browser}; run browser-notices.py"
-        )
+    for tool, pinned, name, version_noticed, script in noticed:
+        if version_noticed != pinned:
+            problems.append(f"{name} is for {tool} {version_noticed}, not the pinned {pinned}; run {script}")
+        if f"/{tool}/tree/v{pinned}) | {pinned} |" not in listed:
+            problems.append(f"{NOTICES} does not list {tool} {pinned}")
     if tag is not None:
         if not tag.startswith("v") or not SEMVER.match(tag[1:]):
             problems.append(f"tag {tag} is not v<semantic version>")

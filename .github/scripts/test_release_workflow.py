@@ -190,6 +190,29 @@ class ReleaseWorkflowTest(unittest.TestCase):
         names = list(build)
         self.assertLess(names.index("Fetch agent-browser"), names.index("Stage the release tree"))
 
+    def test_the_packages_carry_desktop_control_and_the_release_checks_it(self) -> None:
+        build = {step.get("name"): step.get("run", "") for step in steps(self.release["jobs"]["build"])}
+        for name, helpers in (
+            ("Check the Linux baseline (glibc 2.35, NEEDED allowlist)", ("agent-desktop-linux-clipboard-owner",)),
+            ("Check the macOS minimum OS (12.0)", ("agent-desktop-macos-helper",)),
+            ("Check the Windows imports (static CRT)", ()),
+        ):
+            self.assertRegex(build[name], r"release[/\\]made-desktop", name)
+            self.assertRegex(build[name], r"desktop[/\\]agent-desktop(\.exe)?\"", name)
+            for helper in helpers:
+                self.assertIn(f"dist/desktop/{helper}", build[name], name)
+        artifacts = steps(load("ci-artifacts.yml")["jobs"]["package"])
+        for runs in (list(build.values()), [step.get("run", "") for step in artifacts]):
+            text = "\n".join(runs)
+            self.assertRegex(text, r'fetch-agent-desktop\.py --target "\$TARGET" --out "?dist/desktop\b')
+            self.assertRegex(text, r"cargo build [^\n]*-p made-platform --bin made-desktop "
+                                   r"--no-default-features --features desktop-helper")
+            stage = next(run for run in runs if "stage-desktop-package.py" in run)
+            self.assertIn("--desktop-helper ", stage)
+            self.assertIn("--agent-desktop dist/desktop", stage)
+        names = list(build)
+        self.assertLess(names.index("Fetch agent-desktop"), names.index("Check the Linux baseline (glibc 2.35, NEEDED allowlist)"))
+
     def test_the_live_browser_tests_run_on_every_platform_with_a_sandbox(self) -> None:
         job = load("ci-browser.yml")["jobs"]["live"]
         runs = job["strategy"]["matrix"]["include"]
@@ -208,6 +231,19 @@ class ReleaseWorkflowTest(unittest.TestCase):
         for test in {name for names in lists for name in names.split()}:
             self.assertEqual(source.count(f"fn {test}"), 1, test)
 
+    def test_the_live_desktop_tests_run_where_the_system_can_do_them(self) -> None:
+        text = (WORKFLOWS / "ci-desktop.yml").read_text(encoding="utf-8")
+        source = (WORKFLOWS.parents[1] / "crates/made-app/src/desktop/tests.rs").read_text(encoding="utf-8")
+        existing = re.findall(r'#\[ignore = "[^"]+"\]\nfn (live_desktop_\w+)\(', source)
+        self.assertEqual(source.count("fn live_desktop_"), len(existing))
+        # Needs the permission, so a person runs it.
+        existing.remove("live_desktop_two_conversations_write_apart")
+        self.assertEqual(set(re.findall(r"\blive_desktop_\w+", text)), set(existing))
+        jobs = load("ci-desktop.yml")["jobs"]
+        self.assertEqual([run["os"] for run in jobs["live"]["strategy"]["matrix"]["include"]], ["windows-2025", "ubuntu-24.04"])
+        # macOS machines are few: a pull request does not ask for this one.
+        self.assertEqual(jobs["macos"]["if"], "github.event_name != 'pull_request'")
+
     def test_no_release_build_enables_the_test_only_update_seam(self) -> None:
         for name in ("release.yml", "upgrade-check.yml", "ci-ssh-remote.yml"):
             text = (WORKFLOWS / name).read_text(encoding="utf-8")
@@ -216,6 +252,9 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertTrue(builds)
         for line in builds:
             self.assertIn("--release", line)
+            # The one feature of a release build: the desktop helper's own code.
+            if "--bin made-desktop " in line:
+                line = line.replace(" --features desktop-helper ", " ")
             self.assertNotIn("--features", line)
             self.assertNotIn("--all-features", line)
 
