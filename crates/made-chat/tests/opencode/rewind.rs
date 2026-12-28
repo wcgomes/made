@@ -54,7 +54,7 @@ impl User {
         self.conversation.take_rewound().expect("a result")
     }
 
-    fn undo(&mut self) -> Rewound {
+    pub fn undo(&mut self) -> Rewound {
         let action = self
             .conversation
             .take_back_last()
@@ -63,13 +63,13 @@ impl User {
         self.rewound()
     }
 
-    fn redo(&mut self) -> Rewound {
+    pub fn redo(&mut self) -> Rewound {
         let action = self.conversation.restore().expect("may be restored");
         self.act(action);
         self.rewound()
     }
 
-    fn branched(&mut self, before: Option<&str>) -> Result<Branch, ChatError> {
+    pub fn branched(&mut self, before: Option<&str>) -> Result<Branch, ChatError> {
         let before = before.map(PointId::from);
         let action = self.conversation.branch(before.as_ref(), None);
         self.act(action.expect("may be copied"));
@@ -77,7 +77,7 @@ impl User {
         self.conversation.take_branched().expect("an answer")
     }
 
-    fn points(&mut self) -> Vec<Point> {
+    pub fn points(&mut self) -> Vec<Point> {
         let action = self.conversation.list_points().expect("may be listed");
         self.act(action);
         self.until("points", |user| {
@@ -88,6 +88,11 @@ impl User {
             other => panic!("{other:?}"),
         }
     }
+}
+
+/// The service names files from there.
+fn at_top(file: &str) -> FilePath {
+    std::path::Path::new(server::TOP).join(file).into()
 }
 
 fn words(rewound: &Rewound) -> &str {
@@ -101,7 +106,14 @@ fn the_offer_has_the_names_and_rules_of_the_program() {
     assert_eq!(own.escape_twice, None);
     let back = own.take_back.unwrap();
     assert!(!back.chosen && back.restorable && !back.returns_unsent);
-    assert!(matches!(back.files, FileRule::Always(_)));
+    assert!(matches!(
+        back.files,
+        FileRule::Always(Restored {
+            loses_later_changes: false,
+            loses_changes_meanwhile: true,
+            ..
+        })
+    ));
     let names = |user: &User| -> Vec<_> {
         user.conversation
             .own_commands()
@@ -149,7 +161,7 @@ fn undo_takes_back_one_message_after_another_and_redo_all_of_them() {
         (rewound.conversation, rewound.files),
         (Part::Changed, Part::Changed)
     );
-    assert_eq!(rewound.changed, ["src/a.rs".into()]);
+    assert_eq!(rewound.changed, [at_top("src/a.rs")]);
     assert_eq!(words(&rewound), "three");
     // The event about it is not another change.
     let staged = json!({ "revert": { "messageID": "m4" } });
@@ -175,7 +187,7 @@ fn undo_takes_back_one_message_after_another_and_redo_all_of_them() {
         (rewound.conversation, rewound.files),
         (Part::Changed, Part::Changed)
     );
-    assert_eq!(rewound.changed, ["src/a.rs".into()]);
+    assert_eq!(rewound.changed, [at_top("src/a.rs")]);
     assert_eq!(words(&rewound), "two");
     assert_eq!(user.lines().len(), 6);
     assert!(!user.conversation.can_restore());
@@ -277,7 +289,7 @@ fn a_failure_half_way_is_told_as_the_service_has_it() {
         (rewound.conversation, rewound.files),
         (Part::Changed, Part::Changed)
     );
-    assert_eq!(rewound.changed, ["src/a.rs".into()]);
+    assert_eq!(rewound.changed, [at_top("src/a.rs")]);
     assert_eq!(user.lines().len(), 4);
 }
 

@@ -81,6 +81,9 @@ pub struct Restored {
     /// What was changed by hand later in such a file is lost for good.
     /// Otherwise it is overwritten too, but restoring brings it back.
     pub loses_later_changes: bool,
+    /// What is changed by hand in such a file while messages are taken back
+    /// is lost for good when more are taken back or when they are restored.
+    pub loses_changes_meanwhile: bool,
     /// Kinds of change that the agent does not cover, or not always.
     pub not_covered: &'static [NotCovered],
 }
@@ -94,8 +97,11 @@ pub enum NotCovered {
     Links,
     /// New files over 2 MiB.
     LargeFiles,
-    /// Any file outside a Git project.
+    /// Any file outside a Git project, or outside the folder of the
+    /// conversation in one.
     OutsideGit,
+    /// Files that Git ignores.
+    Ignored,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
