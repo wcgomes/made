@@ -82,3 +82,10 @@ The chat can approve commands, so what it shows and what it answers must be the 
 | Commands and skills | initialize: 77 commands | `skills/list` in the schema, not called | `/api/command`, `/api/skill` | 51 commands | 20 commands |
 
 Not settled, and decided where it is built: how the permission mode of a terminal is learned for OpenCode, Grok Build and Antigravity (CV-03 says so and asks when it is not known), plan approval of each agent, and background work of Antigravity.
+
+## Facts found in task 5.2
+
+- **Antigravity 1.6.4** offers no plan approval through its connection: it writes a plan file and asks in its answer. Subagents and background commands appear as one long tool call, and the answer lasts until they end. Its history lacks sent images and the replies to questions.
+- **Grok Build 1.0.116** does not report the permission mode in use, so a switch asks as CV-03 says for an unknown mode. It runs with `--no-leader`, since otherwise the work runs in a process shared with other windows, which closing the tab could not end.
+- **Both** take no message during an answer here; it waits in the queue.
+- **Open:** with the real Grok Build, refusing, an image, reopening after a live session, changing the permission mode, stopping a task and ending background work on close were not run, because the free quota of the account ran out. `cargo test -p made-chat --test acp_real -- --ignored --test-threads=1 grok` runs them (7.2).

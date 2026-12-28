@@ -71,7 +71,7 @@ One branch, `feat/chat-view`, and one pull request, on which the user tries the 
 ## 5. Other three connections
 
 - [ ] 5.1 Codex: shared server when it runs, else own process; the client of `made-remote` for the socket is reused or moved, not copied. (path: crates/made-chat/src/codex/) (executor: builder, tier: standard)
-- [ ] 5.2 ACP with Grok Build and Antigravity: common part and what each adds. (path: crates/made-chat/src/acp/) (executor: builder, tier: standard) [P]
+- [x] 5.2 ACP with Grok Build and Antigravity: common part and what each adds. (path: crates/made-chat/src/acp/) (executor: builder, tier: standard) [P]
 
 ## Checkpoint
 - [ ] The real-program tests of phase 2 pass for all five; verify Same conversation in both modes for each
