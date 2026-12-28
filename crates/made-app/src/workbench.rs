@@ -14377,8 +14377,14 @@ mod tests {
         });
         let pid = |probe: &GrokRunningProbe| probe.terminal.as_ref().and_then(TerminalPane::pid);
         let first = pid(&probe);
+        // Windows keeps the folder of a program that runs.
+        let leave = |probe: &mut GrokRunningProbe| {
+            let mut log = crate::diagnostics::DiagnosticLog::new();
+            probe.terminal.as_mut().unwrap().terminate(&mut log);
+        };
         let cwd = |probe: &GrokRunningProbe| probe.terminal.as_ref().unwrap().options().cwd.clone();
         probe.terminal_cwd.clone_from(&folder);
+        leave(&mut probe);
         std::fs::remove_dir(&folder).unwrap();
         probe.restart_terminal();
         let second = pid(&probe);
@@ -14397,6 +14403,7 @@ mod tests {
         follow.follow_directory(GROK, Some(&elsewhere));
         probe.plan = Some(plan);
         probe.follow = Some(follow);
+        leave(&mut probe);
         std::fs::remove_dir(&folder).unwrap();
         probe.restart_terminal();
         let home = host_platform().home_dir().unwrap();
