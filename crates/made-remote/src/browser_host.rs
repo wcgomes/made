@@ -1183,13 +1183,18 @@ mod tests {
 
     /// Stands for the browser command: `open` leaves a process that streams at
     /// the port given, and everything tells what it was asked.
+    // Its browser has a process group of its own. Made stops a browser before it
+    // ends it, and a group that loses its owner while one of it is stopped gets
+    // `SIGHUP`, which would reach the test. It is known by its arguments, so the
+    // command waits until it has them.
     const STAND_IN: &str = r#"#!/bin/sh
 dir="$AGENT_BROWSER_SOCKET_DIR"
 case "$1" in
   open|stream)
     if ! [ -f "$dir/b.pid" ]; then
-      sh -c 'sleep 600; :' "$dir/profile" >/dev/null 2>&1 &
-      echo $! > "$dir/b.pid"
+      perl -e 'setpgrp; open F, ">", shift; print F $$; close F; exec @ARGV' \
+        "$dir/b.pid" sh -c 'sleep 600; :' "$dir/profile" >/dev/null 2>&1 &
+      while ! [ -s "$dir/b.pid" ]; do sleep 0.01; done
     fi
     [ "$1" = stream ] || echo "$2" > "$dir/b.stream" ;;
   close) kill "$(cat "$dir/b.pid")" ;;
