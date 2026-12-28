@@ -247,6 +247,8 @@ impl Search {
             .text_color(theme::TEXT_PRIMARY)
             .hint_text("Find in the conversation")
             .frame(egui::Frame::NONE)
+            .vertical_align(egui::Align::Center)
+            .min_size(inner.size())
             .desired_width(inner.width());
         let response = line.add(edit);
         cx.stop(field);

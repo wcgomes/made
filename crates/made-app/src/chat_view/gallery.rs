@@ -34,11 +34,11 @@ use crate::theme::{self, paint_line_icon, LineIcon};
 const WIDTH: f32 = 388.0;
 const PAD: f32 = 14.0;
 const GAP: f32 = 12.0;
-const HEADER: f32 = 50.0;
+const HEADER: f32 = 57.0;
 const FOOT: f32 = 46.0;
 const THUMB: f32 = 112.0;
-const TILE: f32 = THUMB + 28.0;
-const SECTION: f32 = 26.0;
+const TILE: f32 = THUMB + 25.0;
+const SECTION: f32 = 28.0;
 const ROW: f32 = 52.0;
 const ROW_GAP: f32 = 6.0;
 /// A panel with less room than this above the message field takes the place
@@ -439,7 +439,7 @@ impl Gallery {
         painter.rect_stroke(rect, radius, line, StrokeKind::Inside);
         let mut wish = None;
 
-        let middle = rect.top() + PAD + 14.0;
+        let middle = rect.top() + PAD + 16.0;
         let at = egui::pos2(rect.left() + PAD + 4.0, middle);
         let title = kit::bold(14.5);
         let end = kit::text(ui, at, "Artifacts", title, theme::TEXT_PRIMARY, 200.0);
@@ -507,7 +507,7 @@ impl Gallery {
         let mut wanted = None;
         let mut top = rect.top();
         let section = |ui: &Ui, words: &str, top: f32| {
-            let at = egui::pos2(rect.left() + 4.0, top + 8.0);
+            let at = egui::pos2(rect.left() + 4.0, top + 9.0);
             let color = theme::TEXT_TERTIARY;
             kit::text(ui, at, words, kit::font(12.0), color, 200.0);
         };
@@ -593,6 +593,7 @@ fn show_image(ui: &mut Ui, image: &Image, rect: Rect, id: Id, cx: &mut Cx<'_>) -
     if gone {
         look = Look::Missing;
     }
+    let mut globe = None;
     let quiet = theme::TEXT_TERTIARY;
     let words = |ui: &Ui, words: &str, color: Color32| {
         let room = place.width() - 24.0;
@@ -636,8 +637,9 @@ fn show_image(ui: &mut Ui, image: &Image, rect: Rect, id: Id, cx: &mut Cx<'_>) -
         }
         Look::Unasked => {
             ui.painter().rect_filled(place, radius, THUMB_GROUND);
+            // The buttons of the tile stand here while the pointer is on it.
             let at = place.center() - egui::vec2(0.0, 16.0);
-            paint_line_icon(ui.painter(), at, 22.0, LineIcon::Globe, quiet);
+            globe = Some(at);
             let ImageSource::Remote(address) = &image.source else {
                 return false;
             };
@@ -677,7 +679,10 @@ fn show_image(ui: &mut Ui, image: &Image, rect: Rect, id: Id, cx: &mut Cx<'_>) -
     } else {
         Stroke::new(1.0, kit::MENU_LINE)
     };
-    if lit {
+    if let Some(at) = globe.filter(|_| !lit) {
+        paint_line_icon(ui.painter(), at, 22.0, LineIcon::Globe, quiet);
+    }
+    if lit && globe.is_none() {
         let shade = Color32::from_rgba_unmultiplied(12, 15, 19, 140);
         ui.painter().rect_filled(place, radius, shade);
     }

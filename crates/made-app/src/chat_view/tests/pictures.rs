@@ -675,6 +675,38 @@ fn scene(name: &str, bench: &mut Bench) {
             bench.press("74% of the context");
         }
         name if name.starts_with("back-") => taking_back(name, bench),
+        name if name.starts_with("artifacts") => artifacts(name, bench),
+        "find" | "find-short" => {
+            let more = name == "find-short";
+            let mut items = vec![user("old", "And the parser?")];
+            items.extend(bench.chat.items(None).iter().cloned());
+            bench.say(Event::History {
+                parent: None,
+                items,
+                more,
+            });
+            bench.key_with(Key::F, Modifiers::COMMAND);
+            bench.frames(2);
+            bench.write("parser");
+            bench.settle();
+            bench.key(Key::Enter);
+        }
+        "failed" => {
+            for event in tasks() {
+                bench.say(event);
+            }
+            bench.frames(2);
+            let mut task = Task::new(
+                "t4",
+                TaskKind::Command("cargo watch -x test".into()),
+                "Tests",
+            );
+            task.background = true;
+            bench.say(Event::Task(task.clone()));
+            bench.frames(2);
+            task.state = made_chat::TaskState::Failed;
+            bench.say(Event::Task(task));
+        }
         "options" => {
             bench.wait(1.0);
             bench.press("Permissions: Ask first");
@@ -740,6 +772,60 @@ fn scene(name: &str, bench: &mut Bench) {
             bench.say(Event::Activity(Activity::Ended(Reason::Ended.into())));
         }
         _ => {}
+    }
+}
+
+/// The panel of artifacts and the cards of its files.
+fn artifacts(name: &str, bench: &mut Bench) {
+    let folder = std::env::temp_dir().join("made-chat-pictures");
+    std::fs::create_dir_all(&folder).unwrap();
+    for (file, size) in [("report.html", 9), ("summary.pdf", 240), ("demo.mp4", 3174)] {
+        std::fs::write(folder.join(file), vec![b'x'; size * 1024]).unwrap();
+    }
+    if name == "artifacts-gone" {
+        std::fs::remove_file(folder.join("summary.pdf")).unwrap();
+    }
+    bench.folder = folder.clone();
+    bench.say(Event::Activity(Activity::Working));
+    bench.say(Event::Item(user("ua", "Compare the two versions")));
+    let mut shot = Tool::new(ToolUse::Other("screenshot".into()));
+    let sizes = [
+        ("flow.png", 300, 500),
+        ("timings.png", 420, 200),
+        ("after.png", 480, 300),
+    ];
+    for (name, width, height) in sizes {
+        let mut image = picture(width, height);
+        image.name = Some(name.into());
+        shot.images.push(image);
+    }
+    bench.say(Event::Item(call("shot", shot, ItemState::Done)));
+    let page = folder.join("report.html");
+    let change = edit(page.to_str().unwrap(), "", "<p>1</p>");
+    bench.say(Event::Item(call("page", change, ItemState::Done)));
+    let text = "The new version draws each frame in a third of the time. The \
+                [summary](summary.pdf) has the numbers, and the [film](demo.mp4) shows both.\n\n\
+                ![online](https://example.org/chart.png)";
+    bench.say(Event::Item(answer("told", text, ItemState::Done)));
+    bench.settle_text();
+    if name != "artifacts-new" {
+        bench.say(Event::Activity(Activity::Idle(Outcome::Completed)));
+    }
+    if name == "artifacts-older" {
+        bench.say(Event::History {
+            parent: None,
+            items: bench.chat.items(None).iter().cloned().collect(),
+            more: true,
+        });
+    }
+    if matches!(name, "artifacts-cards" | "artifacts-new") {
+        return;
+    }
+    bench.press("Artifacts, 7");
+    bench.settle();
+    if name == "artifacts" {
+        bench.key(Key::Tab);
+        bench.key(Key::Tab);
     }
 }
 
@@ -834,7 +920,15 @@ pub(super) fn tasks() -> Vec<Event> {
     ]
 }
 
-const SCENES: [&str; 54] = [
+const SCENES: [&str; 62] = [
+    "artifacts",
+    "artifacts-older",
+    "artifacts-gone",
+    "artifacts-cards",
+    "artifacts-new",
+    "find",
+    "find-short",
+    "failed",
     "references",
     "context",
     "back-commands",
@@ -899,6 +993,12 @@ fn render(name: &str, size: egui::Vec2, state: RenderState, folder: &Path) {
     scene(name, &mut bench);
     bench.settle();
     bench.wait(1.0);
+    if name == "artifacts-new" {
+        let mut shot = Tool::new(ToolUse::Other("screenshot".into()));
+        shot.images = vec![picture(420, 240)];
+        bench.say(Event::Item(call("new", shot, ItemState::Done)));
+        bench.frames(1);
+    }
     let Bench {
         view,
         chat,
@@ -906,11 +1006,11 @@ fn render(name: &str, size: egui::Vec2, state: RenderState, folder: &Path) {
         files_for,
         ctx,
         time,
+        folder: folder_of_work,
         ..
     } = bench;
     let mut view = view;
     let memory = ctx.memory(|memory| memory.clone());
-    let folder_of_work = PathBuf::from(FOLDER);
     // Images belong to the context that they were drawn in.
     view.images = super::super::images::Images::new(view.serial);
     let mut first = true;
@@ -942,6 +1042,18 @@ fn render(name: &str, size: egui::Vec2, state: RenderState, folder: &Path) {
                 image_form: "Image #",
             };
             view.show(&mut ui, &chat, &context);
+            show_top(&mut view, &ui, true);
+            if !view.is_filled() {
+                let corner = rect.right_top();
+                let icons = [
+                    (18.0, theme::LineIcon::Globe),
+                    (44.0, theme::LineIcon::Prompt),
+                ];
+                for (left, icon) in icons {
+                    let at = corner + egui::vec2(-left, 18.0);
+                    theme::paint_line_icon(ui.painter(), at, 15.0, icon, theme::TEXT_SECONDARY);
+                }
+            }
         });
     for step in 0..60 {
         // The clock of the bench goes on: motions and waits compare with it.
