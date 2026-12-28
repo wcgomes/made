@@ -35,6 +35,13 @@ pub fn parse_markdown(source: &str, key: ParseKey) -> Document {
     markdown::parse(source, key)
 }
 
+/// Whether a page leaves out all that is in an element with this name, given
+/// in lower case.
+#[must_use]
+pub fn leaves_out(element: &str) -> bool {
+    html::DROPPED.contains(&element)
+}
+
 /// Parses `source` as an HTML document or fragment, keeping only the allowed
 /// element subset and degrading everything else to text.
 #[must_use]

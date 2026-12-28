@@ -97,11 +97,22 @@ pub(super) fn permission(asked: &Value, call: &Call, folder: &Path) -> RequestKi
         "edit" => {
             let mut changes = content::changes(&metadata["files"], folder);
             // The request names both places of a moved file, and its files only
-            // the new one.
-            for (from, to) in content::moves(input) {
-                let (from, to) = (path(folder, from), path(folder, to));
-                if let Some(moved) = changes.iter_mut().find(|change| change.path == to) {
-                    moved.kind = FileChangeKind::Moved { from };
+            // the new one. They come in the order of the patch.
+            let patched = content::patched_files(input);
+            if patched.iter().any(|(_, to)| to.is_some()) {
+                let agree = patched.len() == changes.len()
+                    && patched.iter().zip(&changes).all(|((from, to), change)| {
+                        change.path == path(folder, to.unwrap_or(from))
+                    });
+                if agree {
+                    for ((from, to), change) in patched.iter().zip(&mut changes) {
+                        if to.is_some() {
+                            let from = path(folder, from);
+                            change.kind = FileChangeKind::Moved { from };
+                        }
+                    }
+                } else {
+                    incomplete = incomplete.or(Some(Incomplete::Missing));
                 }
             }
             let sent = metadata["files"].as_array().map_or(0, Vec::len);

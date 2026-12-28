@@ -299,6 +299,29 @@ impl Images {
         }
     }
 
+    /// Takes what was read of images that nobody looks at now, which would
+    /// keep others from being read.
+    fn collect(&mut self, ctx: &egui::Context, shelf: &Shelf) {
+        for (key, entry) in &mut self.entries {
+            let waiting = match (&entry.next, &entry.state) {
+                (Some(next), _) => next,
+                (None, State::Waiting(result)) => result,
+                _ => continue,
+            };
+            match waiting.try_recv() {
+                Ok(loaded) => {
+                    let mine = |held: &Held| held.owner == self.owner && held.key == *key;
+                    shelf.lock().retain(|held| !mine(held));
+                    entry.next = None;
+                    entry.take(ctx, shelf, self.owner, key.clone(), loaded);
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) if entry.next.is_some() => entry.next = None,
+                Err(TryRecvError::Disconnected) => entry.state = State::Missing,
+            }
+        }
+    }
+
     fn running(&self) -> usize {
         let entries = self.entries.values();
         entries
@@ -307,8 +330,11 @@ impl Images {
     }
 
     fn look_at(&mut self, ctx: &egui::Context, source: &ImageSource, key: Key) -> Look {
-        let running = self.running();
         let shelf = self.shelf.get_or_insert_with(|| Shelf::of(ctx)).clone();
+        if self.running() >= AT_ONCE {
+            self.collect(ctx, &shelf);
+        }
+        let running = self.running();
         self.looks += 1;
         let looked = self.looks;
         if !self.entries.contains_key(&key) {

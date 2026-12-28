@@ -17,7 +17,7 @@ pub(super) struct Shown {
 
 /// Whether `character` shows as nothing, as a space that is none, or changes
 /// how its neighbors are read. Line breaks and tabs are laid out instead.
-fn is_hidden(character: char) -> bool {
+pub(super) fn is_hidden(character: char) -> bool {
     if matches!(character, '\n' | '\t') {
         return false;
     }

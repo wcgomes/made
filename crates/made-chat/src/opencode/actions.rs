@@ -226,6 +226,10 @@ impl Worker {
         let path = Self::session_path(self.session.as_deref().unwrap_or_default(), "/command");
         let client = self.client()?.clone();
         let inputs = self.sender.clone();
+        let waits = |sent: &Sent| matches!(sent.how, How::Command(_)) && sent.message.is_none();
+        if !self.sent.iter().any(waits) {
+            self.strange.clear();
+        }
         self.sent.push(Sent {
             prompt: id,
             message: None,
@@ -284,6 +288,10 @@ impl Worker {
             if self.sent.iter().any(|sent| sent.prompt == id) {
                 self.sent.retain(|sent| sent.prompt != id);
                 self.emit(Event::PromptAccepted(id));
+            }
+            // Its answer may have ended before this, as one that failed.
+            if !self.is_running(&session) {
+                self.activity(Activity::Idle(self.outcome));
             }
             return Ok(());
         }
@@ -439,6 +447,11 @@ impl Worker {
         }
         if let Err(HttpError::Lost) = self.post("POST", "/interrupt", None) {
             return Err(Halt::Lost);
+        }
+        // A command that has run may have its message in line already.
+        while !self.strange.is_empty() && !self.commands_due.is_empty() {
+            let (_, command) = self.commands_due.remove(0);
+            self.end_command(command)?;
         }
         let waiting: Vec<String> = self
             .sent

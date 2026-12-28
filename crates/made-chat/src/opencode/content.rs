@@ -430,19 +430,23 @@ fn patched(input: &Value) -> impl Iterator<Item = &str> {
     })
 }
 
-/// Where a patch moves files from and to.
-pub(super) fn moves(input: &Value) -> impl Iterator<Item = (&str, &str)> {
+/// The files of a patch in its order, each with the place it moves to.
+pub(super) fn patched_files(input: &Value) -> Vec<(&str, Option<&str>)> {
     let patch = str_of(input, "patchText").unwrap_or_default();
-    let mut from = None;
-    patch.lines().filter_map(move |line| {
-        if let Some(to) = line.strip_prefix("*** Move to: ") {
-            return from.take().map(|from| (from, to));
+    let mut files: Vec<(&str, Option<&str>)> = Vec::new();
+    for line in patch.lines() {
+        let begins = ["*** Add File: ", "*** Delete File: ", "*** Update File: "]
+            .iter()
+            .find_map(|start| line.strip_prefix(start));
+        if let Some(file) = begins {
+            files.push((file.trim(), None));
+        } else if let Some(to) = line.strip_prefix("*** Move to: ") {
+            if let Some((_, moved)) = files.last_mut() {
+                *moved = Some(to.trim());
+            }
         }
-        if line.starts_with("*** ") {
-            from = line.strip_prefix("*** Update File: ");
-        }
-        None
-    })
+    }
+    files
 }
 
 /// The input that the line in plain words does not say.

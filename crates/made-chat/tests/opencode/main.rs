@@ -1037,6 +1037,63 @@ fn a_command_whose_message_leaves_its_words_out_shows_once() {
 }
 
 #[test]
+fn a_command_whose_answer_fails_at_once_leaves_the_chat_idle() {
+    let server = Server::new();
+    let mut user = fresh(&server);
+    user.write(Prompt {
+        text: "123".into(),
+        command: Some("command:review".into()),
+        ..Prompt::default()
+    });
+    server.wait_for("POST", &format!("/api/session/{SESSION}/command"));
+    let stored = message("msg_9", "Review this change: Fix the parser");
+    server
+        .state()
+        .messages
+        .insert(SESSION.into(), vec![stored.clone()]);
+    server.says(
+        "session.inbox.enqueued",
+        json!({ "inboxID": "msg_9", "item": { "type": "user", "payload": stored } }),
+    );
+    server.says("session.execution.started", json!({}));
+    server.says("session.inbox.delivered", json!({ "inboxID": "msg_9" }));
+    let error = json!({ "type": "quota", "message": "No quota" });
+    server.says("session.execution.failed", json!({ "error": error }));
+    user.until("the command", |user| user.conversation.queue().is_empty());
+    assert_eq!(user.until_idle(), Outcome::Failed);
+}
+
+#[test]
+fn a_patch_with_two_changes_of_one_file_names_the_right_one_as_moved() {
+    for (first, status) in [("Delete", "deleted"), ("Update", "modified")] {
+        let server = Server::new();
+        let mut user = working(&server);
+        let patch = format!(
+            "*** Begin Patch\n*** {first} File: b.rs\n*** Update File: a.rs\n*** Move to: b.rs\n@@\n-1\n+2\n"
+        );
+        begin_call(&server, "patch", json!({ "patchText": patch }));
+        server.says(
+            "permission.asked",
+            json!({
+                "id": "per_1", "action": "edit", "resources": ["b.rs", "a.rs"],
+                "source": { "type": "tool", "messageID": "m2", "id": "c1" },
+                "metadata": { "files": [
+                    { "file": "b.rs", "patch": "@@ -1 +0,0 @@\n-1", "status": status },
+                    { "file": "b.rs", "patch": "@@ -1 +1 @@\n-1\n+2", "status": "modified" }
+                ] },
+            }),
+        );
+        let shown = permission(&mut user);
+        assert_eq!(shown.incomplete, None);
+        let [Subject::Changes(changes)] = &shown.subjects[..] else {
+            panic!("{:?}", shown.subjects);
+        };
+        assert!(!matches!(&changes[0].kind, FileChangeKind::Moved { .. }));
+        assert!(matches!(&changes[1].kind, FileChangeKind::Moved { .. }));
+    }
+}
+
+#[test]
 fn a_patch_that_moves_a_file_can_be_allowed_and_says_so() {
     let server = Server::new();
     let mut user = working(&server);

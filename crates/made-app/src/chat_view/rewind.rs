@@ -15,7 +15,7 @@ use made_chat::{
 
 use super::composer::may_change;
 use super::escape::{self, one_line};
-use super::item::Cx;
+use super::item::{scroll_by_keyboard, Cx};
 use super::kit::{self, icon_button, Button, Kind, Notice};
 use super::{words, ChatIntent};
 use crate::theme::{self, paint_line_icon, LineIcon};
@@ -37,10 +37,15 @@ pub(super) enum Wants {
 
 struct Confirm {
     point: PointId,
-    /// When everything that is told about it was first in sight.
+    /// When what happens was first known.
     since: Option<f64>,
-    /// What is lost for good was in sight, where it has to be scrolled to.
-    warned: bool,
+    /// When what is lost for good was first in sight: it may have to be
+    /// scrolled to.
+    warned: Option<f64>,
+    /// Its first and its last line were in sight, which may take two looks.
+    ends: [bool; 2],
+    /// Not all that is told has room.
+    long: bool,
 }
 
 struct Open {
@@ -650,7 +655,9 @@ impl Open {
         self.confirm = Some(Confirm {
             point: point.id.clone(),
             since: None,
-            warned: false,
+            warned: None,
+            ends: [false; 2],
+            long: false,
         });
         ui.ctx().request_repaint();
         false
@@ -859,12 +866,24 @@ impl Confirm {
             let rows = self.rows(ui, point, &files);
             let buttons = rows as f32 * (Button::HEIGHT + ui.spacing().item_spacing.y) + 12.0;
             let room = (most - 16.0 - 30.0 - buttons - 20.0).max(48.0);
-            egui::ScrollArea::vertical()
+            let facts = egui::ScrollArea::vertical()
                 .id_salt(id.with("facts"))
                 .auto_shrink([false, true])
                 .min_scrolled_height(room)
                 .max_height(room)
-                .show(ui, |ui| self.show_facts(ui, chosen, &files, cx));
+                .show(ui, |ui| {
+                    self.show_facts(ui, chosen, &files, cx);
+                    // After the names, whose own box would take the movement.
+                    if self.long {
+                        let rect = ui.clip_rect();
+                        scroll_by_keyboard(ui, rect, id.with("facts keys"), "What happens", cx);
+                    }
+                });
+            let long = facts.content_size.y > facts.inner_rect.height() + 0.5;
+            if long != self.long {
+                self.long = long;
+                ui.ctx().request_repaint();
+            }
             answer = self.show_buttons(ui, id, point, &files, cx);
         });
         answer
@@ -937,10 +956,11 @@ impl Confirm {
                     "What you or others changed in these files since then is lost for good.";
                 let place = fact(ui, LineIcon::Warning, theme::WARNING, words);
                 let sight = ui.clip_rect().expand(0.5);
-                self.warned |= sight.y_range().contains(place.top())
-                    && sight.y_range().contains(place.bottom());
-            } else {
-                self.warned = true;
+                self.ends[0] |= sight.y_range().contains(place.top());
+                self.ends[1] |= sight.y_range().contains(place.bottom());
+                if self.ends == [true; 2] {
+                    self.warned.get_or_insert(cx.now);
+                }
             }
             if !rule.not_covered.is_empty() {
                 let words = format!("Not put back: {}.", not_covered(rule.not_covered));
@@ -1000,19 +1020,18 @@ impl Confirm {
         let loses = files.as_ref().and_then(|files| files.rule);
         let loses = loses.is_some_and(|rule| rule.loses_later_changes);
         // What will happen has to be known and in sight for a moment.
-        if files.is_some() && (self.warned || !loses) && self.since.is_none() {
-            self.since = Some(cx.now);
+        if files.is_some() {
+            self.since.get_or_insert(cx.now);
         }
-        let open = self.since.is_some_and(|since| seen(ui, since, cx.now));
+        let known = self.since.is_some_and(|since| seen(ui, since, cx.now));
+        let warned = self.warned.is_some_and(|since| seen(ui, since, cx.now));
         let mut answer = Answer::None;
         ui.horizontal_wrapped(|ui| {
             for scope in &scopes {
                 let label = scope_name(*scope, scopes.len(), point);
-                let kind = if *scope != Scope::Conversation && loses {
-                    Kind::Danger
-                } else {
-                    Kind::Soft
-                };
+                let loses = loses && *scope != Scope::Conversation;
+                let open = known && (warned || !loses);
+                let kind = if loses { Kind::Danger } else { Kind::Soft };
                 let mut button = Button::new(label, kind);
                 button.waits = !open;
                 let size = egui::vec2(button.width(ui), Button::HEIGHT);

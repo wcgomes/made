@@ -74,6 +74,7 @@ impl Worker {
             "session.inbox.cancelled" => {
                 let id = str_of(data, "inboxID").unwrap_or_default();
                 self.inbox.remove(id);
+                self.strange.retain(|message| message != id);
                 self.refuse_sent(id, Reason::Refused.into());
             }
             "session.execution.started" => {
@@ -646,13 +647,10 @@ impl Worker {
         if is_due(&mut self.output_due) {
             self.read_outputs()?;
         }
-        let commands = std::mem::take(&mut self.commands_due);
-        for (due, prompt) in commands {
-            if due <= now {
-                self.end_command(prompt)?;
-            } else {
-                self.commands_due.push((due, prompt));
-            }
+        // One at a time: the service may be lost at any of them.
+        while let Some(at) = self.commands_due.iter().position(|(due, _)| *due <= now) {
+            let (_, prompt) = self.commands_due.remove(at);
+            self.end_command(prompt)?;
         }
         Ok(())
     }

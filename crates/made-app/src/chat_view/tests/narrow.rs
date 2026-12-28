@@ -2,6 +2,7 @@
 
 use made_chat::{Answer, Request, RequestKind, Scope, Subject};
 
+use super::super::images::{Images, Look};
 use super::pictures::{allow_command, options, plan_approval};
 use super::rewinding::{claude, points, preview, run, with_own};
 use super::*;
@@ -177,6 +178,9 @@ fn a_plan_with_parts_that_do_not_show_is_text() {
         ("Read a\u{202e}b", "a\\u{202E}b"),
         ("Read\n\n[//]: # (delete it)\n", "[//]: # (delete it)"),
         ("Read <script>rm</script>", "<script>rm</script>"),
+        ("Read <textarea>rm</textarea>", "<textarea>rm</textarea>"),
+        ("Read a&#x202e;b", "a&#x202e;b"),
+        ("Read a&zwnj;b", "a&zwnj;b"),
     ] {
         let bench = of(text);
         assert!(bench.has(shown), "{shown}");
@@ -184,7 +188,7 @@ fn a_plan_with_parts_that_do_not_show_is_text() {
     }
     for text in [
         "1. Read `Vec<String>`\r\n2. Go \u{26a0}\u{fe0f}",
-        "## Goal\n\n- a < b",
+        "## Goal\n\n- a < b && c &amp; R&D &#39;x&#39;",
     ] {
         assert!(!of(text).has("Parts of this plan"), "{text}");
     }
@@ -231,6 +235,67 @@ fn the_choices_of_taking_back_stay_inside_and_wait_for_their_warning() {
         bench.press("Conversation and files");
         assert_eq!(taken_back(&bench), 1, "at {width}");
     }
+}
+
+#[test]
+fn the_keyboard_reaches_the_warning_and_takes_back() {
+    for size in [
+        (420.0, 442.0),
+        (440.0, 400.0),
+        (360.0, 442.0),
+        (712.0, 360.0),
+    ] {
+        for name in ["Conversation and files", "Only the conversation"] {
+            let mut bench = with_own(claude());
+            bench.size = size.into();
+            bench.frames(4);
+            run(&mut bench, "/rewind");
+            let all: &[Scope] = &[Scope::Both, Scope::Conversation, Scope::Files];
+            bench.say(points([all; 3]));
+            bench.frames(3);
+            bench.key(Key::Enter);
+            bench.say(preview("p3", &["/work/project/src/parser.rs"]));
+            bench.frames(4);
+            let to = |bench: &mut Bench, name: &str| {
+                for _ in 0..12 {
+                    if bench.focused_name() == name {
+                        return true;
+                    }
+                    bench.key(Key::Tab);
+                    bench.frames(3);
+                }
+                false
+            };
+            if name != "Only the conversation" && !in_sight(&bench, "is lost for good") {
+                assert!(to(&mut bench, "What happens"), "{size:?}");
+                for _ in 0..12 {
+                    bench.key(Key::ArrowDown);
+                    bench.frames(3);
+                }
+            }
+            assert!(to(&mut bench, name), "{name} at {size:?}");
+            bench.wait(1.0);
+            bench.key(Key::Enter);
+            assert_eq!(taken_back(&bench), 1, "{name} at {size:?}");
+        }
+    }
+}
+
+#[test]
+fn a_request_that_says_nothing_can_be_refused() {
+    let mut request = allow_command("r", "make");
+    if let RequestKind::Permission(asked) = &mut request.kind {
+        asked.subjects.clear();
+        asked.reason = None;
+        asked.incomplete = Some(made_chat::Incomplete::TooLarge);
+        for choice in &mut asked.choices {
+            choice.takes_reason = false;
+        }
+    }
+    let mut bench = asking(request, (720.0, 762.0));
+    bench.press("Refuse");
+    let answers = |it: &&Action| matches!(it, Action::Answer { .. });
+    assert_eq!(bench.taken().iter().filter(answers).count(), 1);
 }
 
 #[test]
@@ -367,4 +432,25 @@ fn an_image_shows_when_its_file_comes_and_when_it_changes() {
         "it changed"
     );
     bench.assert_idle();
+}
+
+#[test]
+fn images_that_nobody_looks_at_do_not_keep_others_from_loading() {
+    let folder = tempfile::tempdir().unwrap();
+    let ImageSource::Data { bytes, .. } = picture(80, 40).source else {
+        unreachable!()
+    };
+    let source = |name: &str| ImageSource::File(folder.path().join(name).into());
+    for name in ["a.png", "b.png", "c.png"] {
+        std::fs::write(folder.path().join(name), &bytes).unwrap();
+    }
+    let ctx = egui::Context::default();
+    let mut images = Images::new(1);
+    images.look(&ctx, &source("a.png"));
+    images.look(&ctx, &source("b.png"));
+    let shows = (0..400).any(|_| {
+        std::thread::sleep(Duration::from_millis(5));
+        matches!(images.look(&ctx, &source("c.png")), Look::Shown(..))
+    });
+    assert!(shows);
 }

@@ -78,7 +78,7 @@ pub(super) fn visible_text(html: &str) -> String {
 }
 
 /// Elements whose whole content is dropped.
-const DROPPED: &[&str] = &[
+pub(super) const DROPPED: &[&str] = &[
     "script", "style", "template", "iframe", "object", "noscript", "textarea", "select", "button",
     "video", "audio", "canvas", "title", "head", "noembed", "noframes", "datalist", "applet",
     "frameset",

@@ -20,12 +20,13 @@ use made_chat::{
 };
 
 use super::changes;
-use super::escape::{one_line, reveal, whole_path, Shown};
+use super::escape::{is_hidden, one_line, reveal, whole_path, Shown};
 use super::item::{paint_block, scroll_by_keyboard, Cx, Doc};
 use super::kit::{self, Button, Kind};
 use super::text_block::{Colors, Style, TextBlock};
 use super::{words, ChatIntent};
 use crate::theme::{self, paint_line_icon, LineIcon};
+use made_explorer::markup;
 
 /// Time that the controls are on screen before they work.
 const SEEN: f64 = 0.5;
@@ -74,6 +75,13 @@ impl Gate {
     /// The controls became others, which have to be seen as well.
     fn again(&mut self, now: f64) {
         self.since = now;
+        self.open = false;
+    }
+
+    /// What is asked for was in sight for long enough. The controls answer
+    /// from the next frame on, which shows them open.
+    fn ready(&mut self, now: f64) {
+        self.since = now - SEEN + 0.001;
         self.open = false;
     }
 
@@ -180,25 +188,63 @@ struct Current {
 /// scroll from what is asked for to the controls.
 #[derive(Default)]
 struct Seen {
-    top: bool,
-    title: bool,
-    content: bool,
+    top: Part,
+    title: Part,
+    content: Part,
+}
+
+/// One part has to stay in sight for a moment: a glimpse while the
+/// conversation moves does not count.
+#[derive(Default)]
+struct Part {
+    since: Option<f64>,
+    seen: bool,
+}
+
+impl Part {
+    /// Gives the time that is still missing, while it is in sight.
+    fn look(&mut self, shows: bool, now: f64) -> Option<f64> {
+        if self.seen {
+            return None;
+        }
+        if !shows {
+            self.since = None;
+            return None;
+        }
+        let left = *self.since.get_or_insert(now) + SEEN - now;
+        self.seen = left <= 0.0;
+        (!self.seen).then_some(left)
+    }
 }
 
 impl Seen {
     fn all(&self) -> bool {
-        self.top && self.title && self.content
+        self.top.seen && self.title.seen && self.content.seen
+    }
+
+    /// The card was covered or away.
+    fn interrupt(&mut self) {
+        for part in [&mut self.top, &mut self.title, &mut self.content] {
+            part.since = None;
+        }
     }
 
     /// Takes in what shows of the head and of the box.
-    fn look(&mut self, ui: &Ui, head: Rect, content: Option<Rect>, first: f32) {
+    fn look(&mut self, ui: &Ui, head: Rect, content: Option<Rect>, first: f32, now: f64) {
         let clip = ui.clip_rect().y_range();
         let shows = |y: f32| y >= clip.min - 0.5 && y <= clip.max + 0.5;
-        self.top |= shows(head.top());
-        self.title |= shows(head.bottom());
-        self.content |= content.is_none_or(|content| {
+        let content = content.is_none_or(|content| {
             shows(content.top()) && shows((content.top() + BOX.y + first).min(content.bottom()))
         });
+        let left = [
+            self.top.look(shows(head.top()), now),
+            self.title.look(shows(head.bottom()), now),
+            self.content.look(content, now),
+        ];
+        if let Some(left) = left.into_iter().flatten().reduce(f64::min) {
+            let left = Duration::from_secs_f64(left + 0.005);
+            ui.ctx().request_repaint_after(left);
+        }
     }
 }
 
@@ -308,12 +354,21 @@ impl Requests {
             Rect::from_min_size(egui::pos2(head.left(), below), egui::vec2(1.0, height))
         });
         if !current.seen.all() {
-            // The box has its height after it was drawn once.
-            if current.content.is_none() || content.is_some() {
-                current.seen.look(ui, head, content, current.first);
+            if self.gate.since == cx.now {
+                current.seen.interrupt();
+            }
+            // The box has its height after it was drawn once. Without anything
+            // in it there is none.
+            let empty = match &current.content {
+                None => true,
+                Some(Content::Texts(texts)) => texts.is_empty(),
+                Some(Content::Plan(_)) => false,
+            };
+            if cx.active && (empty || content.is_some()) {
+                current.seen.look(ui, head, content, current.first, cx.now);
             }
             if current.seen.all() {
-                self.gate.again(cx.now);
+                self.gate.ready(cx.now);
                 ui.ctx().request_repaint();
             } else {
                 self.gate.wait();
@@ -789,17 +844,6 @@ fn change_texts(change: &FileChange, texts: &mut Vec<TextBlock>, colors: &mut Ve
 /// A plan with parts that a page of it would leave out, all of it as text:
 /// what is approved has to be in sight.
 fn as_written(plan: &str) -> Option<Shown> {
-    const UNSEEN: [&str; 9] = [
-        "<!",
-        "<?",
-        "<script",
-        "<style",
-        "<template",
-        "<title",
-        "<iframe",
-        "<noscript",
-        "<details",
-    ];
     let plan = plan.replace("\r\n", "\n");
     let shown = reveal(&plan);
     // The two that emoji are written with change no words.
@@ -809,10 +853,43 @@ fn as_written(plan: &str) -> Option<Shown> {
     let lower = plan.to_lowercase();
     // A definition that nothing uses is a comment for who knows the trick.
     let defined = |line: &str| line.trim_start().starts_with('[') && line.contains("]:");
-    let unseen = UNSEEN.iter().any(|part| lower.contains(part))
+    let hides = |rest: &str| {
+        let end = rest.find(|letter: char| !letter.is_ascii_alphanumeric());
+        let name = &rest[..end.unwrap_or(rest.len())];
+        rest.starts_with(['!', '?']) || name == "details" || markup::leaves_out(name)
+    };
+    let unseen = lower.split('<').skip(1).any(hides)
+        || plan.split('&').skip(1).any(names_unseen)
         || (lower.contains('<') && lower.contains(" hidden"))
         || plan.lines().any(defined);
     (unseen || !shown.marks.iter().all(emoji)).then_some(shown)
+}
+
+/// Whether what follows a `&` stands for a character that does not show, or for
+/// one that is not known here.
+fn names_unseen(rest: &str) -> bool {
+    const KNOWN: [&str; 14] = [
+        "amp", "lt", "gt", "quot", "apos", "nbsp", "ndash", "mdash", "hellip", "copy", "rarr",
+        "larr", "middot", "bull",
+    ];
+    if let Some(number) = rest.strip_prefix('#') {
+        let (digits, radix) = match number.strip_prefix(['x', 'X']) {
+            Some(digits) => (digits, 16),
+            None => (number, 10),
+        };
+        let end = digits.find(|letter: char| !letter.is_digit(radix));
+        let digits = &digits[..end.unwrap_or(digits.len())];
+        return !digits.is_empty()
+            && u32::from_str_radix(digits, radix)
+                .ok()
+                .and_then(char::from_u32)
+                .is_none_or(is_hidden);
+    }
+    let end = rest.find(|letter: char| !letter.is_ascii_alphanumeric());
+    let (name, after) = rest.split_at(end.unwrap_or(rest.len()));
+    // This one needs no semicolon.
+    name.starts_with("shy")
+        || (!name.is_empty() && after.starts_with(';') && !KNOWN.contains(&name))
 }
 
 /// The steps of a plan: the numbered lines outside of its code.
@@ -1779,13 +1856,23 @@ mod tests {
             let rect =
                 |top, bottom| Rect::from_min_max(egui::pos2(0.0, top), egui::pos2(300.0, bottom));
             // Only the end of the box shows, as with the controls below it.
-            seen.look(ui, rect(-60.0, 0.0), Some(rect(0.0, 150.0)), FIRST);
-            assert!(!seen.all() && !seen.content);
+            let look = |seen: &mut Seen, head, content| {
+                for now in [1.0, 1.1, 1.1 + SEEN] {
+                    seen.look(ui, head, Some(content), FIRST, now);
+                }
+                seen.interrupt();
+            };
+            look(&mut seen, rect(-60.0, 0.0), rect(0.0, 150.0));
+            assert!(!seen.all() && !seen.content.seen);
             // The end of the head, then its top: a tall one takes two looks.
-            seen.look(ui, rect(50.0, 170.0), Some(rect(170.0, 400.0)), FIRST);
+            look(&mut seen, rect(50.0, 170.0), rect(170.0, 400.0));
             assert!(!seen.all());
-            seen.look(ui, rect(110.0, 230.0), Some(rect(150.0, 400.0)), FIRST);
-            assert!(seen.top && seen.title && seen.content);
+            // A glimpse is not enough.
+            seen.look(ui, rect(110.0, 190.0), Some(rect(150.0, 400.0)), FIRST, 5.0);
+            assert!(!seen.all());
+            seen.interrupt();
+            look(&mut seen, rect(110.0, 190.0), rect(150.0, 400.0));
+            assert!(seen.all());
         });
     }
 }
