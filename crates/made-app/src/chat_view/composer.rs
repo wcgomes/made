@@ -1275,8 +1275,8 @@ impl Composer {
             Kind::Command => "No command matches",
         };
         self.row = self.row.min(found.len().saturating_sub(1));
-        let screen = ui.ctx().content_rect();
-        let above = anchor.top() - screen.top() - 12.0;
+        // The controls of the tab in the corner stay free.
+        let above = anchor.top() - cx.corner - 12.0;
         let rows = list_height(&found).clamp(40.0, LIST);
         let rows = rows.min((above - 12.0 - LIST_FOOT).max(40.0));
         let height = rows + 12.0 + LIST_FOOT;
