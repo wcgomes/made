@@ -99,7 +99,9 @@ cargo build --release --locked -p made-claude-hook --target "$TARGET"
 cargo build --release --locked -p made-antigravity-hook --target "$TARGET"
 cargo build --release --locked -p made-codex-hook --target "$TARGET"
 cargo build --release --locked -p made-platform --bin made-browser --no-default-features --target "$TARGET"
+cargo build --release --locked -p made-platform --bin made-desktop --no-default-features --features desktop-helper --target "$TARGET"
 python3 .github/scripts/fetch-agent-browser.py --target "$TARGET" --out dist/browser/agent-browser
+python3 .github/scripts/fetch-agent-desktop.py --target "$TARGET" --out dist/desktop
 python3 .github/scripts/stage-desktop-package.py --profile release --target "$TARGET" \
   --app "target/$TARGET/release/made-app" \
   --hook "target/$TARGET/release/made-grok-status" \
@@ -108,6 +110,8 @@ python3 .github/scripts/stage-desktop-package.py --profile release --target "$TA
   --codex-hook "target/$TARGET/release/made-codex-status" \
   --browser-helper "target/$TARGET/release/made-browser" \
   --agent-browser dist/browser/agent-browser \
+  --desktop-helper "target/$TARGET/release/made-desktop" \
+  --agent-desktop dist/desktop \
   --stage dist/stage
 ```
 

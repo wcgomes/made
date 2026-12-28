@@ -4,8 +4,9 @@
 Usage: compose-macos-bundle.py --stage DIR --bundle OUT/Made.app --version X.Y.Z --icon Made.icns
 
 Velopack packs a prebuilt `.app` as is. Mach-O executables (`made-app`,
-`made-askpass`, `made-open`, `agent-browser`) go to `Contents/MacOS`; everything else (plugins, LICENSE,
-the browser's notices, README, version.json, the companion tree) goes to `Contents/Resources`,
+`made-askpass`, `made-open`, `agent-browser`, `agent-desktop` and its helper) go to
+`Contents/MacOS`; everything else (plugins, LICENSE,
+the notices of the browser and of the desktop tool, README, version.json, the companion tree) goes to `Contents/Resources`,
 because files that are not Mach-O lose their code signature in Velopack's
 update package when they live in `Contents/MacOS`. `Contents/MacOS/remote` is a
 relative symlink to `../Resources/remote`, so companions still resolve beside
@@ -24,7 +25,7 @@ import stat
 import sys
 from pathlib import Path
 
-EXECUTABLES = ("made-app", "made-askpass", "made-open", "agent-browser")
+EXECUTABLES = ("made-app", "made-askpass", "made-open", "agent-browser", "agent-desktop", "agent-desktop-macos-helper")
 BUNDLE_ID = "io.github.wcgomes.made"
 ICON_NAME = "Made"
 AGENTS = Path(__file__).resolve().parents[2] / "plugins/made-browser/agents.json"
@@ -81,10 +82,12 @@ def compose(stage: Path, bundle: Path, version: str, icon: Path) -> None:
     os.symlink("../Resources/remote", macos / "remote")
     shutil.copy2(icon, resources / f"{ICON_NAME}.icns")
     agents = json.loads(AGENTS.read_text(encoding="utf-8"))
-    helpers = [resources / "plugins" / agent["folder"] / "skills/made-browser/bin/made-browser" for agent in agents]
-    for helper in helpers:
-        if not helper.is_file():
-            fail(f"bundle is missing {helper.relative_to(bundle)}")
+    packages = [resources / "plugins" / agent["folder"] / "skills" for agent in agents]
+    helpers = [skills / tool / "bin" / tool for skills in packages for tool in ("made-browser", "made-desktop")]
+    desktop = [skills / "made-desktop" / name for skills in packages for name in ("SKILL.md", "bin/agent")]
+    for path in helpers + desktop:
+        if not path.is_file():
+            fail(f"bundle is missing {path.relative_to(bundle)}")
     for path in [macos / name for name in EXECUTABLES] + helpers + list((resources / "remote").rglob("made-remote")) + list(
         (resources / "remote").rglob("made-grok-status")
     ) + list((resources / "plugins").rglob("made-grok-status")) + list(
@@ -94,7 +97,7 @@ def compose(stage: Path, bundle: Path, version: str, icon: Path) -> None:
     ) + list((resources / "remote").rglob("made-browser")) + list((resources / "remote").rglob("agent-browser")
     ) + list((resources / "plugins").rglob("made-codex-status")):
         path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    for required in ("plugins/opencode-made/package.json", "plugins/grok-made/plugin.json", "plugins/antigravity-made/plugin.json", "plugins/codex-made/.agents/plugins/marketplace.json", "LICENSE", "THIRD-PARTY-NOTICES-browser.txt"):
+    for required in ("plugins/opencode-made/package.json", "plugins/grok-made/plugin.json", "plugins/antigravity-made/plugin.json", "plugins/codex-made/.agents/plugins/marketplace.json", "LICENSE", "THIRD-PARTY-NOTICES.md", "third-party/agent-browser.txt", "third-party/agent-desktop.txt"):
         if not (resources / required).is_file():
             fail(f"bundle is missing Contents/Resources/{required}")
     print(f"composed {bundle}")

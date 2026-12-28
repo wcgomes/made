@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use made_platform::browser_endpoint::{Answer, Claim, Endpoint, Incoming, Request};
+use made_platform::browser_endpoint::{Answer, Claim, Endpoint, Incoming, Request, Tool};
 use made_platform::browser_helper::{output_with_repeat, AGENT_FILE, EXIT_REFUSED, EXIT_TRY_AGAIN};
 use made_platform::{
     os_str_to_bytes, read_private_metadata, write_private_metadata_atomic, AppPaths, PathsInputs,
@@ -170,7 +170,12 @@ impl Home {
     }
 
     fn publish(&self) -> Endpoint {
-        Endpoint::publish(&self.data_dir, &std::env::current_exe().unwrap()).unwrap()
+        Endpoint::publish(
+            &self.data_dir,
+            Tool::Browser,
+            &std::env::current_exe().unwrap(),
+        )
+        .unwrap()
     }
 
     fn report(&self) -> PathBuf {
@@ -218,7 +223,7 @@ fn serve(endpoint: &Endpoint, answer: Answer) -> Request {
     let Some(Incoming::Claim(claimed, reply)) = endpoint.next() else {
         panic!("a claim comes first");
     };
-    reply.send(Claim::HasBrowser);
+    reply.send(Claim::InUse);
     let Some(Incoming::Command(request, reply)) = endpoint.next() else {
         panic!("then the command");
     };

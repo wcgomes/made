@@ -3,15 +3,17 @@
 
 Usage: stage-desktop-package.py --profile debug|release --target TRIPLE
        --app PATH --hook PATH --claude-hook PATH [--codex-hook PATH]
-       [--browser-helper PATH [--agent-browser PATH]] --stage DIR
+       [--browser-helper PATH [--agent-browser PATH]]
+       [--desktop-helper PATH [--agent-desktop DIR]] --stage DIR
 
 The tree holds made-app, the app-owned `plugins/opencode-made` package without
 `node_modules`, the shipped `plugins/grok-made` package staged only through
 `stage-grok-plugin.sh`, the shipped `plugins/claude-code-made` package staged
 only through stage-claude-plugin.sh, the Codex marketplace when its hook is supplied,
-the `made-browser` skill inside each plugin package when its helper is supplied,
-the pinned `agent-browser` release with its notices when it is supplied,
-README.md, LICENSE, and version.json. Debug artifacts also carry Cargo metadata
+the `made-browser` and `made-desktop` skills inside each plugin package when
+their helpers are supplied, the pinned `agent-browser` and `agent-desktop`
+releases with their notices when they are supplied,
+README.md, LICENSE, THIRD-PARTY-NOTICES.md, and version.json. Debug artifacts also carry Cargo metadata
 and toolchain files.
 Companions and askpass are added afterwards by assemble-desktop-package.py.
 """
@@ -31,7 +33,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 UPDATE_REPO = "wcgomes/made"
-BROWSER_NOTICES = "THIRD-PARTY-NOTICES-browser.txt"
+BROWSER_NOTICES = "third-party/agent-browser.txt"
+DESKTOP_NOTICES = "third-party/agent-desktop.txt"
 
 
 def sibling(name: str):
@@ -43,7 +46,8 @@ def sibling(name: str):
 
 
 fetch_agent_browser = sibling("fetch-agent-browser")
-stage_browser_skill = sibling("stage-browser-skill").stage_browser_skill
+fetch_agent_desktop = sibling("fetch-agent-desktop")
+stage_skill = sibling("stage-browser-skill").stage_skill
 
 COMPANION_TARGETS = [
     "x86_64-unknown-linux-gnu",
@@ -114,6 +118,11 @@ def metadata(root: Path, profile: str, target: str, windows: bool) -> dict:
     return data
 
 
+def stage_notices(root: Path, name: str, out: Path) -> None:
+    (out / name).parent.mkdir(exist_ok=True)
+    shutil.copyfile(root / name, out / name)
+
+
 def stage_agent_browser(root: Path, browser: Path, target: str, exe: str, out: Path) -> None:
     """Add the browser CLI, only the pinned one, and the notices it needs."""
     version, asset = fetch_agent_browser.pinned(target)
@@ -124,7 +133,22 @@ def stage_agent_browser(root: Path, browser: Path, target: str, exe: str, out: P
     if fetch_agent_browser.sha256(program) != asset["sha256"]:
         fail(f"hash mismatch: {browser} is not {asset['name']} {version}")
     make_executable(program)
-    shutil.copyfile(root / BROWSER_NOTICES, out / BROWSER_NOTICES)
+    stage_notices(root, BROWSER_NOTICES, out)
+
+
+def stage_agent_desktop(root: Path, desktop: Path, target: str, out: Path) -> None:
+    """Add the desktop CLI with its own helper, only the pinned ones, and the
+    notices they need."""
+    version, asset = fetch_agent_desktop.pinned(target)
+    for name, digest in asset["files"].items():
+        if not (desktop / name).is_file():
+            fail(f"agent-desktop missing: {desktop / name}")
+        program = out / name
+        shutil.copyfile(desktop / name, program)
+        if fetch_agent_desktop.sha256(program.read_bytes()) != digest:
+            fail(f"hash mismatch: {desktop / name} is not from {asset['name']} {version}")
+        make_executable(program)
+    stage_notices(root, DESKTOP_NOTICES, out)
 
 
 def stage(args: argparse.Namespace, root: Path = ROOT) -> Path:
@@ -140,7 +164,7 @@ def stage(args: argparse.Namespace, root: Path = ROOT) -> Path:
     shutil.copy2(args.app, app)
     make_executable(app)
 
-    extras = ["README.md", "LICENSE"]
+    extras = ["README.md", "LICENSE", "THIRD-PARTY-NOTICES.md"]
     if args.profile == "debug":
         extras += ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml"]
     for name in extras:
@@ -210,9 +234,13 @@ def stage(args: argparse.Namespace, root: Path = ROOT) -> Path:
         )
 
     if args.browser_helper is not None:
-        stage_browser_skill(root, args.browser_helper, exe, out / "plugins")
+        stage_skill(root, "made-browser", args.browser_helper, exe, out / "plugins")
     if args.agent_browser is not None:
         stage_agent_browser(root, args.agent_browser, args.target, exe, out)
+    if args.desktop_helper is not None:
+        stage_skill(root, "made-desktop", args.desktop_helper, exe, out / "plugins")
+    if args.agent_desktop is not None:
+        stage_agent_desktop(root, args.agent_desktop, args.target, out)
 
     if (out / "plugin").exists():
         fail("stage contains the obsolete plugin/ path")
@@ -236,10 +264,14 @@ def parse(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--codex-hook", type=Path, default=None)
     parser.add_argument("--browser-helper", type=Path, default=None)
     parser.add_argument("--agent-browser", type=Path, default=None)
+    parser.add_argument("--desktop-helper", type=Path, default=None)
+    parser.add_argument("--agent-desktop", type=Path, default=None)
     parser.add_argument("--stage", type=Path, required=True)
     args = parser.parse_args(argv)
     if args.agent_browser is not None and args.browser_helper is None:
         parser.error("--agent-browser needs --browser-helper: no agent could use it")
+    if args.agent_desktop is not None and args.desktop_helper is None:
+        parser.error("--agent-desktop needs --desktop-helper: no agent could use it")
     return args
 
 

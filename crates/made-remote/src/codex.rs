@@ -32,6 +32,10 @@ const HOOK_BINARY: &str = "plugins/made-codex/bin/made-codex-status";
 const SKILL: &str = "skills/made-browser/SKILL.md";
 const SKILL_AGENT: &str = "skills/made-browser/bin/agent";
 const SKILL_BINARY: &str = "skills/made-browser/bin/made-browser";
+/// The desktop skill, which only the desktop app's package has.
+const DESKTOP_SKILL: &str = "skills/made-desktop/SKILL.md";
+const DESKTOP_SKILL_AGENT: &str = "skills/made-desktop/bin/agent";
+const DESKTOP_SKILL_BINARY: &str = "skills/made-desktop/bin/made-desktop";
 const PLUGIN: &str = "plugins/made-codex";
 
 pub const ARTIFACTS: &[&str] = &[
@@ -169,21 +173,30 @@ fn stage_marketplace(source: &Path, market: &Path) -> io::Result<()> {
         ""
     };
     let hook = format!("{HOOK_BINARY}{exe}");
-    let helper = format!("{PLUGIN}/{SKILL_BINARY}{exe}");
-    let skill = [
-        helper.clone(),
-        format!("{PLUGIN}/{SKILL_AGENT}"),
-        format!("{PLUGIN}/{SKILL}"),
-    ];
-    let has_skill = source.join(PLUGIN).join(SKILL).is_file();
+    let mut helpers = Vec::new();
+    let mut skills = Vec::new();
+    for (skill, agent, binary) in [
+        (SKILL, SKILL_AGENT, SKILL_BINARY),
+        (DESKTOP_SKILL, DESKTOP_SKILL_AGENT, DESKTOP_SKILL_BINARY),
+    ] {
+        if source.join(PLUGIN).join(skill).is_file() {
+            let helper = format!("{PLUGIN}/{binary}{exe}");
+            skills.extend([
+                helper.clone(),
+                format!("{PLUGIN}/{agent}"),
+                format!("{PLUGIN}/{skill}"),
+            ]);
+            helpers.push(helper);
+        }
+    }
     // Publish the manifest last so Codex does not pick up a new version until
     // the hook and its configuration are in place.
-    for relative in skill
-        .iter()
-        .filter(|_| has_skill)
-        .map(String::as_str)
-        .chain([hook.as_str(), HOOKS_FILE, PLUGIN_MANIFEST, MARKETPLACE_FILE])
-    {
+    for relative in skills.iter().map(String::as_str).chain([
+        hook.as_str(),
+        HOOKS_FILE,
+        PLUGIN_MANIFEST,
+        MARKETPLACE_FILE,
+    ]) {
         let target = market.join(relative);
         let temporary = target.with_extension("made-stage");
         let mut input = made_platform::open_regular_file_nofollow(&source.join(relative), false)?;
@@ -194,7 +207,7 @@ fn stage_marketplace(source: &Path, market: &Path) -> io::Result<()> {
         file.set_len(0)?;
         io::copy(&mut input, &mut file)?;
         file.sync_all()?;
-        if relative == hook || relative == helper {
+        if relative == hook || helpers.iter().any(|helper| relative == helper) {
             made_platform::set_private_executable(&file)?;
         }
         drop(file);
@@ -758,7 +771,7 @@ esac
     }
 
     #[test]
-    fn a_marketplace_copy_gets_the_skill_that_its_package_has() {
+    fn a_marketplace_copy_gets_the_skills_that_its_package_has() {
         let temp = tempfile::tempdir().unwrap();
         let (source, market) = (temp.path().join("source"), temp.path().join("market"));
         let exe = std::env::consts::EXE_SUFFIX;
@@ -771,29 +784,38 @@ esac
         for file in [PLUGIN_MANIFEST, HOOKS_FILE, MARKETPLACE_FILE] {
             write(file);
         }
-        // An SSH companion's package has none.
+        // A package without a skill gets none.
         stage_marketplace(&source, &market).unwrap();
         assert!(!market.join(PLUGIN).join("skills").exists());
-        let helper = format!("{SKILL_BINARY}{exe}");
-        for file in [SKILL, SKILL_AGENT, &helper] {
-            write(&format!("{PLUGIN}/{file}"));
-        }
+        let files = |skill: &str, helper: &str| {
+            [
+                format!("{PLUGIN}/{skill}"),
+                format!("{PLUGIN}/{}", skill.replace("SKILL.md", "bin/agent")),
+                format!("{PLUGIN}/{helper}{exe}"),
+            ]
+        };
+        let browser = files(SKILL, SKILL_BINARY);
+        let desktop = files(DESKTOP_SKILL, DESKTOP_SKILL_BINARY);
+        let staged = |files: &[String; 3]| {
+            for file in files {
+                assert_eq!(&fs::read_to_string(market.join(file)).unwrap(), file);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(market.join(&files[2])).unwrap().permissions();
+                assert_eq!(mode.mode() & 0o777, 0o700);
+            }
+        };
+        // An SSH server's has only the browser's.
+        browser.iter().for_each(|file| write(file));
         stage_marketplace(&source, &market).unwrap();
-        for file in [SKILL, SKILL_AGENT, &helper] {
-            let copy = market.join(PLUGIN).join(file);
-            assert_eq!(
-                fs::read_to_string(&copy).unwrap(),
-                format!("{PLUGIN}/{file}")
-            );
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(market.join(PLUGIN).join(&helper))
-                .unwrap()
-                .permissions();
-            assert_eq!(mode.mode() & 0o777, 0o700);
-        }
+        staged(&browser);
+        assert!(!market.join(PLUGIN).join(DESKTOP_SKILL).exists());
+        desktop.iter().for_each(|file| write(file));
+        stage_marketplace(&source, &market).unwrap();
+        staged(&browser);
+        staged(&desktop);
     }
 
     /// Run with `CODEX_HOME` set to an empty folder, and `MADE_TEST_PACKAGES`

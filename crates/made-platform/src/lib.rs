@@ -3304,10 +3304,17 @@ fn map_exit_status(status: portable_pty::ExitStatus) -> ExitStatus {
 pub fn in_memory_clipboard() -> InMemoryClipboard {
     InMemoryClipboard::new()
 }
+mod agent_helper;
 pub mod browser_chrome;
 pub mod browser_endpoint;
 pub mod browser_folder;
 pub mod browser_helper;
+#[cfg(feature = "desktop-helper")]
+pub mod desktop_access;
+#[cfg(feature = "desktop-helper")]
+pub mod desktop_folder;
+#[cfg(feature = "desktop-helper")]
+pub mod desktop_helper;
 mod detach;
 mod entry_state;
 mod file_lock;

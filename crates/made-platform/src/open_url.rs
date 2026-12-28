@@ -749,7 +749,7 @@ pub fn open_url(url: &SafeUrl) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn spawn_opener(command: &mut std::process::Command) -> io::Result<()> {
+pub(crate) fn spawn_opener(command: &mut std::process::Command) -> io::Result<()> {
     use std::process::Stdio;
     let (set, remove) = opener_environment(
         std::env::var_os(BROWSER_ENV).as_deref(),

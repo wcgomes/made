@@ -19,6 +19,10 @@ AppImage marked executable), then fails on any miss:
 - the pinned `agent-browser` runs from beside `made-app`, each plugin package
   has the `made-browser` skill with a helper that runs, the browser's notices
   are installed, and no Chrome is;
+- the pinned `agent-desktop` and its own helper sit beside `made-app`, each
+  plugin package has the `made-desktop` skill with a helper that runs, and the
+  desktop tool's notices are installed; no command of it touches an
+  application or asks for a permission;
 - executables keep their executable bit on Unix;
 - the program started as a drawing process, with a cleared environment, says
   its hello and ends.
@@ -43,6 +47,7 @@ from pathlib import Path
 REPOSITORY = "wcgomes/made"
 ROOT = Path(__file__).resolve().parents[2]
 TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin")
+DESKTOP_PINS = ROOT / ".github/scripts/agent-desktop.json"
 FAILURES: list[str] = []
 
 
@@ -52,9 +57,11 @@ def check(condition: bool, message: str) -> None:
         FAILURES.append(message)
 
 
-def run(cmd: list, timeout: int = 600, **kwargs) -> subprocess.CompletedProcess:
+def run(cmd: list, timeout: int = 600, quiet: bool = False, **kwargs) -> subprocess.CompletedProcess:
     print("$ " + " ".join(str(c) for c in cmd), flush=True)
     result = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, timeout=timeout, **kwargs)
+    if quiet:
+        return result
     if result.stdout:
         print(result.stdout[-8000:], flush=True)
     if result.stderr:
@@ -155,7 +162,7 @@ def check_browser(exe_dir: Path, install_root: Path) -> None:
             result = run([helper, "--version"], timeout=60)
             check(result.returncode == 77 and "needs a running Made" in result.stderr,
                   f"the made-browser of {agent['folder']} runs")
-    notices = install_root / "THIRD-PARTY-NOTICES-browser.txt"
+    notices = install_root / "third-party/agent-browser.txt"
     check(notices.is_file() and notices.read_text(encoding="utf-8").splitlines()[0].endswith(f" {pins['version']}"),
           "the notices of the pinned agent-browser are installed")
     chromes = [path for root in {exe_dir, install_root} for path in root.rglob("*")
@@ -164,6 +171,68 @@ def check_browser(exe_dir: Path, install_root: Path) -> None:
     if os.name != "nt":
         for path in [cli, *helpers]:
             check(path.is_file() and bool(path.stat().st_mode & stat.S_IXUSR), f"{path} is executable")
+
+
+def reply(result: subprocess.CompletedProcess) -> dict:
+    """The JSON that agent-desktop answers with, or nothing."""
+    try:
+        answer = json.loads(result.stdout)
+    except ValueError:
+        return {}
+    return answer if isinstance(answer, dict) else {}
+
+
+def check_desktop(exe_dir: Path, install_root: Path) -> None:
+    """The files of the Agent Desktop, and the tool from its installed place."""
+    exe = ".exe" if os.name == "nt" else ""
+    pins = json.loads(DESKTOP_PINS.read_text(encoding="utf-8"))
+    target = {"win32": "x86_64-pc-windows-msvc", "darwin": "aarch64-apple-darwin"}.get(
+        sys.platform, "x86_64-unknown-linux-gnu")
+    programs = []
+    # The tool itself and the helper program that its release brings, if any.
+    for name, digest in pins["assets"][target]["files"].items():
+        path = exe_dir / name
+        check(path.is_file(), f"{name} sits beside made-app")
+        if path.is_file():
+            programs.append(path)
+            # Signing the bundle rewrites it on macOS.
+            if sys.platform != "darwin":
+                check(sha256(path) == digest, f"{name} is the pinned file")
+    cli = exe_dir / f"agent-desktop{exe}"
+    if cli.is_file():
+        # The tool keeps its state in a folder of the smoke, not in the user's.
+        with tempfile.TemporaryDirectory(prefix="made-smoke-desktop-") as home:
+            env = {key: value for key, value in os.environ.items() if not key.startswith("AGENT_DESKTOP_")}
+            env["AGENT_DESKTOP_HOME"] = home
+            data = reply(run([cli, "version"], timeout=60, env=env)).get("data") or {}
+            check(data.get("version") == pins["version"], f"agent-desktop reports the pinned {pins['version']}")
+            if sys.platform == "darwin" and os.environ.get("CI"):
+                # After signing, the tool must still accept its helper. Only the
+                # clipboard commands run it, and they need no permission. This
+                # one changes nothing and prints nothing it read, but a person's
+                # clipboard is not for a check to read: only in CI.
+                result = run([cli, "clipboard-get", "--format", "file-urls"], timeout=60, quiet=True, env=env)
+                answer = reply(result)
+                if answer.get("ok") is not True:
+                    print(json.dumps(answer.get("error")), file=sys.stderr, flush=True)
+                check(answer.get("ok") is True, "agent-desktop accepts the helper beside it")
+    for agent in json.loads((ROOT / "plugins/made-browser/agents.json").read_text(encoding="utf-8")):
+        skill = install_root / "plugins" / agent["folder"] / "skills/made-desktop"
+        helper = skill / "bin" / f"made-desktop{exe}"
+        for path in (skill / "SKILL.md", skill / "bin/agent", helper):
+            check(path.is_file(), f"{path.relative_to(install_root).as_posix()} is installed")
+        if helper.is_file():
+            programs.append(helper)
+            # No Made runs now: it says so, with its own exit code.
+            result = run([helper, "--version"], timeout=60)
+            check(result.returncode == 77 and "needs a running Made" in result.stderr,
+                  f"the made-desktop of {agent['folder']} runs")
+    notices = install_root / "third-party/agent-desktop.txt"
+    check(notices.is_file() and notices.read_text(encoding="utf-8").splitlines()[0].endswith(f" {pins['version']}"),
+          "the notices of the pinned agent-desktop are installed")
+    if os.name != "nt":
+        for path in programs:
+            check(bool(path.stat().st_mode & stat.S_IXUSR), f"{path} is executable")
 
 
 def check_layout(exe_dir: Path, install_root: Path) -> None:
@@ -191,9 +260,11 @@ def check_layout(exe_dir: Path, install_root: Path) -> None:
     for path in (codex_package / "plugin.json", codex_package / "hooks/hooks.json", codex_hook):
         check(path.is_file(), f"{path.relative_to(install_root).as_posix()} resolves from the install root")
     check((install_root / "LICENSE").is_file(), "LICENSE is installed")
+    check((install_root / "THIRD-PARTY-NOTICES.md").is_file(), "the list of third-party notices is installed")
     check((exe_dir / askpass).is_file(), "made-askpass sits beside made-app")
     check((exe_dir / open_url).is_file(), "made-open sits beside made-app")
     check_browser(exe_dir, install_root)
+    check_desktop(exe_dir, install_root)
     manifest_path = exe_dir / "remote" / "manifest.json"
     check(manifest_path.is_file(), "remote/manifest.json is installed")
     if manifest_path.is_file():

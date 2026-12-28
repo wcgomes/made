@@ -14,7 +14,7 @@ use crate::{
 };
 use made_platform::{
     browser_chrome::{self, Chrome, Step},
-    browser_endpoint::{Answer, Claim, Endpoint, Incoming, Reply, Request},
+    browser_endpoint::{Answer, Claim, Endpoint, Incoming, Reply, Request, Tool},
     browser_folder::Folder,
     AppPaths, Environment,
 };
@@ -276,7 +276,7 @@ impl BrowserHost {
             // Not there yet; the helper looks at the file, not at the name.
             None => places.store().join(CLI),
         };
-        let endpoint = Endpoint::publish(&places.data, &cli)?;
+        let endpoint = Endpoint::publish(&places.data, Tool::Browser, &cli)?;
         let inner = Arc::new(Inner {
             places,
             endpoint,
@@ -644,7 +644,7 @@ impl Inner {
         let mut state = lock(&self.state);
         loop {
             if state.of(&key).is_some() {
-                return Claim::HasBrowser;
+                return Claim::InUse;
             }
             if let Some(at) = state.shown.iter().position(|(shown, _)| *shown == key) {
                 let ago = if at + 1 == state.shown.len() {
@@ -1338,6 +1338,7 @@ echo "$@ with $AGENT_BROWSER_EXECUTABLE_PATH"
             Request {
                 agent: "claude-code".into(),
                 conversation: id.into(),
+                application: None,
                 ancestors: vec![1_000_000, std::process::id()],
             }
         }
@@ -1438,7 +1439,7 @@ echo "$@ with $AGENT_BROWSER_EXECUTABLE_PATH"
         assert_eq!(before.browsers[0].commands, 1);
 
         tab.host.detach();
-        assert_eq!(inner.claim(&Tab::request("a")), Claim::HasBrowser);
+        assert_eq!(inner.claim(&Tab::request("a")), Claim::InUse);
         assert!(inner.prepare(&key("a"), &|| true).is_ok());
         tab.connect(&[key("a")]);
         assert_eq!(tab.state.browsers[0].process, before.browsers[0].process);
@@ -1727,7 +1728,7 @@ echo "$@ with $AGENT_BROWSER_EXECUTABLE_PATH"
         tab.panel.send(&ToHost::Show(key("a")));
         tab.settle(|state| state.browsers[0].key == Some(key("a")));
         assert_eq!(inner.obtain(&key("a")), Ok(1));
-        assert_eq!(inner.claim(&Tab::request("a")), Claim::HasBrowser);
+        assert_eq!(inner.claim(&Tab::request("a")), Claim::InUse);
 
         tab.panel.send(&ToHost::Show(key("b")));
         tab.panel.send(&ToHost::Create {

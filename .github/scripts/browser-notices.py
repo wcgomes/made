@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""Write THIRD-PARTY-NOTICES-browser.txt for the pinned agent-browser release.
+"""Write third-party/agent-browser.txt for the pinned agent-browser release,
+or third-party/agent-desktop.txt for the pinned agent-desktop release.
 
 Usage: git clone --depth 1 --branch v<version> \\
-           https://github.com/vercel-labs/agent-browser SOURCE
-       browser-notices.py --source SOURCE --work DIR
+           https://github.com/vercel-labs/<tool> SOURCE
+       browser-notices.py [--tool agent-browser|agent-desktop] --source SOURCE
+           --work DIR
 
-Only for an update of the pins; the result is committed. The release has no
-notices of its own, so they come from its source: its license, the crates that
-are linked for Made's three targets, the scripts it carries for pages, and the
-packages and the font of the dashboard inside it. The two lock files name the
-versions, and each archive is checked against their hashes and only read. DIR
-keeps the downloads. A component without a license text in its archive is
-printed, and gets the standard text of the license that it declares.
+Only for an update of the pins; the result is committed. The releases have no
+notices of their own, so they come from the source: its license and the crates
+that are linked for Made's three targets, and for agent-browser the scripts it
+carries for pages, and the packages and the font of the dashboard inside it.
+The lock files name the versions, and each archive is checked against their
+hashes and only read. DIR keeps the downloads. A component without a license
+text in its archive is printed, and gets the standard text of the license that
+it declares.
 """
 
 from __future__ import annotations
@@ -26,12 +29,13 @@ import re
 import subprocess
 import sys
 import tarfile
+import textwrap
 import urllib.request
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[2]
 PINS = Path(__file__).with_name("agent-browser.json")
-NOTICES = ROOT / "THIRD-PARTY-NOTICES-browser.txt"
+NOTICES = ROOT / "third-party/agent-browser.txt"
 # The targets of the release files that the pins name.
 TARGETS = ("aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "x86_64-pc-windows-gnu")
 LICENSE_FILE = re.compile(r"^(licen[cs]es?|unlicen[cs]e|copying|copyright|notice)([-._ ].*)?$", re.IGNORECASE)
@@ -161,12 +165,47 @@ FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
 """
 
+BROWSER_INTRO = """Made's Agent Browser is run by the program agent-browser, a release of
+https://github.com/vercel-labs/agent-browser/tree/v%s
+under the Apache License 2.0, whose text follows. It is unmodified, except
+that on macOS Made's package signs it again. The program contains the
+components listed after it, each under its own license. Their texts are at
+the end, each once, below the names of the components it came with. For the
+dashboard, the list has all that its packages need to run, also what its
+build left out."""
+DESKTOP_INTRO = """Made's Agent Desktop is run by the program agent-desktop, a release of
+https://github.com/vercel-labs/agent-desktop/tree/v%s
+under the Apache License 2.0, whose text follows. On macOS and Linux a second
+program of the same release helps it. They are unmodified, except that on
+macOS Made's package signs them again. The programs contain the components
+listed after them, each under its own license; the list has those of all
+systems. Their texts are at the end, each once, below the names of the
+components it came with."""
+
+# The Wayland protocols that agent-desktop uses. The code of its crates is made
+# from these files, whose authors are named only in them. A crate has others,
+# some under another license, that the program does not contain.
+PROTOCOLS = ("wayland", "ext-data-control-v1", "ext-foreign-toplevel-list-v1", "ext-image-capture-source-v1",
+             "ext-image-copy-capture-v1", "xdg-output-unstable-v1", "virtual-keyboard-unstable-v1",
+             "wlr-foreign-toplevel-management-unstable-v1", "wlr-output-management-unstable-v1",
+             "wlr-screencopy-unstable-v1", "wlr-virtual-pointer-unstable-v1")
+
+# (name, its pins, the file to write, targets of its crates, manifest of its
+# program, how the file begins, its Wayland protocols)
+Tool = collections.namedtuple("Tool", "name pins notices targets manifest intro protocols")
+BROWSER = Tool("agent-browser", PINS, NOTICES, TARGETS, "cli/Cargo.toml", BROWSER_INTRO, ())
+DESKTOP = Tool("agent-desktop", Path(__file__).with_name("agent-desktop.json"),
+               ROOT / "third-party/agent-desktop.txt",
+               ("aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"),
+               "src/Cargo.toml", DESKTOP_INTRO, PROTOCOLS)
+TOOLS = {tool.name: tool for tool in (BROWSER, DESKTOP)}
+
 # (name, version, license, where it comes from, texts)
 Component = collections.namedtuple("Component", "name version license origin texts")
 
 
 def fail(message: str) -> None:
-    raise SystemExit(f"browser notices: {message}")
+    raise SystemExit(f"notices: {message}")
 
 
 def is_license(path: str) -> bool:
@@ -174,19 +213,39 @@ def is_license(path: str) -> bool:
     return bool(LICENSE_FILE.match(name)) and not name.lower().endswith(NOT_A_TEXT)
 
 
-def crates(source: Path, work: Path) -> list[Component]:
+def source_version(source: Path, tool: Tool) -> str:
+    if tool is BROWSER:
+        return json.loads((source / "package.json").read_text(encoding="utf-8"))["version"]
+    manifest = (source / "Cargo.toml").read_text(encoding="utf-8")
+    return re.search(r'^version\s*=\s*"(.*)"', manifest, re.MULTILINE).group(1)
+
+
+def protocol_texts(folder: Path, protocols: tuple[str, ...], left: set[str]) -> list[str]:
+    """The notices in the protocol files of a crate; takes those it finds from `left`."""
+    texts = []
+    for path in sorted(folder.rglob("*.xml")):
+        if path.stem in protocols:
+            text = re.search(r"<copyright>(.*?)</copyright>", path.read_text(encoding="utf-8"), re.DOTALL).group(1)
+            texts.append(textwrap.dedent(text.replace("<![CDATA[", "").replace("]]>", "").strip("\n")))
+            left.discard(path.stem)
+    return texts
+
+
+def crates(source: Path, work: Path, tool: Tool) -> list[Component]:
     """The crates linked for any target; cargo checks each against the lock."""
     env = dict(os.environ, CARGO_HOME=str(work / "cargo"))
     names: set[tuple[str, str]] = set()
-    for target in TARGETS:
-        command = ["cargo", "tree", "--manifest-path", str(source / "cli/Cargo.toml"), "--locked", "--target", target,
+    for target in tool.targets:
+        command = ["cargo", "tree", "--manifest-path", str(source / tool.manifest), "--locked", "--target", target,
                    "--edges", "normal,no-proc-macro", "--prefix", "none", "--format", "{p}"]
         lines = subprocess.run(command, cwd=work, env=env, stdout=subprocess.PIPE, text=True, check=True).stdout
         for line in filter(None, lines.splitlines()):
             name, version = line.split()[:2]
-            if name != "agent-browser":
+            # Its own crates, such as agent-desktop-core, have its license.
+            if name != tool.name and not name.startswith(f"{tool.name}-"):
                 names.add((name, version[1:]))
     found = []
+    left = set(tool.protocols)
     for name, version in sorted(names):
         folder = next((work / "cargo/registry/src").glob(f"*/{name}-{version}"))
         texts = [
@@ -194,10 +253,13 @@ def crates(source: Path, work: Path) -> list[Component]:
             for path in sorted(folder.rglob("*"))
             if path.is_file() and is_license(path.name)
         ]
+        texts += protocol_texts(folder, tool.protocols, left)
         manifest = (folder / "Cargo.toml").read_text(encoding="utf-8")
         declared = re.search(r'^license = "(.*)"', manifest, re.MULTILINE)
         found.append(Component(name, version, declared.group(1) if declared else "see text",
                                f"https://crates.io/crates/{name}/{version}", texts))
+    if left:
+        fail(f"no crate has the protocols {', '.join(sorted(left))}")
     return found
 
 
@@ -319,20 +381,13 @@ def label(component: Component) -> str:
     return f"{component.name} {component.version}".strip()
 
 
-def write(version: str, license_text: str, sections: list[tuple[str, list[Component]]]) -> str:
+def write(version: str, license_text: str, sections: list[tuple[str, list[Component]]], tool: Tool = BROWSER) -> str:
     out = [
-        f"Third-party notices for agent-browser {version}",
+        f"Third-party notices for {tool.name} {version}",
         "",
-        "Made's Agent Browser is run by the program agent-browser, a release of",
-        f"https://github.com/vercel-labs/agent-browser/tree/v{version}",
-        "under the Apache License 2.0, whose text follows. It is unmodified, except",
-        "that on macOS Made's package signs it again. The program contains the",
-        "components listed after it, each under its own license. Their texts are at",
-        "the end, each once, below the names of the components it came with. For the",
-        "dashboard, the list has all that its packages need to run, also what its",
-        "build left out.",
+        tool.intro % version,
         "",
-        RULE, "agent-browser", RULE, "", license_text.strip(), "",
+        RULE, tool.name, RULE, "", license_text.strip(), "",
     ]
     out += [
         "The Rust standard library, which every Rust program contains, is by the Rust",
@@ -369,22 +424,26 @@ def write(version: str, license_text: str, sections: list[tuple[str, list[Compon
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--tool", choices=sorted(TOOLS), default=BROWSER.name)
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--work", type=Path, required=True)
-    parser.add_argument("--out", type=Path, default=NOTICES)
+    parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
+    tool = TOOLS[args.tool]
     source, work = args.source.resolve(), args.work.resolve()
-    version = json.loads(PINS.read_text(encoding="utf-8"))["version"]
-    if json.loads((source / "package.json").read_text(encoding="utf-8"))["version"] != version:
-        fail(f"{source} is not agent-browser {version}")
+    version = json.loads(tool.pins.read_text(encoding="utf-8"))["version"]
+    if source_version(source, tool) != version:
+        fail(f"{source} is not {tool.name} {version}")
     work.mkdir(parents=True, exist_ok=True)
-    sections = [
-        ("Scripts for web pages", scripts(source)),
-        ("Rust crates", crates(source, work)),
-        ("Packages of the dashboard", packages(source, work)),
-    ]
-    text = write(version, (source / "LICENSE").read_text(encoding="utf-8"), sections)
-    args.out.write_bytes(text.encode("utf-8"))
+    sections = [("Rust crates", crates(source, work, tool))]
+    if tool is BROWSER:
+        sections = [
+            ("Scripts for web pages", scripts(source)),
+            *sections,
+            ("Packages of the dashboard", packages(source, work)),
+        ]
+    text = write(version, (source / "LICENSE").read_text(encoding="utf-8"), sections, tool)
+    (args.out or tool.notices).write_bytes(text.encode("utf-8"))
     for title, components in sections:
         print(f"{title}: {len(components)}")
         for component in components:

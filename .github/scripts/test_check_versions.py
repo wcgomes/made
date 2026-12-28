@@ -27,9 +27,18 @@ def write_fixture(root: Path, version: str = "0.2.0", **overrides: str) -> None:
     (root / "plugins/antigravity-made").mkdir(parents=True)
     (root / "plugins/codex-made/plugins/made-codex/plugin.json").parent.mkdir(parents=True)
     (root / ".github/scripts").mkdir(parents=True)
+    (root / "third-party").mkdir()
+    (root / "THIRD-PARTY-NOTICES.md").write_text(
+        "| [agent-browser](x/agent-browser/tree/v1.2.3) | 1.2.3 | L |\n"
+        "| [agent-desktop](x/agent-desktop/tree/v{0}) | {0} | L |\n".format(overrides.get("listed", "4.5.6"))
+    )
     (root / ".github/scripts/agent-browser.json").write_text('{"version": "1.2.3"}')
-    (root / "THIRD-PARTY-NOTICES-browser.txt").write_text(
+    (root / "third-party/agent-browser.txt").write_text(
         "Third-party notices for agent-browser %s\n\nmore\n" % overrides.get("notices", "1.2.3")
+    )
+    (root / ".github/scripts/agent-desktop.json").write_text('{"version": "4.5.6"}')
+    (root / "third-party/agent-desktop.txt").write_text(
+        "Third-party notices for agent-desktop %s\n\nmore\n" % overrides.get("desktop_notices", "4.5.6")
     )
     (root / "Cargo.toml").write_text(
         '[workspace]\nmembers = []\n\n[workspace.package]\nversion = "%s"\nedition = "2021"\n'
@@ -83,6 +92,17 @@ class CheckVersionsTest(unittest.TestCase):
         problems = check_versions.check(self.root)
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("agent-browser 1.2.2, not the pinned 1.2.3", problems[0])
+
+    def test_a_list_with_another_version_fails(self) -> None:
+        write_fixture(self.root, listed="4.5.5")
+        problems = check_versions.check(self.root)
+        self.assertEqual(problems, ["THIRD-PARTY-NOTICES.md does not list agent-desktop 4.5.6"])
+
+    def test_notices_of_another_desktop_tool_version_fail(self) -> None:
+        write_fixture(self.root, desktop_notices="4.5.5")
+        problems = check_versions.check(self.root)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("agent-desktop 4.5.5, not the pinned 4.5.6", problems[0])
 
     def test_all_sites_equal_passes(self) -> None:
         write_fixture(self.root)

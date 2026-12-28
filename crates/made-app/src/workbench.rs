@@ -1360,6 +1360,7 @@ pub struct Workbench {
     url_open: crate::url_open::PaneUrlOpen,
     /// The tab's own browser, shared by its agent and the user.
     browser: crate::browser::PaneBrowser,
+    pub(crate) desktop_view: crate::desktop::DesktopView,
     /// The conversations that the tab's programs showed last, the one the
     /// browser follows first.
     conversations: Vec<crate::browser::Conversation>,
@@ -1815,6 +1816,7 @@ impl Workbench {
             remote_preview_focus_pending: false,
             url_open: crate::url_open::PaneUrlOpen::default(),
             browser: crate::browser::PaneBrowser::default(),
+            desktop_view: crate::desktop::DesktopView::default(),
             conversations: Vec::new(),
         };
 
@@ -2116,7 +2118,7 @@ impl Workbench {
         // An SSH tab joins the browsers of its server once it is connected.
         if !target.is_remote() {
             self.browser.join(self.paths.as_ref(), &self.wake);
-            if let Some(reason) = self.browser.take_failure() {
+            for reason in self.browser.take_failures() {
                 ctx.log.record(LogLevel::Warn, reason);
             }
         }
@@ -11669,9 +11671,9 @@ mod tests {
         assert!(!workbench.browser().is_available());
         workbench.paths = Some(url_test_paths(temp.path()));
         let places = crate::browser::Places {
-            tools: BrowserTools {
+            tools: Some(BrowserTools {
                 cli: temp.path().join("agent-browser"),
-            },
+            }),
             run: temp.path().join("run"),
             notes: temp.path().join("notes"),
             home: temp.path().join("home"),
@@ -12400,6 +12402,302 @@ mod tests {
         assert_eq!(panel.comments(), [""]);
     }
 
+    /// A tab whose desktop tool is never started, and what the system says.
+    fn desktop_workbench(
+        access: made_platform::desktop_access::Access,
+    ) -> (
+        tempfile::TempDir,
+        Workbench,
+        Arc<crate::desktop::tests::Says>,
+        Arc<Mutex<Vec<u8>>>,
+    ) {
+        use crate::desktop::tests;
+        let temp = tempfile::tempdir().unwrap();
+        let (mut workbench, writes) = recording_workbench();
+        workbench.terminal_target = TerminalTarget::Tui(crate::integrations::CLAUDE_CODE);
+        let says = tests::Says::new(access);
+        let desktops = tests::desktops(temp.path(), &says, None, &workbench.wake);
+        let pool = tests::pool(temp.path(), desktops, &workbench.wake);
+        workbench.browser_mut().join_pool(pool);
+        (temp, workbench, says, writes)
+    }
+
+    /// The accessible name of the control `id`, and whether it has the keyboard.
+    fn accessible(output: &egui::FullOutput, id: egui::Id) -> Option<(String, bool)> {
+        let update = output.platform_output.accesskit_update.as_ref()?;
+        let id = id.accesskit_id();
+        let (_, node) = update.nodes.iter().find(|(node, _)| *node == id)?;
+        Some((node.label()?.to_owned(), update.focus == id))
+    }
+
+    fn key_press(key: egui::Key) -> Vec<egui::Event> {
+        [true, false]
+            .map(|pressed| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            })
+            .to_vec()
+    }
+
+    #[test]
+    fn the_desktop_control_switches_and_names_its_state() {
+        use made_platform::{browser_endpoint::Answer, desktop_access::Access};
+        if crate::isolated_home::isolated(
+            "workbench::tests::the_desktop_control_switches_and_names_its_state",
+        ) {
+            return;
+        }
+        let (_temp, mut workbench, says, _) = desktop_workbench(Access::Ready);
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.enable_accesskit();
+        let control = workbench.desktop_id("switch");
+        let frame = |workbench: &mut Workbench, events| {
+            workbench_frame_sized(&ctx, workbench, egui::vec2(720.0, 480.0), events);
+            workbench_frame_sized(&ctx, workbench, egui::vec2(720.0, 480.0), Vec::new())
+        };
+        let name = |output: &egui::FullOutput| accessible(output, control).unwrap().0;
+        frame(&mut workbench, Vec::new());
+        workbench.request_terminal_focus(&ctx);
+        assert_eq!(
+            name(&frame(&mut workbench, Vec::new())),
+            "Agent Desktop (off)"
+        );
+        assert_eq!(says.asked(), 0);
+        let at = ctx.read_response(control).unwrap().rect.center();
+        let terminal = workbench.terminal.as_ref().unwrap().focus_id().unwrap();
+        assert!(ctx.memory(|memory| memory.has_focus(terminal)));
+        assert_eq!(
+            name(&frame(&mut workbench, click_at(at))),
+            "Agent Desktop (on)"
+        );
+        frame(&mut workbench, Vec::new());
+        assert!(
+            ctx.memory(|memory| memory.has_focus(terminal)),
+            "typing goes on in the terminal"
+        );
+        crate::desktop::tests::until("asked", || says.asked() == 1);
+
+        // The application that a command named, cleaned and cut.
+        let talk = crate::browser::Conversation {
+            agent: "claude-code",
+            id: "a".to_owned(),
+        };
+        workbench.browser().show(talk.clone());
+        let named = format!("Secret\u{202e}App {}", "x".repeat(60));
+        let (desktops, _) = workbench.browser().desktop().unwrap();
+        let answer = desktops.answer(&talk, Some(named));
+        assert!(matches!(answer, Answer::Run { .. }));
+        let label = name(&frame(&mut workbench, Vec::new()));
+        let shown = label
+            .strip_prefix("Agent Desktop (in use by the agent): Secret")
+            .unwrap();
+        assert!(!shown.contains('\u{202e}') && label.chars().count() < 80);
+        assert!(!workbench
+            .diagnostics_snapshot()
+            .to_text()
+            .contains("Secret"));
+
+        // By the keyboard, off and on again.
+        ctx.memory_mut(|memory| memory.request_focus(control));
+        frame(&mut workbench, Vec::new());
+        for state in ["off", "in use by the agent"] {
+            let label = name(&frame(&mut workbench, key_press(egui::Key::Space)));
+            assert!(
+                label.starts_with(&format!("Agent Desktop ({state})")),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_desktop_control_stands_beside_the_browser_icon_in_agent_tabs() {
+        use made_platform::desktop_access::Access;
+        if crate::isolated_home::isolated(
+            "workbench::tests::the_desktop_control_stands_beside_the_browser_icon_in_agent_tabs",
+        ) {
+            return;
+        }
+        let (_temp, mut workbench, _, _) = desktop_workbench(Access::Ready);
+        let card = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(720.0, 480.0));
+        // The browser is missing here.
+        assert_eq!(workbench.browser_button_rect(card), None);
+        let alone = workbench.desktop_button_rect(card, None).unwrap();
+        let (_browser_temp, mut with_browser, _) = browser_workbench();
+        with_browser.terminal_target = TerminalTarget::Tui(crate::integrations::CLAUDE_CODE);
+        let globe = with_browser.browser_button_rect(card).unwrap();
+        assert_eq!(alone, globe);
+        let beside = workbench.desktop_button_rect(card, Some(globe)).unwrap();
+        assert!(beside.right() < globe.left() && beside.top() == globe.top());
+        assert_eq!(beside.size(), globe.size());
+        assert_eq!(with_browser.desktop_button_rect(card, Some(globe)), None);
+
+        // A shell has it while an agent in it names its conversation.
+        struct Shows;
+        impl crate::integrations::TabState for Shows {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+                self
+            }
+            fn displayed_conversation(&self) -> Option<String> {
+                Some("a".to_owned())
+            }
+        }
+        workbench.terminal_target = TerminalTarget::Shell;
+        assert_eq!(workbench.desktop_button_rect(card, None), None);
+        let claude = crate::integrations::CLAUDE_CODE.descriptor().key;
+        let mut all = workbench.integrations.iter();
+        let index = all.position(|it| it.descriptor().key == claude).unwrap();
+        *workbench.tab_states.iter_mut().nth(index).unwrap() = Box::new(Shows);
+        assert_eq!(workbench.desktop_button_rect(card, None), Some(alone));
+    }
+
+    #[test]
+    fn the_desktop_card_says_what_is_missing() {
+        use made_platform::desktop_access::Access;
+        if crate::isolated_home::isolated("workbench::tests::the_desktop_card_says_what_is_missing")
+        {
+            return;
+        }
+        let (_temp, mut workbench, says, writes) = desktop_workbench(Access::NeedsPermission);
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.enable_accesskit();
+        let size = egui::vec2(720.0, 480.0);
+        let control = workbench.desktop_id("switch");
+        let ids = ["Open settings", "Leave off", "Turn off", "Close"]
+            .map(|part| (part, workbench.desktop_id(part)));
+        let id = |part: &str| ids.iter().find(|(name, _)| *name == part).unwrap().1;
+        let frame = |workbench: &mut Workbench, events| {
+            workbench_frame_sized(&ctx, workbench, size, events);
+            workbench_frame_sized(&ctx, workbench, size, Vec::new());
+            workbench_frame_sized(&ctx, workbench, size, Vec::new())
+        };
+        let name = |output: &egui::FullOutput| accessible(output, control).unwrap().0;
+        let click = |workbench: &mut Workbench, id: egui::Id| {
+            let at = ctx.read_response(id).unwrap().rect.center();
+            let asked = says.asked();
+            let output = frame(workbench, click_at(at));
+            (output, asked)
+        };
+        let turn_on = |workbench: &mut Workbench| {
+            let (_, asked) = click(workbench, control);
+            crate::desktop::tests::until("asked", || {
+                says.asked() > asked && workbench.browser().desktop().unwrap().0.is_checked()
+            });
+            frame(workbench, Vec::new())
+        };
+        frame(&mut workbench, Vec::new());
+        workbench.request_terminal_focus(&ctx);
+        let output = frame(&mut workbench, Vec::new());
+        assert!(text_rect(&output, "Allow Made").is_none());
+        let terminal = workbench.terminal.as_ref().unwrap().focus_id().unwrap();
+
+        // The harmless answer has the keyboard, and all of it is on screen.
+        let output = turn_on(&mut workbench);
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        for text in ["Allow Made", "remove Made from it", "also while Agent"] {
+            let (rect, _) = text_rect(&output, text).expect(text);
+            assert!(window.contains_rect(rect), "{text}: {rect:?}");
+        }
+        assert_eq!(
+            accessible(&output, id("Leave off")),
+            Some(("Leave off".to_owned(), true))
+        );
+        assert_eq!(name(&output), "Agent Desktop (needs permission)");
+        // The program behind it asked for the mouse, and gets nothing.
+        writes.lock().unwrap().clear();
+        let title = text_rect(&output, "Allow Made").unwrap().0.center();
+        let has_focus = |part: &str| ctx.memory(|memory| memory.has_focus(id(part)));
+        let mut press = click_at(title);
+        // As by hand: the button goes up in a later frame, and a key follows.
+        let release = vec![press.pop().unwrap()];
+        for events in [press, release, vec![egui::Event::Text("rm".to_owned())]] {
+            workbench_frame_sized(&ctx, &mut workbench, size, events);
+            assert!(has_focus("Leave off"));
+        }
+        // Another part of Made sends the keyboard to the terminal.
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("a tab")));
+        workbench.request_terminal_focus(&ctx);
+        for _ in 0..2 {
+            // The first one hands it over.
+            workbench_frame_sized(&ctx, &mut workbench, size, Vec::new());
+            assert!(!ctx.memory(|memory| memory.has_focus(terminal)));
+        }
+        assert!(has_focus("Leave off"));
+        workbench_frame_sized(
+            &ctx,
+            &mut workbench,
+            size,
+            vec![egui::Event::Text("rm".to_owned())],
+        );
+        for button in ["Open settings", "Leave off"] {
+            frame(&mut workbench, key_press(egui::Key::Tab));
+            assert!(has_focus(button), "{button}");
+        }
+        let output = frame(&mut workbench, key_press(egui::Key::Escape));
+        assert_eq!(*writes.lock().unwrap(), b"");
+        assert_eq!(says.opened(), 0);
+        assert_eq!(name(&output), "Agent Desktop (off)");
+        assert!(text_rect(&output, "Allow Made").is_none());
+        assert!(ctx.memory(|memory| memory.has_focus(terminal)));
+
+        // The agent ended in a shell tab: its card goes with the control.
+        turn_on(&mut workbench);
+        let target = std::mem::replace(&mut workbench.terminal_target, TerminalTarget::Shell);
+        frame(&mut workbench, Vec::new());
+        assert!(!workbench.desktop_card_open());
+        workbench.terminal_target = target;
+        frame(&mut workbench, Vec::new());
+        click(&mut workbench, control);
+        click(&mut workbench, id("Turn off"));
+
+        // After the settings were opened it stays on, and a click asks again.
+        turn_on(&mut workbench);
+        let (output, _) = click(&mut workbench, id("Open settings"));
+        assert_eq!(says.opened(), 1);
+        assert_eq!(name(&output), "Agent Desktop (needs permission)");
+        assert!(text_rect(&output, "Allow Made").is_none());
+        let (output, _) = click(&mut workbench, control);
+        assert!(text_rect(&output, "Allow Made").is_some());
+        let (output, _) = click(&mut workbench, id("Turn off"));
+        assert_eq!(name(&output), "Agent Desktop (off)");
+
+        // Given while the card is open, and the user is in another field.
+        turn_on(&mut workbench);
+        let field = egui::Id::unique("a field of the user");
+        ctx.memory_mut(|memory| memory.request_focus(field));
+        says.set(Access::Ready);
+        workbench.browser().show(crate::browser::Conversation {
+            agent: "claude-code",
+            id: "a".to_owned(),
+        });
+        let (desktops, _) = workbench.browser().desktop().unwrap();
+        let talk = workbench.browser().joined().unwrap();
+        desktops.answer(&talk.0.shown(talk.1).unwrap(), None);
+        workbench_frame_sized(&ctx, &mut workbench, size, Vec::new());
+        assert!(!workbench.desktop_card_open());
+        assert!(!ctx.memory(|memory| memory.has_focus(terminal)));
+        frame(&mut workbench, Vec::new());
+        click(&mut workbench, control);
+
+        // Where it cannot work.
+        says.set(Access::Unavailable("The service is missing.".to_owned()));
+        let output = turn_on(&mut workbench);
+        assert!(text_rect(&output, "The service is missing.").is_some());
+        let output = frame(&mut workbench, key_press(egui::Key::Escape));
+        assert_eq!(name(&output), "Agent Desktop (not available)");
+        assert!(text_rect(&output, "The service is missing.").is_none());
+        click(&mut workbench, control);
+        let (output, _) = click(&mut workbench, id("Turn off"));
+        assert_eq!(name(&output), "Agent Desktop (off)");
+    }
+
     #[test]
     fn a_shell_tab_shows_the_browser_icon_only_while_something_waits_there() {
         use crate::browser::{PageState, Pretend, Setup};
@@ -12459,6 +12757,7 @@ mod tests {
     #[test]
     fn codex_gets_the_browser_of_the_tab_where_its_first_message_was_sent() {
         use crate::browser::{Conversation, Known};
+        use made_platform::browser_endpoint::Tool;
         if crate::isolated_home::isolated(
             "workbench::tests::codex_gets_the_browser_of_the_tab_where_its_first_message_was_sent",
         ) {
@@ -12496,7 +12795,7 @@ mod tests {
         let (_temp, mut workbench, _writes) = browser_workbench();
         let known = |workbench: &Workbench, id: &str| {
             let (pool, _) = workbench.browser().joined().unwrap();
-            pool.known(&talk(id), &[], Instant::now())
+            pool.known(Tool::Browser, &talk(id), &[], Instant::now())
         };
         let on_screen = |workbench: &Workbench| {
             let (pool, tab) = workbench.browser().joined().unwrap();
@@ -13439,6 +13738,7 @@ mod tests {
             remote_preview_focus_pending: false,
             url_open: crate::url_open::PaneUrlOpen::default(),
             browser: crate::browser::PaneBrowser::default(),
+            desktop_view: crate::desktop::DesktopView::default(),
             conversations: Vec::new(),
         }
     }
