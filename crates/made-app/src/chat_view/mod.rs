@@ -361,7 +361,7 @@ impl ChatView {
                     let away = away.filter(|_| working && self.tasks.is_empty());
                     let now = away.and_then(|index| Now::of(items, index));
                     let thread = &self.thread;
-                    let opened = self.tasks.last().map(|open| (&open.id, rect.height()));
+                    let opened = self.tasks.last().map(|open| &open.id);
                     if self
                         .strip
                         .show(ui, base, now.as_ref(), thread, opened, &mut cx)

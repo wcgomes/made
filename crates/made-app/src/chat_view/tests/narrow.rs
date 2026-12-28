@@ -481,11 +481,7 @@ fn an_open_task_keeps_its_parts_apart_with_little_room() {
         (0..8).map(line).collect()
     };
     for height in [300.0, 420.0, 546.0, 700.0] {
-        for listed in [false, true] {
-            // So low, an open list leaves the task only its bar.
-            if listed && height < 400.0 {
-                continue;
-            }
+        {
             let mut bench = Bench::with(vec![user("u", "Go")]);
             bench.size = egui::vec2(876.0, height);
             for event in super::pictures::tasks() {
@@ -504,12 +500,8 @@ fn an_open_task_keeps_its_parts_apart_with_little_room() {
                 text: lines("Output").as_str().into(),
             });
             bench.settle_text();
-            if listed {
-                bench.press("Show details");
-                bench.settle_text();
-            }
             for name in ["Subagent: Find the callers", "Command: Development server"] {
-                let case = format!("{height} {listed} {name}");
+                let case = format!("{height} {name}");
                 bench.press(name);
                 bench.settle_text();
                 assert_eq!(overlaps(&bench), [], "{case}");

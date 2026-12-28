@@ -528,8 +528,18 @@ fn a_background_command_shows_its_output_and_stops_where_it_can() {
     });
     bench.settle_text();
     assert!(bench.has("npm run dev") && bench.has("listening on 8080"));
+    let stop = Action::StopTask("t2".into());
+    let at = bench.place("Stop");
+    bench.click(at);
+    bench.wait(0.5);
+    assert!(bench.has("Stop it?"));
+    // A second press on the same place takes it back.
+    bench.click(at);
+    assert!(!bench.has("Stop it?") && !bench.taken().contains(&stop));
     bench.press("Stop");
-    assert!(bench.taken().contains(&Action::StopTask("t2".into())));
+    bench.wait(0.5);
+    bench.press("Confirm stop");
+    assert!(bench.taken().contains(&stop) && !bench.has("Stop it?"));
     let mut ended = bench.chat.task(&"t2".into()).unwrap().clone();
     ended.state = made_chat::TaskState::Stopped;
     ended.ended = Some(std::time::SystemTime::now());
@@ -538,10 +548,14 @@ fn a_background_command_shows_its_output_and_stops_where_it_can() {
     assert!(bench.has("stopped") && bench.control("Stop").is_none());
     // It stays readable.
     bench.press("Back to the conversation");
-    assert!(bench.has("1 in background"));
-    bench.press("Show details");
+    assert!(bench.control("Subagent: Find the callers").is_some());
+    assert!(bench.control("Command: Development server").is_none());
+    bench.press("1 finished");
     bench.settle_text();
     assert!(bench.has("npm run dev") && bench.has("stopped"));
+    bench.press("Command: Development server");
+    bench.settle_text();
+    assert!(bench.has("listening on 8080") && bench.control("1 finished").is_some());
 }
 
 #[test]
@@ -681,8 +695,6 @@ fn the_corner_of_the_switch_and_the_globe_stays_free() {
             }
             bench.frames(3);
             if open {
-                // There may be no room for all of them in one line.
-                bench.press("Show details");
                 bench.press("Command: Development server");
             } else {
                 bench.view.thread.scroll(Scroll::Page(-2.0));
@@ -739,7 +751,7 @@ fn what_the_agent_waits_for_stands_in_the_conversation_and_the_rest_above_the_fi
     let command = bench.control("Command: npm run dev").unwrap().rect;
     assert!(explorer.height() > 50.0 && explorer.bottom() < builder.top());
     assert!(builder.bottom() < field && command.top() == builder.top());
-    assert!(bench.has("Started in the background:") && bench.has("2 in background"));
+    assert!(bench.has("Started in the background:"));
     // Nothing is said of a model or an effort that the agent did not tell.
     let name = |bench: &Bench, of: &str| bench.control(of).unwrap().name.clone();
     let explorer = name(&bench, "Subagent: explorer");
@@ -754,7 +766,7 @@ fn what_the_agent_waits_for_stands_in_the_conversation_and_the_rest_above_the_fi
     });
     bench.frames(3);
     assert!(bench.control("Subagent: builder").unwrap().rect.height() > 50.0);
-    assert!(bench.has("1 in background"));
+    assert!(bench.control("Command: npm run dev").is_some());
 }
 
 #[test]
@@ -763,7 +775,7 @@ fn a_subagent_without_a_place_in_the_conversation_stands_above_the_field() {
     let task = Task::new("t", TaskKind::Subagent, "Look around");
     bench.say(Event::Task(task));
     bench.frames(3);
-    assert!(bench.has("Look around") && bench.has("1 in background"));
+    assert!(bench.has("Look around") && bench.control("Subagent: Look around").is_some());
 }
 
 #[test]
@@ -926,4 +938,228 @@ fn an_image_that_a_text_names_shows_once_with_its_name() {
     let named = named.filter(|item| item.text.contains("The plan")).count();
     assert_eq!(named, 1);
     assert!(bench.at("The plan").top() > bench.at("After").top());
+}
+
+/// Rests the pointer on `control`.
+fn rest(bench: &mut Bench, control: &str) {
+    let at = bench.place(control);
+    bench.frame(vec![egui::Event::PointerMoved(at)]);
+    bench.wait(0.4);
+    bench.frames(3);
+}
+
+fn away(bench: &mut Bench) {
+    bench.frame(vec![egui::Event::PointerMoved(Pos2::new(5.0, 5.0))]);
+    bench.frames(2);
+    bench.wait(0.4);
+    bench.frames(3);
+}
+
+fn server(id: &str, line: &str) -> Event {
+    let kind = TaskKind::Command(line.into());
+    let mut task = Task::new(id, kind, "");
+    task.can_stop = true;
+    task.output.push("starting\nready on 5173\n");
+    Event::Task(task)
+}
+
+#[test]
+fn a_pill_opens_what_its_task_does_under_the_pointer() {
+    let mut bench = Bench::with(vec![user("u", "Go")]);
+    bench.say(server("s", "npm run dev"));
+    subagent(&mut bench, "builder", |task| {
+        task.background = true;
+        task.model = Some("Sonnet".into());
+    });
+    let test = command("cargo test");
+    let step = call("step", test, ItemState::Running);
+    bench.say(Event::Item(step.of("builder".into())));
+    bench.settle_text();
+    assert!(bench.has("Work of builder"));
+    assert!(!bench.has("Sonnet") && !bench.has("ready on 5173"));
+    rest(&mut bench, "Subagent: builder");
+    assert!(bench.has("Sonnet") && bench.has("cargo test"));
+    away(&mut bench);
+    assert!(!bench.has("Sonnet"));
+    rest(&mut bench, "Command: npm run dev");
+    assert!(bench.has("ready on 5173"));
+    // The pointer goes into it, and it stays.
+    rest(&mut bench, "Stop npm run dev");
+    bench.wait(1.0);
+    assert!(bench.has("ready on 5173"));
+}
+
+#[test]
+fn a_task_stops_from_its_row_after_a_question() {
+    let stop = Action::StopTask("s1".into());
+    let mut bench = Bench::with(vec![user("u", "Go")]);
+    for (id, line) in [("s1", "npm run dev"), ("s2", "cargo watch")] {
+        bench.say(server(id, line));
+    }
+    // Too many for a pill each.
+    for index in 0..7 {
+        bench.say(server(&format!("more{index}"), &format!("watch {index}")));
+    }
+    bench.settle_text();
+    bench.press("9 commands");
+    bench.settle_text();
+    bench.press("Stop npm run dev");
+    bench.frames(2);
+    assert!(bench.has("Stop it?") && bench.control("Stop cargo watch").is_some());
+    assert!(!bench.taken().contains(&stop));
+    // A second press on the same place takes it back.
+    let at = bench.place("Cancel");
+    bench.click(at);
+    assert!(!bench.has("Stop it?") && !bench.taken().contains(&stop));
+    bench.press("Stop npm run dev");
+    bench.wait(0.5);
+    // The question outlasts the pointer.
+    away(&mut bench);
+    bench.press("Confirm stop");
+    assert_eq!(
+        bench.taken().iter().filter(|it| **it == stop).count(),
+        1,
+        "{:?}",
+        bench.taken()
+    );
+    assert!(!bench.has("Stop it?"));
+    // What the agent does not let stop has no control for it.
+    let mut task = bench.chat.task(&"s2".into()).unwrap().clone();
+    task.can_stop = false;
+    bench.say(Event::Task(task));
+    bench.frames(2);
+    assert!(bench.has("cargo watch") && bench.control("Stop cargo watch").is_none());
+}
+
+#[test]
+fn the_keyboard_opens_the_tasks_of_a_pill_and_leads_back() {
+    let mut bench = Bench::with(vec![user("u", "Go")]);
+    for (id, line) in [("s1", "npm run dev"), ("s2", "cargo watch")] {
+        bench.say(server(id, line));
+    }
+    // Too many for a pill each.
+    for index in 0..7 {
+        bench.say(server(&format!("more{index}"), &format!("watch {index}")));
+    }
+    bench.settle_text();
+    for _ in 0..40 {
+        if bench.focused_name().starts_with("9 commands") {
+            break;
+        }
+        bench.key(Key::Tab);
+    }
+    assert!(bench.focused_name().starts_with("9 commands"));
+    bench.key(Key::Enter);
+    bench.settle_text();
+    assert!(bench.focused_name().starts_with("Command: npm run dev"));
+    bench.key(Key::Tab);
+    assert_eq!(bench.focused_name(), "Stop npm run dev");
+    bench.key(Key::Enter);
+    bench.frames(2);
+    assert_eq!(bench.focused_name(), "Confirm stop");
+    bench.key(Key::Escape);
+    bench.frames(3);
+    assert!(!bench.has("Stop it?") && !bench.has("ready on 5173"));
+    assert!(bench.focused_name().starts_with("9 commands"));
+    assert!(!bench.taken().contains(&Action::StopTask("s1".into())));
+}
+
+#[test]
+fn several_tasks_of_a_kind_share_one_pill_in_any_width() {
+    for width in [360.0, 500.0, 1000.0] {
+        let mut bench = Bench::with(vec![user("u", "Go")]);
+        bench.size.x = width;
+        for index in 0..12 {
+            bench.say(server(&format!("c{index}"), &format!("watch {index}")));
+        }
+        for index in 0..12 {
+            subagent(&mut bench, &format!("agent{index}"), |task| {
+                task.background = true;
+                task.description = "".into();
+                task.prompt = Some("Look for old names".into());
+            });
+        }
+        bench.settle_text();
+        let agents = bench.control("12 subagents").unwrap().rect;
+        let commands = bench.control("12 commands").unwrap().rect;
+        assert!(agents.right() < commands.left() && commands.right() < width);
+        bench.press("12 subagents");
+        bench.settle_text();
+        assert!(bench.has("agent0") && bench.has("Look for old names"));
+        assert!(!bench.has("watch 0"));
+        let at = bench.place("Subagent: agent0");
+        for _ in 0..4 {
+            bench.wheel(at, -400.0);
+        }
+        bench.press("Subagent: agent11");
+        bench.settle_text();
+        assert!(bench.control("Back to the conversation").is_some());
+        assert!(!bench.has("agent10"));
+        bench.press("12 commands");
+        bench.settle_text();
+        assert!(bench.has("watch 0") && bench.has("watch 2"));
+    }
+}
+
+#[test]
+fn tasks_have_a_pill_each_while_they_fit() {
+    let work = [
+        "Find the callers",
+        "Write the banner",
+        "Review the forecast",
+    ];
+    for (width, count, agents, commands) in [
+        (1000.0, 2, true, true),
+        (1000.0, 3, true, false),
+        (420.0, 3, false, false),
+    ] {
+        let mut bench = Bench::with(vec![user("u", "Go")]);
+        bench.size.x = width;
+        for (id, line) in [("s1", "npm run dev"), ("s2", "cargo watch")] {
+            bench.say(server(id, line));
+        }
+        for (index, words) in work.iter().enumerate().take(count) {
+            subagent(&mut bench, &format!("general{index}"), |task| {
+                task.background = true;
+                task.name = Some("general".into());
+                task.description = (*words).into();
+            });
+        }
+        bench.settle_text();
+        let grouped = |name: &str| bench.control(name).is_some();
+        let found = (
+            grouped(&format!("{count} subagents")),
+            grouped("2 commands"),
+        );
+        assert_eq!(found, (!agents, !commands), "{width} {count}");
+        let strip = |control: &&Control| {
+            control.name.starts_with("Subagent: ") || control.name.starts_with("Command: ")
+        };
+        for control in bench.controls.iter().filter(strip) {
+            assert!(control.rect.right() <= width, "{width} {control:?}");
+        }
+        if agents {
+            // Any of them opens the panel of all, which stays from one to
+            // the next.
+            let pills = bench.controls.iter().filter(strip);
+            let pills = pills.filter(|control| control.name.starts_with("Subagent"));
+            let places: Vec<Pos2> = pills.map(|control| control.rect.center()).collect();
+            assert_eq!(places.len(), count);
+            let shown = |bench: &Bench| {
+                let rows = bench.controls.iter();
+                let rows = rows.filter(|control| control.name.starts_with("Subagent"));
+                rows.count() - count
+            };
+            bench.frame(vec![egui::Event::PointerMoved(places[0])]);
+            bench.wait(0.4);
+            bench.frames(3);
+            assert_eq!(shown(&bench), count);
+            for place in places {
+                bench.frame(vec![egui::Event::PointerMoved(place)]);
+                bench.wait(0.5);
+                bench.frames(2);
+                assert_eq!(shown(&bench), count);
+            }
+        }
+    }
 }
