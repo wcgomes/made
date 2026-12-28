@@ -39,6 +39,7 @@ fn own() -> OwnFunctions {
             chosen: true,
             files: FileRule::Chosen(Restored {
                 loses_later_changes: true,
+                loses_changes_meanwhile: false,
                 not_covered: &[],
             }),
             restorable: true,

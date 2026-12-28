@@ -213,6 +213,34 @@ impl Chat {
         self.idle(Outcome::Completed);
     }
 
+    #[track_caller]
+    fn points(&mut self) -> Vec<Point> {
+        let list = self.conversation.list_points().unwrap();
+        self.act(list);
+        self.until(|chat| *chat.points() != Asked::Waiting);
+        let Asked::Here(points) = self.conversation.points() else {
+            panic!("{:?}", self.conversation.points());
+        };
+        assert!(!points.more);
+        points.points.clone()
+    }
+
+    #[track_caller]
+    fn take_back(&mut self, point: &Point) -> Rewound {
+        let action = self.conversation.take_back(&point.id, Scope::Conversation);
+        self.act(action.unwrap());
+        self.until(|chat| chat.changing().is_none());
+        self.conversation.take_rewound().expect("what became of it")
+    }
+
+    #[track_caller]
+    fn has_plausible_context(&self) {
+        let context = self.conversation.context().unwrap();
+        println!("# context: {context:?}");
+        assert!(context.used > 1000 && context.used < context.total);
+        assert!(context.total >= 100_000);
+    }
+
     fn last_tool(&self) -> &Item {
         let mut items = self.conversation.items(None).iter().rev();
         items
@@ -507,4 +535,167 @@ fn a_conversation_that_is_missing_is_not_replaced() {
         assert!(matches!(chat.conversation.activity(),
             Activity::Ended(error) if *error.reason() == Reason::NotFound));
     }
+}
+
+/// A Git project with the one file `plum.txt`.
+fn project(folder: &Path) -> PathBuf {
+    let git = Program::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(folder)
+        .status();
+    assert!(git.unwrap().success());
+    let file = folder.join("plum.txt");
+    std::fs::write(&file, "one\n").unwrap();
+    file
+}
+
+fn read(file: &Path) -> String {
+    std::fs::read_to_string(file).unwrap().trim().to_owned()
+}
+
+const WORDS: &str = "Without tools: list every fruit that I named in my messages so far, except \
+                     in names of files. Name nothing else.";
+
+#[test]
+#[ignore = "uses the installed Grok Build and its sign-in"]
+fn grok_takes_messages_back_and_files_stay() {
+    let (folder, _temp) = folder();
+    let file = project(&folder);
+    let (mut chat, _cleanup) = Chat::new(Grok, &folder);
+    let id = chat.conversation.id().unwrap().clone();
+    let back = chat.conversation.capabilities().own.take_back.unwrap();
+    assert_eq!(back.files, FileRule::Stay);
+    chat.ask("Remember the fruit mango. Reply ok.");
+    chat.allow_all();
+    chat.ask(
+        "Remember the fruit lemon. Then replace the text of plum.txt with just the word two, \
+         with your tools for files and not with the shell.",
+    );
+    chat.allow_all();
+    assert_eq!(read(&file), "two");
+    chat.ask("Remember the fruit papaya. Reply ok.");
+    chat.allow_all();
+    chat.has_plausible_context();
+
+    let story = chat.story();
+    let points = chat.points();
+    println!("# points: {points:?}");
+    assert_eq!(points.len(), 3);
+    assert!(points[1].text.contains("lemon") && points[1].scopes == [Scope::Conversation]);
+    assert!(points.iter().all(|point| point.sent.is_some()));
+    assert_eq!(chat.story(), story);
+
+    let rewound = chat.take_back(&points[1]);
+    println!("# {rewound:?}");
+    assert!(rewound.is_complete());
+    assert_eq!(
+        (rewound.conversation, rewound.files),
+        (Part::Changed, Part::NotAsked)
+    );
+    let words = rewound.message.unwrap().text;
+    assert!(words.starts_with("Remember the fruit lemon") && words.ends_with("the shell."));
+    assert_eq!(read(&file), "two");
+    let shorter = chat.story();
+    println!("# {shorter:?}");
+    assert_eq!(shorter[..], story[..2]);
+
+    chat.ask(WORDS);
+    chat.allow_all();
+    let said = chat.last_answer();
+    println!("# {said}");
+    assert!(said.contains("mango") && !said.contains("lemon") && !said.contains("papaya"));
+    let story = chat.story();
+    assert_eq!(chat.points().len(), 2);
+    chat.connection.close(Duration::from_secs(5));
+
+    let mut chat = Chat::open(Grok, &folder, Some(id.clone()));
+    chat.idle(Outcome::None);
+    assert_eq!(chat.story(), story);
+    println!("# context when opened: {:?}", chat.conversation.context());
+
+    // All of it.
+    let points = chat.points();
+    assert_eq!(points.len(), 2);
+    let rewound = chat.take_back(&points[0]);
+    println!("# all: {rewound:?}");
+    assert!(rewound.is_complete());
+    assert_eq!(chat.story(), Vec::<String>::new());
+    chat.connection.close(Duration::from_secs(5));
+    let mut chat = Chat::open(Grok, &folder, Some(id));
+    chat.idle(Outcome::None);
+    assert_eq!(chat.story(), Vec::<String>::new());
+    chat.connection.close(Duration::from_secs(5));
+}
+
+fn a_branch_is_a_copy(agent: Agent) {
+    let (folder, _temp) = folder();
+    project(&folder);
+    let (mut chat, _cleanup) = Chat::new(agent, &folder);
+    let id = chat.conversation.id().unwrap().clone();
+    chat.ask("Remember the fruit mango. Reply ok.");
+    chat.allow_all();
+    chat.has_plausible_context();
+    let story = chat.story();
+
+    let began = Instant::now();
+    let branch = chat.conversation.branch(None, None).unwrap();
+    chat.act(branch);
+    chat.until(|chat| chat.changing().is_none());
+    let branch = chat.conversation.take_branched().unwrap().unwrap();
+    println!("# {branch:?} after {:?}", began.elapsed());
+    let copied = branch.conversation;
+    assert!(copied != id && branch.of.is_none());
+    let _copied = Cleanup(agent, copied.as_str().to_owned());
+
+    // At once, while the original is open.
+    let mut copy = Chat::open(agent, &folder, Some(copied.clone()));
+    copy.idle(Outcome::None);
+    assert_eq!(copy.story(), story);
+    copy.ask(&format!("Remember the fruit fig. {WORDS}"));
+    copy.allow_all();
+    assert!(copy.last_answer().contains("mango"));
+    let longer = copy.story();
+    copy.connection.close(Duration::from_secs(5));
+
+    assert_eq!(chat.story(), story);
+    chat.ask(WORDS);
+    chat.allow_all();
+    let said = chat.last_answer();
+    println!("# {said}");
+    assert!(said.contains("mango") && !said.contains("fig"));
+    let story = chat.story();
+    chat.connection.close(Duration::from_secs(5));
+    for (id, story) in [(id, story), (copied, longer)] {
+        let mut chat = Chat::open(agent, &folder, Some(id));
+        chat.idle(Outcome::None);
+        assert_eq!(chat.story(), story);
+        chat.connection.close(Duration::from_secs(5));
+    }
+}
+
+#[test]
+#[ignore = "uses the installed Grok Build and its sign-in"]
+fn grok_branches() {
+    a_branch_is_a_copy(Grok);
+}
+
+#[test]
+#[ignore = "uses the installed Antigravity and its sign-in"]
+fn antigravity_branches_and_takes_nothing_back() {
+    let (folder, _temp) = folder();
+    let (mut chat, cleanup) = Chat::new(Antigravity, &folder);
+    assert_eq!(chat.conversation.capabilities().own.take_back, None);
+    assert_eq!(chat.conversation.typed("/rewind"), Typed::OnlyThere);
+    assert_eq!(chat.conversation.list_points(), None);
+    // The last gate: nothing reaches the model.
+    let id = chat.conversation.enqueue(Prompt {
+        text: "/undo".into(),
+        ..Prompt::default()
+    });
+    let action = chat.conversation.prompt_now(id).unwrap();
+    chat.act(action);
+    assert!(!chat.conversation.is_working());
+    chat.connection.close(Duration::from_secs(5));
+    drop(cleanup);
+    a_branch_is_a_copy(Antigravity);
 }
