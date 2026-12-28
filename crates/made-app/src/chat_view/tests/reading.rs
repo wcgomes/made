@@ -1265,7 +1265,11 @@ fn a_look_at_what_runs_keeps_the_news_of_a_failure() {
     bench.wait(1.0);
     bench.frames(3);
     assert!(bench.has("ready on 5173"));
-    assert_eq!(bench.place("Command: npm run dev"), place);
+    // The row of the panel has the same name.
+    let mut controls = bench.controls.iter();
+    assert!(controls.any(|control| {
+        control.name.starts_with("Command: npm run dev") && control.rect.center() == place
+    }));
     away(&mut bench);
     assert!(bench.control(news).is_some());
 }
@@ -1324,11 +1328,18 @@ fn a_key_that_is_held_does_not_confirm_a_stop() {
         release(&mut bench);
         bench.wait(0.5);
         assert_eq!(bench.focused_name(), "Confirm stop");
-        bench.key(Key::Enter);
-        assert!(bench.taken().contains(&stop), "{in_panel}");
+        hold(&mut bench);
+        release(&mut bench);
+        let stops = bench.taken().iter().filter(|it| **it == stop).count();
+        assert_eq!(stops, 1, "{in_panel}");
+        let left = bench.control("Back to the conversation").is_some();
+        assert_eq!(left, !in_panel, "it opened the task");
+        if !in_panel {
+            // There the button asks again.
+            continue;
+        }
         // The keyboard stays where it was.
-        let place = if in_panel { "Command: watch 0" } else { "Stop" };
-        assert!(bench.focused_name().starts_with(place), "{in_panel}");
+        assert!(bench.focused_name().starts_with("Command: watch 0"));
     }
 }
 

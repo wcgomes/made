@@ -784,7 +784,8 @@ impl Panel {
             let color = theme::TEXT_TERTIARY;
             kit::text(ui, at, &now, kit::font(12.0), color, end - at.x);
         }
-        if pressed && asked.is_none() {
+        // A key that is still down from the answer does not open it.
+        if pressed && asked.is_none() && !is_held(ui.ctx()) {
             cx.follow = Some(task.id.clone());
             ui.close();
         }
@@ -1441,7 +1442,9 @@ impl OpenTask {
                     cx.busy = color(task);
                 }
                 let before = self.thread.place_now();
+                let reveal = cx.reveal;
                 self.thread.show(ui, place, id, &source, cx);
+                cx.reveal = cx.reveal.or(reveal);
                 if rect.height() > tall && self.thread.place_now() != before {
                     // Only what the steps leave of the wheel moves the rest.
                     ui.input_mut(|input| input.smooth_scroll_delta.y = 0.0);

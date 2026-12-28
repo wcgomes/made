@@ -533,3 +533,40 @@ fn an_open_task_keeps_its_parts_apart_with_little_room() {
         }
     }
 }
+
+#[test]
+fn the_keyboard_brings_the_parts_of_an_open_task_on_screen() {
+    let lines = |of: &str| -> String {
+        let line = |index| format!("{of} {index} says what there is to know about it.\n\n");
+        (0..8).map(line).collect()
+    };
+    let mut bench = Bench::with(vec![user("u", "Go")]);
+    bench.size = egui::vec2(876.0, 300.0);
+    for event in super::pictures::tasks() {
+        bench.say(event);
+    }
+    let mut task = bench.chat.task(&"t1".into()).unwrap().clone();
+    task.background = true;
+    task.prompt = Some(lines("Wish").as_str().into());
+    task.result = Some(lines("Finding").as_str().into());
+    bench.say(Event::Task(task));
+    bench.settle_text();
+    bench.press("Subagent: Find the callers");
+    bench.settle_text();
+    let end = bench.control("Attach").or(bench.control("Add"));
+    let end = end.unwrap().rect.top();
+    let mut found = 0;
+    for _ in 0..40 {
+        bench.key(Key::Tab);
+        let name = bench.focused_name();
+        if !["Task", "Result"].contains(&name.as_str()) {
+            continue;
+        }
+        bench.frames(3);
+        let rect = bench.control(&name).unwrap().rect;
+        let seen = rect.bottom().min(end) - rect.top().max(52.0);
+        assert!(seen > 30.0, "{name}: {rect:?}, to {end}");
+        found += 1;
+    }
+    assert!(found >= 2);
+}
