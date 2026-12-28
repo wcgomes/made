@@ -1153,23 +1153,31 @@ fn a_stop_with_a_command_that_has_its_message_keeps_the_chat_alive() {
 
 #[test]
 fn the_name_of_a_file_is_not_repeated_in_its_difference() {
-    let server = Server::new();
-    let mut user = working(&server);
-    begin_call(&server, "edit", json!({ "path": "a.rs" }));
-    let patch = "Index: a.rs\n=====\n--- a.rs\n+++ a.rs\n@@ -1 +1 @@\n-1\n+2\n";
-    server.says(
-        "permission.asked",
-        json!({
-            "id": "per_1", "action": "edit", "resources": ["a.rs"],
-            "source": { "type": "tool", "messageID": "m2", "id": "c1" },
-            "metadata": { "files": [{ "file": "a.rs", "patch": patch, "status": "modified" }] },
-        }),
-    );
-    let shown = permission(&mut user);
-    let [Subject::Changes(changes)] = &shown.subjects[..] else {
-        panic!("{:?}", shown.subjects);
-    };
-    assert_eq!(changes[0].diff, Diff::Patch("@@ -1 +1 @@\n-1\n+2\n".into()));
+    let hunk = "@@ -1 +1 @@\n-1\n+2\n";
+    let named = format!("Index: a.rs\n=====\n--- a.rs\n+++ a.rs\t\n{hunk}");
+    // Anything else before the change is shown.
+    let more = format!("--- a.rs\tand more\n+++ a.rs\n{hunk}");
+    let other = format!("--- b.rs\n+++ a.rs\n{hunk}");
+    for (patch, shown) in [(&named, hunk), (&more, &more), (&other, &other)] {
+        let server = Server::new();
+        let mut user = working(&server);
+        begin_call(&server, "edit", json!({ "path": "a.rs" }));
+        server.says(
+            "permission.asked",
+            json!({
+                "id": "per_1", "action": "edit", "resources": ["a.rs"],
+                "source": { "type": "tool", "messageID": "m2", "id": "c1" },
+                "metadata": {
+                    "files": [{ "file": "a.rs", "patch": patch, "status": "modified" }],
+                },
+            }),
+        );
+        let asked = permission(&mut user);
+        let [Subject::Changes(changes)] = &asked.subjects[..] else {
+            panic!("{:?}", asked.subjects);
+        };
+        assert_eq!(changes[0].diff, Diff::Patch(shown.into()));
+    }
 }
 
 #[test]

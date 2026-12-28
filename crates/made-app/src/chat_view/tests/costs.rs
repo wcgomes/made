@@ -28,6 +28,27 @@ fn a_chat_at_rest_asks_for_no_frame() {
 }
 
 #[test]
+fn an_arriving_answer_asks_for_no_frame_at_once() {
+    let mut bench = Bench::with(long(100));
+    bench.say(Event::Activity(Activity::Working));
+    bench.say(Event::Item(answer("a", "word", ItemState::Running)));
+    bench.settle_text();
+    let mut glides = 0;
+    for index in 0..120 {
+        if index % 4 == 0 {
+            bench.say(Event::Append {
+                id: "a".into(),
+                text: format!("\n\nLine {index}").into(),
+            });
+        }
+        bench.frame(Vec::new());
+        glides += usize::from(bench.view.thread.glides());
+        assert!(bench.delay > Duration::from_millis(2), "{:?}", bench.delay);
+    }
+    assert!(glides > 60, "{glides}");
+}
+
+#[test]
 fn text_is_drawn_at_most_thirty_times_a_second() {
     let mut bench = Bench::with(vec![user("u", "Write")]);
     bench.say(Event::Activity(Activity::Working));

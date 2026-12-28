@@ -54,7 +54,19 @@ The finished view in a release build, processor work per frame without the graph
 | Scrolling, a page a frame | 0.25 ms | 0.28 ms | 0.63 ms |
 | An answer of 20 KB in 10 seconds | 0.07 ms | 0.16 ms | 0.75 ms |
 
-Not measured in the finished app: its processor use against the terminal, and its memory.
+The complete app in a release build, in a window of its own, same computer, with a scripted agent: 20 KB arriving in 10 seconds as 45 pieces per second. The display was off, so nothing held the frames back but Made's own limits; one or two runs each, which agreed within 0.5 points.
+
+| | Frames per second | CPU of one core | Work of the interface in a frame, 95% / worst |
+|---|---|---|---|
+| Terminal, the same text as plain output | 41 | 5.6% | 0.6 / 1.5 ms |
+| Terminal, a full-screen interface (`tui_workload.py stream 45`) | 33 | 5.4% | 0.7 / 1.1 ms |
+| Chat, 2,000 messages | 61 | 12.3% | 1.5 / 3.3 ms |
+| Chat, 20 messages | 61 | 12.0% | 1.5 / 3.3 ms |
+| Chat, 2,000 messages, lines gliding at 30 frames per second | 34 | 9.0% | 1.7 / 3.1 ms |
+
+The goal of 1.2 times the terminal's processor use is not met: it is 2.2 times, and 1.6 times when lines glide at 30 frames per second. A profile shows no single waste: most of a frame is drawing the window through the graphics card, about a fifth is the chat. The frames of the gliding are the difference that can be chosen. Before this measurement the gliding asked for each next frame at once and ran without limit when the display did not hold it back. The conversation of 2,000 messages added 10 MB. At rest no frame ran, or one in 10 seconds.
+
+Not measured: with the display on, on Windows and on Linux, and with a real agent working.
 
 `RenderedView` cannot be used as it is: it waits 150 ms after the last change, which a steady answer never grants, parses the whole document on each change, and owns its scroll area. Its parser, highlighter, row layout and painting can be separated and shared.
 

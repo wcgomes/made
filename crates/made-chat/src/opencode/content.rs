@@ -506,7 +506,7 @@ fn without_name<'a>(patch: &'a str, file: &str) -> &'a str {
             .iter()
             .find_map(|start| line.strip_prefix(start));
         match name {
-            Some(name) => name.split('\t').next() == Some(file),
+            Some(name) => name.strip_suffix('\t').unwrap_or(name) == file,
             None => line.bytes().all(|byte| byte == b'='),
         }
     };

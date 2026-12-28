@@ -305,6 +305,11 @@ impl Thread {
     }
 
     #[cfg(test)]
+    pub(super) fn glides(&self) -> bool {
+        self.glide.is_some()
+    }
+
+    #[cfg(test)]
     pub(super) fn is_following(&self) -> bool {
         self.follow
     }
@@ -915,7 +920,10 @@ impl Thread {
             return 0.0;
         }
         self.past = past;
-        ui.ctx().request_repaint();
+        // An answer that arrives keeps this going for minutes, and not every
+        // screen holds the frames back.
+        ui.ctx()
+            .request_repaint_after(crate::metrics::ACTIVE_REPAINT_INTERVAL);
         past
     }
 
