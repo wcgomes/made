@@ -99,6 +99,8 @@ A tool call MUST be one line that says in plain words what is done and to what, 
 
 The view MUST follow the end while it is there, MUST stay where the user scrolled otherwise, and MUST then offer a way back that says when there is something new. Text MUST be selectable and copyable, code blocks MUST have a copy control, file paths of the workspace MUST open in Made's preview, and web links MUST use the question of `URL Open Confirmation Card`.
 
+A finished answer MUST have a control that copies all of it as the agent wrote it. The user MUST be able to search the text of the conversation with the platform's find shortcut, go through the matches, and see how many there are; when older messages are not loaded, the search MUST say so and offer to load them.
+
 The states no messages yet, loading, connecting, and connection lost MUST be distinct. When the agent ends unexpectedly, the conversation MUST stay readable with the reason and a way to reconnect, and an unfinished answer MUST be marked as interrupted.
 
 #### Scenario: Answer as it is produced
@@ -161,7 +163,7 @@ While the agent works, a message MUST be queued, shown as waiting, and be remova
 
 ### Requirement: Model, effort and mode (CV-06)
 
-Beside the message field the chat MUST show the model in use and, where the agent has them, its effort and its working mode, such as planning or its permission mode, and MUST let the user change each to a value that the agent offers. A change MUST apply to this conversation from the next message at the latest. When the agent can only change it as the default for later conversations too, the control MUST say so before the change. A refused change MUST show the reason and keep the earlier value. A mode in which the agent runs commands without asking MUST be chosen only by the user, MUST ask for a confirmation that says what it allows, and MUST stay marked in words beside the message field while it is in use, also when the user's own configuration started the conversation in it.
+Beside the message field the chat MUST show the model in use and, where the agent has them, its effort and its working mode, such as planning or its permission mode, and MUST let the user change each to a value that the agent offers. A change MUST apply to this conversation from the next message at the latest. When the agent can only change it as the default for later conversations too, the control MUST say so before the change. A refused change MUST show the reason and keep the earlier value. Where the agent tells how much of the model's context is in use, the chat MUST show it beside the message field, in words on request, and MUST show nothing otherwise. A mode in which the agent runs commands without asking MUST be chosen only by the user, MUST ask for a confirmation that says what it allows, and MUST stay marked in words beside the message field while it is in use, also when the user's own configuration started the conversation in it.
 
 #### Scenario: Change model
 - Given a conversation with one of the five agents that offers two models
@@ -263,7 +265,7 @@ While there are any, the chat MUST show the subagents and background commands of
 
 ### Requirement: Images and pages (CV-10)
 
-Images that the user sent or the agent produced MUST show in the conversation at a bounded size and open large in Made's image view. When the agent creates or changes an HTML file of the workspace, its tool call MUST offer to open the page in the browser of the tab (`specs/agent-browser.md`), beside the chat, and to open its source. The page MUST NOT run in Made's own window, and opening one MUST be an action of the user. Without an available browser only the source and the rendered view of `Rendered Markdown and HTML view` are offered. An image or page that is missing or cannot be read MUST say so in its place.
+Images that the user sent or the agent produced MUST show in the conversation at a bounded size and open large in Made's image view. When the agent creates or changes an HTML file of the workspace, its tool call MUST offer to open the page in the browser of the tab (`specs/agent-browser.md`), beside the chat, and to open its source. The page MUST NOT run in Made's own window, and opening one MUST be an action of the user. A video, a sound or a PDF file that the conversation names as the user's attachment or the agent's result MUST show as a card with its name and size that opens it in the browser of the tab, under the same rules as a page; nothing of it plays by itself. An animated image MUST show its first frame and play only in the large view. Without an available browser only the source and the rendered view of `Rendered Markdown and HTML view` are offered. An image or page that is missing or cannot be read MUST say so in its place.
 
 #### Scenario: HTML page
 - Given an agent that wrote `report.html` with a script
