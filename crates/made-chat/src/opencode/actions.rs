@@ -12,8 +12,8 @@ use super::settings::{self, Chosen};
 use super::worker::{Halt, Input, Step, Worker};
 use crate::{
     Action, Activity, Answer, ChatError, Effect, Event, ImageSource, Item, ItemKind, ItemState,
-    OptionKind, Outcome, Permission, Prompt, PromptId, Reason, Request, RequestId, RequestKind,
-    TaskId, TaskKind, TaskState, UserMessage, ValueId,
+    OptionKind, Outcome, Permission, Preview, Prompt, PromptId, Reason, Request, RequestId,
+    RequestKind, TaskId, TaskKind, TaskState, UserMessage, ValueId,
 };
 
 /// How long after it ran a command's message may appear.
@@ -54,11 +54,11 @@ impl Worker {
             Action::ListPoints => self.list_points(),
             // It says which files only once it has done it.
             Action::Preview { point } => {
-                let preview = Err(Reason::Refused.into());
+                let preview = Ok(Preview::default());
                 self.emit(Event::Preview { point, preview });
                 Ok(())
             }
-            Action::TakeBack { .. } => self.take_back(),
+            Action::TakeBack { point, .. } => self.take_back(point),
             Action::Restore => self.restore(),
             Action::Branch { before, .. } => self.branch(before),
         }

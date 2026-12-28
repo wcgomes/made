@@ -25,8 +25,9 @@ plugins/opencode-made/
   types/runtime.d.ts    ambient declarations for runtime-supplied modules
 ```
 
-The desktop build adds `skills/made-browser/`, the skill for Made's browser. The copy that Made sends
-to SSH servers has none.
+The desktop build adds `skills/made-browser/`, the skill for Made's browser, and
+`skills/made-desktop/`, the skill for Agent Desktop. The copy that Made sends to SSH servers has no
+desktop skill.
 
 `src/integration.ts` exports `createIntegration(context, effect)`. The real entrypoint injects
 OpenCode's `createEffect`; tests inject a fake effect and a fake context.
@@ -118,6 +119,9 @@ tabs. Made forces those settings for the launch; this package does not write any
   conversation shown in OpenCode, through OpenCode's own client. It tells the agent when to use
   Made's browser and where the skill is. OpenCode keeps the entry with the conversation, also after
   Made is closed; a refused call is tried again a few times, then given up in silence.
+- When the package has the desktop skill, attaches a second entry (`made-desktop`) in the same way.
+  It says that native applications can be operated once the user turned Agent Desktop on in Made,
+  and where the skill is.
 - Never throws into the TUI, never logs the token, and never runs commands or reads a file's content.
 
 ### Protocol messages
@@ -169,7 +173,7 @@ approximation for the session-map unread indicator, not a new OpenCode capabilit
   and oversized values are omitted and reported as non-fatal redacted errors; paths are never
   truncated to fit.
 - The plugin uses only the OpenCode plugin context, WebSocket, timers, `process.pid` /
-  `process.cwd()`, and a check that its own skill file exists. The instruction entry holds only that
+  `process.cwd()`, and a check that its own skill files exist. Each instruction entry holds only one
   file's path and fixed text. The plugin does not execute shell commands, read arbitrary files, or modify user
   configuration.
 - Same-user processes can still inspect the token through the child environment/plugin options.

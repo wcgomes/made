@@ -1783,6 +1783,7 @@ pub fn icon_action(
             enabled: true,
             spinning: false,
             tone: None,
+            rest: None,
             rings: None,
             carets: SyncCarets::default(),
         },
@@ -1813,6 +1814,7 @@ pub fn icon_action_enabled(
             enabled,
             spinning: false,
             tone: None,
+            rest: None,
             rings: None,
             carets: SyncCarets::default(),
         },
@@ -1842,6 +1844,7 @@ pub fn icon_action_toned(
             enabled: true,
             spinning: false,
             tone: Some(tone),
+            rest: None,
             rings: None,
             carets: SyncCarets::default(),
         },
@@ -1869,6 +1872,35 @@ pub fn globe_action(
             enabled: true,
             spinning: in_use,
             tone: None,
+            rest: None,
+            rings: None,
+            carets: SyncCarets::default(),
+        },
+    )
+}
+
+/// The switch of the desktop tool, brighter while it is `on`.
+pub fn computer_action(
+    ui: &mut Ui,
+    id: egui::Id,
+    label: &str,
+    on: bool,
+    height: f32,
+    gap: Color32,
+) -> ActionResponse {
+    icon_action_with(
+        ui,
+        id,
+        IconActionOptions {
+            glyph: IconGlyph::Computer,
+            label,
+            selected: false,
+            height,
+            gap,
+            enabled: true,
+            spinning: false,
+            tone: None,
+            rest: on.then_some(TEXT_SECONDARY),
             rings: None,
             carets: SyncCarets::default(),
         },
@@ -1961,6 +1993,7 @@ pub fn refresh_icon_action(
             enabled,
             spinning,
             tone: None,
+            rest: None,
             rings: None,
             carets: SyncCarets::default(),
         },
@@ -1991,6 +2024,7 @@ pub fn source_control_action(
             enabled: true,
             spinning: false,
             tone: None,
+            rest: None,
             rings: Some(marks.rings),
             carets: marks.carets,
         },
@@ -2008,6 +2042,8 @@ struct IconActionOptions<'a> {
     spinning: bool,
     /// Color of the glyph while hovered, in place of the primary text.
     tone: Option<Color32>,
+    /// Color of the glyph at rest, in place of the inactive one.
+    rest: Option<Color32>,
     rings: Option<SourceControlRings>,
     carets: SyncCarets,
 }
@@ -2022,6 +2058,7 @@ fn icon_action_with(ui: &mut Ui, id: egui::Id, options: IconActionOptions<'_>) -
         enabled,
         spinning,
         tone,
+        rest,
         rings,
         carets,
     } = options;
@@ -2054,7 +2091,7 @@ fn icon_action_with(ui: &mut Ui, id: egui::Id, options: IconActionOptions<'_>) -
     } else if selected || hovered {
         TEXT_PRIMARY
     } else {
-        inactive_icon_color()
+        rest.unwrap_or_else(inactive_icon_color)
     };
     if spinning && matches!(glyph, IconGlyph::Refresh) {
         ui.ctx().request_repaint();

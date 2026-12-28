@@ -13,8 +13,8 @@ use serde_json::{json, Value};
 
 use super::{calls, flag, is_settled, list, string, text_block, Agent, Output, Role};
 use crate::{
-    Branching, ChatError, CommandKind, Connection, Event, Function, ImageLimits, Open, OwnCommand,
-    OwnFunctions, Question, QuestionOption, Text, ToolUse, Waker, Written,
+    Branching, ChatError, CommandKind, Connection, EscapeTwice, Event, Function, ImageLimits, Open,
+    OwnCommand, OwnFunctions, Question, QuestionOption, Text, ToolUse, Waker, Written,
 };
 
 /// The oldest version whose messages the connection was made for.
@@ -197,13 +197,14 @@ impl Agent for Antigravity {
     fn own(&self, hello: &Value) -> OwnFunctions {
         if !session_can(hello, "fork") {
             return OwnFunctions {
+                escape_twice: Some(EscapeTwice { within: None }),
                 only_there: ONLY_THERE.map(Text::from).to_vec(),
                 ..OwnFunctions::default()
             };
         }
         OwnFunctions {
             commands: &OWN,
-            escape_twice: None,
+            escape_twice: Some(EscapeTwice { within: None }),
             take_back: None,
             branch: Some(Branching {
                 before_message: false,

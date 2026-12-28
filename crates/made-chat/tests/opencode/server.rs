@@ -398,28 +398,28 @@ impl User {
         (state, open)
     }
 
-    /// Opens a conversation whose agent gets `instruction`.
+    /// Opens a conversation whose agent gets `instructions`.
     pub fn instructing(
         server: &Server,
         conversation: Option<&str>,
-        instruction: Instruction,
+        instructions: Vec<Instruction>,
     ) -> Self {
         let (state, open) = Self::opening(server, conversation, Vec::new());
-        Self::from_instructed(open, state, Some(instruction))
+        Self::from_instructed(open, state, instructions)
     }
 
     pub fn from(open: Open, state: tempfile::TempDir) -> Self {
-        Self::from_instructed(open, state, None)
+        Self::from_instructed(open, state, Vec::new())
     }
 
     fn from_instructed(
         open: Open,
         state: tempfile::TempDir,
-        instruction: Option<Instruction>,
+        instructions: Vec<Instruction>,
     ) -> Self {
         let (sender, events) = channel();
         let waker: Waker = Arc::new(|_| {});
-        let connection = open_instructed(open, instruction, sender, waker).unwrap();
+        let connection = open_instructed(open, instructions, sender, waker).unwrap();
         Self {
             conversation: Conversation::new(),
             connection: Some(connection),

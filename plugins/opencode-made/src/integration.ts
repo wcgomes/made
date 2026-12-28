@@ -105,6 +105,8 @@ export interface IntegrationTuning {
 export interface IntegrationFiles {
   /** Path of the browser skill. */
   browserSkill?: string;
+  /** Path of the desktop skill. Without it, the package's own is looked for. */
+  desktopSkill?: string;
 }
 
 interface WebSocketLike {
@@ -358,6 +360,7 @@ function positiveInteger(value: unknown, fallback: number): number {
 }
 
 export const BROWSER_ENTRY = "made-browser";
+export const DESKTOP_ENTRY = "made-desktop";
 
 /** Waits before trying again, for a service that is not ready at first. */
 const NOTE_RETRY_MS = [1_000, 5_000, 15_000];
@@ -384,32 +387,41 @@ export function browserInstruction(skill: string): string {
   );
 }
 
+export function desktopInstruction(skill: string): string {
+  return (
+    "While this conversation is open in Made, native applications on the user's computer can be " +
+    "operated from it, once the user turned Agent Desktop on in Made. When the user asks for " +
+    `something in an application, or the task needs one, first read ${JSON.stringify(skill)} and ` +
+    "use the program it describes. Do not use it for web pages or files."
+  );
+}
+
 /**
- * Tells the agent of the conversation on screen about Made's browser.
+ * Tells the agent of the conversation on screen about one of Made's skills.
  *
  * OpenCode's shared service reads its skill folders when it starts, which is
  * usually before Made does. An instruction entry reaches one conversation of a
  * running service, and changes no file of the user. A rejected call must not
- * disturb the TUI: the conversation then only lacks the browser.
+ * disturb the TUI: the conversation then only lacks the skill.
  *
  * Returns what to call with the conversation on screen, as often as it is
- * seen. `skill` is the path of the skill, absent in packages without it.
+ * seen. `value` is the entry's text, absent in packages without the skill.
  */
-export function createBrowserNote(
+function createSkillNote(
   client: () => BrowserClient | undefined,
-  skill: string | undefined,
+  key: string,
+  value: string | undefined,
   stopped: () => boolean,
   retryMs: readonly number[] = NOTE_RETRY_MS,
 ): (sessionID: string) => void {
-  if (skill === undefined) return () => {};
+  if (value === undefined) return () => {};
   const noted = new Set<string>();
   const put = async (sessionID: string, attempt: number): Promise<void> => {
     if (stopped()) return;
     try {
       const api = client();
       const session = api?.experimental?.session?.instructions ? api.experimental.session : api?.session;
-      const value = browserInstruction(skill);
-      await session?.instructions?.entry?.put({ sessionID, key: BROWSER_ENTRY, value });
+      await session?.instructions?.entry?.put({ sessionID, key, value });
     } catch {
       const wait = retryMs[attempt];
       if (wait !== undefined) setTimeout(() => void put(sessionID, attempt + 1), wait).unref?.();
@@ -422,14 +434,34 @@ export function createBrowserNote(
   };
 }
 
-/** The skill of the package at `root`. Made's packages add it, for this computer and for servers. */
-export function findBrowserSkill(root: string): string | undefined {
+/** The note of Made's browser; `skill` is the path of its skill. */
+export function createBrowserNote(
+  client: () => BrowserClient | undefined,
+  skill: string | undefined,
+  stopped: () => boolean,
+  retryMs?: readonly number[],
+): (sessionID: string) => void {
+  const value = skill === undefined ? undefined : browserInstruction(skill);
+  return createSkillNote(client, BROWSER_ENTRY, value, stopped, retryMs);
+}
+
+function findSkill(root: string, name: string): string | undefined {
   try {
-    const path = fileURLToPath(new URL("./skills/made-browser/SKILL.md", root));
+    const path = fileURLToPath(new URL(`./skills/${name}/SKILL.md`, root));
     return existsSync(path) ? path : undefined;
   } catch {
     return undefined;
   }
+}
+
+/** The skill of the package at `root`. Made's packages add it, for this computer and for servers. */
+export function findBrowserSkill(root: string): string | undefined {
+  return findSkill(root, "made-browser");
+}
+
+/** The desktop skill of the package at `root`. Only the desktop app's package has it. */
+export function findDesktopSkill(root: string): string | undefined {
+  return findSkill(root, "made-desktop");
 }
 
 export function createIntegration(
@@ -1063,6 +1095,14 @@ export function createIntegration(
     files.browserSkill,
     () => unloaded,
   );
+  const desktopSkill =
+    files.desktopSkill ?? findDesktopSkill(new URL("../", import.meta.url).href);
+  const noteDesktop = createSkillNote(
+    () => context.client,
+    DESKTOP_ENTRY,
+    desktopSkill === undefined ? undefined : desktopInstruction(desktopSkill),
+    () => unloaded,
+  );
 
   const refresh = (force: boolean): void => {
     if (unloaded) return;
@@ -1084,7 +1124,10 @@ export function createIntegration(
     for (const tab of tabs) {
       seen.add(tab.sessionID);
       resolveSessionInfo(tab.sessionID, runGeneration);
-      if (enabled && tab.active === true) noteBrowser(tab.sessionID);
+      if (enabled && tab.active === true) {
+        noteBrowser(tab.sessionID);
+        noteDesktop(tab.sessionID);
+      }
     }
     for (const sessionID of infoBySession.keys()) {
       if (!seen.has(sessionID)) infoBySession.delete(sessionID);

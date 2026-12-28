@@ -89,8 +89,11 @@ impl Workbench {
             return;
         };
         let (glyph, label) = match switch.to {
-            TabMode::Chat => (theme::IconGlyph::Comment, "Switch to chat"),
-            TabMode::Terminal => (theme::IconGlyph::Terminal, "Switch to terminal"),
+            TabMode::Chat => (theme::IconGlyph::Comment, "Switch to Chat User Interface"),
+            TabMode::Terminal => (
+                theme::IconGlyph::Terminal,
+                "Switch to Terminal User Interface",
+            ),
         };
         let mut button = ui.new_child(UiBuilder::new().max_rect(rect));
         let action = theme::icon_action_enabled(
@@ -119,11 +122,18 @@ impl Workbench {
         self.live_chat().is_some_and(|view| view.is_filled())
     }
 
+    /// The message field of the chat on screen.
+    pub(crate) fn chat_field(&self) -> Option<egui::Id> {
+        self.live_chat().map(|view| view.field_id())
+    }
+
     /// The control of the artifacts, left of the switch.
     pub(crate) fn artifacts_button_ui(&mut self, ui: &Ui, card: Rect) {
+        let globe = self.browser_button_rect(card);
         let controls = self
             .mode_switch_rect(card)
-            .or(self.browser_button_rect(card));
+            .or(self.desktop_button_rect(card, globe))
+            .or(globe);
         let id = tab_mode_action_id(self.pane_id(), "artifacts");
         let Some(width) = self.live_chat().and_then(|view| view.artifacts_width(ui)) else {
             return;

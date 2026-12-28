@@ -154,15 +154,16 @@ fn a_new_conversation_begins_with_its_first_message() {
 }
 
 #[test]
-fn an_instruction_reaches_the_conversation_before_its_next_message() {
+fn instructions_reach_the_conversation_before_its_next_message() {
     let path = format!("/api/experimental/session/{SESSION}/instructions/entries/made-browser");
-    let instruction = opencode::Instruction {
-        key: "made-browser",
-        text: "Read the skill.".into(),
-    };
+    let desktop = path.replace("made-browser", "made-desktop");
+    let instructions = ["made-browser", "made-desktop"].map(|key| opencode::Instruction {
+        key,
+        text: format!("Read the skill of {key}."),
+    });
     // A new conversation gets it once there is one.
     let server = Server::new();
-    let mut user = User::instructing(&server, None, instruction.clone());
+    let mut user = User::instructing(&server, None, instructions.to_vec());
     user.until_idle();
     assert!(server.asked("PUT", &path).is_empty());
     user.say("hello");
@@ -173,9 +174,11 @@ fn an_instruction_reaches_the_conversation_before_its_next_message() {
         asked.map(|asked| asked.path.clone()).collect()
     };
     let prompts = format!("/api/session/{SESSION}/prompt");
-    assert_eq!(order, ["/api/session", path.as_str(), prompts.as_str()]);
+    assert_eq!(order, ["/api/session", &path, &desktop, &prompts]);
     let given = server.asked("PUT", &path)[0].body.clone();
-    assert_eq!(given, json!({ "value": "Read the skill." }));
+    assert_eq!(given, json!({ "value": "Read the skill of made-browser." }));
+    let given = server.asked("PUT", &desktop)[0].body.clone();
+    assert_eq!(given, json!({ "value": "Read the skill of made-desktop." }));
     user.until("the message", |user| user.conversation.queue().is_empty());
     server.says("session.execution.succeeded", json!({}));
     user.until_idle();
@@ -183,7 +186,7 @@ fn an_instruction_reaches_the_conversation_before_its_next_message() {
     user.settle();
     assert_eq!(server.asked("PUT", &path).len(), 1, "once");
 
-    // One that exists gets it when it opens. A service that refuses it, or
+    // One that exists gets them when it opens. A service that refuses one, or
     // knows nothing of it, goes on as without it.
     let server = Server::new();
     let refusal = (404, json!({ "message": "no such address" }));
@@ -191,9 +194,10 @@ fn an_instruction_reaches_the_conversation_before_its_next_message() {
         .state()
         .answers
         .insert(format!("PUT {path}"), refusal);
-    let mut user = User::instructing(&server, Some(SESSION), instruction);
+    let mut user = User::instructing(&server, Some(SESSION), instructions.to_vec());
     assert_eq!(user.until_idle(), Outcome::None);
     server.wait_for("PUT", &path);
+    server.wait_for("PUT", &desktop);
     user.say("hello");
     deliver(&server);
     user.until("the message", |user| user.conversation.queue().is_empty());

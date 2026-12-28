@@ -61,7 +61,7 @@ pub(super) fn claude() -> OwnFunctions {
 pub(super) fn opencode() -> OwnFunctions {
     OwnFunctions {
         commands: &OPENCODE,
-        escape_twice: None,
+        escape_twice: Some(EscapeTwice { within: None }),
         take_back: Some(TakingBack {
             chosen: false,
             files: FileRule::Always(Restored {
@@ -393,6 +393,64 @@ fn taking_back_more_asks_when_changes_can_be_lost() {
     assert_eq!(bench.taken(), [LAST]);
 }
 
+/// The key lets the user choose where the command would act at once.
+#[test]
+fn escape_twice_opens_the_list_where_the_command_acts_at_once() {
+    let mut bench = with_own(opencode());
+    let choose = |bench: &mut Bench| {
+        bench.key(Key::Escape);
+        bench.key(Key::Escape);
+        bench.frames(3);
+        assert_eq!(bench.taken().last(), Some(&Action::ListPoints));
+        bench.say(points([&[Scope::Both]; 3]));
+        bench.frames(3);
+        bench.key(Key::ArrowUp);
+        bench.key(Key::Enter);
+        bench.frames(3);
+        let asked = Action::Preview { point: "p2".into() };
+        assert_eq!(bench.taken().last(), Some(&asked));
+        bench.say(Event::Preview {
+            point: "p2".into(),
+            preview: Ok(Preview::default()),
+        });
+        bench.frames(3);
+        assert!(bench.has("It does not say which."));
+        assert!(bench.has("It can be brought back until the next message."));
+    };
+    choose(&mut bench);
+    assert!(!bench.has("lost for good"));
+    bench.wait(0.6);
+    bench.press("Take back");
+    assert_eq!(bench.taken().last(), Some(&back("p2", Scope::Both)));
+    bench.say(Event::Rewound(rewound(Function::TakeBack, "")));
+    bench.say(Event::Restorable(true));
+    bench.frames(3);
+
+    // Once something is taken back, going further can lose changes.
+    bench.view = Default::default();
+    bench.enter();
+    choose(&mut bench);
+    assert!(bench.has("since messages were taken back is lost for good"));
+}
+
+/// Where only the terminal takes back, the key says so like the command.
+#[test]
+fn escape_twice_offers_the_terminal_where_only_that_takes_back() {
+    let mut bench = with_own(OwnFunctions {
+        escape_twice: Some(EscapeTwice { within: None }),
+        only_there: vec!["rewind".into(), "undo".into()],
+        ..OwnFunctions::default()
+    });
+    bench.key(Key::Escape);
+    assert!(!bench.has("works only in the terminal"));
+    bench.key(Key::Escape);
+    bench.frames(3);
+    assert!(bench.taken().is_empty());
+    assert!(bench.has("/rewind works only in the terminal"));
+    bench.press("Use terminal");
+    assert_eq!(bench.intents.last(), Some(&ChatIntent::UseTerminal));
+}
+
 #[test]
 fn a_message_that_is_in_the_conversation_again_leaves_the_field() {
     let mut bench = with_own(opencode());
@@ -420,8 +478,8 @@ fn nothing_is_offered_that_the_agent_does_not_have() {
     let sent = sent.filter(|intent| matches!(intent, ChatIntent::Send(_)));
     assert_eq!(sent.count(), 1, "it is a message like any other");
 
-    // An agent without the key.
-    let mut bench = with_own(opencode());
+    // An agent that takes nothing back.
+    let mut bench = with_own(OwnFunctions::default());
     bench.key(Key::Escape);
     bench.key(Key::Escape);
     bench.frames(3);

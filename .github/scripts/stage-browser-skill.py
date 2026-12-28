@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Add the made-browser skill and its helper to staged plugin packages.
+"""Add a skill and its helper to staged plugin packages.
 
-Usage: stage-browser-skill.py --helper PATH --plugins DIR [--exe .exe]
+Usage: stage-browser-skill.py [--skill made-browser|made-desktop] --helper PATH
+       --plugins DIR [--exe .exe]
 
-The desktop package and the SSH companions get the same skill; each has the
-helper built for its own target.
+The desktop package and the SSH companions get the same made-browser skill, the
+default; each has the helper built for its own target. Only the desktop package
+gets made-desktop.
 """
 
 from __future__ import annotations
@@ -16,21 +18,23 @@ import shutil
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+SKILLS = ("made-browser", "made-desktop")
+# The agents of every skill, in one table.
+AGENTS = "plugins/made-browser/agents.json"
 
 
-def stage_browser_skill(root: Path, helper: Path, exe: str, plugins: Path) -> None:
-    """Add the browser skill to every plugin package."""
+def stage_skill(root: Path, skill: str, helper: Path, exe: str, plugins: Path) -> None:
+    """Add the skill to every plugin package."""
     if not helper.is_file() or helper.stat().st_size <= 0:
-        raise SystemExit(f"staging failed: browser helper missing or empty: {helper}")
-    source = root / "plugins/made-browser"
-    for entry in json.loads((source / "agents.json").read_text(encoding="utf-8")):
+        raise SystemExit(f"staging failed: {skill} helper missing or empty: {helper}")
+    for entry in json.loads((root / AGENTS).read_text(encoding="utf-8")):
         package = plugins / entry["folder"]
         if not package.is_dir():
-            raise SystemExit(f"staging failed: no {entry['folder']} package for the browser skill")
-        binaries = package / "skills/made-browser/bin"
+            raise SystemExit(f"staging failed: no {entry['folder']} package for the {skill} skill")
+        binaries = package / "skills" / skill / "bin"
         binaries.mkdir(parents=True)
-        shutil.copyfile(source / "SKILL.md", binaries.parent / "SKILL.md")
-        program = binaries / f"made-browser{exe}"
+        shutil.copyfile(root / "plugins" / skill / "SKILL.md", binaries.parent / "SKILL.md")
+        program = binaries / f"{skill}{exe}"
         shutil.copyfile(helper, program)
         if os.name != "nt":
             program.chmod(0o755)
@@ -40,11 +44,12 @@ def stage_browser_skill(root: Path, helper: Path, exe: str, plugins: Path) -> No
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--skill", choices=SKILLS, default=SKILLS[0])
     parser.add_argument("--helper", type=Path, required=True)
     parser.add_argument("--plugins", type=Path, required=True)
     parser.add_argument("--exe", default="")
     args = parser.parse_args()
-    stage_browser_skill(ROOT, args.helper, args.exe, args.plugins)
+    stage_skill(ROOT, args.skill, args.helper, args.exe, args.plugins)
 
 
 if __name__ == "__main__":

@@ -90,7 +90,9 @@ fn each_program_offers_what_it_has() {
 
     let chat = open(Antigravity);
     let own = &chat.conversation.capabilities().own;
-    assert_eq!((own.escape_twice, own.take_back), (None, None));
+    let twice = Some(EscapeTwice { within: None });
+    assert_eq!((own.escape_twice, own.take_back), (twice, None));
+    assert_eq!(own.only_there[0].as_str(), "rewind");
     let names: Vec<_> = own
         .commands
         .iter()

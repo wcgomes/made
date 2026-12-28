@@ -1791,8 +1791,11 @@ fn an_answer_for_the_old_folder_is_dropped() {
     release.send(()).unwrap();
     bench.settle();
     assert_eq!(bench.shown()[0].0.width(), 20.0);
-    let stats = bench.images().stats();
-    assert_eq!(stats.decoded_bytes, stats.retained_bytes);
+    // The dropped answer is still decoded, and gives its memory back then.
+    bench.frame_until("the memory of the dropped answer", |bench| {
+        let stats = bench.images().stats();
+        stats.decoded_bytes == stats.retained_bytes
+    });
 }
 
 // ── SVG ─────────────────────────────────────────────────────────────────────

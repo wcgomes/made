@@ -115,17 +115,7 @@ impl Rewind {
                 }
             }
             Wants::OnlyThere(typed) => {
-                let command = one_line(&typed, 60);
-                self.told = Some(Told {
-                    icon: LineIcon::Prompt,
-                    tone: theme::INFO,
-                    title: format!("{command} works only in the terminal"),
-                    text: format!(
-                        "{agent} has it in its own interface. Nothing was sent, and the \
-                         conversation goes on there."
-                    ),
-                    terminal: true,
-                });
+                self.told = Some(only_there(&one_line(&typed, 60), agent));
             }
         }
     }
@@ -155,15 +145,17 @@ impl Rewind {
         self.open = Some(Open::new(function));
     }
 
-    /// Escape with nothing else to do. Twice opens the list of messages, where
-    /// the agent has that.
+    /// Escape with nothing else to do. Twice opens the list of messages, or
+    /// says that the agent takes them back in the terminal.
     pub(super) fn escape(
         &mut self,
         conversation: &Conversation,
+        agent: &str,
         now: f64,
         intents: &mut Vec<ChatIntent>,
     ) {
-        let Some(twice) = conversation.capabilities().own.escape_twice else {
+        let own = &conversation.capabilities().own;
+        let Some(twice) = own.escape_twice else {
             return;
         };
         if !may_change(conversation) || conversation.items(None).is_empty() {
@@ -175,7 +167,11 @@ impl Rewind {
             .map_or(f64::INFINITY, |time| time.as_secs_f64());
         if self.escape.is_some_and(|first| now - first <= within) {
             self.escape = None;
-            self.list(Function::TakeBack, intents);
+            if own.take_back.is_some() {
+                self.list(Function::TakeBack, intents);
+            } else if let Some(command) = own.only_there.first() {
+                self.told = Some(only_there(&format!("/{}", command.as_str()), agent));
+            }
         } else {
             self.escape = Some(now);
         }
@@ -373,6 +369,20 @@ impl Rewind {
     }
 }
 
+/// `command` belongs to the interface of `agent`.
+fn only_there(command: &str, agent: &str) -> Told {
+    Told {
+        icon: LineIcon::Prompt,
+        tone: theme::INFO,
+        title: format!("{command} works only in the terminal"),
+        text: format!(
+            "{agent} has it in its own interface. Nothing was sent, and the conversation goes on \
+             there."
+        ),
+        terminal: true,
+    }
+}
+
 fn at_once(function: Function) -> ChatIntent {
     match function {
         Function::Restore => ChatIntent::Restore,
@@ -495,9 +505,7 @@ impl Open {
         let mut done = false;
         question(ui, title, |ui| {
             fact(ui, LineIcon::Pen, theme::TEXT_PRIMARY, files);
-            let words = "What was changed by hand in such a file since messages were taken back \
-                         is lost for good.";
-            fact(ui, LineIcon::Warning, theme::WARNING, words);
+            fact(ui, LineIcon::Warning, theme::WARNING, LOST_MEANWHILE);
             let since = *self.since.get_or_insert(cx.now);
             let open = seen(ui, since, cx.now);
             ui.horizontal(|ui| {
@@ -951,9 +959,7 @@ impl Confirm {
             show_names(ui, files.names, cx);
         }
         if let Some(rule) = files.rule {
-            if rule.loses_later_changes {
-                let words =
-                    "What you or others changed in these files since then is lost for good.";
+            if let Some(words) = lost(rule, cx.conversation) {
                 let place = fact(ui, LineIcon::Warning, theme::WARNING, words);
                 let sight = ui.clip_rect().expand(0.5);
                 self.ends[0] |= sight.y_range().contains(place.top());
@@ -1018,7 +1024,7 @@ impl Confirm {
     ) -> Answer {
         let scopes = open_scopes(point, files);
         let loses = files.as_ref().and_then(|files| files.rule);
-        let loses = loses.is_some_and(|rule| rule.loses_later_changes);
+        let loses = loses.is_some_and(|rule| lost(rule, cx.conversation).is_some());
         // What will happen has to be known and in sight for a moment.
         if files.is_some() {
             self.since.get_or_insert(cx.now);
@@ -1050,6 +1056,18 @@ impl Confirm {
             }
         });
         answer
+    }
+}
+
+const LOST_MEANWHILE: &str =
+    "What was changed by hand in such a file since messages were taken back is lost for good.";
+
+/// The changes that nothing brings back after the files went back.
+fn lost(rule: Restored, conversation: &Conversation) -> Option<&'static str> {
+    if rule.loses_later_changes {
+        Some("What you or others changed in these files since then is lost for good.")
+    } else {
+        (rule.loses_changes_meanwhile && conversation.can_restore()).then_some(LOST_MEANWHILE)
     }
 }
 

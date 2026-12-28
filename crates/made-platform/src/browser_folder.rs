@@ -182,7 +182,7 @@ impl Folder {
     pub fn command(cli: &Path, env: Vec<(OsString, OsString)>, args: &[&str]) -> Command {
         let mut command = Command::new(cli);
         for (key, _) in std::env::vars_os() {
-            if crate::browser_endpoint::is_browser_variable(&key) {
+            if crate::browser_endpoint::Tool::Browser.is_variable(&key) {
                 command.env_remove(key);
             }
         }

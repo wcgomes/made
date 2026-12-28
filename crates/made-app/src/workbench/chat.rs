@@ -604,7 +604,7 @@ impl Workbench {
         decl: ChatDecl,
     ) -> Vec<(OsString, OsString)> {
         self.browser.join(self.paths.as_ref(), &self.wake);
-        if let Some(reason) = self.browser.take_failure() {
+        for reason in self.browser.take_failures() {
             self.diag.log_mut().record(LogLevel::Warn, reason);
         }
         if decl.process == ChatProcess::Shared {
@@ -1562,6 +1562,11 @@ impl Workbench {
         }
     }
 
+    /// The tab waits for an answer about the switch, before anything else.
+    pub(crate) fn tab_asks(&self) -> bool {
+        self.modes.ask.is_some()
+    }
+
     /// The question or state that the tab shows over its content.
     pub fn tab_card(&self) -> Option<TabCard> {
         let label = self.agent_label();
@@ -2264,7 +2269,8 @@ impl Workbench {
 
     pub(super) fn show_conversation(&mut self, ui: &mut egui::Ui, live: bool) {
         let agent = self.agent_label();
-        let active = live && self.visible && self.modes.ask.is_none();
+        let covered = self.modes.ask.is_some() || self.desktop_card_open();
+        let active = live && self.visible && !covered;
         let folder = self
             .chat_directory()
             .map(Path::to_path_buf)

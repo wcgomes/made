@@ -19,6 +19,7 @@ pub mod cli;
 pub mod commit_graph;
 pub mod commit_history_view;
 mod credential_cache;
+mod desktop;
 pub mod diagnostics;
 pub mod diff_view;
 pub mod discard_support;

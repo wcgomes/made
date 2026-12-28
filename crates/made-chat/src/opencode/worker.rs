@@ -179,7 +179,7 @@ pub(super) struct Worker {
     pub(super) usage: Option<(Value, Value)>,
     pub(super) context: Option<ContextUse>,
     options: Vec<(OptionKind, ValueId)>,
-    instruction: Option<Instruction>,
+    instructions: Vec<Instruction>,
     pub(super) offer: Offer,
     pub(super) used: InUse,
     pub(super) outcome: Outcome,
@@ -213,7 +213,7 @@ pub(super) struct Worker {
 impl Worker {
     pub(super) fn new(
         open: Open,
-        instruction: Option<Instruction>,
+        instructions: Vec<Instruction>,
         outlet: Outlet,
         sockets: Sockets,
         pending: Pending,
@@ -243,7 +243,7 @@ impl Worker {
             usage: None,
             context: None,
             options: open.options,
-            instruction,
+            instructions,
             offer: Offer::default(),
             used: InUse::default(),
             outcome: Outcome::None,
@@ -352,18 +352,18 @@ impl Worker {
         Ok(())
     }
 
-    /// Gives the conversation its instruction, once per start of the service.
-    /// Without it the agent only knows less.
+    /// Gives the conversation its instructions, once per start of the service.
+    /// Without them the agent only knows less.
     pub(super) fn instruct(&self) {
-        let (Some(instruction), Some(session)) = (&self.instruction, &self.session) else {
+        let (Some(session), Ok(client)) = (&self.session, self.client()) else {
             return;
         };
-        let path = format!(
-            "/api/experimental/session/{}/instructions/entries/{}",
-            escape(session),
-            escape(instruction.key)
-        );
-        if let Ok(client) = self.client() {
+        for instruction in &self.instructions {
+            let path = format!(
+                "/api/experimental/session/{}/instructions/entries/{}",
+                escape(session),
+                escape(instruction.key)
+            );
             let body = json!({ "value": instruction.text });
             let _ = client.request("PUT", &path, Some(&body));
         }

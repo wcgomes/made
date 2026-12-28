@@ -20,8 +20,8 @@ use crate::tui::TerminalTarget;
 use crate::workbench::Workbench;
 
 /// Distance of the icon from the terminal card's edges.
-const BUTTON_INSET: f32 = 6.0;
-const BUTTON_SIDE: f32 = 24.0;
+pub(crate) const BUTTON_INSET: f32 = 6.0;
+pub(crate) const BUTTON_SIDE: f32 = 24.0;
 const MIN_SPLIT_PART: f32 = 240.0;
 /// Least height of the notice between the header and the page.
 const BAND_HEIGHT: f32 = 28.0;
@@ -36,7 +36,7 @@ const TAB_WIDTH: egui::Rangef = egui::Rangef {
     max: 200.0,
 };
 /// Radius of the dot that says a browser runs.
-const DOT_RADIUS: f32 = 2.5;
+pub(crate) const DOT_RADIUS: f32 = 2.5;
 const IN_USE_LABEL: &str = "In use by the agent";
 /// The narrowest toolbar that opens the page in the user's own browser.
 const EXTERNAL_ROOM: f32 = 260.0;
@@ -211,12 +211,13 @@ impl Workbench {
         })
     }
 
-    /// Where the switch between terminal and chat goes: left of the globe, or
-    /// in its place.
+    /// Where the switch between terminal and chat goes: left of the desktop
+    /// control and the globe, or in the place of those that are hidden.
     pub(crate) fn mode_switch_rect(&self, card: Rect) -> Option<Rect> {
         self.mode_switch()?;
         let globe = self.browser_button_rect(card);
-        let right = globe.map_or(card.right() - BUTTON_INSET, |globe| globe.left() - 2.0);
+        let beside = self.desktop_button_rect(card, globe).or(globe);
+        let right = beside.map_or(card.right() - BUTTON_INSET, |it| it.left() - 2.0);
         (card.width() > 120.0).then(|| {
             Rect::from_min_size(
                 egui::pos2(right - BUTTON_SIDE, card.top() + BUTTON_INSET),
@@ -225,22 +226,24 @@ impl Workbench {
         })
     }
 
-    /// Whether the agent whose conversation the tab shows uses its browser now.
-    fn browser_in_use(&mut self) -> bool {
+    /// Whether the agent whose conversation the tab shows is at work, if known.
+    pub(crate) fn agent_answers(&self) -> Option<bool> {
         use crate::session_map::SessionActivity;
+        let shown = self.browser_conversation()?;
+        let program = super::integration(shown.agent)?.session_program()?;
+        match crate::ui::tab_session_state(self, program).0? {
+            SessionActivity::Busy => Some(true),
+            SessionActivity::Idle => Some(false),
+            SessionActivity::Attention => None,
+        }
+    }
+
+    /// Whether that agent uses its browser now.
+    fn browser_in_use(&mut self) -> bool {
         if !self.browser().page().running {
             return false;
         }
-        let activity = || {
-            let shown = self.browser_conversation()?;
-            let program = super::integration(shown.agent)?.session_program()?;
-            crate::ui::tab_session_state(self, program).0
-        };
-        let (in_use, ended) = self.browser().in_use(|| match activity() {
-            Some(SessionActivity::Busy) => Some(true),
-            Some(SessionActivity::Idle) => Some(false),
-            _ => None,
-        });
+        let (in_use, ended) = self.browser().in_use(|| self.agent_answers());
         if ended.is_some() {
             self.browser_mut().view.answered = ended;
         }

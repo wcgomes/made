@@ -45,14 +45,14 @@ pub fn open(
     events: Sender<Event>,
     waker: Waker,
 ) -> Result<Box<dyn Connection>, ChatError> {
-    open_instructed(open, None, events, waker)
+    open_instructed(open, Vec::new(), events, waker)
 }
 
-/// Like [`open`], and gives the conversation `instruction` before the next
-/// message. When the service refuses it, the conversation goes on without it.
+/// Like [`open`], and gives the conversation `instructions` before the next
+/// message. When the service refuses one, the conversation goes on without it.
 pub fn open_instructed(
     open: Open,
-    instruction: Option<Instruction>,
+    instructions: Vec<Instruction>,
     events: Sender<Event>,
     waker: Waker,
 ) -> Result<Box<dyn Connection>, ChatError> {
@@ -62,7 +62,7 @@ pub fn open_instructed(
     let pending = Pending::default();
     let worker = Worker::new(
         open,
-        instruction,
+        instructions,
         Outlet::new(events, waker),
         sockets.clone(),
         pending.clone(),

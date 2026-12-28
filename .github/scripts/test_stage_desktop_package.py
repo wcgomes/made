@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -111,6 +113,7 @@ class StageDesktopPackageTest(unittest.TestCase):
                 self.assertFalse((out / "plugins/opencode-made/node_modules").exists())
                 self.assertTrue((out / "LICENSE").is_file())
                 self.assertEqual((out / "LICENSE").read_text(), (REPO / "LICENSE").read_text())
+                self.assertTrue((out / "THIRD-PARTY-NOTICES.md").is_file())
                 grok = out / "plugins/grok-made"
                 files = sorted(p.relative_to(grok).as_posix() for p in grok.rglob("*") if p.is_file())
                 self.assertEqual(files, GROK_FILES)
@@ -158,8 +161,8 @@ class StageDesktopPackageTest(unittest.TestCase):
         self.assertEqual((out / "agent-browser").read_bytes(), b"the pinned program")
         if os.name != "nt":
             self.assertTrue((out / "agent-browser").stat().st_mode & stat.S_IXUSR)
-        notices = (out / "THIRD-PARTY-NOTICES-browser.txt").read_bytes()
-        self.assertEqual(notices, (REPO / "THIRD-PARTY-NOTICES-browser.txt").read_bytes())
+        notices = (out / "third-party/agent-browser.txt").read_bytes()
+        self.assertEqual(notices, (REPO / "third-party/agent-browser.txt").read_bytes())
 
     def test_the_browser_skill_joins_every_plugin_package(self) -> None:
         helper, arguments = self.browser_arguments()
@@ -180,6 +183,94 @@ class StageDesktopPackageTest(unittest.TestCase):
             self.assertEqual((skill / "bin/agent").read_text(), f"{entry['agent']} {entry['variable']}\n")
             if os.name != "nt":
                 self.assertTrue((skill / "bin/made-browser").stat().st_mode & stat.S_IXUSR)
+
+    def desktop_arguments(self) -> tuple:
+        """A checkout with a desktop skill of its own, the helper, and the
+        arguments of a complete package with both tools' helpers."""
+        root = self.tmp / "checkout"
+        shutil.copytree(REPO / "plugins", root / "plugins", ignore=shutil.ignore_patterns("node_modules"))
+        shutil.copytree(HERE, root / ".github/scripts")
+        for name in ("Cargo.toml", "README.md", "LICENSE", "THIRD-PARTY-NOTICES.md"):
+            shutil.copy2(REPO / name, root / name)
+        shutil.copytree(REPO / "third-party", root / "third-party")
+        skill = root / "plugins/made-desktop/SKILL.md"
+        skill.parent.mkdir(exist_ok=True)
+        skill.write_text("the desktop skill\n")
+        helper = self.tmp / "build" / "made-desktop"
+        helper.write_bytes(b"\x7fELF fake desktop helper")
+        _, arguments = self.browser_arguments()
+        return root, helper, [*arguments, "--desktop-helper", str(helper)]
+
+    def test_the_desktop_skill_joins_every_plugin_package(self) -> None:
+        root, helper, arguments = self.desktop_arguments()
+        out = self.tmp / "stage-desktop"
+        stage_desktop.stage(stage_desktop.parse([*arguments, "--stage", str(out)]), root)
+        self.assertFalse((out / "agent-desktop").exists())
+        self.assertFalse((out / "third-party/agent-desktop.txt").exists())
+        agents = json.loads((REPO / "plugins/made-browser/agents.json").read_text())
+        for entry in agents:
+            skills = out / "plugins" / entry["folder"] / "skills"
+            self.assertEqual(sorted(p.name for p in skills.iterdir()), ["made-browser", "made-desktop"])
+            skill = skills / "made-desktop"
+            files = sorted(p.relative_to(skill).as_posix() for p in skill.rglob("*") if p.is_file())
+            self.assertEqual(files, ["SKILL.md", "bin/agent", "bin/made-desktop"])
+            self.assertEqual((skill / "SKILL.md").read_text(), "the desktop skill\n")
+            self.assertEqual((skill / "bin/made-desktop").read_bytes(), helper.read_bytes())
+            self.assertEqual((skill / "bin/agent").read_text(), f"{entry['agent']} {entry['variable']}\n")
+            if os.name != "nt":
+                self.assertTrue((skill / "bin/made-desktop").stat().st_mode & stat.S_IXUSR)
+
+    def test_only_the_pinned_desktop_tool_is_staged_with_its_notices(self) -> None:
+        tool = self.tmp / "fetched"
+        tool.mkdir()
+        files = {"agent-desktop": b"the pinned program", "its-helper": b"the pinned helper"}
+        for name, content in files.items():
+            (tool / name).write_bytes(content)
+        (tool / "extra").write_bytes(b"never shipped")
+        hashes = {name: hashlib.sha256(content).hexdigest() for name, content in files.items()}
+        asset = {"name": "tool.tar.gz", "sha256": "0" * 64, "files": hashes}
+        pins = self.tmp / "desktop-pins.json"
+        pins.write_text(json.dumps({"version": "1.2.3", "assets": {"x86_64-unknown-linux-gnu": asset}}))
+        root, _, arguments = self.desktop_arguments()
+        arguments += ["--agent-desktop", str(tool), "--stage"]
+        out = self.tmp / "stage-pinned-desktop"
+        with mock.patch.object(stage_desktop.fetch_agent_desktop, "PINS", pins):
+            stage_desktop.stage(stage_desktop.parse([*arguments, str(out)]), root)
+            (tool / "its-helper").write_bytes(b"another helper")
+            with self.assertRaises(SystemExit):
+                stage_desktop.stage(stage_desktop.parse([*arguments, str(self.tmp / "stage-other")]), root)
+            (tool / "its-helper").unlink()
+            with self.assertRaises(SystemExit):
+                stage_desktop.stage(stage_desktop.parse([*arguments, str(self.tmp / "stage-without")]), root)
+        self.assertFalse((out / "extra").exists())
+        for name, content in files.items():
+            self.assertEqual((out / name).read_bytes(), content)
+            if os.name != "nt":
+                self.assertTrue((out / name).stat().st_mode & stat.S_IXUSR)
+        notices = (out / "third-party/agent-desktop.txt").read_bytes()
+        self.assertEqual(notices, (REPO / "third-party/agent-desktop.txt").read_bytes())
+
+    def test_the_desktop_tool_needs_its_helper(self) -> None:
+        _, arguments = self.browser_arguments()
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            stage_desktop.parse([*arguments, "--agent-desktop", str(self.tmp), "--stage", str(self.tmp / "out")])
+
+    def test_servers_get_only_the_browser_skill(self) -> None:
+        if os.name == "nt":
+            self.skipTest("companions are staged on Linux and macOS")
+        helper, _ = self.browser_arguments()
+        build = helper.parent
+        out = self.tmp / "companion"
+        hooks = [build / f"made-{name}-status" for name in ("grok", "claude", "antigravity", "codex")]
+        subprocess.run(
+            [shutil.which("bash") or "bash", str(HERE / "stage-companion.sh"), "aarch64-apple-darwin", str(self.app),
+             *map(str, hooks), str(helper), str(out)],
+            check=True,
+            env=dict(os.environ, LINKAGE_KIND="macos", LINKAGE_DEPLOYMENT_TARGET="12.0", LINKAGE_MINOS="12.0"),
+        )
+        self.assertEqual(len(json.loads((out / "manifest.json").read_text())["files"]), 37)
+        self.assertEqual([p for p in out.rglob("*") if p.is_dir() and p.name == "made-desktop"], [])
+        self.assertEqual(len([p for p in out.rglob("*") if p.is_dir() and p.name == "made-browser"]), 5)
 
     def test_executable_bits_on_unix(self) -> None:
         if os.name == "nt":

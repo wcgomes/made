@@ -8,7 +8,8 @@ later, plus the `api-ms-win-core-*` API sets they resolve. The C/C++ runtime
 redistributable (`VCRUNTIME*`, `MSVCP*`, `api-ms-win-crt-*`, `ucrtbase`) is
 refused: release binaries link the CRT statically (REL-04). The pinned
 `agent-browser.exe`, built with MinGW, may also import `msvcrt.dll`, which every
-supported Windows provides.
+supported Windows provides. The pinned `agent-desktop.exe` may also import the
+scaling API set of `shcore.dll`, which Windows 10 has.
 """
 
 from __future__ import annotations
@@ -27,7 +28,10 @@ ALLOWED = {
     "dinput8.dll", "xinput1_4.dll", "winhttp.dll", "wininet.dll", "credui.dll", "msi.dll",
 }
 REFUSED = re.compile(r"^(vcruntime|msvcp|api-ms-win-crt-|ucrtbase|concrt|vccorlib)", re.IGNORECASE)
-ONLY_FOR = {"agent-browser.exe": {"msvcrt.dll"}}
+ONLY_FOR = {
+    "agent-browser.exe": {"msvcrt.dll"},
+    "agent-desktop.exe": {"api-ms-win-shcore-scaling-l1-1-1.dll"},
+}
 DUMPED = re.compile(r"^Dump of file (?:.*[\\/])?([^\\/\r\n]+?)\s*$", re.MULTILINE)
 DLL = re.compile(r"^\s+(\S+\.dll)\s*$", re.IGNORECASE)
 

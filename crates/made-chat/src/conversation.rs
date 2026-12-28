@@ -467,7 +467,9 @@ impl Conversation {
     /// nothing.
     pub fn list_points(&mut self) -> Option<Action> {
         let own = &self.capabilities.own;
-        let has_points = own.take_back.is_some_and(|back| back.chosen)
+        let has_points = own
+            .take_back
+            .is_some_and(|back| back.chosen || own.escape_twice.is_some())
             || own.branch.is_some_and(|branch| branch.before_message);
         if !has_points || !self.is_idle() {
             return None;

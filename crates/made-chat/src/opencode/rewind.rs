@@ -8,9 +8,9 @@ use super::content::{self, str_of};
 use super::http::{escape, HttpError};
 use super::worker::{Halt, Step, Worker};
 use crate::{
-    Branch, Branching, ChatError, ContextUse, Event, FilePath, FileRule, Function, NotCovered,
-    OwnCommand, OwnFunctions, Part, Point, PointId, Points, Reason, Restored, Rewound, Scope,
-    TakingBack, UserMessage,
+    Branch, Branching, ChatError, ContextUse, EscapeTwice, Event, FilePath, FileRule, Function,
+    NotCovered, OwnCommand, OwnFunctions, Part, Point, PointId, Points, Reason, Restored, Rewound,
+    Scope, TakingBack, UserMessage,
 };
 
 /// Messages of the user that a list offers.
@@ -34,7 +34,7 @@ const COMMANDS: &[OwnCommand] = &[
 pub(super) fn own() -> OwnFunctions {
     OwnFunctions {
         commands: COMMANDS,
-        escape_twice: None,
+        escape_twice: Some(EscapeTwice { within: None }),
         take_back: Some(TakingBack {
             chosen: false,
             files: FileRule::Always(Restored {
@@ -96,7 +96,7 @@ impl Worker {
                     item: Some(id.into()),
                     text: self.written(message).text,
                     sent: sent.and_then(|at| UNIX_EPOCH.checked_add(Duration::from_millis(at))),
-                    scopes: Vec::new(),
+                    scopes: vec![Scope::Both],
                     can_branch: true,
                 });
             }
@@ -111,12 +111,25 @@ impl Worker {
         })
     }
 
-    /// Takes back the last message that has words, as `/undo` does.
-    pub(super) fn take_back(&mut self) -> Step {
+    /// Takes back from `point` on, as the menu of a message does, or without
+    /// one the last message that has words, as `/undo` does.
+    pub(super) fn take_back(&mut self, point: Option<PointId>) -> Step {
         if self.works() {
             return self.refuse(Function::TakeBack, Reason::Refused.into());
         }
-        let found = self.last_message();
+        let found = match point {
+            Some(point) => {
+                let path = format!("/message/{}", escape(point.as_str()));
+                match self.post("GET", &path, None) {
+                    Ok(mut stored) => Ok(Some(stored["data"].take())),
+                    Err(HttpError::Lost) => Err(Halt::Lost),
+                    Err(error) => {
+                        return self.refuse(Function::TakeBack, Self::refused(&error));
+                    }
+                }
+            }
+            None => self.last_message(),
+        };
         let message = match found {
             Err(Halt::Lost) => {
                 self.refuse(Function::TakeBack, Reason::Ended.into())?;

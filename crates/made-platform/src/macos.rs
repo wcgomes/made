@@ -288,6 +288,26 @@ pub(crate) fn parse_marked_path(output: &[u8], begin: &[u8], end: &[u8]) -> Opti
     Some(OsString::from(value))
 }
 
+/// Whether this process may control other applications (Accessibility). The
+/// answer can be an old one in a process that runs for long.
+#[cfg(feature = "desktop-helper")]
+pub(crate) fn process_is_trusted() -> bool {
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn AXIsProcessTrusted() -> u8;
+    }
+    // SAFETY: it takes nothing, and only asks, without a prompt.
+    unsafe { AXIsProcessTrusted() != 0 }
+}
+
+/// Open the list of the applications that may control others.
+#[cfg(feature = "desktop-helper")]
+pub(crate) fn open_accessibility_settings() -> std::io::Result<()> {
+    const PAGE: &str =
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+    crate::open_url::spawn_opener(Command::new("/usr/bin/open").arg(PAGE))
+}
+
 #[cfg(test)]
 mod login_shell_path_tests {
     use super::*;

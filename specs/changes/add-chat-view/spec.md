@@ -48,7 +48,7 @@ When Made knows before the launch that the chat cannot be used, which is for a s
 
 ### Requirement: Switching (CV-03)
 
-An agent tab MUST show a switch in the top right corner of its content, immediately left of the globe of AB-07 when that shows and in the globe's place otherwise, with the tooltip and accessible name `Switch to chat` or `Switch to terminal`. It MUST stay reachable while the browser is shown beside the terminal or chat, and MUST be keyboard reachable. A file or diff opened over the content covers it.
+An agent tab MUST show a switch in the top right corner of its content, left of the desktop control of AD-02 and the globe of AB-07 as far as those show, and in their place otherwise, with the tooltip and accessible name `Switch to Chat User Interface` or `Switch to Terminal User Interface`. It MUST stay reachable while the browser is shown beside the terminal or chat, and MUST be keyboard reachable. A file or diff opened over the content covers it.
 
 While the agent does not work, the switch MUST end the current mode and open the same conversation in the other. While it works, the switch MUST ask with three answers: stop the answer and switch, switch when it finishes, or stay. Before background commands, subagents or queued messages would be lost, Made MUST name what it knows would end and ask. Switching from the terminal MUST say in that question, or in the tooltip when there is none, that text not yet sent is lost, because Made cannot read it. Text in the chat's message field MUST be kept for when the tab returns to the chat.
 
@@ -395,15 +395,15 @@ In chat mode the tab's name, mark and status, the explorer's root and following,
 
 ### Requirement: Taking back messages and branching (CV-16)
 
-The chat MUST offer to take back messages, to restore what was taken back, and to branch the conversation exactly where the agent itself has that function and gives a client a way to use it. The commands MUST have the names and aliases that the agent gives them in its own interface and MUST appear in the list of `/` with the agent's others; Made MUST NOT add a command that the agent does not have, and MUST NOT give one agent the name of another's. A key MUST open this only where it does so in the agent's own interface, and then under the same conditions. A command that the agent has only in its own interface MUST NOT reach the model as text; the chat MUST say so and offer the switch to the terminal.
+The chat MUST offer to take back messages, to restore what was taken back, and to branch the conversation exactly where the agent itself has that function and gives a client a way to use it. The commands MUST have the names and aliases that the agent gives them in its own interface and MUST appear in the list of `/` with the agent's others; Made MUST NOT add a command that the agent does not have, and MUST NOT give one agent the name of another's. Escape twice is the chat's own shortcut to the agent's function, the same with every agent: it MUST open the list of messages where the agent lets a client take back, under the agent's own conditions where its interface has the key too, and otherwise MUST say that this works in the terminal and offer the switch. A command that the agent has only in its own interface MUST NOT reach the model as text; the chat MUST say so and offer the switch to the terminal.
 
 | | Take back | Files | Restore | Branch | Escape twice, idle and empty field |
 |---|---|---|---|---|---|
 | Claude Code | `/rewind`, `/checkpoint`, `/undo` | the user's choice: both, conversation, or files | none | `/branch` | the list of messages |
 | Codex | only the key | stay | none | `/fork` | the list of messages |
-| OpenCode | `/undo` | as OpenCode restores them | `/redo`, until the next message | `/fork`, whole or before a message | nothing |
+| OpenCode | `/undo` | as OpenCode restores them | `/redo`, until the next message | `/fork`, whole or before a message | the list of messages |
 | Grok Build | `/rewind`, `/undo` | stay | none | `/fork` | the list of messages, within 800 ms |
-| Antigravity | in the terminal | | | `/fork`, `/branch` | nothing |
+| Antigravity | in the terminal | | | `/fork`, `/branch` | says so and offers the terminal |
 
 Opening the list MUST change nothing. Before messages are taken back the user MUST choose the message and confirm, and MUST have read whether files change, that a later change by hand to such a file is lost where that is so, which kinds of change the agent does not cover, and, where the agent tells them, which files. Where the agent can restore what was taken back, its command MAY act at once, as in its own interface, except when that can lose a change for good, as with OpenCode while something is already taken back: then the user MUST confirm first. After it acted, the chat MUST keep a visible way to restore for as long as the agent can. It MUST act only while the agent does not work. Escape that stopped an answer MUST NOT count as the first of the two.
 
@@ -429,9 +429,14 @@ The text of the message taken back MUST return to the message field without losi
 - When the user types `/undo`
 - Then the list offers none, and Escape twice in the empty field opens the list of messages
 
+#### Scenario: The same key everywhere
+- Given a conversation with OpenCode, whose own interface has no such key
+- When the user presses Escape twice in the empty field, chooses an earlier message and confirms
+- Then that message and all after it are taken back with their files, and `/redo` brings them back
+
 #### Scenario: Only in the terminal
 - Given a chat with Antigravity
-- When the user sends `/rewind`
+- When the user sends `/rewind`, or presses Escape twice in the empty field
 - Then nothing is sent to the model, and the chat says that this works in the terminal and offers the switch
 
 #### Scenario: Branch
@@ -843,6 +848,45 @@ Made MUST keep the UI usable at 1280×800 and 720×480 with the documented gutte
 - Given spinners, the explorer transition, hover-triggered scrollbar fades, the splitter fade, the workspace-tab close/session-dot crossfade, the terminal cursor blink, and standard control animation
 - When motion is unavailable or reduced
 - Then no essential status, selection, action, or error is communicated only through animation
+
+### Requirement: Control and status (AD-02)
+
+<!-- specs/agent-desktop.md -->
+A local tab whose terminal runs an agent directly MUST show the control over the terminal, beside the globe button of AB-07 and in the same style, without covering it or the scrollbar. A shell tab MUST show it while an agent's conversation is known in it. Remote tabs MUST NOT show it. It is visible where the terminal is, and in chat mode (`specs/chat-view.md`) in the same place over the chat, where it, its card and the use of the tool MUST work as over the terminal: while the card is open, the message field and the agent MUST NOT get the keys. It MUST show these states, each by its look and by its tooltip and accessible name:
+
+| State | Look | Tooltip |
+|---|---|---|
+| Off | dimmed | `Agent Desktop (off)` |
+| On | a steady dot | `Agent Desktop (on)` |
+| In use | a pulsing dot | `Agent Desktop (in use by the agent)`, followed by the application when known |
+| Needs attention: on, but AD-04 or AD-05 prevents its use | a warning mark | `Agent Desktop (needs permission)` or `Agent Desktop (not available)` |
+
+Clicking MUST turn the switch on or off, except that turning it on without the permission, and clicking in the state needs attention, open the card of AD-04 or AD-05. In use MUST begin with a command that Made allowed and last as long after it as AB-07 defines for the browser. The application is the one that the conversation's last command named; it MUST NOT be guessed. The status covers only commands that go through Made. The dot MUST follow the rules for motion and for drawing cost that hold for the globe.
+
+#### Scenario: Status of the right conversation
+- Given two visible agent tabs in a group, both with the switch on
+- When the agent of one reads TextEdit
+- Then only its control pulses, and its tooltip names the application
+
+#### Scenario: Use ends
+- Given an agent whose answer ended with a desktop command
+- When 8 seconds pass
+- Then the control shows on
+
+#### Scenario: Remote tab
+- Given an SSH tab with an agent
+- When it is shown
+- Then it has no control
+
+#### Scenario: Beside the browser
+- Given an agent tab with a running browser
+- When both controls show a status
+- Then each shows its own, and neither covers the other
+
+#### Scenario: In the chat
+- Given a tab in chat mode whose agent works, and a system without the permission
+- When the user turns the control on and answers the card with Escape
+- Then the control shows off, the agent goes on, and the message field has the keyboard
 
 ### Requirement: Browser panel (AB-07)
 

@@ -1,12 +1,14 @@
 //! Where a running Made tells agents which browser belongs to their
-//! conversation.
+//! conversation, and whether it may use the desktop.
 //!
-//! Every running Made publishes an [`Endpoint`]: a private address that only
-//! processes of the same user reach, and one file in
-//! `<data_dir>/browser/instances/` that names it. The `made-browser` helper of
-//! an agent's skill ([`crate::browser_helper`]) reads those files, asks every
-//! Made for a [`Claim`] on the conversation, and sends its [`Request`] to the
-//! one with the best claim, which answers with an [`Answer`].
+//! Every running Made publishes one [`Endpoint`] for each [`Tool`]: a private
+//! address that only processes of the same user reach, and one file in
+//! `<data_dir>/browser/instances/` or `<data_dir>/desktop/instances/` that
+//! names it. The helper of an agent's skill, `made-browser`
+//! ([`crate::browser_helper`]) or `made-desktop` (`desktop_helper`), reads the files of its tool,
+//! asks every Made for a [`Claim`] on the conversation, and sends its
+//! [`Request`] to the one with the best claim, which answers with an
+//! [`Answer`].
 //!
 //! Made receives the questions with [`Endpoint::next`] and answers each one
 //! through its [`Reply`], from any thread and whenever it is ready. A claim
@@ -53,22 +55,78 @@ const HELPER_CHECK: Duration = Duration::from_secs(1);
 /// the helper itself gives up.
 const HOLD_LIMIT: Duration = Duration::from_secs(95);
 
-/// Whose browser a command wants.
+/// Longest name of an application in a request, in characters.
+const MAX_APPLICATION: usize = 128;
+/// Before the name of an application among the fields of a request.
+const APPLICATION: &str = "app:";
+
+/// What an endpoint is for. Each tool has its own, so that a helper never
+/// reaches the Made of the other one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tool {
+    /// `agent-browser`, for the browser of a conversation.
+    Browser,
+    /// `agent-desktop`, for the applications on the user's screen.
+    Desktop,
+}
+
+impl Tool {
+    fn folder(self) -> &'static str {
+        match self {
+            Self::Browser => "browser",
+            Self::Desktop => "desktop",
+        }
+    }
+
+    fn thread(self) -> &'static str {
+        match self {
+            Self::Browser => "made-browser-endpoint",
+            Self::Desktop => "made-desktop-endpoint",
+        }
+    }
+
+    /// Whether a variable steers the CLI of this tool. Names have no case on
+    /// Windows.
+    pub(crate) fn is_variable(self, name: &OsStr) -> bool {
+        let prefix = match self {
+            Self::Browser => &b"AGENT_BROWSER_"[..],
+            Self::Desktop => b"AGENT_DESKTOP_",
+        };
+        let start = name.as_encoded_bytes().get(..prefix.len());
+        start.is_some_and(|start| {
+            start == prefix || cfg!(windows) && start.eq_ignore_ascii_case(prefix)
+        })
+    }
+}
+
+/// Whose tool a command wants.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
     /// The key of the integration whose skill ran the command.
     pub agent: String,
     /// The agent's identifier of its conversation. Never empty.
     pub conversation: String,
+    /// The application that a desktop command names, in at most 128 characters
+    /// and without control characters. Another one is not sent.
+    pub application: Option<String>,
     /// The processes above the command, nearest first.
     pub ancestors: Vec<u32>,
+}
+
+/// `name` when it can be shown as the name of an application.
+pub(crate) fn application_name(name: &str) -> Option<&str> {
+    let shown = !name.trim().is_empty()
+        && name.chars().count() <= MAX_APPLICATION
+        && !name.chars().any(char::is_control);
+    shown.then_some(name)
 }
 
 /// How strongly a Made is tied to a conversation, strongest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Claim {
-    /// It has a browser for the conversation.
-    HasBrowser,
+    /// The conversation uses the tool here: it has a browser, or its switch for
+    /// the desktop is on.
+    InUse,
     /// An open tab showed the conversation, the last time this long ago.
     Shown { ago: Duration },
     /// The command runs below a tab whose conversation is not known yet. The
@@ -81,8 +139,8 @@ pub enum Claim {
 /// What the helper does with its command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
-    /// Run the browser CLI with these variables, and with no other one that
-    /// starts with `AGENT_BROWSER_`.
+    /// Run the tool's CLI with these variables, and with no other one that
+    /// starts with `AGENT_BROWSER_` or `AGENT_DESKTOP_`, whichever is its own.
     Run {
         cli: PathBuf,
         env: Vec<(OsString, OsString)>,
@@ -139,21 +197,21 @@ impl std::fmt::Debug for Endpoint {
 }
 
 impl Endpoint {
-    /// Publish this process as a running Made whose browser CLI is `cli`, and
-    /// remove the files of those that ended without doing so.
+    /// Publish this process as a running Made whose CLI for `tool` is `cli`,
+    /// and remove the files of those that ended without doing so.
     ///
     /// # Errors
     ///
     /// Fails when the private folder, address or file cannot be created.
     /// Nothing is left behind.
-    pub fn publish(data_dir: &Path, cli: &Path) -> io::Result<Self> {
-        let folder = instances_folder(data_dir);
+    pub fn publish(data_dir: &Path, tool: Tool, cli: &Path) -> io::Result<Self> {
+        let folder = instances_folder(data_dir, tool);
         crate::create_private_dir_all(&folder).map_err(io_error)?;
         remove_ended(&folder);
         let mut socket = PrivateSocket::bind(&folder, "made")?;
         let (queue, incoming) = mpsc::channel();
         let questions = queue.clone();
-        socket.serve("made-browser-endpoint", MAX_HELPERS, move |connection| {
+        socket.serve(tool.thread(), MAX_HELPERS, move |connection| {
             serve_helper(connection, &questions);
         })?;
         let mut nonce = [0u8; 8];
@@ -169,7 +227,7 @@ impl Endpoint {
         })
     }
 
-    /// The browser CLI is `cli` from now on.
+    /// The CLI is `cli` from now on.
     ///
     /// # Errors
     ///
@@ -340,6 +398,8 @@ fn number<T: std::str::FromStr>(field: &[u8]) -> Option<T> {
 }
 
 fn encode_request(question: Question, request: &Request) -> Vec<u8> {
+    let application = request.application.as_deref().and_then(application_name);
+    let application = application.map(|name| format!("{APPLICATION}{name}"));
     let ancestors: Vec<_> = request.ancestors.iter().map(u32::to_string).collect();
     encode_fields(
         [
@@ -349,14 +409,25 @@ fn encode_request(question: Question, request: &Request) -> Vec<u8> {
             &request.conversation,
         ]
         .into_iter()
+        .chain(application.as_deref())
         .chain(ancestors.iter().map(String::as_str))
         .map(str::as_bytes),
     )
 }
 
 fn decode_request(fields: &[&[u8]]) -> Option<(Question, Request)> {
-    let [_, question, agent, conversation, ancestors @ ..] = fields else {
+    let [_, question, agent, conversation, rest @ ..] = fields else {
         return None;
+    };
+    let application = |field: &&[u8]| {
+        let name = field.strip_prefix(APPLICATION.as_bytes())?;
+        Some(text(name).and_then(|name| application_name(&name).map(str::to_owned)))
+    };
+    let (application, ancestors) = match rest.first().and_then(application) {
+        // One that no helper sends.
+        Some(None) => return None,
+        Some(name) => (name, &rest[1..]),
+        None => (None, rest),
     };
     let question = [Question::Claim, Question::Command]
         .into_iter()
@@ -364,6 +435,7 @@ fn decode_request(fields: &[&[u8]]) -> Option<(Question, Request)> {
     let request = Request {
         agent: text(agent)?,
         conversation: text(conversation)?,
+        application,
         ancestors: ancestors
             .iter()
             .map(|pid| number(pid))
@@ -381,7 +453,7 @@ trait Message: Sized {
 impl Message for Claim {
     fn encode(&self) -> Vec<u8> {
         let (kind, value) = match self {
-            Self::HasBrowser => ("has-browser", None),
+            Self::InUse => ("has-browser", None),
             Self::Shown { ago } => ("shown", Some(ago.as_millis())),
             Self::Ancestor { distance } => ("ancestor", Some(*distance as u128)),
             Self::None => ("none", None),
@@ -397,7 +469,7 @@ impl Message for Claim {
 
     fn decode(fields: &[&[u8]]) -> Option<Self> {
         Some(match fields {
-            [b"has-browser"] => Self::HasBrowser,
+            [b"has-browser"] => Self::InUse,
             [b"shown", ago] => Self::Shown {
                 ago: Duration::from_millis(number(ago)?),
             },
@@ -464,14 +536,14 @@ fn encode_run(cli: &Path, env: &[(OsString, OsString)]) -> Option<Vec<u8>> {
     ))
 }
 
-fn instances_folder(data_dir: &Path) -> PathBuf {
-    data_dir.join("browser").join("instances")
+fn instances_folder(data_dir: &Path, tool: Tool) -> PathBuf {
+    data_dir.join(tool.folder()).join("instances")
 }
 
 /// A Made as its file describes it. It may have ended since.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Instance {
-    process: u32,
+    pub(crate) process: u32,
     pub cli: PathBuf,
     address: PathBuf,
 }
@@ -551,15 +623,15 @@ pub(crate) enum Received<T> {
     OtherVersion,
 }
 
-/// Every Made that published itself in `data_dir` and did not withdraw, always
-/// in the same order.
+/// Every Made that published itself for `tool` in `data_dir` and did not
+/// withdraw, always in the same order.
 ///
 /// # Errors
 ///
 /// Fails with `PermissionDenied` when the files may not be read, which a
 /// sandbox can cause. Other files that cannot be read are left out.
-pub(crate) fn instances(data_dir: &Path) -> io::Result<Vec<Instance>> {
-    let folder = instances_folder(data_dir);
+pub(crate) fn instances(data_dir: &Path, tool: Tool) -> io::Result<Vec<Instance>> {
+    let folder = instances_folder(data_dir, tool);
     let mut instances = Vec::new();
     for name in instance_names(&folder)?.into_iter().take(MAX_INSTANCES) {
         match read_instance(&folder, &name) {
@@ -624,14 +696,6 @@ fn remove_socket(address: &Path) {
     }
 }
 
-/// Whether a variable steers the browser CLI. Names have no case on Windows.
-pub(crate) fn is_browser_variable(name: &OsStr) -> bool {
-    const PREFIX: &[u8] = b"AGENT_BROWSER_";
-    name.as_encoded_bytes()
-        .get(..PREFIX.len())
-        .is_some_and(|start| start == PREFIX || cfg!(windows) && start.eq_ignore_ascii_case(PREFIX))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -643,13 +707,14 @@ mod tests {
         Request {
             agent: "codex".to_owned(),
             conversation: conversation.to_owned(),
+            application: None,
             ancestors: vec![7, 1234],
         }
     }
 
     fn publish(data_dir: &Path) -> (Endpoint, Instance) {
-        let endpoint = Endpoint::publish(data_dir, Path::new("/a b/cli")).unwrap();
-        let instances = instances(data_dir).unwrap();
+        let endpoint = Endpoint::publish(data_dir, Tool::Browser, Path::new("/a b/cli")).unwrap();
+        let instances = instances(data_dir, Tool::Browser).unwrap();
         let own = instances
             .into_iter()
             .find(|made| Some(&*made.address) == address(&endpoint).as_deref());
@@ -665,7 +730,7 @@ mod tests {
     #[test]
     fn messages_survive_the_way_and_damaged_ones_are_refused() {
         let claims = [
-            Claim::HasBrowser,
+            Claim::InUse,
             Claim::Shown {
                 ago: Duration::from_millis(61_005),
             },
@@ -705,6 +770,93 @@ mod tests {
         assert_eq!(decode_fields(&[0, 0]), None);
     }
 
+    /// Helpers and Mades of released versions talk with these.
+    #[test]
+    fn the_browser_keeps_its_bytes_on_the_wire() {
+        assert_eq!(
+            encode_request(Question::Claim, &request("a-1"))
+                .escape_ascii()
+                .to_string(),
+            r"\x00\x00\x00\x011\x00\x00\x00\x05claim\x00\x00\x00\x05codex\x00\x00\x00\x03a-1\x00\x00\x00\x017\x00\x00\x00\x041234",
+        );
+        assert_eq!(
+            encode_request(Question::Command, &request("a-1"))
+                .escape_ascii()
+                .to_string(),
+            r"\x00\x00\x00\x011\x00\x00\x00\x07command\x00\x00\x00\x05codex\x00\x00\x00\x03a-1\x00\x00\x00\x017\x00\x00\x00\x041234",
+        );
+        assert_eq!(Claim::InUse.encode(), b"\0\0\0\x0bhas-browser");
+        let data = tempfile::tempdir().unwrap();
+        let (_endpoint, made) = publish(data.path());
+        let folder = data.path().join("browser/instances");
+        let name = &instance_names(&folder).unwrap()[0];
+        let file = crate::read_private_metadata(&folder, name, MAX_INSTANCE_BYTES).unwrap();
+        let process = std::process::id().to_string();
+        let address = os_str_to_bytes(made.address.as_os_str()).unwrap();
+        assert_eq!(
+            file,
+            Some(encode_fields([
+                &b"1"[..],
+                process.as_bytes(),
+                b"/a b/cli",
+                &address
+            ]))
+        );
+    }
+
+    #[test]
+    fn the_two_tools_never_meet() {
+        let data = tempfile::tempdir().unwrap();
+        let publish = |tool, cli: &str| {
+            let endpoint = Endpoint::publish(data.path(), tool, Path::new(cli)).unwrap();
+            let found = instances(data.path(), tool).unwrap();
+            assert_eq!(found.len(), 1, "{tool:?}");
+            assert_eq!(found[0].cli, Path::new(cli));
+            (endpoint, found[0].clone())
+        };
+        let (browser, of_browser) = publish(Tool::Browser, "/browser");
+        assert_eq!(instances(data.path(), Tool::Desktop).unwrap(), []);
+        let (desktop, of_desktop) = publish(Tool::Desktop, "/desktop");
+        assert_ne!(of_browser.address, of_desktop.address);
+        assert!(data.path().join("desktop/instances").is_dir());
+        assert!(!of_desktop.has_ended(LIMIT));
+        drop(desktop);
+        assert!(of_desktop.has_ended(LIMIT));
+        assert_eq!(instances(data.path(), Tool::Desktop).unwrap(), []);
+        assert_eq!(instances(data.path(), Tool::Browser).unwrap(), [of_browser]);
+        drop(browser);
+    }
+
+    #[test]
+    fn an_application_travels_only_within_its_bounds() {
+        let with = |name: &str| Request {
+            application: Some(name.to_owned()),
+            ..request("a-1")
+        };
+        let way = |request: &Request| {
+            let bytes = encode_request(Question::Command, request);
+            decode_request(&decode_fields(&bytes).unwrap()).unwrap().1
+        };
+        let longest = "é".repeat(MAX_APPLICATION);
+        for name in ["TextEdit", "app:Notes", "7", " 漢字", &longest] {
+            assert_eq!(way(&with(name)), with(name), "{name}");
+        }
+        let bytes = encode_request(Question::Command, &with("TextEdit"));
+        assert_eq!(decode_fields(&bytes).unwrap()[4], b"app:TextEdit");
+        let longer = format!("{longest}x");
+        let bad = ["", " ", "a\nb", "a\u{9b}b", &longer];
+        for name in bad {
+            assert_eq!(way(&with(name)), request("a-1"), "{name}");
+            // No helper of ours sends it, and nothing of it gets through.
+            let field = format!("app:{name}");
+            let fields = [&b"1"[..], b"claim", b"codex", b"a", field.as_bytes(), b"7"];
+            assert_eq!(decode_request(&fields), None, "{name}");
+        }
+        // Only the first place after the conversation can have one.
+        let late = [&b"1"[..], b"claim", b"codex", b"a", b"7", b"app:TextEdit"];
+        assert_eq!(decode_request(&late), None);
+    }
+
     /// The first question stays open while another helper gets its answer, and
     /// is then answered by another thread.
     #[test]
@@ -722,10 +874,10 @@ mod tests {
                 panic!("not a claim");
             };
             assert_eq!(asked, request("second"));
-            reply.send(Claim::HasBrowser);
+            reply.send(Claim::InUse);
             assert_eq!(
                 second.join().unwrap().unwrap(),
-                Received::Answer(Claim::HasBrowser)
+                Received::Answer(Claim::InUse)
             );
             assert!(!open.is_gone());
             scope.spawn(move || open.send(Answer::Unknown));
@@ -752,11 +904,11 @@ mod tests {
         });
         assert!(endpoint.next().is_none());
         assert!(made.has_ended(LIMIT));
-        assert_eq!(instances(data.path()).unwrap(), []);
+        assert_eq!(instances(data.path(), Tool::Browser).unwrap(), []);
         #[cfg(unix)]
         {
             assert!(!made.address.parent().unwrap().exists());
-            let folder = instances_folder(data.path());
+            let folder = instances_folder(data.path(), Tool::Browser);
             assert_eq!(std::fs::read_dir(folder).unwrap().count(), 0);
         }
     }
@@ -770,7 +922,7 @@ mod tests {
         assert_eq!(made.cli, Path::new("/a b/cli"));
         assert_eq!(made.process, std::process::id());
         let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        let folder = instances_folder(data.path());
+        let folder = instances_folder(data.path(), Tool::Browser);
         assert_eq!(mode(&folder), 0o700);
         let name = &instance_names(&folder).unwrap()[0];
         assert_eq!(mode(&folder.join(name)), 0o600);
@@ -781,7 +933,7 @@ mod tests {
     #[test]
     fn publishing_removes_what_ended_processes_left() {
         let data = tempfile::tempdir().unwrap();
-        let folder = instances_folder(data.path());
+        let folder = instances_folder(data.path(), Tool::Browser);
         let (_running, made) = publish(data.path());
         let write = |name: &str, process: u32, address: &Path| {
             let left = Instance {
@@ -809,7 +961,7 @@ mod tests {
         assert!(!folder.join("1-left").exists());
         assert!(!folder.join("2-left").exists());
         assert!(own_file.exists(), "only a socket is removed");
-        let left = instances(data.path()).unwrap();
+        let left = instances(data.path(), Tool::Browser).unwrap();
         assert_eq!(left.len(), 2);
         assert!(left.contains(&made));
     }
@@ -880,9 +1032,11 @@ mod tests {
 
     #[test]
     fn browser_variables_are_told_by_their_prefix() {
-        let is = |name: &str| is_browser_variable(OsStr::new(name));
+        let is = |name: &str| Tool::Browser.is_variable(OsStr::new(name));
         assert!(is("AGENT_BROWSER_SESSION") && is("AGENT_BROWSER_"));
         assert!(!is("AGENT_BROWSER") && !is("MY_AGENT_BROWSER_X") && !is(""));
         assert_eq!(is("Agent_Browser_Session"), cfg!(windows));
+        let is = |name: &str| Tool::Desktop.is_variable(OsStr::new(name));
+        assert!(is("AGENT_DESKTOP_HOME") && !is("AGENT_BROWSER_SESSION") && !is("AGENT_DESKTOP"));
     }
 }

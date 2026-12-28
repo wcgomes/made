@@ -8,6 +8,7 @@ use made_platform::browser_endpoint::Endpoint;
 use made_remote::browser_link::{Key, PanelLink};
 
 use super::*;
+use crate::desktop::Desktops;
 
 /// When a conversation whose parent was not found is looked up again: a new
 /// one may not be stored yet.
@@ -84,17 +85,18 @@ impl State {
         }
     }
 
+    /// Whether an open tab shows `conversation` or did.
+    fn is_shown(&self, conversation: &Conversation) -> bool {
+        let mut tabs = self.tabs.values();
+        tabs.any(|tab| tab.shown.iter().any(|(shown, _)| shown == conversation))
+    }
+
     /// Take out the browsers of conversations that no tab shows any more.
     fn unused(&mut self) -> Vec<Arc<Browser>> {
-        let tabs = &self.tabs;
         let unused: Vec<Conversation> = self
             .browsers
             .keys()
-            .filter(|key| {
-                !tabs
-                    .values()
-                    .any(|tab| tab.shown.iter().any(|(shown, _)| shown == *key))
-            })
+            .filter(|key| !self.is_shown(key))
             .cloned()
             .collect();
         unused
@@ -115,7 +117,8 @@ impl State {
 /// How well this Made knows a conversation, to choose among several Mades.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Known {
-    HasBrowser,
+    /// It has a browser here, or may control the desktop.
+    InUse,
     /// A tab shows it, or did this long ago.
     Shown(Duration),
     /// A tab this many processes away shows no conversation yet.
@@ -133,7 +136,8 @@ enum Site {
 /// Where browsers keep their files and what they run.
 #[derive(Debug, Clone)]
 pub(crate) struct Places {
-    pub(crate) tools: BrowserTools,
+    /// None where they are not packaged.
+    pub(crate) tools: Option<BrowserTools>,
     /// One folder per browser goes here.
     pub(crate) run: PathBuf,
     pub(crate) notes: PathBuf,
@@ -148,37 +152,65 @@ pub(crate) struct Pool {
     /// Pixels per point of the screen in use, as the bits of an `f32`.
     density: AtomicU32,
     /// Where agents' commands arrive.
-    endpoint: Mutex<Option<Arc<Endpoint>>>,
+    endpoints: Mutex<Vec<(Tool, Arc<Endpoint>)>>,
+    /// The tools whose commands cannot arrive.
+    failed: Mutex<Vec<Tool>>,
+    /// None in the pool of a server.
+    desktops: Option<Desktops>,
 }
 
+const ABSENT: &str = "browser unavailable: agent-browser is not beside Made";
+
 impl Pool {
-    fn at(site: Site, wake: AppWake) -> Arc<Self> {
+    fn at(site: Site, desktops: Option<Desktops>, wake: AppWake) -> Arc<Self> {
         Arc::new(Self {
             site,
             wake,
             state: Mutex::default(),
             changed: Condvar::new(),
             density: AtomicU32::new(1.0_f32.to_bits()),
-            endpoint: Mutex::default(),
+            endpoints: Mutex::default(),
+            failed: Mutex::default(),
+            desktops,
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn new(places: Places, wake: AppWake) -> Arc<Self> {
-        let pool = Self::at(Site::Here(places.clone()), wake);
-        let _ = std::thread::Builder::new()
-            .name("made-browser-cleanup".to_owned())
-            .spawn(move || {
-                Folder::discard_left(&places.run, &places.tools.cli);
-                places.chrome().remove_old();
-            });
+        Self::with_desktops(places, None, wake)
+    }
+
+    pub(crate) fn with_desktops(
+        places: Places,
+        desktops: Option<Desktops>,
+        wake: AppWake,
+    ) -> Arc<Self> {
+        let pool = Self::at(Site::Here(places.clone()), desktops, wake);
+        if let Some(tools) = places.tools.clone() {
+            let _ = std::thread::Builder::new()
+                .name("made-browser-cleanup".to_owned())
+                .spawn(move || {
+                    Folder::discard_left(&places.run, &tools.cli);
+                    places.chrome(&tools).remove_old();
+                });
+        }
         pool
+    }
+
+    pub(crate) fn desktops(&self) -> Option<&Desktops> {
+        self.desktops.as_ref()
+    }
+
+    /// Whether the tabs of this pool can have `tool`.
+    pub(super) fn offers(&self, tool: Tool) -> bool {
+        self.cli(tool).is_some() && !lock(&self.failed).contains(&tool)
     }
 
     /// The pool of an SSH tab: its browsers run on the server that the user
     /// calls `name`. `cli` is the browser command for that server.
     pub(super) fn of_server(name: String, cli: PathBuf, wake: &AppWake) -> Arc<Self> {
         let host = Arc::new(Host::new(name, cli, wake.clone()));
-        Self::at(Site::Server(host), wake.clone())
+        Self::at(Site::Server(host), None, wake.clone())
     }
 
     pub(super) fn server(&self) -> Option<&Arc<Host>> {
@@ -288,39 +320,67 @@ impl Pool {
         f32::from_bits(self.density.load(Ordering::Relaxed))
     }
 
-    /// The pool of this process, made for its first tab. `Err` tells why there
-    /// is none.
-    pub(crate) fn of_process(paths: &AppPaths, wake: &AppWake) -> Result<Arc<Self>, String> {
-        let mut pool = lock(&POOL);
-        if let Some(pool) = pool.as_ref() {
-            return Ok(Arc::clone(pool));
-        }
-        let tools = BrowserTools::packaged()
-            .ok_or("browser unavailable: agent-browser is not beside Made")?;
-        let places = Places {
-            tools,
-            run: paths.temp_dir.join(TOOLS_DIR),
-            notes: paths.data_dir.join(TOOLS_DIR),
-            home: std::env::home_dir().unwrap_or_default(),
+    /// The pool of this process, made for its first tab, unless no tool is
+    /// packaged. Also tells why a tool is not there.
+    pub(crate) fn of_process(paths: &AppPaths, wake: &AppWake) -> (Option<Arc<Self>>, Vec<String>) {
+        let mut shared = lock(&POOL);
+        let pool = shared.clone().or_else(|| {
+            let places = Places {
+                tools: BrowserTools::packaged(),
+                run: paths.temp_dir.join(TOOLS_DIR),
+                notes: paths.data_dir.join(TOOLS_DIR),
+                home: std::env::home_dir().unwrap_or_default(),
+            };
+            let desktop = crate::desktop::Places::of(paths);
+            (places.tools.is_some() || desktop.cli.is_some()).then(|| {
+                let desktops = Desktops::new(desktop, wake.clone());
+                Self::with_desktops(places, Some(desktops), wake.clone())
+            })
+        });
+        shared.clone_from(&pool);
+        let failures = match &pool {
+            Some(pool) => pool.serve(&paths.data_dir),
+            None => vec![ABSENT.to_owned()],
         };
-        let made = Self::new(places, wake.clone());
-        made.serve(&paths.data_dir)?;
-        *pool = Some(Arc::clone(&made));
-        Ok(made)
+        (pool, failures)
     }
 
-    /// Let the commands of the user's agents reach these browsers.
-    pub(super) fn serve(self: &Arc<Self>, data_dir: &Path) -> Result<(), String> {
-        let endpoint = commands::serve(self, data_dir)
-            .map_err(|error| format!("browser unavailable: {error}"))?;
-        *lock(&self.endpoint) = Some(endpoint);
-        Ok(())
+    /// Let the commands of the user's agents reach the tools of this pool.
+    /// Returns why some of them cannot.
+    pub(crate) fn serve(self: &Arc<Self>, data_dir: &Path) -> Vec<String> {
+        let mut failures = Vec::new();
+        for (tool, name) in [
+            (Tool::Browser, "browser"),
+            (Tool::Desktop, "desktop control"),
+        ] {
+            let Some(cli) = self.cli(tool) else {
+                if tool == Tool::Browser {
+                    failures.push(ABSENT.to_owned());
+                }
+                continue;
+            };
+            let mut endpoints = lock(&self.endpoints);
+            if endpoints.iter().any(|(served, _)| *served == tool) {
+                continue;
+            }
+            let mut failed = lock(&self.failed);
+            failed.retain(|it| *it != tool);
+            match commands::serve(self, data_dir, tool, cli) {
+                Ok(endpoint) => endpoints.push((tool, endpoint)),
+                Err(error) => {
+                    failed.push(tool);
+                    failures.push(format!("{name} unavailable: {error}"));
+                }
+            }
+        }
+        failures
     }
 
-    pub(super) fn cli(&self) -> &Path {
-        match &self.site {
-            Site::Here(places) => &places.tools.cli,
-            Site::Server(host) => host.cli(),
+    pub(super) fn cli(&self, tool: Tool) -> Option<&Path> {
+        match (&self.site, tool) {
+            (Site::Here(places), Tool::Browser) => Some(&places.tools.as_ref()?.cli),
+            (Site::Server(host), Tool::Browser) => Some(host.cli()),
+            (_, Tool::Desktop) => self.desktops.as_ref()?.cli(),
         }
     }
 
@@ -353,6 +413,9 @@ impl Pool {
         let mut state = lock(&self.state);
         let closed = state.tabs.remove(&tab);
         let unused = state.unused();
+        if let Some(desktops) = &self.desktops {
+            desktops.close_tab(tab, |conversation| state.is_shown(conversation));
+        }
         drop(state);
         drop((closed, unused));
     }
@@ -403,11 +466,7 @@ impl Pool {
         conversation: &Conversation,
         turn: impl FnOnce(&str) -> Option<SystemTime>,
     ) {
-        let shown = |state: &State| {
-            let mut tabs = state.tabs.values();
-            tabs.any(|tab| tab.shown.iter().any(|(shown, _)| shown == conversation))
-        };
-        if shown(&lock(&self.state)) {
+        if lock(&self.state).is_shown(conversation) {
             return;
         }
         let Some(began) = turn(&conversation.id) else {
@@ -424,7 +483,7 @@ impl Pool {
         let Some(id) = senders.next() else {
             return;
         };
-        if forgotten || senders.any(|other| other != id) || shown(&state) {
+        if forgotten || senders.any(|other| other != id) || state.is_shown(conversation) {
             return;
         }
         let waits = |tab: &Tab| tab.nameless == Some(conversation.agent);
@@ -468,10 +527,10 @@ impl Pool {
         self.show_root(tab, conversation);
     }
 
-    fn show_root(&self, tab: TabId, conversation: Conversation) {
+    fn show_root(&self, id: TabId, conversation: Conversation) {
         let mut state = lock(&self.state);
         let State { tabs, browsers, .. } = &mut *state;
-        let Some(tab) = tabs.get_mut(&tab) else {
+        let Some(tab) = tabs.get_mut(&id) else {
             return;
         };
         let now = Instant::now();
@@ -480,6 +539,9 @@ impl Pool {
             if *shown == conversation {
                 return;
             }
+        }
+        if let Some(desktops) = &self.desktops {
+            desktops.show(id, &conversation);
         }
         let early = tab.early.take();
         tab.shown.retain(|(shown, _)| *shown != conversation);
@@ -561,7 +623,10 @@ impl Pool {
 
     pub(super) fn choose_chrome(&self, download: bool) -> Result<(), String> {
         match &self.site {
-            Site::Here(places) => places.chrome().choose(download),
+            Site::Here(places) => {
+                let tools = places.tools.as_ref().ok_or(ABSENT)?;
+                places.chrome(tools).choose(download)
+            }
             Site::Server(host) => {
                 host.agree();
                 Ok(())
@@ -573,7 +638,8 @@ impl Pool {
         let density = self.density();
         match &self.site {
             Site::Here(places) => {
-                let (tools, chrome) = (places.tools.clone(), places.chrome());
+                let tools = places.tools.clone().ok_or(ABSENT)?;
+                let chrome = places.chrome(&tools);
                 Browser::local(tools, &places.run, chrome, density, &self.wake)
             }
             Site::Server(host) => {
@@ -614,6 +680,7 @@ impl Pool {
     /// `ancestors` are the processes above the command, nearest first.
     pub(crate) fn known(
         &self,
+        tool: Tool,
         conversation: &Conversation,
         ancestors: &[u32],
         deadline: Instant,
@@ -621,8 +688,15 @@ impl Pool {
         self.find_tab(conversation);
         let mut state = lock(&self.state);
         loop {
-            if state.browsers.contains_key(conversation) {
-                return Known::HasBrowser;
+            let in_use = match tool {
+                Tool::Browser => state.browsers.contains_key(conversation),
+                Tool::Desktop => {
+                    let desktops = self.desktops.as_ref();
+                    desktops.is_some_and(|desktops| desktops.is_on(conversation))
+                }
+            };
+            if in_use {
+                return Known::InUse;
             }
             let shown = state.tabs.values().filter_map(|tab| {
                 let index = tab.shown.iter().position(|(key, _)| key == conversation)?;
@@ -653,16 +727,15 @@ impl Pool {
         }
     }
 
-    /// The browser for a command of `conversation`, made if there is none.
-    /// `None` when no open tab is known to have shown it.
-    pub(super) fn for_command(
+    /// The state, if an open tab is known to have shown `conversation`. A tab
+    /// above a command that has shown none yet takes it.
+    fn with_tab(
         &self,
         conversation: &Conversation,
         ancestors: &[u32],
-    ) -> Option<Result<Start, String>> {
+    ) -> Option<MutexGuard<'_, State>> {
         let mut state = lock(&self.state);
-        let shown = |tab: &Tab| tab.shown.iter().any(|(key, _)| key == conversation);
-        if !state.tabs.values().any(shown) {
+        if !state.is_shown(conversation) {
             let (tab, _) = state.tab_of(ancestors)?;
             if !state.tabs[&tab].shown.is_empty() {
                 return None;
@@ -671,9 +744,28 @@ impl Pool {
             self.show_root(tab, conversation.clone());
             state = lock(&self.state);
         }
-        if state.closed {
-            return None;
-        }
+        (!state.closed).then_some(state)
+    }
+
+    /// The switches, for a desktop command of `conversation`. `None` when no
+    /// open tab is known to have shown it.
+    pub(crate) fn desktops_for_command(
+        &self,
+        conversation: &Conversation,
+        ancestors: &[u32],
+    ) -> Option<&Desktops> {
+        drop(self.with_tab(conversation, ancestors)?);
+        self.desktops()
+    }
+
+    /// The browser for a command of `conversation`, made if there is none.
+    /// `None` when no open tab is known to have shown it.
+    pub(super) fn for_command(
+        &self,
+        conversation: &Conversation,
+        ancestors: &[u32],
+    ) -> Option<Result<Start, String>> {
+        let mut state = self.with_tab(conversation, ancestors)?;
         if let Some(browser) = state.browsers.get(conversation) {
             return Some(Ok(browser.start()));
         }
@@ -689,7 +781,7 @@ impl Pool {
 
     /// Made quits, or is about to be replaced: end every browser now.
     pub(crate) fn end_all(&self) {
-        if let Some(endpoint) = lock(&self.endpoint).take() {
+        for (_, endpoint) in lock(&self.endpoints).drain(..) {
             endpoint.close();
         }
         let mut state = lock(&self.state);
@@ -698,6 +790,9 @@ impl Pool {
         ended.extend(state.tabs.values_mut().filter_map(|tab| tab.early.take()));
         drop(state);
         self.changed.notify_all();
+        if let Some(desktops) = &self.desktops {
+            desktops.end_all();
+        }
         // Each one joins those that are closing.
         drop(ended);
         end_closing();
@@ -715,7 +810,7 @@ pub(crate) fn end_all() {
 }
 
 impl Places {
-    pub(super) fn chrome(&self) -> Chrome {
-        Chrome::new(&self.tools.cli, &self.home, &self.notes, &self.run)
+    pub(super) fn chrome(&self, tools: &BrowserTools) -> Chrome {
+        Chrome::new(&tools.cli, &self.home, &self.notes, &self.run)
     }
 }

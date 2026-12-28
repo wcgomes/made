@@ -306,6 +306,23 @@ mod tests {
         assert!(current(&[(&without, [0, 11, 0])], &with));
     }
 
+    /// `grok` takes the whole package, so its `skills/` folder needs nothing
+    /// more from Made.
+    #[cfg(unix)]
+    #[test]
+    fn the_install_hands_over_the_whole_package() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let (program, package) = (root.path().join("grok"), root.path().join("package"));
+        std::fs::write(&program, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(install_shipped_plugin(&program, &package));
+        assert_eq!(
+            std::fs::read_to_string(program.with_extension("args")).unwrap(),
+            format!("plugin\ninstall\n{}\n--trust\n", package.display())
+        );
+    }
+
     const CHILD: &str = "MADE_TEST_GROK_HOME_CHILD";
     const EXPECT: &str = "MADE_TEST_GROK_HOME_EXPECT";
 

@@ -516,6 +516,18 @@ fn messages_and_files_go_back_and_return() {
     user.redo();
     assert_eq!(read(&file), "by hand");
 
+    // A message chosen in the list goes back with the later ones at once.
+    let points = user.points();
+    let action = user.conversation.take_back(&points[1].id, Scope::Both);
+    user.act(action.expect("may be taken back"));
+    let rewound = user.rewound();
+    println!("# chosen: {rewound:?} {:?}", names(&rewound));
+    assert!(rewound.is_complete());
+    assert!(rewound.message.as_ref().unwrap().text.contains("lemon"));
+    assert_eq!((user.lines(), read(&file).as_str()), (one.clone(), "one"));
+    user.redo();
+    assert_eq!((user.lines(), read(&file).as_str()), (all, "by hand"));
+
     // The next message makes it final.
     user.undo();
     user.undo();

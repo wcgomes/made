@@ -47,7 +47,7 @@ fn changes(server: &Server) -> Vec<String> {
 }
 
 impl User {
-    fn rewound(&mut self) -> Rewound {
+    pub fn rewound(&mut self) -> Rewound {
         self.until("what became of it", |user| {
             user.conversation.changing().is_none()
         });
@@ -103,7 +103,7 @@ fn words(rewound: &Rewound) -> &str {
 fn the_offer_has_the_names_and_rules_of_the_program() {
     let (server, mut user) = open();
     let own = user.conversation.capabilities().own.clone();
-    assert_eq!(own.escape_twice, None);
+    assert_eq!(own.escape_twice, Some(EscapeTwice { within: None }));
     let back = own.take_back.unwrap();
     assert!(!back.chosen && back.restorable && !back.returns_unsent);
     assert!(matches!(
@@ -204,6 +204,33 @@ fn undo_takes_back_one_message_after_another_and_redo_all_of_them() {
     let rewound = user.undo();
     assert_eq!(rewound.conversation, Part::Unchanged);
     assert_eq!(*rewound.error.unwrap().reason(), Reason::NotFound);
+}
+
+#[test]
+fn a_chosen_message_is_taken_back_with_all_after_it() {
+    let (server, mut user) = open();
+    let points = user.points();
+    let action = user.conversation.take_back(&points[1].id, Scope::Both);
+    user.act(action.expect("may be taken back"));
+    let rewound = user.rewound();
+    assert!(rewound.is_complete());
+    assert_eq!(words(&rewound), "two");
+    let asked = server.asked("POST", STAGE);
+    assert_eq!(asked[0].body, json!({ "messageID": "m2" }));
+    assert_eq!(user.lines(), ["user: one Done", "answer: first Done"]);
+    user.redo();
+    assert_eq!(user.lines().len(), 6);
+
+    // One that is gone changes nothing.
+    user.act(Action::TakeBack {
+        point: Some("other".into()),
+        scope: Scope::Both,
+    });
+    user.until("a refusal", |user| {
+        user.count(|event| matches!(event, Event::Rewound(it) if it.error.is_some())) == 1
+    });
+    assert_eq!(server.asked("POST", STAGE).len(), 1);
+    assert_eq!(user.lines().len(), 6);
 }
 
 #[test]
@@ -353,10 +380,14 @@ fn a_copy_is_whole_or_ends_before_a_message() {
     assert_eq!(told, [("m0", "one"), ("m2", "two"), ("m4", "three")]);
     assert!(points
         .iter()
-        .all(|it| it.can_branch && it.scopes.is_empty()));
+        .all(|it| it.can_branch && it.scopes == [Scope::Both]));
     assert!(points[1].sent.is_some());
     // It does not say beforehand which files would change.
-    assert_eq!(user.conversation.preview(&points[1].id), None);
+    let action = user.conversation.preview(&points[1].id).unwrap();
+    user.act(action);
+    user.until("a preview", |user| {
+        *user.conversation.preview_of(&points[1].id) == Asked::Here(Preview::default())
+    });
     assert_eq!(changes(&server), [""; 0], "looking changes nothing");
 
     let branch = user.branched(Some("m2")).unwrap();

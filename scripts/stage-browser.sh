@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Put the browser beside a local build of Made, for all that needs a real one:
-# the pinned agent-browser release for this host, checked by hash, and the
-# plugin packages with the browser skill. Without them Made shows no browser.
+# Put the browser and the desktop tool beside a local build of Made, for all
+# that needs real ones: the pinned agent-browser and agent-desktop releases for
+# this host, checked by hash, and the plugin packages with the skills of both.
+# Without them Made shows no browser and no desktop control. Linux on Arm gets
+# only the browser: Made has no desktop package for it.
 # Build the workspace with the same profile first.
 # Usage: scripts/stage-browser.sh [debug|release]
 set -euo pipefail
@@ -28,12 +30,18 @@ command -v python3 >/dev/null 2>&1 || py=python
 mkdir -p "$build/browser"
 "$py" "$root/.github/scripts/fetch-agent-browser.py" --target "$target" --out "$build/browser/agent-browser$exe"
 
+desktop=()
+if [ "$target" != "aarch64-unknown-linux-gnu" ]; then
+  "$py" "$root/.github/scripts/fetch-agent-desktop.py" --target "$target" --out "$build/desktop"
+  desktop=(--desktop-helper "$build/made-desktop$exe")
+fi
+
 stage="$(mktemp -d "$build/stage.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 "$py" "$root/.github/scripts/stage-desktop-package.py" --profile "$profile" --target "$target" \
   --app "$build/made-app$exe" --hook "$build/made-grok-status$exe" --claude-hook "$build/made-claude-status$exe" \
   --antigravity-hook "$build/made-antigravity-status$exe" --codex-hook "$build/made-codex-status$exe" \
-  --browser-helper "$build/made-browser$exe" --stage "$stage/package" >/dev/null
+  --browser-helper "$build/made-browser$exe" ${desktop[@]+"${desktop[@]}"} --stage "$stage/package" >/dev/null
 rm -rf "$build/plugins"
 mv "$stage/package/plugins" "$build/plugins"
-echo "staged the browser and the plugin packages at $build"
+echo "staged the tools and the plugin packages at $build"

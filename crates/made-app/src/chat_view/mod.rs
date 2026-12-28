@@ -56,9 +56,9 @@ use crate::theme;
 pub const TEXT_INTERVAL: Duration = Duration::from_millis(33);
 /// The conversation stays at least this high above the field.
 const LEAST: f32 = 56.0;
-/// The top right corner of the view, where the tab draws the switch and the
-/// globe over it. The control of the artifacts stands left of them.
-const CORNER: egui::Vec2 = egui::vec2(64.0, 34.0);
+/// The top right corner of the view, where the tab draws the switch, the
+/// desktop control and the globe over it. The control of the artifacts stands left of them.
+const CORNER: egui::Vec2 = egui::vec2(90.0, 34.0);
 /// A view that is lower than this saves room for what the agent asks.
 const TIGHT: f32 = 480.0;
 
@@ -609,7 +609,8 @@ impl ChatView {
             intents.push(ChatIntent::Stop);
         } else if !self.composer.has_draft() {
             let now = ui.input(|input| input.time);
-            self.rewind.escape(conversation, now, intents);
+            self.rewind
+                .escape(conversation, context.agent, now, intents);
         }
         // Escape took the keyboard from what had it.
         ui.memory_mut(|memory| {

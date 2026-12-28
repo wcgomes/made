@@ -16,13 +16,15 @@ pub struct OwnFunctions {
     /// They are not part of [`crate::Conversation::commands`]; see
     /// [`crate::Conversation::own_commands`].
     pub commands: &'static [OwnCommand],
-    /// Pressing Escape twice opens the list of messages, while the agent does
-    /// not work and the message field is empty. An Escape that stopped an
-    /// answer is not the first of the two.
+    /// Pressing Escape twice opens the list of messages, or tells that they
+    /// are taken back in the terminal without a [`Self::take_back`], while the
+    /// agent does not work and the message field is empty. An Escape that
+    /// stopped an answer is not the first of the two.
     pub escape_twice: Option<EscapeTwice>,
     pub take_back: Option<TakingBack>,
     pub branch: Option<Branching>,
-    /// Commands that the agent has in its own interface only.
+    /// Commands that the agent has in its own interface only. The first is the
+    /// one that takes back, if [`Self::escape_twice`] is there for it.
     pub only_there: Vec<Text>,
 }
 
@@ -53,8 +55,9 @@ pub struct EscapeTwice {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TakingBack {
-    /// The user chooses the message in a list and confirms. Otherwise the
-    /// command acts at once on the last message, and again on the one before.
+    /// The command lets the user choose the message in a list and confirm.
+    /// Otherwise it acts at once on the last message, and again on the one
+    /// before.
     pub chosen: bool,
     pub files: FileRule,
     /// [`crate::Conversation::restore`] works until the next message.
