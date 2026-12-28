@@ -992,12 +992,13 @@ fn subagents_are_sessions_of_their_own() {
     begin_call(
         &server,
         "subagent",
-        json!({ "description": "Look", "prompt": "Look around" }),
+        json!({ "agent": "general", "description": "Look", "prompt": "Look around" }),
     );
     server.says(
         "session.created",
         json!({
-            "sessionID": "ses_2", "parentID": SESSION, "title": "Look",
+            "sessionID": "ses_2", "parentID": SESSION, "title": "Look", "agent": "general",
+            "model": { "id": "big/one", "providerID": "acme", "variant": "high" },
         }),
     );
     server.says(
@@ -1016,6 +1017,10 @@ fn subagents_are_sessions_of_their_own() {
             .task(&child)
             .is_some_and(|task| task.prompt.is_some())
     });
+    assert_eq!(
+        facts(&user, "ses_2"),
+        told("general", "BIG/ONE", "high", true)
+    );
     let mut said_there = text("n1", "text", "found it");
     said_there["sessionID"] = "ses_2".into();
     server.says("session.text.ended", said_there);
@@ -1069,6 +1074,90 @@ fn subagents_are_sessions_of_their_own() {
     );
 }
 
+/// The name, model and effort of a task, and whether it is in the background.
+fn facts(user: &User, id: &str) -> ([Option<String>; 3], bool) {
+    let task = user.conversation.task(&id.into()).expect("a known task");
+    let own = [&task.name, &task.model, &task.effort];
+    let own = own.map(|text| text.as_ref().map(|text| text.as_str().to_owned()));
+    (own, task.background)
+}
+
+fn told(name: &str, model: &str, effort: &str, background: bool) -> ([Option<String>; 3], bool) {
+    let own = [name, model, effort].map(|text| (!text.is_empty()).then(|| text.to_owned()));
+    (own, background)
+}
+
+#[test]
+fn a_subagent_tells_its_model_when_it_answers() {
+    let server = Server::new();
+    let mut user = working(&server);
+    server.says(
+        "session.created",
+        json!({ "sessionID": "ses_2", "parentID": SESSION, "title": "Look" }),
+    );
+    user.until("the subagent", |user| !user.conversation.tasks().is_empty());
+    assert_eq!(facts(&user, "ses_2"), told("", "", "", true));
+    let mut begun = step("n1");
+    begun["sessionID"] = "ses_2".into();
+    begun["agent"] = "explore".into();
+    begun["model"] = json!({ "id": "gone", "providerID": "acme", "variant": "default" });
+    server.says("session.step.started", begun);
+    user.until("the model", |user| {
+        user.conversation.tasks()[0].model.is_some()
+    });
+    assert_eq!(
+        facts(&user, "ses_2"),
+        told("explore", "acme/gone", "", true)
+    );
+    // A report without them takes nothing away.
+    server.says(
+        "experimental.job.updated",
+        json!({ "info": { "kind": "subagent", "id": "ses_2", "sessionID": SESSION,
+            "childSessionID": "ses_2", "agent": "explore", "description": "Look",
+            "status": "completed", "time": { "started": 1, "completed": 2 } } }),
+    );
+    user.until("its end", |user| {
+        user.conversation.tasks()[0].state == TaskState::Done
+    });
+    assert_eq!(
+        facts(&user, "ses_2"),
+        told("explore", "acme/gone", "", true)
+    );
+}
+
+#[test]
+fn a_stored_subagent_is_asked_for_its_model() {
+    let server = Server::new();
+    let call = |id: &str, input: Value, status: &str| {
+        json!({ "type": "tool", "id": id, "name": "subagent", "time": { "created": 1 }, "state": {
+            "status": "completed", "input": input, "content": [{ "type": "text", "text": "x" }],
+            "metadata": { "sessionID": format!("ses_{id}"), "status": status } } })
+    };
+    let input = |agent: &str| json!({ "agent": agent, "description": "Look", "prompt": "Look" });
+    let answer = json!({ "id": "m2", "type": "assistant", "agent": "build",
+        "model": { "id": "small", "providerID": "acme" }, "time": { "created": 1, "completed": 2 },
+        "content": [call("a", input("explore"), "running"), call("b", input("general"), "completed")] });
+    let info = json!({ "data": { "id": "ses_a", "parentID": SESSION, "agent": "explore",
+        "model": { "id": "small", "providerID": "acme", "variant": "low" } } });
+    {
+        let mut state = server.state();
+        let stored = vec![message("m1", "Delegate"), answer];
+        state.messages.insert(SESSION.into(), stored);
+        state
+            .answers
+            .insert("GET /api/session/ses_a".into(), (200, info));
+        let gone = json!({ "message": "gone" });
+        state
+            .answers
+            .insert("GET /api/session/ses_b".into(), (404, gone));
+    }
+    let user = fresh(&server);
+    assert_eq!(facts(&user, "ses_a"), told("explore", "SMALL", "low", true));
+    // The model of the main conversation is not taken for it.
+    assert_eq!(facts(&user, "ses_b"), told("general", "", "", false));
+    assert_eq!(server.asked("GET", "/api/session/ses_a").len(), 1);
+}
+
 #[test]
 fn a_command_in_the_background_is_a_task_that_outlives_the_answer() {
     let server = Server::new();
@@ -1099,6 +1188,7 @@ fn a_command_in_the_background_is_a_task_that_outlives_the_answer() {
     let id = TaskId::from("sh_1");
     let task = user.conversation.task(&id).unwrap();
     assert_eq!((task.state, task.can_stop), (TaskState::Running, true));
+    assert!(task.background);
     assert_eq!(tool_item(&user).task, Some(id.clone()));
     user.act(Action::Follow {
         task: id.clone(),

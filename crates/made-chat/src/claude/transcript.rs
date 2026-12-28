@@ -21,7 +21,7 @@ use made_platform::Platform as _;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::tools::{called, finish, flag, image, list, string, Ending};
+use super::tools::{asked_effort, called, finish, flag, image, list, string, Ending};
 use crate::wire::MAX_MESSAGE;
 use crate::{
     AnswerText, CommandId, Item, ItemKind, ItemState, Notice, NoticeKind, Output, Task, TaskId,
@@ -182,6 +182,43 @@ impl Files {
         }
     }
 
+    /// What the files of a subagent say about it.
+    fn about(&self, agent: &str) -> About {
+        let mut about = About::default();
+        if !is_plain(agent) {
+            return about;
+        }
+        let folder = self.beside.join("subagents");
+        let mut text = String::new();
+        let read = self
+            .open(&folder.join(format!("agent-{agent}.meta.json")))
+            .and_then(|file| file.take(64 * 1024).read_to_string(&mut text).ok());
+        if read.is_some() {
+            let meta: Value = serde_json::from_str(&text).unwrap_or_default();
+            about.name = string(&meta, "agentType").map(Text::from);
+            about.begun = string(&meta, "model").map(Text::from);
+        }
+        // Each part of an answer has the model and the effort in force. The
+        // last one counts, if it is not too long.
+        let last = self
+            .open(&folder.join(format!("agent-{agent}.jsonl")))
+            .and_then(|file| Lines::new(file).ok()?.last_chunk().ok());
+        let answer = last.iter().flat_map(|part| {
+            part.split(|byte| *byte == b'\n')
+                .rev()
+                .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+                .filter(|line| string(line, "type") == Some("assistant"))
+        });
+        for line in answer {
+            if let Some(model) = model_of(&line) {
+                about.model = Some(model.into());
+                about.effort = string(&line, "effort").map(Text::from);
+                break;
+            }
+        }
+        about
+    }
+
     /// Which subagent each call started, for calls without a result.
     fn subagents(&self) -> HashMap<String, String> {
         let Some(folder) = self.beside.join("subagents").read_dir().ok() else {
@@ -201,6 +238,17 @@ impl Files {
             })
             .collect()
     }
+}
+
+/// What is known of a subagent.
+#[derive(Default)]
+struct About {
+    name: Option<Text>,
+    /// The complete name of the model it began with.
+    begun: Option<Text>,
+    /// The one that gave its last answer, and the effort of that.
+    model: Option<Text>,
+    effort: Option<Text>,
 }
 
 /// Whether an identifier can be a part of a file name.
@@ -690,7 +738,11 @@ impl Pages {
                     let agent = known.get(id).cloned();
                     task = agent.map(|agent| {
                         tool.task = Some(agent.as_str().into());
-                        self.task(&agent, input, TaskState::Lost, when, parent)
+                        let about = files.about(&agent);
+                        let mut task =
+                            self.task(&agent, input, about, TaskState::Lost, when, parent);
+                        task.background = flag(input, "run_in_background");
+                        task
                     });
                 }
             }
@@ -704,17 +756,26 @@ impl Pages {
             output: None,
         };
         let output = ending.stored_output().and_then(|path| files.output(path));
-        let started = ending.task().map(str::to_owned);
+        let started = ending.task().map(|task| {
+            let mut about = About::default();
+            if matches!(&kind, ItemKind::Tool(tool) if matches!(tool.what, ToolUse::Delegate(_))) {
+                about = files.about(task);
+                about.name = ending.agent().map(Text::from).or(about.name);
+                about.model = about.model.or_else(|| ending.model().map(Text::from));
+            }
+            (task.to_owned(), about)
+        });
         let goes_on = ending.goes_on();
         let mut state = finish(&mut kind, Ending { output, ..ending });
-        let task = started.map(|task| {
+        let task = started.map(|(task, about)| {
             let end = match state {
                 _ if goes_on => TaskState::Lost,
                 ItemState::Done => TaskState::Done,
                 ItemState::Failed => TaskState::Failed,
                 _ => TaskState::Stopped,
             };
-            let mut task = self.task(&task, input, end, when, parent);
+            let mut task = self.task(&task, input, about, end, when, parent);
+            task.background = goes_on;
             if !goes_on {
                 task.result = match &kind {
                     ItemKind::Tool(tool) => Some(tool.output.head().into()),
@@ -737,6 +798,7 @@ impl Pages {
         &self,
         id: &str,
         input: &Value,
+        about: About,
         state: TaskState,
         when: &Option<String>,
         parent: Option<&TaskId>,
@@ -747,6 +809,12 @@ impl Pages {
         };
         let mut task = Task::new(id, kind, string(input, "description").unwrap_or_default());
         task.parent = parent.cloned();
+        if task.kind == TaskKind::Subagent {
+            let asked = |text: Option<&str>| text.map(Text::from);
+            task.name = about.name.or_else(|| asked(string(input, "subagent_type")));
+            task.model = about.model.or(about.begun);
+            task.effort = about.effort.or_else(|| asked(asked_effort(input)));
+        }
         task.prompt = string(input, "prompt").map(Text::from);
         task.started = when.as_deref().and_then(time);
         task.state = state;
@@ -769,6 +837,12 @@ const WRITTEN_BY_PROGRAM: [&str; 6] = [
     "<ide_selection>",
     "[Request interrupted by user",
 ];
+
+/// The complete name of the model that wrote an answer. The program names
+/// itself where it wrote one.
+pub(super) fn model_of(line: &Value) -> Option<&str> {
+    string(line.get("message")?, "model").filter(|model| *model != "<synthetic>")
+}
 
 /// Text, thinking or something unknown in an answer. `line` is the message
 /// with what the program says about it.
@@ -928,6 +1002,11 @@ impl Lines {
     fn start(&mut self) -> io::Result<Vec<u8>> {
         let length = self.file.metadata()?.len().min(CHUNK);
         self.read(0, length)
+    }
+
+    fn last_chunk(&mut self) -> io::Result<Vec<u8>> {
+        let start = self.end.saturating_sub(CHUNK);
+        self.read(start, self.end - start)
     }
 
     fn previous(&mut self) -> io::Result<Option<Line>> {

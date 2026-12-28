@@ -106,6 +106,17 @@ impl Settings {
             })
     }
 
+    /// The name in the list of a model that a subagent uses, or `model` when
+    /// the list does not have it. The entry for the default says nothing.
+    pub(super) fn model_name(&self, model: &str) -> Text {
+        self.models
+            .iter()
+            .filter(|known| known.value != "default")
+            .find(|known| known.resolved.as_deref() == Some(model) || known.value == model)
+            .map_or(model, |known| &known.name)
+            .into()
+    }
+
     pub(super) fn options(&self) -> Vec<AgentOption> {
         let current = self.current();
         let mut models: Vec<_> = self

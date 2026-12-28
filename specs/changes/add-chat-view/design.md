@@ -97,6 +97,20 @@ Not settled, and decided where it is built: how the permission mode of a termina
 - A command that needed approval starts with `processId: null`; its process is only in `thread/backgroundTerminals/list`.
 - **Open:** the connection through the shared server ran only against a scripted server; the protocol steps themselves were tried with the real one in 0.1 (7.2).
 
+## What the agents tell about subagents (task 3.3)
+
+| | Name | Model | Effort | Background |
+|---|---|---|---|---|
+| Claude Code | `subagent_type` of `task_started` and of its messages; `agentType` of the result and of `.meta.json` | `message.model` of its answers; `resolvedModel` or `modelsUsed` of the result; `.meta.json` | Running: only `effort` of the `Agent` call. Stored: `effort` of each answer in its file | `is_backgrounded` of `task_started` and `task_updated`; `async_launched` of the result |
+| Codex | Last part of `agentPath`; otherwise `agentNickname` or `agentRole` of its thread | `subAgentActivity`, the spawning call, its thread | the same places | By the protocol: the call that starts one ends at once, and waiting is another call |
+| OpenCode | `agent` of its session, its steps and the call | `model` of its session and its steps | `variant` of that model | By the protocol: "Subagents always run in the background"; a call that ended with its result says `completed` |
+| Grok Build | `subagent_type` of `subagent_spawned` | `model` of the same | not told | `run_in_background` of the call, or its note `subagentBackground` |
+| Antigravity | `TypeName` and `Role` of the `invoke_subagent` call | `Model` of the call, such as "Gemini Helium (Low)" | in the name of the model | "Subagents run asynchronously in the background" (its documentation) |
+
+- **Claude Code:** `CLAUDE_CODE_EFFORT_LEVEL` takes precedence over the effort of a call without the program saying so. A call that gives no effort shows none while it runs.
+- **Codex:** where an item lacks a fact, as in older records, Made reads the thread once with `thread/read`.
+- **Antigravity** has no task in the chat, so its facts are not shown: in 0.1 the call was over while the agent still waited for the subagent, and no message tells how or when the subagent ends.
+
 ## Session list (task 4.4)
 
 - Only Claude Code's store cannot tell a conversation of the chat from a run without an interface, so Made keeps the identifiers of its conversations alone, the latest 1,000, in its preferences file.

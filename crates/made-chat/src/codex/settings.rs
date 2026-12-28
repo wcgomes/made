@@ -90,6 +90,16 @@ impl Settings {
             .collect();
     }
 
+    /// The name in the list of a model that a subagent uses, or `model` when
+    /// the list does not have it.
+    pub(super) fn model_name(&self, model: &str) -> Text {
+        self.models
+            .iter()
+            .find(|known| known.id == model)
+            .map_or(model, |known| &known.name)
+            .into()
+    }
+
     /// Takes over what Codex reports, or what it accepted: the names differ a
     /// little between its messages. What is missing stays.
     pub(super) fn read(&mut self, settings: &Value) {

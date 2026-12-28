@@ -16,7 +16,8 @@ use crate::{
 const PAGE: u32 = 20;
 
 pub(super) struct Agent {
-    /// A subagent that goes on after its end is another task.
+    /// A subagent that goes on after its end is another task. Its model has
+    /// the identifier here, and gets its name when it is told.
     pub task: Task,
     /// Its answer in progress.
     pub turn: Option<String>,
@@ -259,6 +260,8 @@ impl Session {
     fn new_agent(&self, parent: &str, thread: &str, name: &str, is_live: bool) -> Agent {
         let mut task = Task::new(thread, TaskKind::Subagent, name);
         task.parent = self.place(parent).and_then(|place| place.task);
+        // The call that starts one ends at once: waiting is another call.
+        task.background = true;
         Agent {
             task,
             turn: None,
@@ -270,9 +273,45 @@ impl Session {
     fn tell_agent(&mut self, thread: &str) {
         if let Some(agent) = self.agents.get_mut(thread) {
             agent.task.can_stop = agent.turn.is_some() && agent.task.state == TaskState::Running;
-            let task = agent.task.clone();
+            let mut task = agent.task.clone();
+            let model = task.model.take();
+            task.model = model.map(|model| self.settings.model_name(model.as_str()));
             self.emit(Event::Task(task));
         }
+    }
+
+    /// The list of models came after subagents were told.
+    pub(super) fn name_models(&mut self) {
+        let named: Vec<_> = self
+            .agents
+            .iter()
+            .filter(|(_, agent)| {
+                let model = agent.task.model.as_ref();
+                model.is_some_and(|model| self.settings.model_name(model.as_str()) != *model)
+            })
+            .map(|(thread, _)| thread.clone())
+            .collect();
+        for thread in named {
+            self.tell_agent(&thread);
+        }
+    }
+
+    /// Takes over what a message about a subagent has, and reports it when it
+    /// is new.
+    pub(super) fn agent_told(&mut self, thread: &str, facts: Facts) {
+        let is_new = self
+            .agents
+            .get_mut(thread)
+            .is_some_and(|agent| facts.add_to(&mut agent.task));
+        if is_new {
+            self.tell_agent(thread);
+        }
+    }
+
+    /// The conversation of a subagent has what its calls do not say.
+    fn ask_agent(&mut self, thread: &str) {
+        let params = json!({ "threadId": thread, "includeTurns": false });
+        self.ask("thread/read", params, Ours::Agent(thread.to_owned()));
     }
 
     /// Reads what an item says about subagents.
@@ -287,11 +326,19 @@ impl Session {
                     continue;
                 }
                 let mut agent = self.new_agent(parent, &thread, &news.name, true);
+                news.facts.add_to(&mut agent.task);
+                let is_complete = is_complete(&agent.task);
                 agent.task.prompt = news.prompt.map(Text::from);
                 agent.task.started = Some(SystemTime::now());
                 self.agents.insert(thread.clone(), agent);
                 self.tell_agent(&thread);
-            } else if let Some(state) = news.state {
+                if !is_complete {
+                    self.ask_agent(&thread);
+                }
+                continue;
+            }
+            self.agent_told(&thread, news.facts);
+            if let Some(state) = news.state {
                 self.end_agent(&thread, state, news.report);
             }
         }
@@ -369,6 +416,7 @@ impl Session {
                     found.push(thread.clone());
                 }
                 if let Some(agent) = self.agents.get_mut(&thread) {
+                    news.facts.add_to(&mut agent.task);
                     agent.task.prompt = news.prompt.map(Text::from).or(agent.task.prompt.take());
                     if let Some(state) = news.state {
                         agent.task.state = state;
@@ -381,24 +429,27 @@ impl Session {
         }
         for thread in found {
             self.tell_agent(&thread);
-            let is_lost = self
+            let is_complete = self
                 .agents
                 .get(&thread)
-                .is_some_and(|agent| agent.task.state == TaskState::Lost);
-            if is_lost && self.link.own().is_none() {
-                // It may still work on the shared server.
-                let params = json!({ "threadId": thread, "includeTurns": false });
-                self.ask("thread/read", params, Ours::Agent(thread));
+                .is_some_and(|agent| is_complete(&agent.task));
+            if self.may_work(&thread) || !is_complete {
+                self.ask_agent(&thread);
             }
         }
     }
 
+    /// Whether a stored subagent may still work on the shared server.
+    fn may_work(&self, thread: &str) -> bool {
+        let agent = self.agents.get(thread);
+        agent.is_some_and(|agent| agent.task.state == TaskState::Lost) && self.link.own().is_none()
+    }
+
     pub(super) fn agent_read(&mut self, thread: &str, answer: &Value) {
-        let status = answer
-            .get("thread")
-            .and_then(|thread| thread.get("status"))
-            .and_then(|status| string(status, "type"));
-        if status == Some("active") {
+        let read = answer.get("thread").unwrap_or(&Value::Null);
+        let status = read.get("status").and_then(|status| string(status, "type"));
+        self.agent_told(thread, Facts::of_thread(read));
+        if status == Some("active") && self.may_work(thread) {
             let params = json!({ "threadId": thread, "excludeTurns": true });
             self.ask("thread/resume", params, Ours::Join(thread.to_owned()));
         }
@@ -429,9 +480,51 @@ impl Session {
     }
 }
 
+const EFFORT: &str = "reasoningEffort";
+
+/// What Codex says about a subagent itself. What is missing is not known.
+#[derive(Default)]
+pub(super) struct Facts {
+    name: Option<Text>,
+    /// The identifier.
+    pub model: Option<Text>,
+    effort: Option<Text>,
+}
+
+impl Facts {
+    pub(super) fn of(value: &Value, name: Option<&str>, effort: &str) -> Self {
+        let own = |key| string(value, key).map(Text::from);
+        Self {
+            name: name.map(Text::from),
+            model: own("model"),
+            effort: own(effort),
+        }
+    }
+
+    fn of_thread(thread: &Value) -> Self {
+        let name = string(thread, "agentNickname").or_else(|| string(thread, "agentRole"));
+        Self::of(thread, name, EFFORT)
+    }
+
+    /// Whether something was new. The first name stays: the one in the path of
+    /// a subagent is the one that the main agent uses.
+    fn add_to(self, task: &mut Task) -> bool {
+        let before = (task.name.clone(), task.model.clone(), task.effort.clone());
+        task.name = task.name.take().or(self.name);
+        task.model = self.model.or(task.model.take());
+        task.effort = self.effort.or(task.effort.take());
+        before != (task.name.clone(), task.model.clone(), task.effort.clone())
+    }
+}
+
+fn is_complete(task: &Task) -> bool {
+    task.name.is_some() && task.model.is_some() && task.effort.is_some()
+}
+
 /// What an item says about one subagent.
 struct News {
     name: String,
+    facts: Facts,
     prompt: Option<String>,
     /// How it ended; `None` while it works.
     state: Option<TaskState>,
@@ -444,8 +537,10 @@ fn news(value: &Value) -> Vec<(String, News)> {
         let Some(thread) = own("agentThreadId") else {
             return Vec::new();
         };
+        let name = agent_name(string(value, "agentPath").unwrap_or_default());
         let news = News {
-            name: agent_name(string(value, "agentPath").unwrap_or_default()).to_owned(),
+            facts: Facts::of(value, Some(name).filter(|name| !name.is_empty()), EFFORT),
+            name: name.to_owned(),
             prompt: None,
             state: match string(value, "kind") {
                 Some("completed") => Some(TaskState::Done),
@@ -465,6 +560,11 @@ fn news(value: &Value) -> Vec<(String, News)> {
             let about = states.get(thread).unwrap_or(&Value::Null);
             let news = News {
                 name: "Subagent".to_owned(),
+                facts: if spawns {
+                    Facts::of(value, None, EFFORT)
+                } else {
+                    Facts::default()
+                },
                 prompt: own("prompt").filter(|_| spawns),
                 state: match string(about, "status").unwrap_or_default() {
                     "completed" => Some(TaskState::Done),
