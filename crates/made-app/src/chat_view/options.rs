@@ -8,6 +8,7 @@ use made_chat::{AgentOption, OptionKind, OptionValue, ValueId};
 use super::escape::{one_line, readable};
 use super::item::{row_button, Cx};
 use super::kit::{self, Button, Kind};
+use super::models::{self, Models};
 use super::request::note;
 use super::{words, ChatIntent};
 use crate::theme::{self, paint_line_icon, LineIcon};
@@ -29,6 +30,7 @@ struct Asked {
 #[derive(Default)]
 pub(super) struct Options {
     asked: Option<Asked>,
+    models: Models,
 }
 
 /// The sign of a mode, and its color where it is not the one that asks.
@@ -104,11 +106,18 @@ impl Options {
                 )
                 .show(|ui| {
                     let screen = ui.ctx().content_rect();
-                    ui.set_width(WIDTH.min(screen.width() - 32.0));
+                    let width = match option.kind {
+                        OptionKind::Model => models::WIDTH,
+                        _ => WIDTH,
+                    };
+                    ui.set_width(width.min(screen.width() - 32.0));
                     ui.spacing_mut().item_spacing.y = 2.0;
                     let most = (response.rect.top() - screen.top() - 40.0).max(80.0);
                     self.show_menu(ui, popup, option, most, pressed, cx);
                 });
+            if option.kind == OptionKind::Model && self.models.gives_back() {
+                ui.memory_mut(|memory| memory.request_focus(id));
+            }
             if shown.is_none() {
                 let ours = self.asked.as_ref();
                 unasked |= ours.is_some_and(|asked| asked.option == option.kind);
@@ -153,18 +162,24 @@ impl Options {
             }
             return;
         }
-        let (head, _) =
-            ui.allocate_exact_size(egui::vec2(ui.available_width(), 27.0), Sense::hover());
-        let at = egui::pos2(head.left() + 10.0, head.center().y + 1.0);
-        let kind = words::option_name(option.kind);
-        let color = theme::TEXT_TERTIARY;
-        kit::text(ui, at, kind, kit::font(12.0), color, head.width());
+        if option.kind != OptionKind::Model || !models::is_long(&option.values) {
+            let (head, _) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 27.0), Sense::hover());
+            let at = egui::pos2(head.left() + 10.0, head.center().y + 1.0);
+            let kind = words::option_name(option.kind);
+            let color = theme::TEXT_TERTIARY;
+            kit::text(ui, at, kind, kit::font(12.0), color, head.width());
+        }
         if option.changes_default {
             ui.horizontal(|ui| {
                 ui.add_space(10.0);
                 let words = "Also changes the default for later conversations.";
                 note(ui, words, theme::WARNING);
             });
+        }
+        if option.kind == OptionKind::Model {
+            self.models.show(ui, id, option, most, opened, cx);
+            return;
         }
         if option.kind == OptionKind::Effort && option.values.len() <= BESIDE {
             show_levels(ui, id, option, opened, cx);
@@ -328,7 +343,9 @@ fn trigger(
     let mut left = rect.left() + PAD;
     let middle = egui::pos2(left + mark / 2.0, center);
     match option.kind {
-        OptionKind::Model => kit::agent_mark(ui, middle, mark, cx),
+        OptionKind::Model => {
+            models::maker_mark(ui, middle, mark, value.and_then(|value| value.model.maker));
+        }
         OptionKind::Effort => {
             let level = value.map_or(0, |value| level(value, &option.values));
             kit::bars(ui, egui::pos2(left, center), level, theme::ACCENT);
@@ -429,7 +446,7 @@ fn show_levels(ui: &mut Ui, id: Id, option: &AgentOption, opened: bool, cx: &mut
 
 /// Whether a row of a menu was chosen. The key that opened the menu gives the
 /// row its focus, no more.
-fn chosen(ui: &Ui, response: &egui::Response) -> bool {
+pub(super) fn chosen(ui: &Ui, response: &egui::Response) -> bool {
     let pressed =
         |input: &egui::InputState| input.key_pressed(Key::Enter) || input.key_pressed(Key::Space);
     response.clicked_by(egui::PointerButton::Primary)

@@ -9,6 +9,7 @@ mod images;
 mod item;
 mod kit;
 mod list;
+mod models;
 mod options;
 mod request;
 mod status;

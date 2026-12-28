@@ -31,7 +31,7 @@ const CONTROL: f32 = 30.0;
 const BUTTON: f32 = 32.0;
 const QUEUED: f32 = 42.0;
 /// Color of the words that stand in an empty field.
-const HINT: Color32 = Color32::from_rgb(0x8A, 0x93, 0xA2);
+pub(super) const HINT: Color32 = Color32::from_rgb(0x8A, 0x93, 0xA2);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -1164,7 +1164,7 @@ fn show_found(ui: &mut Ui, id: Id, found: &Found, marked: bool) -> bool {
 }
 
 /// Where `query`, in small letters, stands in `label`.
-fn typed_part(label: &str, query: &str) -> Range<usize> {
+pub(super) fn typed_part(label: &str, query: &str) -> Range<usize> {
     let lower = label.to_lowercase();
     // The places are those of the label only while no letter changed its size.
     let same = lower.len() == label.len();

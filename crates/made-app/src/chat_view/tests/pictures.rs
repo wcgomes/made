@@ -582,6 +582,24 @@ fn scene(name: &str, bench: &mut Bench) {
             bench.wait(1.0);
             bench.press("Model: Large 5");
         }
+        "models-opencode" | "models-filter" | "models-nothing" | "models-antigravity"
+        | "models-claude" | "models-grok" => {
+            let (values, current) = match name {
+                "models-antigravity" => super::models::antigravity(),
+                "models-claude" => super::models::claude(),
+                "models-grok" => super::models::grok(),
+                _ => super::models::opencode(),
+            };
+            bench.say(super::models::told(values, current));
+            bench.wait(1.0);
+            bench.press("Model: ");
+            bench.settle();
+            match name {
+                "models-filter" => bench.write("son"),
+                "models-nothing" => bench.write("sonar"),
+                _ => {}
+            }
+        }
         "efforts" => {
             bench.wait(1.0);
             bench.press("Effort: High");
@@ -743,7 +761,7 @@ pub(super) fn tasks() -> Vec<Event> {
     ]
 }
 
-const SCENES: [&str; 42] = [
+const SCENES: [&str; 48] = [
     "whole",
     "agents",
     "agents-shown",
@@ -760,6 +778,12 @@ const SCENES: [&str; 42] = [
     "bypass",
     "chip",
     "models",
+    "models-opencode",
+    "models-filter",
+    "models-nothing",
+    "models-antigravity",
+    "models-claude",
+    "models-grok",
     "efforts",
     "lists",
     "connecting",

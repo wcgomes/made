@@ -40,6 +40,7 @@ pub struct State {
     pub changes: Vec<Value>,
     pub active: Vec<String>,
     pub models: Vec<Value>,
+    pub providers: Vec<Value>,
     pub permissions: Vec<Value>,
     pub forms: Vec<Value>,
     pub inbox: Vec<Value>,
@@ -234,6 +235,7 @@ impl Server {
                 200,
                 json!({ "directory": FOLDER, "project": { "id": "p1", "directory": TOP } }),
             ),
+            "/api/provider" => data(json!(state.providers)),
             "/api/model/default" => data(state.models.first().cloned().unwrap_or_default()),
             "/api/agent" => data(json!([
                 { "id": "build", "name": "Build", "mode": "primary" },

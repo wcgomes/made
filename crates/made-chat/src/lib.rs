@@ -63,7 +63,9 @@ pub use item::{
     Unknown, UserMessage,
 };
 pub use items::MAX_IMAGES;
-pub use options::{AgentOption, Command, CommandKind, OptionKind, OptionValue};
+pub use options::{
+    AgentOption, Command, CommandKind, Maker, ModelFacts, OptionKind, OptionValue, Price, Provider,
+};
 pub use output::{Output, MAX_OUTPUT};
 pub use prompt::{Mention, Prompt, PromptId, Queued, QueuedState};
 pub use request::{
@@ -76,6 +78,6 @@ pub use rewind::{
 };
 pub use task::{Task, TaskKind, TaskState};
 pub use text::{
-    ChoiceId, CommandId, ConversationId, FilePath, ItemId, OptionId, PointId, QuestionId,
-    RequestId, TaskId, Text, ValueId,
+    ChoiceId, CommandId, ConversationId, FilePath, ItemId, OptionId, PointId, ProviderId,
+    QuestionId, RequestId, TaskId, Text, ValueId,
 };

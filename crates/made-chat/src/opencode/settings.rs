@@ -1,9 +1,14 @@
 //! Model, effort and mode, commands and skills.
 
+use std::collections::HashMap;
+
 use serde_json::{json, Value};
 
 use super::content::str_of;
-use crate::{AgentOption, Command, CommandId, CommandKind, OptionKind, OptionValue, Text, ValueId};
+use crate::{
+    AgentOption, Command, CommandId, CommandKind, Maker, OptionKind, OptionValue, Price, Provider,
+    Text, ValueId,
+};
 
 const COMMAND: &str = "command:";
 const SKILL: &str = "skill:";
@@ -14,6 +19,7 @@ const NO_VARIANT: &str = "default";
 #[derive(Default, PartialEq)]
 pub(super) struct Offer {
     pub(super) models: Vec<Value>,
+    pub(super) providers: Vec<Value>,
     pub(super) agents: Vec<Value>,
     pub(super) commands: Vec<Value>,
     pub(super) skills: Vec<Value>,
@@ -109,7 +115,7 @@ impl Offer {
             .models
             .iter()
             .find(|known| model_id(known).as_deref() == Some(&model))?;
-        known["limit"]["context"].as_u64().filter(|size| *size > 0)
+        context(known)
     }
 
     fn efforts(&self, model: &Value) -> Vec<&str> {
@@ -123,22 +129,60 @@ impl Offer {
             .collect()
     }
 
-    pub(super) fn options(&self, used: &InUse) -> Vec<AgentOption> {
-        let model = self.model(used);
-        let models = self
+    /// The models in the order of OpenCode's own list: its own providers
+    /// first, the others by name, and in each the free ones first. One that is
+    /// deprecated is left out while it is not in use.
+    fn model_values(&self, used: Option<&str>) -> Vec<OptionValue> {
+        let providers: HashMap<&str, &Value> = self
+            .providers
+            .iter()
+            .filter_map(|provider| Some((str_of(provider, "id")?, provider)))
+            .collect();
+        let mut models: Vec<_> = self
             .models
             .iter()
             .filter(|model| model["enabled"] != false)
             .filter_map(|model| {
-                let mut value = OptionValue::new(model_id(model)?, name(model)?);
-                value.description = str_of(model, "providerID").map(Text::from);
-                Some(value)
+                let id = model_id(model)?;
+                if model["status"] == "deprecated" && used != Some(&id) {
+                    return None;
+                }
+                let provider = str_of(model, "providerID")?;
+                let known = providers.get(provider).copied();
+                let told = known.and_then(name).unwrap_or(provider);
+                let mut value = OptionValue::new(id, name(model)?);
+                value.model.maker = ["family", "id", "modelID"]
+                    .iter()
+                    .find_map(|key| Maker::of(str_of(model, key)?));
+                value.model.context = context(model);
+                value.model.price = price(model);
+                value.model.provider = Some(Provider {
+                    id: provider.into(),
+                    name: told.into(),
+                    known_as: str_of(model, "canonical")
+                        .or_else(|| str_of(known?, "canonical"))
+                        .map(Into::into),
+                });
+                let rank = match provider {
+                    "opencode-go" => 0,
+                    "opencode" => 1,
+                    _ => 2,
+                };
+                let paid = value.model.price != Some(Price::Free);
+                Some(((rank, told.to_lowercase(), provider, paid), value))
             })
             .collect();
+        models.sort_by(|(one, _), (other, _)| one.cmp(other));
+        models.into_iter().map(|(_, value)| value).collect()
+    }
+
+    pub(super) fn options(&self, used: &InUse) -> Vec<AgentOption> {
+        let model = self.model(used);
+        let used_id = model_id(model);
         let mut options = vec![AgentOption::new(
             OptionKind::Model,
-            model_id(model).map(ValueId::from),
-            models,
+            used_id.as_deref().map(ValueId::from),
+            self.model_values(used_id.as_deref()),
         )];
 
         let efforts = self.efforts(model);
@@ -228,6 +272,41 @@ impl Offer {
         });
         commands.chain(skills).collect()
     }
+}
+
+fn context(model: &Value) -> Option<u64> {
+    let size = model["limit"]["context"].as_u64();
+    size.filter(|size| *size > 0)
+}
+
+/// What the model costs. A subscription covers one without a price.
+fn price(model: &Value) -> Option<Price> {
+    let costs = model["cost"].as_array()?;
+    let millionths = |cost: &Value, key: &str| {
+        let dollars = cost[key].as_f64().filter(|dollars| *dollars >= 0.0)?;
+        Some((dollars * 1e6).round() as u64)
+    };
+    // A tier begins above its size; one that no request reaches costs nobody.
+    let limit = &model["limit"];
+    let sizes = ["input", "context"].map(|key| limit[key].as_u64().filter(|size| *size > 0));
+    let most = sizes.into_iter().flatten().min().unwrap_or(u64::MAX);
+    let mut prices = Vec::new();
+    for cost in costs {
+        let above = cost["tier"]["size"].as_u64();
+        if above.is_none_or(|above| above < most) {
+            prices.push((millionths(cost, "input")?, millionths(cost, "output")?));
+        }
+    }
+    let input = prices.iter().map(|(input, _)| *input).min()?;
+    let output = prices.iter().map(|(_, output)| *output).min()?;
+    if prices.iter().all(|price| *price == (0, 0)) {
+        return Some(Price::Free);
+    }
+    Some(Price::Tokens {
+        input,
+        output,
+        from: prices.iter().any(|price| *price != (input, output)),
+    })
 }
 
 fn name(value: &Value) -> Option<&str> {

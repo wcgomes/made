@@ -1818,6 +1818,65 @@ fn tasks_of_the_history_do_not_run_any_more() {
 // --- Settings --------------------------------------------------------------
 
 #[test]
+fn a_model_has_its_maker_and_grok_tells_its_context() {
+    let facts = |chat: &Chat| -> Vec<_> {
+        let models = chat.option(OptionKind::Model).values.iter();
+        models
+            .map(|value| {
+                let facts = &value.model;
+                assert!(facts.price.is_none() && facts.provider.is_none());
+                (value.name.to_string(), facts.maker, facts.context)
+            })
+            .collect()
+    };
+    let models = |values: &[(&str, &str)]| {
+        let values = values
+            .iter()
+            .map(|(id, name)| json!({ "value": id, "name": name }));
+        json!([{ "id": "model", "name": "Model", "category": "model", "type": "select",
+            "currentValue": values.clone().next().unwrap()["value"],
+            "options": values.collect::<Vec<_>>() }])
+    };
+    let mut chat = Chat::start(Antigravity, |_| {});
+    let asked = chat.greet();
+    let options = models(&[
+        ("gemini-4-neon", "Gemini Neon"),
+        ("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
+        ("claude-opus-5-5", "Claude Opus 5.5"),
+    ]);
+    chat.respond(&asked, json!({ "sessionId": ID, "configOptions": options }));
+    chat.idle(Outcome::None);
+    let google = Some(Maker::Google);
+    assert_eq!(
+        facts(&chat),
+        [
+            ("Gemini Neon".to_owned(), google, None),
+            ("Orchestrator (Carbon)".to_owned(), google, None),
+            ("Claude Opus 5.5".to_owned(), Some(Maker::Anthropic), None),
+        ]
+    );
+
+    let mut chat = Chat::start(Grok, |_| {});
+    let asked = chat.greet();
+    let options = models(&[("grok-4.7", "Grok 4.7")]);
+    let known = json!({ "modelId": "grok-4.7", "name": "Grok 4.7", "_meta": {
+        "totalContextTokens": 256_000, "contextWindows": [256_000, 500_000] } });
+    let known = json!({ "currentModelId": "grok-4.7", "availableModels": [known] });
+    chat.respond(
+        &asked,
+        json!({ "sessionId": ID, "models": known, "configOptions": options }),
+    );
+    chat.idle(Outcome::None);
+    let grok = [("Grok 4.7".to_owned(), Some(Maker::XAi), Some(256_000))];
+    assert_eq!(facts(&chat), grok);
+    // What is told later has no sizes with it.
+    chat.update("config_option_update", json!({ "configOptions": options }));
+    chat.update("current_mode_update", json!({ "currentModeId": "plan" }));
+    chat.until(|chat| chat.option(OptionKind::Mode).unwrap().current == Some("plan".into()));
+    assert_eq!(facts(&chat), grok);
+}
+
+#[test]
 fn settings_change_when_the_program_says_so() {
     for agent in BOTH {
         let mut chat = Chat::new(agent);

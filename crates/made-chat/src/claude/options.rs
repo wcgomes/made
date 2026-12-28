@@ -122,13 +122,16 @@ impl Settings {
         let mut models: Vec<_> = self
             .models
             .iter()
-            .map(|model| described(&model.value, &model.name, model.description.as_deref()))
+            .map(|model| {
+                let value = described(&model.value, &model.name, model.description.as_deref());
+                value.made_by(model.resolved.as_ref().unwrap_or(&model.value))
+            })
             .collect();
         let used = match (current, &self.model) {
             (Some(model), _) => Some(ValueId::from(model.value.as_str())),
             // One that the user configured and the list does not have.
             (None, Some(model)) => {
-                models.push(OptionValue::new(model.as_str(), model.as_str()));
+                models.push(OptionValue::new(model.as_str(), model.as_str()).made_by(model));
                 Some(model.as_str().into())
             }
             (None, None) => None,

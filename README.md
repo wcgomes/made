@@ -198,11 +198,12 @@ Made is built on the work of others. Thank you to:
 
 - **Browser:** [agent-browser](https://github.com/vercel-labs/agent-browser) by Vercel Labs (Apache-2.0), with its [notices](THIRD-PARTY-NOTICES-browser.txt).
 - **File icons:** [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme) by Material Extensions ([MIT](crates/made-app/assets/material-icons/LICENSE)).
+- **Marks of model makers:** drawn by [OpenCode](https://github.com/anomalyco/opencode) ([MIT](crates/made-app/assets/model-marks/LICENSE)).
 - **Fonts:** [Inter](https://github.com/rsms/inter) ([OFL](crates/made-app/assets/document-fonts/LICENSE-Inter)), [Iosevka](https://github.com/be5invis/Iosevka) ([OFL](crates/made-app/assets/terminal-font/LICENSE-Iosevka)) and [DejaVu](https://github.com/dejavu-fonts/dejavu-fonts) ([license](crates/made-app/assets/terminal-font/LICENSE-DejaVu)).
 - **Code in the file view:** [syntect](https://github.com/trishume/syntect) highlights it, with grammars collected by [bat](https://github.com/sharkdp/bat) ([licenses](crates/made-explorer/assets/syntaxes/LICENSES.md)).
 - **Interface, terminal and updates:** [egui](https://github.com/emilk/egui), [Alacritty](https://github.com/alacritty/alacritty)'s terminal library and [Velopack](https://github.com/velopack/velopack).
 
-[Cargo.lock](Cargo.lock) lists every Rust library. The names and logos of the agents belong to their owners, and Made is not affiliated with them.
+[Cargo.lock](Cargo.lock) lists every Rust library. The names and logos of the agents, and of the makers and providers of models, belong to their owners, and Made is not affiliated with them.
 
 ## License
 

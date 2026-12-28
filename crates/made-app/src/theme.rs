@@ -1422,6 +1422,8 @@ pub(crate) enum LineIcon {
     Image,
     /// Two arrows that lead apart: show it large.
     Expand,
+    /// A box in space: a model of an unknown maker.
+    Cube,
 }
 
 /// A stroke of a [`LineIcon`], on a grid of 24 points.
@@ -1439,6 +1441,18 @@ impl LineIcon {
     fn traces(self) -> &'static [Trace] {
         use Trace::{Circle, Closed, Curve, Dot, Line, Panel};
         match self {
+            Self::Cube => &[
+                Closed(&[
+                    (12.0, 3.0),
+                    (19.8, 7.5),
+                    (19.8, 16.5),
+                    (12.0, 21.0),
+                    (4.2, 16.5),
+                    (4.2, 7.5),
+                ]),
+                Line(&[(4.2, 7.5), (12.0, 12.0), (19.8, 7.5)]),
+                Line(&[(12.0, 12.0), (12.0, 21.0)]),
+            ],
             Self::Prompt => &[
                 Line(&[(5.0, 8.0), (9.0, 12.0), (5.0, 16.0)]),
                 Line(&[(12.0, 16.0), (19.0, 16.0)]),

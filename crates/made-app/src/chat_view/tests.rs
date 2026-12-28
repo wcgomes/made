@@ -20,6 +20,7 @@ use crate::theme;
 
 mod asked;
 mod costs;
+mod models;
 mod pictures;
 mod reading;
 mod writing;

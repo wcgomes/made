@@ -23,6 +23,21 @@ use crate::{
     ValueId,
 };
 
+/// What is kept of a model.
+const MODEL_PARTS: [&str; 11] = [
+    "id",
+    "modelID",
+    "providerID",
+    "canonical",
+    "family",
+    "name",
+    "enabled",
+    "status",
+    "variants",
+    "limit",
+    "cost",
+];
+
 /// Messages of a page. A page that is too large is asked for again with fewer.
 const PAGE: [usize; 3] = [50, 10, 1];
 /// Pages that are read to find where a lost connection left off. After more,
@@ -466,14 +481,18 @@ impl Worker {
             Value::Array(models) => models,
             _ => Vec::new(),
         };
-        // There are hundreds, each with prices and limits.
+        // There are hundreds, each with more than the chat needs.
         for model in models.iter_mut().filter_map(Value::as_object_mut) {
-            model.retain(|key, _| {
-                ["id", "providerID", "name", "enabled", "variants", "limit"].contains(&key.as_str())
-            });
+            model.retain(|key, _| MODEL_PARTS.contains(&key.as_str()));
+        }
+        // Their settings may hold keys.
+        let mut providers = self.list(&self.at_folder("/api/provider"))?;
+        for provider in providers.iter_mut().filter_map(Value::as_object_mut) {
+            provider.retain(|key, _| ["id", "name", "canonical"].contains(&key.as_str()));
         }
         Ok(Offer {
             models,
+            providers,
             agents: self.list(&self.at_folder("/api/agent"))?,
             commands: self.list(&self.at_folder("/api/command"))?,
             skills: self.list(&self.at_folder("/api/skill"))?,

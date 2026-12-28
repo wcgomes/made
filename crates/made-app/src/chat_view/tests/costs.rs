@@ -147,6 +147,106 @@ fn the_end_glides_into_view_and_arrives() {
     assert_eq!(bench.at("Then 39").top(), there);
 }
 
+#[test]
+fn only_the_models_in_sight_are_laid_out() {
+    for count in [50, 500] {
+        let mut bench = Bench::with(vec![user("u", "Hello")]);
+        bench.say(super::models::told(super::models::many(count), "p1/m1"));
+        bench.frames(2);
+        bench.press("Model: ");
+        bench.settle();
+        let rows = |bench: &Bench| {
+            let controls = bench.controls.iter();
+            controls
+                .filter(|known| known.role == accesskit::Role::RadioButton)
+                .count()
+        };
+        assert!((5..12).contains(&rows(&bench)), "{} rows", rows(&bench));
+        bench.key(Key::ArrowUp);
+        assert!(rows(&bench) < 12);
+        bench.write("model");
+        assert!(rows(&bench) < 12);
+    }
+}
+
+/// `cargo test --release -p made-app --lib chat_view::tests::costs -- --ignored --nocapture`
+#[test]
+#[ignore = "measures time; run it in a release build"]
+fn a_list_of_five_hundred_models_opens_and_filters_within_a_frame() {
+    let mut bench = Bench::with(varied(200));
+    bench.size = egui::vec2(1280.0, 800.0);
+    bench.triangles = true;
+    bench.say(super::models::told(super::models::many(500), "p20/m241"));
+    bench.settle();
+    let mut opening = Vec::new();
+    let mut writing = Vec::new();
+    let mut moving = Vec::new();
+    let time = |bench: &mut Bench, into: &mut Vec<f64>, events: Vec<egui::Event>| {
+        let start = Instant::now();
+        bench.frame(events);
+        into.push(start.elapsed().as_secs_f64() * 1000.0);
+    };
+    let key = |key, pressed| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    for round in 0..60 {
+        let at = bench.place("Model: ");
+        bench.frame(vec![egui::Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            let button = egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            time(&mut bench, &mut opening, vec![button]);
+        }
+        for _ in 0..4 {
+            time(&mut bench, &mut opening, Vec::new());
+        }
+        assert!(bench.has("Model 241"));
+        let words = format!("model {round}");
+        for letter in words.chars() {
+            let letter = egui::Event::Text(letter.to_string());
+            time(&mut bench, &mut writing, vec![letter]);
+            time(&mut bench, &mut writing, Vec::new());
+        }
+        assert!(bench.has(&format!("Model {round}")));
+        for _ in 0..2 {
+            bench.key(Key::Escape);
+            if bench.control("Filter models").is_some() && round % 2 == 0 {
+                for pressed in [true, false].repeat(10) {
+                    let key = key(Key::ArrowDown, pressed);
+                    time(&mut bench, &mut moving, vec![key]);
+                }
+            }
+        }
+        assert!(bench.control("Filter models").is_none());
+        bench.frames(2);
+    }
+    for (name, mut times) in [
+        ("opening", opening),
+        ("filtering", writing),
+        ("moving", moving),
+    ] {
+        times.sort_by(f64::total_cmp);
+        let at = |share: f64| times[((times.len() - 1) as f64 * share) as usize];
+        let count = times.len();
+        println!(
+            "{name}, {count} frames: median {:.2} ms, 95% {:.2} ms, 99% {:.2} ms, most {:.2} ms",
+            at(0.5),
+            at(0.95),
+            at(0.99),
+            at(1.0)
+        );
+        assert!(at(0.95) < 1.0, "{name}: 95% {} ms", at(0.95));
+    }
+}
+
 /// A conversation in which no two texts are the same, so that no layout is
 /// found in a cache.
 fn varied(count: usize) -> Vec<Item> {

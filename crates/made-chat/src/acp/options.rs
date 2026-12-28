@@ -11,6 +11,8 @@ pub(super) struct Settings {
     reported: Vec<Reported>,
     /// Those that only [`Agent::settings`] has.
     added: Vec<(OptionKind, Option<String>, Vec<OptionValue>)>,
+    /// The context of the models, in tokens.
+    sizes: Vec<(String, u64)>,
 }
 
 struct Reported {
@@ -26,6 +28,7 @@ impl Settings {
     /// history, for an agent that does not report the mode in use.
     pub(super) fn begin(&mut self, agent: &dyn Agent, opened: &Value, mode: Option<&str>) {
         self.added = agent.settings();
+        self.sizes = agent.sizes(opened);
         if let Some(mode) = mode {
             self.mode_is(mode);
         }
@@ -62,7 +65,17 @@ impl Settings {
                 continue;
             }
             let is_mode = kind == OptionKind::Permission;
-            let read = |entry: &Value| value(agent, entry, "value", is_mode);
+            let read = |entry: &Value| {
+                let mut value = value(agent, entry, "value", is_mode)?;
+                if kind == OptionKind::Model {
+                    let id = value.id.clone();
+                    value = value.made_by(id.as_str());
+                    let mut sizes = self.sizes.iter();
+                    let size = sizes.find(|(model, _)| model == id.as_str());
+                    value.model.context = size.map(|(_, size)| *size).filter(|size| *size > 0);
+                }
+                Some(value)
+            };
             let values = list(option, "options")
                 .iter()
                 .flat_map(|entry| match entry.get("options") {

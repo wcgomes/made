@@ -986,6 +986,199 @@ fn model_effort_and_mode_are_checked_before_they_are_sent() {
     assert_eq!(mode.current.as_ref().unwrap().as_str(), "plan");
 }
 
+/// A model as `GET /api/model` tells it.
+fn listed(provider: &str, id: &str, name: &str, context: u64, cost: Value) -> Value {
+    json!({
+        "id": id, "modelID": id, "providerID": provider, "type": "chat", "name": name,
+        "package": "@opencode/ai/providers/openai-compatible",
+        "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
+        "variants": [], "time": { "released": 1_790_000_000_000_u64 }, "cost": cost,
+        "status": "active", "enabled": true, "limit": { "context": context, "output": 64_000 },
+    })
+}
+
+fn cost(input: f64, output: f64) -> Value {
+    json!({ "input": input, "output": output, "cache": { "read": 0, "write": 0 } })
+}
+
+fn above(size: u64, input: f64, output: f64) -> Value {
+    let mut cost = cost(input, output);
+    cost["tier"] = json!({ "type": "context", "size": size });
+    cost
+}
+
+fn provider(id: &str, name: &str) -> Value {
+    json!({ "id": id, "name": name, "activation": "auto", "package": "x",
+        "settings": { "apiKey": "key" } })
+}
+
+#[test]
+fn many_providers_have_their_models_with_what_opencode_tells() {
+    let server = Server::new();
+    {
+        let mut old = listed("opencode", "old", "Old", 8_000, json!([cost(1.0, 2.0)]));
+        old["status"] = "deprecated".into();
+        let mut off = listed("opencode", "off", "Off", 8_000, json!([]));
+        off["enabled"] = false.into();
+        let mut pickle = listed("own", "pickle", "Pickle", 0, json!([]));
+        pickle.as_object_mut().unwrap().remove("cost");
+        let mut capped = listed("own", "capped", "Capped", 1_000_000, Value::Null);
+        capped["cost"] = json!([cost(2.0, 8.0), above(200_000, 4.0, 16.0)]);
+        capped["limit"]["input"] = 200_000.into();
+        capped["family"] = "claude-sonnet".into();
+        let mut own = provider("own", "Work");
+        own["canonical"] = "anthropic".into();
+        let zen = json!([cost(3.0, 15.0), above(200_000, 6.0, 22.5)]);
+        let mut state = server.state();
+        state.models = vec![
+            pickle,
+            listed(
+                "github-copilot",
+                "claude-sonnet-5-6",
+                "Claude Sonnet 5.6",
+                200_000,
+                json!([]),
+            ),
+            listed(
+                "opencode",
+                "claude-sonnet-5-6",
+                "Claude Sonnet 5.6",
+                1_000_000,
+                zen,
+            ),
+            old,
+            off,
+            listed(
+                "opencode",
+                "deepseek-v4.1",
+                "DeepSeek V4.1",
+                200_000,
+                json!([cost(0.0, 0.0)]),
+            ),
+            capped,
+            listed("lab", "x/half", "Half", 1_000, json!([cost(0.0, 0.0375)])),
+        ];
+        // `lab` is not told.
+        state.providers = vec![
+            own,
+            provider("github-copilot", "GitHub Copilot"),
+            provider("opencode", "OpenCode Zen"),
+        ];
+    }
+    let kept = vec![(OptionKind::Model, "opencode/claude-sonnet-5-6".into())];
+    let mut user = User::open_with(&server, Some(SESSION), kept);
+    user.until("the model", |user| {
+        let option = user.conversation.option(OptionKind::Model);
+        option.is_some_and(|option| option.current == Some("opencode/claude-sonnet-5-6".into()))
+    });
+    let told: Vec<_> = user
+        .conversation
+        .option(OptionKind::Model)
+        .unwrap()
+        .values
+        .iter()
+        .map(|value| {
+            let facts = &value.model;
+            let name = facts.provider.as_ref().unwrap().name.as_str();
+            (
+                name,
+                value.id.as_str(),
+                facts.maker,
+                facts.context,
+                facts.price,
+            )
+        })
+        .collect();
+    let price = |input, output, from| {
+        Some(Price::Tokens {
+            input,
+            output,
+            from,
+        })
+    };
+    let anthropic = Some(Maker::Anthropic);
+    assert_eq!(
+        told,
+        [
+            (
+                "OpenCode Zen",
+                "opencode/deepseek-v4.1",
+                Some(Maker::DeepSeek),
+                Some(200_000),
+                Some(Price::Free),
+            ),
+            (
+                "OpenCode Zen",
+                "opencode/claude-sonnet-5-6",
+                anthropic,
+                Some(1_000_000),
+                price(3_000_000, 15_000_000, true),
+            ),
+            (
+                "GitHub Copilot",
+                "github-copilot/claude-sonnet-5-6",
+                anthropic,
+                Some(200_000),
+                None,
+            ),
+            (
+                "lab",
+                "lab/x/half",
+                None,
+                Some(1_000),
+                price(0, 37_500, false)
+            ),
+            ("Work", "own/pickle", None, None, None),
+            // No request gets as large as the second tier.
+            (
+                "Work",
+                "own/capped",
+                anthropic,
+                Some(1_000_000),
+                price(2_000_000, 8_000_000, false),
+            ),
+        ]
+    );
+    let models = user.conversation.option(OptionKind::Model).unwrap();
+    let work = models.values[4].model.provider.as_ref().unwrap();
+    assert_eq!(work.known_as.as_ref().unwrap().as_str(), "anthropic");
+
+    // The same model of the other provider is another choice.
+    let other = "github-copilot/claude-sonnet-5-6";
+    let action = user
+        .conversation
+        .set_option(OptionKind::Model, &other.into());
+    user.act(action.unwrap());
+    let path = format!("/api/session/{SESSION}/model");
+    user.until("the change", |user| {
+        let option = user.conversation.option(OptionKind::Model);
+        option.is_some_and(|option| option.current == Some(other.into()))
+    });
+    assert_eq!(
+        server.wait_for("POST", &path).body["model"],
+        json!({ "id": "claude-sonnet-5-6", "providerID": "github-copilot" })
+    );
+}
+
+#[test]
+fn a_deprecated_model_is_listed_only_while_it_is_in_use() {
+    let server = Server::new();
+    server.state().models[1]["status"] = "deprecated".into();
+    let ids = |user: &User| -> Vec<String> {
+        let option = user.conversation.option(OptionKind::Model).unwrap();
+        let ids = option.values.iter().map(|value| value.id.as_str());
+        ids.map(str::to_owned).collect()
+    };
+    let mut user = User::open(&server, Some(SESSION));
+    user.until_idle();
+    assert_eq!(ids(&user), ["acme/big/one"]);
+    let kept = vec![(OptionKind::Model, "acme/small".into())];
+    let mut user = User::open_with(&server, Some(SESSION), kept);
+    user.until("both", |user| {
+        user.conversation.option(OptionKind::Model).is_some() && ids(user).len() == 2
+    });
+}
+
 #[test]
 fn subagents_are_sessions_of_their_own() {
     let server = Server::new();

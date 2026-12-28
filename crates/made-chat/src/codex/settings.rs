@@ -261,7 +261,10 @@ impl Settings {
             .models
             .iter()
             .filter(|model| !model.hidden || used == Some(&model.id))
-            .map(|model| described(&model.id, &model.name, model.description.as_deref()))
+            .map(|model| {
+                let value = described(&model.id, &model.name, model.description.as_deref());
+                value.made_by(&model.id)
+            })
             .collect();
         let current = self
             .models
@@ -269,7 +272,7 @@ impl Settings {
             .find(|model| used == Some(model.id.as_str()));
         if let (Some(model), None) = (used, current) {
             // One that the user configured and the list does not have.
-            models.push(OptionValue::new(model, model));
+            models.push(OptionValue::new(model, model).made_by(model));
         }
         let mut efforts: Vec<_> = current
             .map_or(&[][..], |model| &model.efforts)

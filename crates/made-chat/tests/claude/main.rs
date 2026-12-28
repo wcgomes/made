@@ -476,6 +476,12 @@ fn a_new_conversation_opens_with_the_published_arguments_only() {
     );
     let model = chat.conversation.option(OptionKind::Model).unwrap();
     assert_eq!(model.current, Some("default".into()));
+    // "default" does not say whose it is, but what it stands for does.
+    let facts = ModelFacts {
+        maker: Some(Maker::Anthropic),
+        ..ModelFacts::default()
+    };
+    assert!(model.values.iter().all(|value| value.model == facts));
     chat.connection.take().unwrap().close(Duration::ZERO);
 }
 

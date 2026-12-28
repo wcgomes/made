@@ -149,6 +149,8 @@ identifier!(
     PointId,
     /// A value of a model, effort or mode.
     ValueId,
+    /// A provider of models.
+    ProviderId,
     /// A command or skill the agent reported.
     CommandId,
 );
