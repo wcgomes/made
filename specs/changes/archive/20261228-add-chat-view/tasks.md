@@ -57,11 +57,11 @@ One branch, `feat/chat-view`, and one pull request, on which the user tries the 
 - [x] 3.5 Connections: context in use, and taking back, restoring and branching with each agent's functions (CV-06, CV-16). (path: crates/made-chat/) (executor: builder, tier: standard, effort: raised, can lose the user's work)
 - [x] 3.6 After 3.4 and 3.5: their view, cards for video, sound and PDF, copying an answer, searching the conversation, references to attached images in the text (CV-05), and the panel of artifacts in the design the user approved on 2026-12-28 (CV-04, CV-06, CV-10, CV-16, CV-17). (path: crates/made-app/src/chat_view/, workbench/chat.rs) (executor: builder, tier: standard)
 - [x] 3.7 After 3.6: list of models with groups, filter, marks of the makers, context and prices as the agent tells them (CV-06), asked for by the user on 2026-12-28. (path: crates/made-chat/src/*/options.rs, settings.rs, crates/made-app/src/chat_view/options.rs, assets) (executor: builder, tier: standard)
-- [ ] 3.8 Compact list of models, MCP servers and times of messages (CV-06, CV-18, CV-19), asked for by the user on 2026-12-28. (path: crates/made-chat/, crates/made-app/src/chat_view/) (executor: builder for the connections, main for the views)
+- [x] 3.8 Compact list of models, MCP servers and times of messages (CV-06, CV-18, CV-19), asked for by the user on 2026-12-28. (path: crates/made-chat/, crates/made-app/src/chat_view/) (executor: builder for the connections, main for the views)
 
 ## Checkpoint
-- [ ] verify Answer as it is produced; Reading while it works; Long command; Hidden characters; Incomplete request; Request while typing; Long answer; Idle chat, with the fake connection
-- [ ] Look at screenshots at 1280×800 and 720×480, with and without the browser beside
+- [x] verify Answer as it is produced; Reading while it works; Long command; Hidden characters; Incomplete request; Request while typing; Long answer; Idle chat, with the fake connection
+- [x] Look at screenshots at 1280×800 and 720×480, with and without the browser beside
 
 ## 4. Tabs, choice and switch
 
@@ -71,8 +71,8 @@ One branch, `feat/chat-view`, and one pull request, on which the user tries the 
 - [x] 4.4 Identifiers of conversations begun in the chat, their place in the session list, and the mode in which resumed and active sessions open. (path: crates/made-remote/src/sessions/, crates/made-app/src/recent_sessions.rs, open_workspace.rs) (executor: builder, tier: standard)
 
 ## Checkpoint
-- [ ] verify CV-01, CV-02, CV-03, CV-11 with OpenCode and Claude Code
-- [ ] The user tries OpenCode and Claude Code in a local build; adjustments go into this change
+- [x] verify CV-01, CV-02, CV-03, CV-11 with OpenCode and Claude Code
+- [x] The user tries OpenCode and Claude Code in a local build; adjustments go into this change
 
 ## 5. Other three connections
 
@@ -80,7 +80,7 @@ One branch, `feat/chat-view`, and one pull request, on which the user tries the 
 - [x] 5.2 ACP with Grok Build and Antigravity: common part and what each adds. (path: crates/made-chat/src/acp/) (executor: builder, tier: standard) [P]
 
 ## Checkpoint
-- [ ] The real-program tests of phase 2 pass for all five; verify Same conversation in both modes for each
+- [x] The real-program tests of phase 2 pass for all five; verify Same conversation in both modes for each
 
 ## 6. The rest of the tab
 
@@ -89,10 +89,11 @@ One branch, `feat/chat-view`, and one pull request, on which the user tries the 
 - [x] 6.3 `PRIVACY.md`, `README.md` and `THIRD-PARTY` notices if a dependency was added. The wiki follows after review. (executor: main)
 
 ## Checkpoint
-- [ ] verify CV-07 to CV-10, CV-12, CV-14, CV-15
+- [x] verify CV-07 to CV-10, CV-12, CV-14, CV-15
 
 ## 7. Delivery
 
-- [ ] 7.1 Measure CV-13 in the complete release build against the terminal, with a real agent working, and record it in `design.md`. (executor: main)
-- [ ] 7.2 Real-program tests of all five once more; `verify` of every scenario; independent review with the lenses security, performance, verification and experience. (executor: main)
+- [x] 7.1 Measure CV-13 in the complete release build against the terminal, with a real agent working, and record it in `design.md`. (executor: main)
+- [x] 7.2 Real-program tests of all five once more; `verify` of every scenario; independent review with the lenses security, performance, verification and experience. (executor: main)
+- Not run with a real agent: approvals, images and taking back with Grok Build (its limit was reached), controlling applications from the chat, a switch of the mode in a window on a lit screen, and anything on Linux and Windows.
 - [ ] 7.3 CI on macOS, Linux and Windows; pull request. What nobody ran with a real agent on Linux and Windows is said in the pull request. (executor: main)

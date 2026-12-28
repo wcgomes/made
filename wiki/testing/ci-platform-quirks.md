@@ -42,6 +42,7 @@ Distilled from the 2026-10-27/28 cross-platform CI stabilization. These are non-
 
 - FSEvents can deliver events for changes made just before a stream opened (a just-created tree's events were seen about 150 ms later) to the new stream, so a rescan-count test must not assume silence. First settle the tree: write a marker under a subscribed directory and wait for its event, which arrives after everything created before it.
 - Example: [`watch_dirs.rs`](../../crates/made-remote/tests/watch_dirs.rs) `a_burst_of_registrations_is_followed_by_one_rescan`.
+- Test programs in a `target/debug/deps` with very many files (176,000 on 2026-12-28) get their events late, on `main` too: `supervisor_idle` and made-explorer's `watch` idle tests then fail, and pass with a new target folder.
 
 ## Canonical path spelling
 

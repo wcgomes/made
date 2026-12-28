@@ -7,11 +7,13 @@ Defines Made's local Antigravity (`agy`) integration: metadata-only detection an
 ## Requirements
 
 ### Requirement: Antigravity detection and direct launch
-Made MUST detect Antigravity on the local host via the shared metadata-only `PATH` lookup for `agy` without spawning `agy`, checking a version, or installing a plugin during detection (empty and relative `PATH` entries ignored; macOS GUI launch `PATH` applies as for other integrations). When `agy` is detected, the Open workspace launch bar MUST offer a button labeled `Antigravity` painting the official colored mark from `crates/made-app/assets/antigravity.svg` (16px, via `Mark::Image`) at the first position after `Terminal` (alphabetical catalog order). Activating it MUST launch the resolved absolute `agy` path directly with no arguments as the PTY child of a new tab in the effective launch path, with no shell first and no injected OpenCode or Claude Code environment variables. Typing `agy` in a shell tab MUST remain unaffected and covered by session follow when the plugin is installed and OSC 7501 is active.
+
+<!-- specs/antigravity-cli-session-follow.md -->
+Made MUST detect Antigravity on the local host via the shared metadata-only `PATH` lookup for `agy` without spawning `agy`, checking a version, or installing a plugin during detection (empty and relative `PATH` entries ignored; macOS GUI launch `PATH` applies as for other integrations). When `agy` is detected, the Open workspace launch bar MUST offer a button labeled `Antigravity` painting the official colored mark from `crates/made-app/assets/antigravity.svg` (16px, via `Mark::Image`) at the first position after `Terminal` (alphabetical catalog order). In terminal mode (CV-01 of `specs/chat-view.md`) activating it MUST launch the resolved absolute `agy` path directly with no arguments as the PTY child of a new tab in the effective launch path, with no shell first and no injected OpenCode or Claude Code environment variables. Typing `agy` in a shell tab MUST remain unaffected and covered by session follow when the plugin is installed and OSC 7501 is active.
 
 #### Scenario: Antigravity detected locally
 - Given `agy` is on `PATH` and Local is selected with effective launch path `/work/api`
-- When the user opens the Open workspace screen and activates `Antigravity`
+- When the user, with terminal mode as remembered choice, opens the Open workspace screen and activates `Antigravity`
 - Then the launch bar shows `Terminal`, then `Antigravity` with its official colored 16px SVG mark, and Made launches the absolute `agy` path with no arguments in `/work/api` without starting a shell first
 
 #### Scenario: Antigravity absent from PATH

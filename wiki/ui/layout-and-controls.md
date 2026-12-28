@@ -79,6 +79,11 @@ Panels have no separator lines; cards and gaps do the grouping. The Explorer is 
 - When an agent causes the download question while the panel is hidden, the panel opens once in the split, and the keyboard stays in the terminal.
 - F6 moves the keyboard from the page to the terminal, or to the address when the terminal is covered.
 
+## Chat and terminal interface
+
+- A button left of the computer and the globe switches an agent tab between its chat and the agent's own interface; the artifacts of a chat stand left of it. Contract: CV-01 to CV-19 in [`chat-view.md`](../../specs/chat-view.md); structure and decisions: [Chat](../integration/chat.md).
+- The smallest chat is 420 × 442, a tab beside the explorer in the smallest window. Views of the chat are drawn to pictures by `MADE_CHAT_SHOTS=<absolute folder> cargo test -p made-app --lib chat_view::tests::pictures -- --ignored`; `MADE_CHAT_SCENE` takes a part of a name.
+
 ## Agent Desktop control
 
 - A computer button left of the globe, or in its place while that one is hidden, turns the agent's computer use on for the conversation on screen. Tabs opened for an agent always have it, a shell tab only while an agent in it names its conversation, SSH tabs never. Contract: AD-01 and AD-02 in [`agent-desktop`](../../specs/agent-desktop.md).

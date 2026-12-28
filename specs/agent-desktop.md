@@ -47,7 +47,8 @@ Every conversation of an agent in a local tab MUST have its own switch, off at f
 
 ### Requirement: Control and status (AD-02)
 
-A local tab whose terminal runs an agent directly MUST show the control over the terminal, beside the globe button of AB-07 and in the same style, without covering it or the scrollbar. A shell tab MUST show it while an agent's conversation is known in it. Remote tabs MUST NOT show it. It is visible where the terminal is. It MUST show these states, each by its look and by its tooltip and accessible name:
+<!-- specs/agent-desktop.md -->
+A local tab whose terminal runs an agent directly MUST show the control over the terminal, beside the globe button of AB-07 and in the same style, without covering it or the scrollbar. A shell tab MUST show it while an agent's conversation is known in it. Remote tabs MUST NOT show it. It is visible where the terminal is, and in chat mode (`specs/chat-view.md`) in the same place over the chat, where it, its card and the use of the tool MUST work as over the terminal: while the card is open, the message field and the agent MUST NOT get the keys. A switch between terminal and chat before the first message begins another conversation, whose switch of the tool is off. It MUST show these states, each by its look and by its tooltip and accessible name:
 
 | State | Look | Tooltip |
 |---|---|---|
@@ -77,6 +78,11 @@ Clicking MUST turn the switch on or off, except that turning it on without the p
 - Given an agent tab with a running browser
 - When both controls show a status
 - Then each shows its own, and neither covers the other
+
+#### Scenario: In the chat
+- Given a tab in chat mode whose agent works, and a system without the permission
+- When the user turns the control on and answers the card with Escape
+- Then the control shows off, the agent goes on, and the message field has the keyboard
 
 ### Requirement: Agents know and reach the tool (AD-03)
 
