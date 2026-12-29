@@ -2721,7 +2721,7 @@ impl Workbench {
             return self.open_chat_file(path.as_path(), None);
         }
         if self.remote.is_some() {
-            return self.set_notice("An image without a file cannot be shown larger on a server.");
+            return self.open_server_image(image);
         }
         let Some(explorer) = self.explorer.as_mut() else {
             return self.set_notice("The file view is not available in this tab.");

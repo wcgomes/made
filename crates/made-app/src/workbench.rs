@@ -4711,8 +4711,13 @@ impl Workbench {
         let Some(path) = path else {
             return PreviewUiAction::Close;
         };
-        let full = crate::explorer_view::remote_path_text(&path);
-        let name = crate::explorer_view::remote_file_name(&path);
+        let (full, name) = match self.remote_file.as_ref().and_then(|it| it.image_name()) {
+            Some(name) => (name.clone(), name),
+            None => (
+                crate::explorer_view::remote_path_text(&path),
+                crate::explorer_view::remote_file_name(&path),
+            ),
+        };
         let has_document = self.remote_preview.document.is_some();
         let (mut loading, mut error) = match projection_preview {
             Some(preview) => remote_preview_loading_and_error(
@@ -5093,6 +5098,7 @@ impl Workbench {
                 }
                 Outcome::CloseTab => self.remote_close_tab_ready = true,
                 Outcome::Diff(_) => self.start_remote_diff(),
+                Outcome::Image(image) => self.start_server_image(&image),
             }
             outcome = match (self.remote_file.as_mut(), self.remote.as_mut()) {
                 (Some(file), Some(remote)) => file.begin_save(&mut remote.workspace),

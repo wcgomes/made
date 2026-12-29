@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use made_chat::{
-    Activity, ChatError, ConversationId, OptionKind, Queued, QueuedState, Reason, ValueId,
+    Activity, ChatError, ConversationId, Image, OptionKind, Queued, QueuedState, Reason, ValueId,
 };
 use made_explorer::media::MEDIA_SIZE_LIMIT;
 use made_remote::chat_link::{
@@ -27,11 +27,13 @@ use crate::browser::page_kind;
 use crate::chat_view::{FarFiles, FileLook};
 use crate::folder_trust::Coverage;
 use crate::integrations::ChatDecl;
+use crate::remote_file_view::RemoteFileView;
 use crate::remote_session::{SessionOpen, SshFailureClass};
 use crate::rendered_view::DocMode;
 use crate::sanitize::sanitize_display;
 use crate::tab_mode::{Claim, Ended, TabMode};
 use crate::terminal_view::TerminalPane;
+use crate::unsaved::Intent;
 use crate::wake::AppWake;
 
 /// How often the channel of the chat begins on one connection. One that ends
@@ -683,6 +685,32 @@ impl Workbench {
         self.set_left_surface(LeftSurface::Preview);
         self.remote_preview_focus_pending = true;
         self.wake.wake();
+    }
+
+    /// Show an image of the conversation that is no file of the server.
+    pub(super) fn open_server_image(&mut self, image: Image) {
+        match self.remote_file.as_mut() {
+            // One that has unsaved edits stays until the user answers.
+            Some(file) => {
+                let outcome = file.request(Intent::OpenImage(image));
+                self.drive_remote_file(outcome);
+                self.set_left_surface(LeftSurface::Preview);
+            }
+            None => self.start_server_image(&image),
+        }
+        self.wake.wake();
+    }
+
+    pub(super) fn start_server_image(&mut self, image: &Image) {
+        let _ambient = self.wake.enter();
+        let Some(view) = RemoteFileView::of_image(image) else {
+            return self.set_notice("The image cannot be read.");
+        };
+        self.close_preview();
+        self.remote_preview.clear();
+        self.remote_file = Some(view);
+        self.set_left_surface(LeftSurface::Preview);
+        self.remote_preview_focus_pending = true;
     }
 
     /// Ask the server for a page that the user wants to see in the browser. It

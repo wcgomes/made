@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 
 use made_chat::fake::FakeAgent;
 use made_chat::{
-    Action, Activity, Answer, AnswerText, Capabilities, Choice, Effect, Event, Item, ItemKind,
-    ItemState, Lasts, Opened, Outcome, Permission, Prompt, Request, RequestKind, Subject,
+    Action, Activity, Answer, AnswerText, Capabilities, Choice, Effect, Event, Image, ImageSource,
+    Item, ItemKind, ItemState, Lasts, Opened, Outcome, Permission, Prompt, Request, RequestKind,
+    Subject,
 };
 use made_platform::ssh::SshEvent;
 use made_platform::PlatformFamily;
@@ -25,6 +26,7 @@ use made_remote::supervisor::{capability_bytes, ChildLaunch, Endpoint, Superviso
 
 use super::*;
 use crate::chat_view::ChatIntent;
+use crate::explorer_view::PreviewUiAction;
 use crate::isolated_home::isolated;
 use crate::remote_session::SshFailureClass;
 use crate::ssh_servers::{ServerStorage, StorageError};
@@ -666,6 +668,68 @@ fn a_lost_connection_leaves_the_conversation_and_its_agent() {
     bench.settle();
     assert_eq!(bench.messages(), ["Then test it"]);
     assert_eq!(bench.agent.opened().len(), 1);
+    bench.close();
+}
+
+/// CV-10: also an image that was pasted, or that the agent sent as data.
+#[test]
+fn an_image_without_a_file_opens_large_from_its_bytes() {
+    if runs_elsewhere("an_image_without_a_file_opens_large_from_its_bytes") {
+        return;
+    }
+    let mut bench = Bench::chatting();
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(4, 4)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let image = |bytes: Vec<u8>| Image {
+        source: ImageSource::Data {
+            media_type: "image/png".into(),
+            bytes: bytes.into(),
+        },
+        name: Some("shot.png".into()),
+    };
+    bench
+        .tab
+        .carry_out(ChatIntent::OpenImage(image(b"nonsense".to_vec())));
+    assert!(bench.tab.notice().unwrap().contains("cannot be read"));
+    assert!(!bench.tab.remote_has_preview());
+
+    bench
+        .tab
+        .carry_out(ChatIntent::OpenImage(image(png.into_inner())));
+    assert_eq!(bench.tab.left_surface, LeftSurface::Preview);
+    let draw = |bench: &mut Bench| {
+        let ctx = bench.ctx.clone();
+        let layout = crate::theme::Layout::for_window(900.0, 600.0);
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let action = bench.tab.remote_preview_ui(ui, &layout);
+            assert_eq!(action, PreviewUiAction::None, "it stays open");
+        });
+        output.textures_delta.clear();
+    };
+    let limit = Instant::now() + LIMIT;
+    loop {
+        draw(&mut bench);
+        let (_, media) = bench.tab.remote_file.as_mut().unwrap().parts();
+        let media = media.expect("a picture");
+        assert!(media.failure().is_none() && Instant::now() < limit);
+        if !media.is_loading() {
+            break;
+        }
+        bench.tick();
+    }
+    let summary = bench.tab.file_tab_member().unwrap();
+    assert_eq!((summary.label.as_str(), summary.dirty), ("shot.png", false));
+    // It needs nothing of the server.
+    bench.lose_connection();
+    draw(&mut bench);
+    bench.connect();
+    bench.until("the connection", Workbench::chat_reaches_agent);
+    draw(&mut bench);
+    assert_eq!(std::fs::read_dir(&bench.folder).unwrap().count(), 0);
+    bench.tab.request_close_file_view();
+    assert!(!bench.tab.remote_has_preview());
     bench.close();
 }
 
