@@ -54,6 +54,7 @@ pub(super) fn run(
         phase: Phase::Opening(Vec::new()),
         version: String::new(),
         is_active: false,
+        was_stopped: false,
         // The greeting of a shared server had the first number.
         sent: 1,
         ours: HashMap::new(),
@@ -224,6 +225,8 @@ pub(super) struct Session {
     directory: PathBuf,
     /// An answer was in progress when the conversation was opened.
     pub is_active: bool,
+    /// The last answer before the conversation was opened did not end by itself.
+    pub was_stopped: bool,
 
     sent: u64,
     pub ours: HashMap<u64, Ours>,
@@ -539,7 +542,13 @@ impl Session {
             self.ask_terminals(&thread);
         }
         if !self.working {
-            self.emit(Event::Activity(Activity::Idle(Outcome::None)));
+            let stopped = std::mem::take(&mut self.was_stopped);
+            let last = if stopped {
+                Outcome::Stopped
+            } else {
+                Outcome::None
+            };
+            self.emit(Event::Activity(Activity::Idle(last)));
         }
         self.servers.ask();
     }

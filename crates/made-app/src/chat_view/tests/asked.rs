@@ -436,6 +436,33 @@ fn what_was_asked_and_chosen_stays_in_the_conversation() {
     assert!(!bench.has("Plain files"));
 }
 
+#[test]
+fn a_question_that_nobody_answered_is_in_the_conversation() {
+    let RequestKind::Questions(asked) = questions().kind else {
+        unreachable!()
+    };
+    let record = made_chat::QuestionRecord {
+        questions: asked.questions,
+        ..Default::default()
+    };
+    let open = Item::new("q", ItemKind::Question(record), ItemState::Running);
+    let ends = [
+        Activity::Idle(Outcome::Stopped),
+        Activity::Ended(made_chat::Reason::Ended.into()),
+    ];
+    for end in ends {
+        let mut bench = Bench::with(vec![user("u", "Ask me")]);
+        bench.say(Event::Activity(Activity::Working));
+        bench.say(Event::Item(open.clone()));
+        bench.settle_text();
+        assert!(!bench.has("Which store should hold"));
+        bench.say(Event::Activity(end));
+        bench.settle();
+        assert!(bench.has("Which store should hold"));
+        assert!(bench.has("Not answered"));
+    }
+}
+
 /// `Keyboard only` of CV-15, for what the view itself has. The switch is the
 /// tab's.
 #[test]

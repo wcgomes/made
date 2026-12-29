@@ -58,6 +58,22 @@ fn reply(question: &str, selected: Option<&str>, written: Option<&str>) -> Reply
     }
 }
 
+#[test]
+fn an_answer_that_was_stopped_before_is_known_as_stopped() {
+    let said = |status| {
+        json!({ "id": "t1", "status": status,
+            "items": [message("a1", "I run the tests now.")] })
+    };
+    for (status, last) in [
+        ("interrupted", Outcome::Stopped),
+        ("completed", Outcome::None),
+    ] {
+        let (mut chat, page) = Chat::resuming(|_| {});
+        chat.answer(&page, json!({ "data": [said(status)] }));
+        chat.idle(last);
+    }
+}
+
 fn offered(chat: &Chat) -> Vec<String> {
     chat.conversation.requests()[0]
         .choices()

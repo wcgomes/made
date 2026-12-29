@@ -517,8 +517,9 @@ impl Body {
         }
         if self.state != item.state {
             self.state = item.state;
-            if matches!(item.kind, ItemKind::Tool(_)) {
-                // Its end decides about the cards and the output below it.
+            if matches!(item.kind, ItemKind::Tool(_) | ItemKind::Question(_)) {
+                // Its end decides about the cards and the output below it, and
+                // a question shows only then.
                 self.build(item, cx);
             } else {
                 // Only words about the item change: what is laid out stays.

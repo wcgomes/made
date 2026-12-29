@@ -2882,9 +2882,11 @@ fn an_idle_interface_with_background_work_is_not_ended() {
     let id = it.terminal(&RECORDS, &folder);
     it.submit(id);
     report(Some("conversation-1"));
+    // At once after an answer, what it began is not known yet.
+    dot(SessionActivity::Busy);
+    it.app.render();
     dot(SessionActivity::Idle);
-    await_that(&mut it, |it| it.tab(id).conversation_beside().is_some());
-    pump(&mut it, 500);
+    it.app.render();
     it.toggle(id);
     it.answer(id, Reply::Trust);
     it.app.render();
@@ -2940,7 +2942,22 @@ fn a_service_that_did_not_work_in_the_terminal_is_told_to_go_on() {
     it.toggle(id);
     it.answer(id, Reply::Trust);
     it.wait_opened(1);
-    it.greet(Some("conversation-1"));
+    it.agent.say(Event::Opened(Opened {
+        conversation: Some("conversation-1".into()),
+        version: None,
+        capabilities: Capabilities::default(),
+    }));
+    let part = AnswerText {
+        text: "I run the tests now.".into(),
+        images: Vec::new(),
+    };
+    it.agent.say(Event::Item(Item::new(
+        "a",
+        ItemKind::Answer(part),
+        ItemState::Done,
+    )));
+    it.agent
+        .say(Event::Activity(Activity::Idle(Outcome::Stopped)));
     it.wait(|it| it.prompts().len() == 1);
     assert!(first_prompt(&it).starts_with("Continue where"));
 }

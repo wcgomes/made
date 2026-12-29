@@ -126,6 +126,11 @@ impl Session {
         let mut items = Vec::new();
         let mut open = None;
         let mut told = Vec::new();
+        if is_main && !older {
+            let last = list(&answer, "data").first();
+            self.was_stopped =
+                last.is_some_and(|turn| string(turn, "status") == Some("interrupted"));
+        }
         for turn in list(&answer, "data").iter().rev() {
             let runs = !older && string(turn, "status") == Some("inProgress");
             let turn_id = string(turn, "id").unwrap_or_default();

@@ -61,8 +61,9 @@ const SILENT_START: Duration = Duration::from_secs(3);
 /// How long an interface behind the chat is at rest before it ends: between
 /// two steps it can seem so.
 const AT_REST: Duration = Duration::from_millis(1_200);
-/// Most bytes that a program is told first: Linux takes 128 KiB in one argument.
-const LONGEST_TOLD: usize = 96 * 1024;
+/// Most bytes that a program is told first: Linux takes 128 KiB in one argument,
+/// and Windows 32 767 characters in all.
+const LONGEST_TOLD: usize = if cfg!(windows) { 16 } else { 96 } * 1024;
 /// How long a new side may take to report the work that goes on in it.
 const REPORTS: Duration = Duration::from_secs(5);
 /// How long closing waits for a service to stop the answer.
@@ -2038,12 +2039,16 @@ impl Workbench {
         let outlives = self.outlives_chat();
         if let Some(chat) = self.modes.chat.as_mut() {
             // A service may be another one than what worked in the terminal,
-            // which ended without an answer then.
+            // which was stopped then, or ended without an answer.
             let last = chat.conversation.items(None).back();
             let answered = last.is_some_and(|item| {
                 matches!(item.kind, ItemKind::Answer(_)) && item.state == ItemState::Done
             });
-            let ended = !shared && !(outlives && answered);
+            let stopped = matches!(
+                chat.conversation.activity(),
+                Activity::Idle(made_chat::Outcome::Stopped)
+            );
+            let ended = !shared && (!outlives || !answered || stopped);
             if ended && matches!(chat.conversation.activity(), Activity::Idle(_)) {
                 chat.conversation.enqueue(Prompt {
                     text: text.into(),

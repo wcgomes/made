@@ -29,6 +29,8 @@ pub(super) struct Beside {
     /// Something new may be in it.
     due: bool,
     worked: bool,
+    /// An answer ended here, and what it left running is not known yet.
+    unread: bool,
     /// Its interface runs something in the background.
     runs: bool,
 }
@@ -48,10 +50,11 @@ impl Beside {
 }
 
 impl Workbench {
-    /// Whether the agent that rests in the terminal has work in the background.
+    /// Whether the agent that rests in the terminal has work in the background,
+    /// or may have: what it wrote last is not read yet.
     pub(super) fn terminal_runs_more(&self) -> bool {
         let beside = self.modes.beside.as_ref();
-        beside.is_some_and(|beside| beside.runs)
+        beside.is_some_and(|it| it.runs || it.unread)
             && self.terminal.as_ref().is_some_and(TerminalPane::is_running)
     }
 
@@ -84,6 +87,7 @@ impl Workbench {
                 pending: None,
                 due: true,
                 worked: works,
+                unread: false,
                 runs: false,
             });
         }
@@ -94,6 +98,7 @@ impl Workbench {
             return;
         };
         beside.due |= beside.worked && !works;
+        beside.unread |= beside.due && beside.worked;
         let again = std::mem::replace(&mut beside.worked, works) && !works;
         if let Some(pending) = &beside.pending {
             match pending.try_recv() {
@@ -105,6 +110,7 @@ impl Workbench {
                 Ok(None) | Err(TryRecvError::Disconnected) => {}
             }
             beside.pending = None;
+            beside.unread &= beside.due;
         }
         // What is on a server is never looked for here.
         if !beside.due || !visible || (server && far.is_none()) {
