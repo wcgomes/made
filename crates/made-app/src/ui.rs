@@ -7412,6 +7412,7 @@ impl Workbench {
     }
 
     fn main_panels(&mut self, ui: &mut Ui, layout: &Layout, native_backdrop_applied: bool) {
+        self.sync_local_read_roots();
         let pane_rect = ui.available_rect_before_wrap();
         let mut explorer = self.explorer.take();
         if let Some(pane) = explorer.as_mut() {
@@ -7597,6 +7598,7 @@ impl Workbench {
             }
         }
 
+        let outside_prompt = self.outside_prompt_view().cloned();
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
@@ -7604,7 +7606,9 @@ impl Workbench {
                 if show_preview {
                     if let Some(pane) = explorer.as_mut() {
                         // A document link card owns the keyboard while it shows.
-                        pane.set_modal_card(self.document_url_card().is_some());
+                        pane.set_modal_card(
+                            self.document_url_card().is_some() || outside_prompt.is_some(),
+                        );
                         match pane.preview_ui(ui, self.diag.log_mut(), layout) {
                             PreviewUiAction::Close => {
                                 self.close_preview();
@@ -7652,7 +7656,11 @@ impl Workbench {
                 if !show_preview {
                     // While a file prompt is drawn over the terminal, exclude
                     // pointer hits so clicks on the dialog/scrim never leak.
-                    self.terminal_and_browser(ui, layout, prompt.is_some());
+                    self.terminal_and_browser(
+                        ui,
+                        layout,
+                        prompt.is_some() || outside_prompt.is_some(),
+                    );
                 }
                 if let Some(prompt) = &prompt {
                     if let Some(choice) = file_prompt_ui(ui, card, layout, prompt, self.pane_id()) {
@@ -7675,7 +7683,7 @@ impl Workbench {
                     }
                 }
                 if show_preview {
-                    if prompt.is_some() {
+                    if prompt.is_some() || outside_prompt.is_some() {
                         // One dialog at a time: the link card waits.
                         self.hide_document_card();
                     } else {
@@ -7698,6 +7706,11 @@ impl Workbench {
         self.explorer = explorer;
         if opened_source_control {
             self.refresh_git_status_if_stale();
+        }
+        if let Some(prompt) = outside_prompt.as_ref() {
+            if let Some(allow) = outside_prompt_ui(ui, prompt, self.pane_id()) {
+                self.answer_outside_prompt(allow);
+            }
         }
     }
 
@@ -9138,6 +9151,101 @@ fn file_prompt_ui(
     choice
 }
 
+/// Stable id of a control of the outside-workspace question: `allow`,
+/// `cancel`, or the dialog itself.
+pub fn outside_prompt_action_id(pane_id: &str, action: &str) -> egui::Id {
+    egui::Id::unique(("made-outside-prompt", pane_id, action))
+}
+
+/// Ask once whether a folder outside the workspace may be read for this Made
+/// session. The file always opens read-only; Escape is Cancel.
+fn outside_prompt_ui(
+    ui: &Ui,
+    prompt: &crate::outside::OutsidePrompt,
+    pane_id: &str,
+) -> Option<bool> {
+    let ids = [
+        outside_prompt_action_id(pane_id, "allow"),
+        outside_prompt_action_id(pane_id, "cancel"),
+    ];
+    let name = prompt
+        .path
+        .rsplit(['/', '\\'])
+        .find(|part| !part.is_empty())
+        .unwrap_or(&prompt.path);
+    let name = crate::sanitize::sanitize_display(name, 120);
+    let folder = crate::sanitize::sanitize_display(&prompt.folder, 600);
+    let path = crate::sanitize::sanitize_display(&prompt.path, 600);
+    let mut allow = None;
+    let modal = egui::Modal::new(outside_prompt_action_id(pane_id, "dialog"))
+        .frame(theme::floating_frame())
+        .show(ui.ctx(), |ui| {
+            ui.set_width(380.0_f32.min(ui.ctx().content_rect().width() - 48.0));
+            ui.label(
+                RichText::new(format!("Open {name} outside the workspace?"))
+                    .font(FontId::proportional(13.5))
+                    .color(theme::TEXT_PRIMARY),
+            );
+            let where_from = match &prompt.server {
+                Some(server) => format!(" on {server}"),
+                None => String::new(),
+            };
+            ui.add(
+                egui::Label::new(theme::micro(format!(
+                    "It will open read-only. Allow read-only access to this folder{where_from} while Made is open?"
+                )))
+                .wrap(),
+            );
+            ui.add(
+                egui::Label::new(theme::mono(
+                    truncate_end(&folder, 72),
+                    11.5,
+                    theme::TEXT_SECONDARY,
+                ))
+                .truncate(),
+            )
+            .on_hover_text(folder);
+            ui.add(
+                egui::Label::new(theme::micro(truncate_end(&path, 72)))
+                    .truncate(),
+            )
+            .on_hover_text(path);
+            if !ids
+                .iter()
+                .any(|id| ui.ctx().memory(|memory| memory.has_focus(*id)))
+            {
+                ui.ctx()
+                    .memory_mut(|memory| memory.request_focus(ids[0]));
+            }
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |row| {
+                row.spacing_mut().item_spacing.x = 8.0;
+                if theme::primary_action(row, ids[0], "Allow", 26.0, true, theme::BG_CARD)
+                    .activated
+                {
+                    allow = Some(true);
+                }
+                if theme::ghost_action(row, ids[1], "Cancel", false, 26.0, theme::BG_CARD)
+                    .activated
+                {
+                    allow = Some(false);
+                }
+            });
+        });
+    let escape = ui
+        .ctx()
+        .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    if escape || modal.should_close() {
+        allow = Some(false);
+    }
+    if allow.is_some() {
+        ui.ctx().input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+        });
+    }
+    allow
+}
+
 /// Stable id of a control of the first question about agent tabs: `chat`,
 /// `terminal`, or `cancel` for closing it without an answer.
 pub fn mode_question_action_id(action: &str) -> egui::Id {
@@ -10136,6 +10244,97 @@ mod tests {
     use std::sync::MutexGuard;
 
     static APP_PATH_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn the_outside_prompt_shows_the_folder_and_answers_allow_cancel_and_escape() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let prompt = crate::outside::OutsidePrompt {
+            path: "/srv/outside/pic.png".to_owned(),
+            folder: "/srv/outside".to_owned(),
+            server: Some("workshop".to_owned()),
+            pending: crate::outside::OutsidePending::LocalOpen {
+                path: "/srv/outside/pic.png".into(),
+                folder: "/srv/outside".into(),
+                line: None,
+            },
+        };
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>| {
+            time += 0.05;
+            let input = egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut answer = None;
+            let mut output = ctx.run_ui(input, |ui| {
+                answer = outside_prompt_ui(ui, &prompt, "pane");
+            });
+            output.textures_delta.clear();
+            (answer, output)
+        };
+        let texts = |output: &egui::FullOutput| {
+            fn find(shape: &egui::Shape, found: &mut Vec<String>) {
+                match shape {
+                    egui::Shape::Text(text) => found.push(text.galley.job.text.clone()),
+                    egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| find(shape, found)),
+                    _ => {}
+                }
+            }
+            let mut found = Vec::new();
+            for clipped in &output.shapes {
+                find(&clipped.shape, &mut found);
+            }
+            found
+        };
+        let allow = outside_prompt_action_id("pane", "allow");
+        let cancel = outside_prompt_action_id("pane", "cancel");
+        let first = frame(Vec::new());
+        assert!(first.0.is_none());
+        let second = frame(Vec::new());
+        assert!(second.0.is_none());
+        assert!(ctx.memory(|memory| memory.has_focus(allow)), "Allow has focus");
+        let shown = texts(&second.1).join(" ");
+        assert!(shown.contains("pic.png") && shown.contains("/srv/outside"));
+        assert!(shown.contains("workshop"), "a server folder names the server");
+
+        let press = |at: egui::Pos2, pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let cancel_at = ctx.read_response(cancel).unwrap().rect.center();
+        frame(vec![
+            egui::Event::PointerMoved(cancel_at),
+            press(cancel_at, true),
+        ]);
+        let cancelled = frame(vec![press(cancel_at, false)]);
+        assert_eq!(cancelled.0, Some(false));
+
+        frame(Vec::new());
+        let allow_at = ctx.read_response(allow).unwrap().rect.center();
+        frame(vec![
+            egui::Event::PointerMoved(allow_at),
+            press(allow_at, true),
+        ]);
+        let allowed = frame(vec![press(allow_at, false)]);
+        assert_eq!(allowed.0, Some(true));
+
+        let escaped = frame(vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert_eq!(escaped.0, Some(false));
+    }
 
     #[test]
     fn uninstalling_the_browser_takes_a_deliberate_second_click() {

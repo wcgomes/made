@@ -2208,6 +2208,28 @@ impl ExplorerPane {
         self.pending_line = Some((path, line));
     }
 
+    /// Grant `root` read-only for previews of this pane and its open file.
+    pub(crate) fn allow_read_root(&mut self, root: &Path) -> bool {
+        self.tree
+            .as_mut()
+            .is_some_and(|tree| tree.add_read_root(root).is_ok())
+    }
+
+    /// Whether a canonical path is inside the pane's writable roots.
+    pub(crate) fn can_write_path(&self, canonical: &Path) -> bool {
+        self.tree
+            .as_ref()
+            .is_some_and(|tree| tree.path_guard().contains(canonical))
+    }
+
+    /// Whether a canonical path is inside the pane's writable or read-only
+    /// roots.
+    pub(crate) fn can_read_path(&self, canonical: &Path) -> bool {
+        self.tree
+            .as_ref()
+            .is_some_and(|tree| tree.path_guard().contains_read(canonical))
+    }
+
     /// Open a conflicted file from `Merge Changes`: a Markdown or HTML file
     /// opens in `Source`, where its conflict markers are.
     pub fn open_conflicted_preview(&mut self, path: PathBuf) {
@@ -4259,6 +4281,7 @@ impl ExplorerPane {
                 self.pending_anchor = None;
             }
         }
+        let mut read_only_line = None;
         if let Some((path, line)) = self.pending_line.clone() {
             let ready = self.file.as_mut().is_some_and(|file| {
                 let editing = file
@@ -4272,6 +4295,14 @@ impl ExplorerPane {
             if ready {
                 self.pending_line = None;
                 self.set_doc_mode(DocMode::Source);
+            } else if self.preview.document.is_some()
+                && self.file.as_ref().is_some_and(|file| {
+                    file.unsaved.path() == path.as_path() && file.editing.is_none()
+                })
+            {
+                self.pending_line = None;
+                self.set_doc_mode(DocMode::Source);
+                read_only_line = Some(line);
             }
         }
         let mut link_out = None;
@@ -4322,6 +4353,7 @@ impl ExplorerPane {
                 file_size,
                 read_only_label,
                 interactive,
+                read_only_line,
                 paste: &paste,
                 notice,
                 media,
@@ -5719,6 +5751,7 @@ pub(crate) fn preview_card_ui(
             file_size: None,
             read_only_label: true,
             interactive: true,
+            read_only_line: None,
             paste: &paste,
             notice: None,
             media: None,
@@ -5741,6 +5774,8 @@ pub(crate) struct FileViewCard<'a> {
     pub(crate) read_only_label: bool,
     /// `false` while a dialog owns the keyboard.
     pub(crate) interactive: bool,
+    /// A read-only text file opens scrolled to this line.
+    pub(crate) read_only_line: Option<usize>,
     pub(crate) paste: &'a dyn Fn() -> Option<String>,
     /// A state of the document that needs the user's attention.
     pub(crate) notice: Option<&'a Notice>,
@@ -5816,6 +5851,7 @@ pub(crate) fn file_view_card_ui(
         file_size,
         read_only_label,
         interactive,
+        read_only_line,
         paste,
         notice,
         mut media,
@@ -6136,10 +6172,13 @@ pub(crate) fn file_view_card_ui(
                     FileViewMode::ReadOnly => preview_code_ui(
                         &mut body,
                         document,
-                        &focus_response,
-                        ids.focus.with("code-menu"),
-                        has_path,
-                        interactive,
+                        CodeView {
+                            anchor_response: &focus_response,
+                            menu_id: ids.focus.with("code-menu"),
+                            has_path,
+                            interactive,
+                            line: read_only_line,
+                        },
                         &mut result,
                     ),
                     FileViewMode::Empty => {
@@ -6248,10 +6287,13 @@ pub(crate) fn file_view_card_ui(
         FileViewMode::ReadOnly => preview_code_ui(
             &mut body,
             document,
-            &focus_response,
-            ids.focus.with("code-menu"),
-            has_path,
-            interactive,
+            CodeView {
+                anchor_response: &focus_response,
+                menu_id: ids.focus.with("code-menu"),
+                has_path,
+                interactive,
+                line: read_only_line,
+            },
             &mut result,
         ),
     }
@@ -7150,15 +7192,27 @@ fn file_view_surface_context_menu(
     });
 }
 
-fn preview_code_ui(
-    ui: &mut Ui,
-    document: &PreviewDocument,
-    anchor_response: &egui::Response,
+struct CodeView<'a> {
+    anchor_response: &'a egui::Response,
     menu_id: egui::Id,
     has_path: bool,
     interactive: bool,
+    line: Option<usize>,
+}
+
+fn preview_code_ui(
+    ui: &mut Ui,
+    document: &PreviewDocument,
+    view: CodeView<'_>,
     result: &mut PreviewCardResult,
 ) {
+    let CodeView {
+        anchor_response,
+        menu_id,
+        has_path,
+        interactive,
+        line,
+    } = view;
     let body_rect = ui.available_rect_before_wrap();
     if body_rect.width() <= GUTTER_WIDTH || body_rect.height() <= 0.0 {
         return;
@@ -7182,8 +7236,14 @@ fn preview_code_ui(
     // `ROW_HEIGHT`, kept numbering lines. And the offset the scroll area returns
     // after the frame is one scroll step ahead of the rows painted in it, so
     // the gutter drifted from the text while scrolling.
-    let output = ScrollArea::both()
-        .id_salt("made-preview-code")
+    let scroll = ScrollArea::both().id_salt("made-preview-code");
+    let scroll = match line {
+        Some(line) => scroll.vertical_scroll_offset(
+            (line.saturating_sub(1) as f32 * ROW_HEIGHT).max(0.0),
+        ),
+        None => scroll,
+    };
+    let output = scroll
         .auto_shrink([false, false])
         .show_viewport(&mut code_ui, |ui, viewport| {
             let total = document.lines.len();
@@ -11967,6 +12027,7 @@ mod tests {
                     file_size: None,
                     read_only_label: true,
                     interactive: true,
+                    read_only_line: None,
                     paste: &|| None,
                     notice: None,
                     media: None,

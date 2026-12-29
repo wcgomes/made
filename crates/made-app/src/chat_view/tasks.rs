@@ -13,7 +13,7 @@ use super::item::{
     fill_output, last_line, lines_height, paint_lines, paint_state, row_button, scroll_by_keyboard,
     Cx, Doc,
 };
-use super::kit::{self, icon_button, Button, Kind};
+use super::kit::{self, icon_button};
 use super::list::{Now, Source, Thread, COLUMN, SIDE};
 use super::text_block::{Style, TextBlock};
 use super::{words, ChatIntent};
@@ -30,6 +30,9 @@ const ROWS: f32 = 10.5;
 const PANEL: f32 = 640.0;
 /// Least room in a row for what a task does: before that its model gives way.
 const DOES: f32 = 110.0;
+/// Sample of the widest duration the column holds, so a counter growing from
+/// seconds to minutes or hours never moves the model beside it.
+const COUNT_SAMPLE: &str = "99 h 59 min";
 /// How long the pointer rests before the panel opens, and how long it may be
 /// away before that closes.
 const REST: f64 = 0.25;
@@ -274,12 +277,13 @@ pub(super) fn show_card(ui: &Ui, rect: Rect, id: Id, task: &Task, cx: &mut Cx<'_
     let quiet = theme::TEXT_TERTIARY;
     let chevron = egui::pos2(rect.right() - 25.0, center);
     paint_line_icon(ui.painter(), chevron, 16.0, LineIcon::ChevronRight, quiet);
-    let right = egui::pos2(rect.right() - 51.0, center);
-    let begins = kit::text_before(ui, right, &told_short(ui, task), kit::font(12.5), quiet);
-    let mark = egui::pos2((right.x - 61.0).min(begins - 16.0), center);
+    let mark = egui::pos2(rect.right() - 51.0, center);
     paint_state(ui, mark, state(task.state));
+    let words = told_short(ui, task);
+    let right = egui::pos2(mark.x - 16.0, center);
+    let begins = kit::text_before(ui, right, &words, kit::font(12.5), quiet);
     let left = rect.left() + 58.0;
-    let room = mark.x - 16.0 - left;
+    let room = (if words.is_empty() { begins } else { begins - 16.0 }) - left;
     let mut below = Vec::new();
     match &task.kind {
         TaskKind::Subagent => {
@@ -745,12 +749,24 @@ impl Panel {
             if can_stop(task) {
                 self.show_stop(ui, rect, id, task, cx);
             }
-            let quiet = theme::TEXT_TERTIARY;
-            let words = told_short(ui, task);
-            let begins = kit::text_before(ui, right, &words, kit::font(12.5), quiet);
-            let mark = (right.x - 54.0).min(begins - 14.0);
+            let mark = right.x - 9.0;
             paint_state(ui, egui::pos2(mark, center), state(task.state));
-            right.x = mark - 8.0;
+            let quiet = theme::TEXT_TERTIARY;
+            let font = kit::font(12.5);
+            let words = told_short(ui, task);
+            let count = ui
+                .painter()
+                .layout_no_wrap(words.clone(), font.clone(), quiet)
+                .size()
+                .x
+                .max(
+                    ui.painter()
+                        .layout_no_wrap(COUNT_SAMPLE.to_owned(), font.clone(), quiet)
+                        .size()
+                        .x,
+                );
+            kit::text_before(ui, egui::pos2(mark - 14.0, center), &words, font, quiet);
+            right.x = mark - 14.0 - count - 8.0;
         }
         let icon = if is_subagent(task) {
             LineIcon::Agent
@@ -1278,6 +1294,7 @@ impl OpenTask {
             name: words::task_title(task),
             color: color(task),
             takes: task.takes_messages,
+            can_stop: can_stop(task),
         })
     }
 
@@ -1675,7 +1692,7 @@ fn show_bar(
     // The corner belongs to the tab.
     let right = column.right().min(rect.right() - cx.corner_width);
     let mut right = egui::pos2(right, center);
-    if !can_stop(task) {
+    if !can_stop(task) || !matches!(task.kind, TaskKind::Command(_)) {
         *asked = None;
     } else if let Some((since, wide)) = *asked {
         let (begins, answer) = show_question(ui, right, wide, base, since, cx);
@@ -1690,32 +1707,47 @@ fn show_bar(
         }
         right.x = begins - 12.0;
     } else {
-        let button = Button::new("Stop", Kind::Soft);
-        let (end, pressed) = button.before(ui, right, base.with("stop"), cx);
+        let size = egui::Vec2::splat(32.0);
+        let rect = Rect::from_min_size(
+            egui::pos2(right.x - size.x, center - size.y / 2.0),
+            size,
+        );
+        let pressed = super::composer::stop_button(
+            ui,
+            rect,
+            base.with("stop"),
+            "Stop",
+            true,
+            cx,
+        );
         if pressed {
-            *asked = Some((cx.now, right.x - end));
+            *asked = Some((cx.now, right.x - rect.left()));
             if by_key(ui.ctx()) {
                 ui.memory_mut(|memory| memory.request_focus(base.with("confirm")));
             }
             ui.ctx().request_repaint();
         }
-        right.x = end - 12.0;
+        right.x = rect.left() - 12.0;
     }
     let quiet = theme::TEXT_TERTIARY;
     let words = told_short(ui, task);
-    right.x = kit::text_before(ui, right, &words, kit::font(12.5), quiet);
-    if !words.is_empty() {
-        right.x -= 9.0;
-    }
-    right.x -= 7.0;
-    paint_state(ui, right, state(task.state));
+    let mark = egui::pos2(right.x - 9.0, center);
+    paint_state(ui, mark, state(task.state));
+    let begins = kit::text_before(
+        ui,
+        egui::pos2(mark.x - 16.0, center),
+        &words,
+        kit::font(12.5),
+        quiet,
+    );
+    let name_right = if words.is_empty() { mark.x } else { begins };
     let tile = Rect::from_center_size(
         egui::pos2(column.left() + 57.0, center),
         egui::Vec2::splat(30.0),
     );
     paint_tile(ui, tile, task);
     let left = egui::pos2(column.left() + 83.0, center);
-    let room = right.x - 16.0 - left.x;
+    let room = name_right - 16.0 - left.x;
     paint_name(ui, left, task, room);
     let place = Rect::from_min_size(
         egui::pos2(left.x, bar.top()),

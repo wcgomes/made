@@ -648,7 +648,7 @@ An agent tab that Made opened on an SSH server MUST have both modes and the swit
 
 The remembered choice of mode (CV-02) MUST hold for tabs on servers too. The question about a folder (CV-11) MUST name the server, and its answer MUST hold for that server alone. A companion that cannot run the chat MUST leave the terminal working and give the reason in the tooltip of the disabled switch; a new tab then opens in terminal mode without changing the remembered choice.
 
-Files, images and artifacts that the chat names MUST be those of the server, read only under the guards of SSH-03, and MUST open in Made's remote preview. One that these guards refuse MUST stay named and say that it cannot be shown. A page that the agent made opens as the tab's browser on that server allows.
+Files, images and artifacts that the chat names MUST be those of the server, read only under the guards of SSH-03, and MUST open in Made's remote preview. An existing file outside the current remote root MUST follow `Read-only files outside the workspace` using the server's own TUI root folders, the per-server folder memory and the gated read-only companion grant; a path that the guards refuse or a companion without the read-only outside capability MUST stay named and say that it cannot be shown. A page that the agent made opens as the tab's browser on that server allows.
 
 While the connection is lost, the conversation MUST stay readable, sending and answering MUST be unavailable, what the user writes MUST be kept, and the agent MUST go on with its answer. After the reconnect the chat MUST show everything that happened meanwhile, each item once and in order; what is more than the server keeps for it (32 MB) MUST be told, and shown once the agent is at rest. A request that still waits MUST be answerable. An answer to a request, a message or a stop MUST reach the agent at most once. When the session on the server is gone, the chat MUST say so and offer to open the stored conversation again.
 
@@ -669,6 +669,11 @@ A switch in an SSH tab MUST keep the tab's connection, and MUST follow CV-03. Cl
 - When the connection breaks and returns within the time of SSH-07
 - Then the whole answer is there, no text is missing or doubled, and the agent was not interrupted
 
+#### Scenario: Outside file in a server chat
+- Given an SSH chat names an existing PNG in an allowed or known TUI server folder, and another in an unremembered outside folder
+- When the user activates each and allows the second folder
+- Then the first opens read-only in the remote file view, the second asks and opens read-only after Allow, a later file in that folder opens without asking on that server, and no server file is written
+
 #### Scenario: Permission asked while disconnected
 - Given a connection that broke before the agent asked for permission
 - When it returns
@@ -688,3 +693,17 @@ A switch in an SSH tab MUST keep the tab's connection, and MUST follow CV-03. Cl
 - Given an SSH chat whose agent process does not react
 - When the user stops and closes it while connected
 - Then that process and its children have ended on the server within 5 seconds, and other tabs of the server go on
+
+### Requirement: Codex chat title fallback
+
+When a Codex chat opens a new or stored thread, the conversation title MUST be the thread's non-empty `name`, else its non-empty `preview` (the first user message), and a later `thread/name/updated` notification MUST replace it. The title remains sanitized and bounded like every workspace tab label. This matches the Codex terminal tab and recent-session row title fallback.
+
+#### Scenario: Codex thread without generated name shows its first prompt
+- Given a Codex thread whose app-server reply has no `name` and has a non-empty `preview`
+- When the thread opens in Made's chat mode
+- Then the tab title uses the preview text instead of falling back to the catalog label `Codex`
+
+#### Scenario: Codex name update replaces the preview
+- Given a Codex chat tab showing the preview fallback
+- When Codex reports `thread/name/updated` with a new non-empty thread name
+- Then the tab title and tooltip show the new name

@@ -203,6 +203,8 @@ pub struct RemoteFeatures {
     pub document_image: bool,
     /// Resolving a relative link of a rendered document.
     pub link_resolve: bool,
+    /// Reading outside the root read-only with an explicit folder grant.
+    pub outside_read: bool,
     /// The sync operations of the git sync strip and the counts they show.
     pub sync: bool,
 }
@@ -220,6 +222,7 @@ impl RemoteFeatures {
             git_history: capabilities.git_history,
             document_image: capabilities.document_image,
             link_resolve: capabilities.link_resolve,
+            outside_read: capabilities.outside_read,
             sync: capabilities.sync,
         }
     }
@@ -478,6 +481,35 @@ fn child_path(folder: &RemotePath, name: &[u8]) -> Option<RemotePath> {
     RemotePath::new(bytes).ok()
 }
 
+/// The path a relative link of `document` names lexically, for finding the
+/// allowed read-only folder of its target.
+fn link_candidate(root: &RemotePath, document: &RemotePath, target: &LinkBytes) -> Option<RemotePath> {
+    let written = target.as_bytes();
+    let base = if written.starts_with(b"/") {
+        root.clone()
+    } else {
+        remote_parent(document)?
+    };
+    let mut names: Vec<Vec<u8>> = base
+        .as_bytes()
+        .split(|byte| *byte == b'/')
+        .filter(|name| !name.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect();
+    for part in written.split(|byte| *byte == b'/') {
+        match part {
+            b"" | b"." => {}
+            b".." => {
+                names.pop()?;
+            }
+            name => names.push(name.to_vec()),
+        }
+    }
+    let mut bytes = b"/".to_vec();
+    bytes.extend_from_slice(&names.join(&b'/'));
+    RemotePath::new(bytes).ok()
+}
+
 fn parent_path(path: &RemotePath) -> Option<RemotePath> {
     let bytes = path.as_bytes();
     let cut = bytes.iter().rposition(|byte| *byte == b'/')?;
@@ -580,8 +612,8 @@ fn action_kind(operation: &Operation) -> Option<ActionKind> {
 fn action_failure(operation: &Operation, code: ErrorCode) -> Option<ActionFailure> {
     let kind = action_kind(operation)?;
     let (path, save_id) = match operation {
-        Operation::DocumentOpen { path }
-        | Operation::MediaRead { path }
+        Operation::DocumentOpen { path, .. }
+        | Operation::MediaRead { path, .. }
         | Operation::DocumentImageRead { document: path, .. }
         | Operation::LinkResolve { document: path, .. } => (Some(path.clone()), None),
         Operation::SaveBegin { save_id, .. }
@@ -807,6 +839,10 @@ pub struct RemoteWorkspace {
     outbox: VecDeque<WireEnvelope>,
     projection: WorkspaceProjection,
     launch: RemotePath,
+    /// Folders the user or the server's TUI roots allow read-only this
+    /// session. Read operations outside the root carry the matching folder as
+    /// their grant; writes never use these.
+    read_roots: Vec<RemotePath>,
     /// The launch folder was gone when the tab opened.
     launch_missing: bool,
     /// Where the program was started instead. Being there is not a navigation:
@@ -1086,6 +1122,7 @@ impl RemoteWorkspace {
             link_on_wire: None,
             discards: DiscardJobs::default(),
             shell: None,
+            read_roots: Vec::new(),
             launch_missing: false,
             stand_in: None,
             selection: None,
@@ -1263,14 +1300,22 @@ impl RemoteWorkspace {
         request.validate_request(&self.root, grant)?;
         match &request.operation {
             Operation::List { path }
-            | Operation::Preview { path }
-            | Operation::Refresh { path }
             | Operation::Watch { path }
             | Operation::WatchDir { path }
             | Operation::UnwatchDir { path }
-            | Operation::Rescan { path }
-            | Operation::DocumentOpen { path }
-            | Operation::MediaRead { path } => self.check_tree_path(path)?,
+            | Operation::Rescan { path } => self.check_tree_path(path)?,
+            Operation::Preview { path, grant }
+            | Operation::Refresh { path, grant }
+            | Operation::DocumentOpen { path, grant }
+            | Operation::MediaRead { path, grant }
+                if grant.is_none() =>
+            {
+                self.check_tree_path(path)?;
+            }
+            Operation::Preview { .. }
+            | Operation::Refresh { .. }
+            | Operation::DocumentOpen { .. }
+            | Operation::MediaRead { .. } => {}
             _ => {}
         }
         if matches!(
@@ -1364,18 +1409,82 @@ impl RemoteWorkspace {
         }
     }
 
+    /// Replace the read-only outside roots from the server's TUI list and the
+    /// folder choices remembered for this session.
+    pub fn set_read_roots(&mut self, roots: Vec<RemotePath>) {
+        self.read_roots = roots;
+    }
+
+    /// Add one more folder allowed read-only for this Made session.
+    pub fn add_read_root(&mut self, root: RemotePath) {
+        if !self.read_roots.contains(&root) {
+            self.read_roots.push(root);
+        }
+    }
+
+    /// Add several read-only outside roots, ignoring duplicates.
+    pub fn add_read_roots(&mut self, roots: impl IntoIterator<Item = RemotePath>) {
+        for root in roots {
+            self.add_read_root(root);
+        }
+    }
+
+    /// The read-only outside roots currently allowed for this tab.
+    pub fn read_roots(&self) -> &[RemotePath] {
+        &self.read_roots
+    }
+
+    /// Whether the helper can read outside the root with an explicit grant.
+    pub fn outside_read(&self) -> bool {
+        self.features
+            .is_some_and(|features| features.outside_read)
+    }
+
+    /// The folder grant that allows reading `path` read-only outside the
+    /// current root, choosing the most specific match.
+    pub fn read_grant_for(&self, path: &RemotePath) -> Option<RemotePath> {
+        if !self
+            .features
+            .is_some_and(|features| features.outside_read)
+        {
+            return None;
+        }
+        self.read_roots
+            .iter()
+            .filter(|root| path != *root && path.is_within(root))
+            .max_by_key(|root| root.as_bytes().len())
+            .cloned()
+    }
+
+    /// The grant that lets a rendered document read or follow `target`: the
+    /// folder of the document when it is outside the root, or the allowed
+    /// folder of the target when the document is inside the root.
+    fn link_grant(&self, document: &RemotePath, target: &LinkBytes) -> Option<RemotePath> {
+        link_candidate(&self.root, document, target)
+            .and_then(|candidate| self.read_grant_for(&candidate))
+            .or_else(|| self.read_grant_for(document))
+    }
+
+    /// Whether `path` can be read: inside the current root or an allowed
+    /// read-only folder.
+    pub fn can_read(&self, path: &RemotePath) -> bool {
+        self.check_tree_path(path).is_ok() || self.read_grant_for(path).is_some()
+    }
+
     /// Read a document for editing, with the version the server stamps on it.
     pub fn open_document(&mut self, path: RemotePath) -> Result<u64, ActionError> {
         self.gate(|features| features.editing)?;
+        let grant = self.read_grant_for(&path);
         self.cancel_where(|p| matches!(p.request.operation, Operation::DocumentOpen { .. }))?;
-        self.enqueue_action(Operation::DocumentOpen { path })
+        self.enqueue_action(Operation::DocumentOpen { path, grant })
     }
 
     /// Read the bytes of an image, SVG or font; decoding stays on this side.
     pub fn read_media(&mut self, path: RemotePath) -> Result<u64, ActionError> {
         self.gate(|features| features.media)?;
+        let grant = self.read_grant_for(&path);
         self.cancel_where(|p| matches!(p.request.operation, Operation::MediaRead { .. }))?;
-        self.enqueue_action(Operation::MediaRead { path })
+        self.enqueue_action(Operation::MediaRead { path, grant })
     }
 
     /// Read the local image `target` of a rendered document, as written, inside
@@ -1387,10 +1496,12 @@ impl RemoteWorkspace {
         owner: Option<OwningRoot>,
     ) -> Result<u64, ActionError> {
         self.gate(|features| features.document_image)?;
+        let grant = self.link_grant(&document, &target);
         self.enqueue_action(Operation::DocumentImageRead {
             document,
             target,
             owner,
+            grant,
         })
     }
 
@@ -1431,10 +1542,12 @@ impl RemoteWorkspace {
             owner,
             ..
         } = job.request.clone();
+        let grant = self.link_grant(&document, &target);
         let sent = self.enqueue_action(Operation::LinkResolve {
             document,
             target,
             owner,
+            grant,
         });
         match sent {
             Ok(id) => {
@@ -2780,6 +2893,7 @@ impl RemoteWorkspace {
             document,
             target,
             owner,
+            ..
         } = asked
         else {
             return Err(ProtocolError::UnexpectedResponse);
@@ -2797,7 +2911,9 @@ impl RemoteWorkspace {
         };
         let root = owner.as_ref().map_or(&self.root, |owner| &owner.path);
         let inside = match &answer {
-            LinkAnswer::File { path } | LinkAnswer::Folder { path } => path.is_within(root),
+            LinkAnswer::File { path } | LinkAnswer::Folder { path } => {
+                path.is_within(root) || self.read_grant_for(path).is_some()
+            }
             LinkAnswer::OutsideRoot | LinkAnswer::Missing | LinkAnswer::Unsupported => true,
         };
         if &answered != document || &answered_target != target || !inside {
@@ -3651,7 +3767,10 @@ impl RemoteWorkspace {
         Ok(())
     }
     pub fn open_preview(&mut self, path: RemotePath) -> Result<u64, ProtocolError> {
-        self.check_tree_path(&path)?;
+        let grant = self.read_grant_for(&path);
+        if grant.is_none() {
+            self.check_tree_path(&path)?;
+        }
         self.open_file = None;
         self.drop_document_requests();
         self.cancel_where(|p| {
@@ -3661,7 +3780,10 @@ impl RemoteWorkspace {
             )
         })?;
         let id = self.enqueue(
-            Operation::Preview { path: path.clone() },
+            Operation::Preview {
+                path: path.clone(),
+                grant,
+            },
             None,
             Purpose::User,
         )?;
@@ -3737,13 +3859,14 @@ impl RemoteWorkspace {
         if self.open_file.as_ref() == Some(&path) {
             self.read_file_content(&path);
         }
+        let grant = self.read_grant_for(&path);
         self.cancel_where(|p| {
             matches!(
                 p.request.operation,
                 Operation::Preview { .. } | Operation::Refresh { .. }
             )
         })?;
-        let id = self.enqueue(Operation::Refresh { path }, None, Purpose::User)?;
+        let id = self.enqueue(Operation::Refresh { path, grant }, None, Purpose::User)?;
         self.preview_dirty = false;
         self.preview_unverified = false;
         self.preview_requested = Some(Instant::now());

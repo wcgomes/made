@@ -66,6 +66,32 @@ fn enter_that_ends_a_composition_does_not_send() {
 }
 
 #[test]
+fn the_field_grows_without_moving_the_controls() {
+    let mut bench = ready();
+    bench.frames(3);
+    let model = |bench: &Bench| bench.control("Model: Large 5").unwrap().rect;
+    let field = |bench: &Bench| bench.control("Message Agent").unwrap().rect;
+    let (was_model, mut was_field) = (model(&bench), field(&bench));
+    bench.view.insert_text("a\nb");
+    for frame in 0..8 {
+        bench.frame(Vec::new());
+        let now_model = model(&bench);
+        let now_field = field(&bench);
+        assert_eq!(
+            (now_model.top(), now_model.left()),
+            (was_model.top(), was_model.left()),
+            "the model control stays still"
+        );
+        if frame == 0 {
+            assert!(now_field.top() < was_field.top(), "the field grew");
+            was_field = now_field;
+        } else {
+            assert_eq!(now_field, was_field, "the field settles in one frame");
+        }
+    }
+}
+
+#[test]
 fn the_field_grows_and_then_scrolls() {
     let mut bench = ready();
     let field = |bench: &Bench| bench.at("Large 5").top();

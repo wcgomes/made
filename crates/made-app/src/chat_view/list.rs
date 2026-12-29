@@ -127,6 +127,13 @@ struct Placed {
     top: f32,
 }
 
+/// The viewport of the list this frame and whether it stayed where it was.
+#[derive(Clone, Copy)]
+struct Viewport {
+    top: f32,
+    same: bool,
+}
+
 /// When an item was sent or finished, and for the last answer to a message
 /// how long the agent took and with what. Also the seconds until these words change.
 fn when(items: &VecDeque<Item>, index: usize, works: bool) -> Option<(String, u64)> {
@@ -208,7 +215,7 @@ pub(super) struct Thread {
     /// The end was on screen in the last frame.
     at_end: bool,
     glide: Option<Glide>,
-    /// Where the last item was in the last frame.
+    /// Where the last item was on screen in the last frame.
     last: Option<(ItemId, f32)>,
     /// Something new came below the visible part.
     unseen: bool,
@@ -220,6 +227,8 @@ pub(super) struct Thread {
     grip: Option<f32>,
     /// How far below its place the end was in the last frame.
     past: f32,
+    /// The top and height of the viewport last frame.
+    view: Option<(f32, f32)>,
     frame: u64,
     boxes: Vec<Rect>,
     /// The last item with steps, and whether it is on screen.
@@ -252,6 +261,7 @@ impl Default for Thread {
             mark: None,
             grip: None,
             past: 0.0,
+            view: None,
             frame: 0,
             boxes: Vec::new(),
             steps: None,
@@ -836,7 +846,11 @@ impl Thread {
             Older::No => TOP,
             _ => TOP_OLDER,
         };
-        let placed = self.place_all(ui, source, top_room, moves, cx);
+        let view = (rect.top(), rect.height());
+        let same = self.view == Some(view);
+        self.view = Some(view);
+        let viewport = Viewport { top: view.0, same };
+        let placed = self.place_all(ui, source, top_room, moves, viewport, cx);
         let column = Pos2::new(left, rect.top());
         self.steps_seen = placed.iter().any(|item| {
             let bottom = item.top + self.rows[item.index].height;
@@ -865,6 +879,7 @@ impl Thread {
         source: &Source<'_>,
         top_room: f32,
         moves: bool,
+        viewport: Viewport,
         cx: &mut Cx<'_>,
     ) -> Vec<Placed> {
         let mut placed = Vec::new();
@@ -897,7 +912,7 @@ impl Thread {
                 placed = self.place(ui, source, top_room, cx);
                 self.glide = None;
             } else {
-                let past = self.glide(ui, &placed, moves, cx);
+                let past = self.glide(ui, &placed, moves, viewport, cx);
                 for item in &mut placed {
                     item.top += past;
                 }
@@ -914,14 +929,22 @@ impl Thread {
         self.last = placed
             .last()
             .filter(|_| self.follow)
-            .map(|last| (self.rows[last.index].id.clone(), last.top));
+            .map(|last| (self.rows[last.index].id.clone(), viewport.top + last.top));
         placed
     }
 
     /// How far below its place the end still is.
-    fn glide(&mut self, ui: &Ui, placed: &[Placed], moves: bool, cx: &Cx<'_>) -> f32 {
-        if !moves {
+    fn glide(
+        &mut self,
+        ui: &Ui,
+        placed: &[Placed],
+        moves: bool,
+        viewport: Viewport,
+        cx: &Cx<'_>,
+    ) -> f32 {
+        if !moves || !viewport.same {
             self.glide = None;
+            self.past = 0.0;
             return 0.0;
         }
         let left = self.glide.as_ref().map_or(0.0, |glide| {
@@ -930,7 +953,7 @@ impl Thread {
         });
         let grown = self.last.as_ref().and_then(|(id, top)| {
             let now = placed.iter().find(|item| self.rows[item.index].id == *id)?;
-            Some(top - now.top)
+            Some(top - (viewport.top + now.top))
         });
         let shown = if self.glide.is_some() { self.past } else { 0.0 };
         let past = match grown {

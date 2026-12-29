@@ -92,6 +92,49 @@ fn nothing_is_sent_while_the_server_is_away() {
     assert!(matches!(bench.taken()[..], [Action::Prompt { .. }]));
 }
 
+#[test]
+fn local_chat_files_are_read_only_when_the_folder_is_allowed() {
+    let base: PathBuf = if cfg!(unix) {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let temp = tempfile::tempdir_in(&base).unwrap();
+    let root = temp.path().join("root");
+    let outside = temp.path().join("outside");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let inside = root.join("in.png");
+    let outside_png = outside.join("out.png");
+    let outside_html = outside.join("page.html");
+    std::fs::write(&inside, b"in").unwrap();
+    std::fs::write(&outside_png, b"out").unwrap();
+    std::fs::write(&outside_html, b"page").unwrap();
+    let shared = crate::tab_mode::TabModes::default();
+    let files = crate::chat_view::LocalFiles::new(root.clone(), shared.clone());
+    let looks = files
+        .look(&[inside.clone(), outside_png.clone(), outside_html.clone()])
+        .unwrap();
+    assert!(matches!(looks[0], FileLook::Here(2, _)));
+    assert_eq!(looks[1], FileLook::Refused, "outside images wait for Allow");
+    assert!(
+        matches!(looks[2], FileLook::Here(4, _)),
+        "a named page stays a page; opening it asks"
+    );
+    assert_eq!(files.read(&inside), Some(b"in".to_vec()));
+    assert_eq!(files.read(&outside_png), None);
+    assert_eq!(files.read(&outside_html), None);
+
+    let folder = outside.canonicalize().unwrap();
+    shared.remember_outside_local(&folder, true);
+    let allowed = crate::chat_view::LocalFiles::new(root, shared);
+    assert!(matches!(
+        allowed.look(std::slice::from_ref(&outside_png)).unwrap()[0],
+        FileLook::Here(3, _)
+    ));
+    assert_eq!(allowed.read(&outside_png), Some(b"out".to_vec()));
+}
+
 /// CV-20, `Permission asked while disconnected`.
 #[test]
 fn a_request_is_answered_only_while_the_server_is_there() {

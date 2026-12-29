@@ -18,6 +18,17 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// A path resolved for reading and whether it lies outside the writable roots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadTarget {
+    /// Canonical path of the target.
+    pub path: PathBuf,
+    /// The target is only readable: it is not inside the active root or an
+    /// explicitly granted writable root.
+    pub read_only: bool,
+}
 
 /// Typed path resolution failure.
 #[derive(Debug)]
@@ -97,6 +108,10 @@ impl Error for PathError {
 pub struct PathGuard {
     root: PathBuf,
     granted_roots: Vec<PathBuf>,
+    /// Shared read-only roots added after construction. Clones of one guard
+    /// (preview reloader, media view, rendered document reader) see the same
+    /// grants; `resolve_existing` and `resolve_for_create` never consult them.
+    read_roots: Arc<Mutex<Vec<PathBuf>>>,
 }
 
 impl PathGuard {
@@ -116,6 +131,7 @@ impl PathGuard {
         Ok(Self {
             root,
             granted_roots: Vec::new(),
+            read_roots: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -150,6 +166,159 @@ impl PathGuard {
         Ok(canonical)
     }
 
+    /// Grants an explicit folder for read-only previews until the guard is
+    /// dropped. Unlike [`Self::add_granted_root`], reads and writes through
+    /// `resolve_existing`/`resolve_for_create` stay confined to the writable
+    /// roots. The root is canonicalized and must be an existing, readable
+    /// directory.
+    pub fn add_read_root(&self, root: impl AsRef<Path>) -> Result<PathBuf, PathError> {
+        let requested = root.as_ref().to_path_buf();
+        let canonical = canonicalize_root(&requested)?;
+        let mut roots = self
+            .read_roots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if canonical != self.root
+            && !self.granted_roots.contains(&canonical)
+            && !roots.contains(&canonical)
+        {
+            roots.push(canonical.clone());
+        }
+        Ok(canonical)
+    }
+
+    /// A guard with the same writable roots but its own empty read-only
+    /// grants. Used when one request's read-only grant must not leak into
+    /// another.
+    #[must_use]
+    pub fn detached(&self) -> Self {
+        Self {
+            root: self.root.clone(),
+            granted_roots: self.granted_roots.clone(),
+            read_roots: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Returns the canonical read-only roots added to this guard.
+    #[must_use]
+    pub fn read_roots(&self) -> Vec<PathBuf> {
+        self.read_roots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Returns `true` when `path` is inside any root this guard can read:
+    /// the writable roots and the read-only roots.
+    #[must_use]
+    pub fn contains_read(&self, path: &Path) -> bool {
+        if !valid_canonical_path(path) {
+            return false;
+        }
+        self.allowed_roots().any(|root| under(path, root))
+            || self
+                .read_roots
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .any(|root| under(path, root))
+    }
+
+    /// Resolves an existing path for reading, allowing read-only roots added
+    /// by [`Self::add_read_root`]. The result says whether the target is
+    /// outside the writable roots.
+    pub fn resolve_read_existing(&self, path: impl AsRef<Path>) -> Result<ReadTarget, PathError> {
+        let requested = self.absolute_target(path.as_ref());
+        reject_parent_components(&requested)?;
+        let canonical =
+            fs::canonicalize(&requested).map_err(|error| target_error(&requested, error))?;
+        if let Some(read_only) = self.read_only_for(&canonical) {
+            Ok(ReadTarget {
+                path: canonical,
+                read_only,
+            })
+        } else {
+            Err(PathError::OutsideRoot { path: requested })
+        }
+    }
+
+    /// Resolves a path that may not exist yet for a preview watch, allowing
+    /// read-only roots. Existing targets follow [`Self::resolve_read_existing`].
+    pub fn resolve_read_for_create(&self, path: impl AsRef<Path>) -> Result<ReadTarget, PathError> {
+        let requested = self.absolute_target(path.as_ref());
+        reject_parent_components(&requested)?;
+        match fs::symlink_metadata(&requested) {
+            Ok(_) => return self.resolve_read_existing(&requested),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == io::ErrorKind::NotADirectory => {
+                return Err(PathError::NotFound { path: requested });
+            }
+            Err(error) => {
+                return Err(PathError::Unreadable {
+                    path: requested,
+                    source: error,
+                });
+            }
+        }
+        let mut ancestor = requested.as_path();
+        let mut missing: Vec<OsString> = Vec::new();
+        loop {
+            match fs::symlink_metadata(ancestor) {
+                Ok(_) => break,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    let Some(name) = ancestor.file_name() else {
+                        return Err(PathError::OutsideRoot { path: requested });
+                    };
+                    missing.push(name.to_os_string());
+                    let Some(parent) = ancestor.parent() else {
+                        return Err(PathError::OutsideRoot { path: requested });
+                    };
+                    ancestor = parent;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotADirectory => {
+                    return Err(PathError::NotFound { path: requested });
+                }
+                Err(error) => {
+                    return Err(PathError::Unreadable {
+                        path: requested,
+                        source: error,
+                    });
+                }
+            }
+        }
+        let canonical_ancestor =
+            fs::canonicalize(ancestor).map_err(|error| target_error(&requested, error))?;
+        if !self.contains_read(&canonical_ancestor) {
+            return Err(PathError::OutsideRoot { path: requested });
+        }
+        let mut resolved = canonical_ancestor;
+        for name in missing.iter().rev() {
+            resolved.push(name);
+        }
+        let Some(read_only) = self.read_only_for(&resolved) else {
+            return Err(PathError::OutsideRoot { path: requested });
+        };
+        Ok(ReadTarget {
+            path: resolved,
+            read_only,
+        })
+    }
+
+    fn read_only_for(&self, path: &Path) -> Option<bool> {
+        if !valid_canonical_path(path) {
+            return None;
+        }
+        if self.allowed_roots().any(|root| under(path, root)) {
+            return Some(false);
+        }
+        self.read_roots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|root| under(path, root))
+            .then_some(true)
+    }
+
     /// Returns `true` when `path` is absolute, has no `..` component, and is
     /// component-wise inside an allowed root.
     ///
@@ -157,15 +326,10 @@ impl PathGuard {
     /// or [`PathGuard::resolve_for_create`] when validation is required.
     #[must_use]
     pub fn contains(&self, path: &Path) -> bool {
-        if !path.is_absolute()
-            || path
-                .components()
-                .any(|component| component == Component::ParentDir)
-        {
+        if !valid_canonical_path(path) {
             return false;
         }
-        self.allowed_roots()
-            .any(|root| path == root || path.starts_with(root))
+        self.allowed_roots().any(|root| under(path, root))
     }
 
     /// Resolves an existing path and enforces the allowlist.
@@ -283,6 +447,17 @@ fn canonicalize_root(requested: &Path) -> Result<PathBuf, PathError> {
         source,
     })?;
     Ok(canonical)
+}
+
+fn valid_canonical_path(path: &Path) -> bool {
+    path.is_absolute()
+        && !path
+            .components()
+            .any(|component| component == Component::ParentDir)
+}
+
+fn under(path: &Path, root: &Path) -> bool {
+    path == root || path.starts_with(root)
 }
 
 fn reject_parent_components(path: &Path) -> Result<(), PathError> {

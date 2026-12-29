@@ -129,6 +129,10 @@ fn capabilities() -> io::Result<Capabilities> {
     // frozen `Capabilities.python3` field is always encoded false.
     let environment = Environment::current();
     let grok = grok::detect_grok(&environment).is_some();
+    let tui_roots = PathsInputs::from_env(PlatformFamily::current())
+        .home
+        .map(|home| made_remote::filesystem::tui_read_roots(&home, &environment))
+        .unwrap_or_default();
     Ok(Capabilities {
         opencode,
         grok,
@@ -147,6 +151,8 @@ fn capabilities() -> io::Result<Capabilities> {
         git_history: true,
         document_image: true,
         link_resolve: true,
+        outside_read: true,
+        tui_roots,
         ..Capabilities::new(target, env!("CARGO_PKG_VERSION"))
     })
 }

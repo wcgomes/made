@@ -961,13 +961,22 @@ impl Inner {
                 let id = conversation.as_ref().map(|id| id.as_str());
                 Answer::Place(self.place(&folder, id))
             }
-            Question::Looks { root, paths } => {
+            Question::Looks {
+                root,
+                grant,
+                paths,
+            } => {
                 let refused = || vec![FileSeen::Refused; paths.len().min(MAX_LOOKS)];
-                Answer::Looks(Self::looks(&root, &paths).unwrap_or_else(refused))
+                Answer::Looks(
+                    Self::looks(&root, grant.as_ref(), &paths).unwrap_or_else(refused),
+                )
             }
-            Question::Piece { root, path, offset } => {
-                Answer::Piece(Self::piece(&root, &path, offset))
-            }
+            Question::Piece {
+                root,
+                grant,
+                path,
+                offset,
+            } => Answer::Piece(Self::piece(&root, grant.as_ref(), &path, offset)),
             Question::Found {
                 folder,
                 conversation,
@@ -1044,11 +1053,23 @@ impl Inner {
         }
     }
 
-    fn looks(root: &RemotePath, paths: &[RemotePath]) -> Option<Vec<FileSeen>> {
+    fn guard_with_grant(root: &RemotePath, grant: Option<&RemotePath>) -> Option<PathGuard> {
         let guard = PathGuard::new(native(root).ok()?).ok()?;
+        if let Some(folder) = grant {
+            guard.add_read_root(native(folder).ok()?).ok()?;
+        }
+        Some(guard)
+    }
+
+    fn looks(
+        root: &RemotePath,
+        grant: Option<&RemotePath>,
+        paths: &[RemotePath],
+    ) -> Option<Vec<FileSeen>> {
+        let guard = Self::guard_with_grant(root, grant)?;
         let look = |path: &RemotePath| {
-            let found = match native(path).map(|path| guard.resolve_existing(path)) {
-                Ok(Ok(found)) => found,
+            let found = match native(path).map(|path| guard.resolve_read_existing(path)) {
+                Ok(Ok(found)) => found.path,
                 Ok(Err(PathError::NotFound { .. })) => return FileSeen::Gone,
                 _ => return FileSeen::Refused,
             };
@@ -1067,9 +1088,14 @@ impl Inner {
         Some(paths.iter().take(MAX_LOOKS).map(look).collect())
     }
 
-    fn piece(root: &RemotePath, path: &RemotePath, offset: u64) -> Option<Piece> {
-        let guard = PathGuard::new(native(root).ok()?).ok()?;
-        let path = guard.resolve_existing(native(path).ok()?).ok()?;
+    fn piece(
+        root: &RemotePath,
+        grant: Option<&RemotePath>,
+        path: &RemotePath,
+        offset: u64,
+    ) -> Option<Piece> {
+        let guard = Self::guard_with_grant(root, grant)?;
+        let path = guard.resolve_read_existing(native(path).ok()?).ok()?.path;
         let mut file = made_platform::open_regular_nonblocking(&path).ok()?;
         let size = file.metadata().ok()?.len();
         if size > MEDIA_SIZE_LIMIT {

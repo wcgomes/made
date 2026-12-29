@@ -47,6 +47,10 @@ impl Beside {
     pub(super) fn view(&self) -> &ChatView {
         &self.chat.view
     }
+
+    pub(super) fn folder(&self) -> PathBuf {
+        self.chat.folder.clone()
+    }
 }
 
 impl Workbench {
@@ -186,7 +190,12 @@ impl Workbench {
         let browser = self.browser.is_available();
         let active = self.visible && self.modes.asks_nothing();
         let agent = self.agent_name();
-        let far = self.server_files();
+        let folder = self
+            .modes
+            .beside
+            .as_ref()
+            .map(|beside| beside.chat.folder.clone());
+        let far = folder.as_deref().and_then(|folder| self.chat_files(folder));
         let Some(beside) = self.modes.beside.as_mut() else {
             return;
         };

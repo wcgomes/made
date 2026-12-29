@@ -92,6 +92,47 @@ fn a_subagent_that_takes_messages_has_a_field_of_its_own() {
 }
 
 #[test]
+fn a_stoppable_subagent_that_takes_messages_stops_from_its_composer() {
+    let mut running = task(true);
+    running.can_stop = true;
+    let stop = Action::StopTask("t1".into());
+    let mut bench = opened(running);
+    bench.settle();
+    assert!(!bench.has("Stop it?"), "the header no longer stops it");
+    let stop_control = bench.control("Stop researcher").expect("stop in composer");
+    assert!(stop_control.rect.center().y > bench.size.y / 2.0);
+    assert!(bench.control("Send to researcher").is_none());
+    bench.press("Stop researcher");
+    assert!(bench.taken().contains(&stop));
+    // With something written, both controls sit together at the end.
+    let mut running = task(true);
+    running.can_stop = true;
+    let mut bench = opened(running);
+    bench.write("Look there");
+    bench.settle();
+    let send = bench.control("Send to researcher").unwrap().rect;
+    let stop = bench.control("Stop researcher").unwrap().rect;
+    assert!((send.center().y - stop.center().y).abs() < 1.0);
+    assert!(stop.right() < send.left());
+}
+
+#[test]
+fn a_stoppable_subagent_without_messages_stops_at_the_composer_corner() {
+    let mut running = task(false);
+    running.can_stop = true;
+    let stop = Action::StopTask("t1".into());
+    let mut bench = opened(running);
+    bench.settle();
+    assert!(bench.control("Send").is_none());
+    assert!(bench.control("Add images or files").is_none());
+    let control = bench.control("Stop researcher").expect("stop at the corner");
+    assert!(control.rect.center().y > bench.size.y / 2.0);
+    assert!(control.rect.right() > bench.size.x / 2.0);
+    bench.press("Stop researcher");
+    assert!(bench.taken().contains(&stop));
+}
+
+#[test]
 fn a_message_that_was_not_taken_stays_beside_the_field() {
     let mut bench = opened(task(true));
     bench.write("Look there");
@@ -140,6 +181,55 @@ fn a_long_task_shows_more_of_itself_up_to_a_limit() {
 }
 
 /// *Refer to pasted images*: the history shows it as the field did.
+#[test]
+fn showing_more_of_a_task_does_not_slide_its_steps() {
+    let mut long = task(false);
+    let text: String = (1..=50)
+        .map(|at| format!("Wish {at}. Say what the caller expects.\n"))
+        .collect();
+    long.prompt = Some(text.as_str().into());
+    long.result = Some(
+        "The reviewer said this and that about the files.\n"
+            .repeat(8)
+            .as_str()
+            .into(),
+    );
+    let mut bench = opened(long);
+    bench.say(Event::Item(
+        answer("s2", "Three places call it.", ItemState::Done).of("t1".into()),
+    ));
+    bench.settle();
+    let step = |bench: &Bench| {
+        bench
+            .texts
+            .iter()
+            .find(|it| it.text.contains("Three places"))
+            .map(|it| it.rect.top())
+            .expect("the step")
+    };
+    let before = step(&bench);
+    bench.press("Show more of the task");
+    let shown = step(&bench);
+    assert!(shown > before + 100.0, "the step is pushed down: {before} {shown}");
+    for _ in 0..12 {
+        bench.frame(Vec::new());
+        assert!(
+            (step(&bench) - shown).abs() < 0.5,
+            "the step does not slide after it moved"
+        );
+    }
+    bench.press("Show less of the task");
+    let folded = step(&bench);
+    assert!((folded - before).abs() < 0.5, "{folded} {before}");
+    for _ in 0..12 {
+        bench.frame(Vec::new());
+        assert!(
+            (step(&bench) - folded).abs() < 0.5,
+            "the step does not slide after it folded"
+        );
+    }
+}
+
 #[test]
 fn a_sent_reference_looks_as_in_the_field() {
     let mut message = user("u1", "Worse [Image #1], see [Image #1]");

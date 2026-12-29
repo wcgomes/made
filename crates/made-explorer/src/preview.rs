@@ -295,10 +295,11 @@ impl PreviewLoader {
     }
 
     fn load_inner(&self, requested: &Path) -> Preview {
-        let canonical = match self.guard.resolve_existing(requested) {
-            Ok(path) => path,
+        let target = match self.guard.resolve_read_existing(requested) {
+            Ok(target) => target,
             Err(error) => return preview_from_path_error(error),
         };
+        let canonical = target.path;
 
         // Reject an already-present non-regular file before opening so a FIFO or
         // device cannot block the preview worker waiting for a writer. This is
@@ -384,7 +385,7 @@ impl PreviewLoader {
         let version = FileVersion::of_contents(&content, metadata.modified().ok());
         match String::from_utf8(content) {
             Ok(content) => Preview::Text {
-                writable: is_writable(&canonical),
+                writable: !target.read_only && is_writable(&canonical),
                 path: canonical,
                 content,
                 size,

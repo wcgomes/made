@@ -34,6 +34,16 @@ pub fn remote(path: &Path) -> Result<RemotePath, ErrorCode> {
         .map_err(|_| ErrorCode::InvalidRequest)
 }
 
+/// The supported-TUI root folders on this server user's home, canonical and
+/// bounded for `Capabilities.tui_roots`.
+pub fn tui_read_roots(home: &Path, environment: &made_platform::Environment) -> Vec<RemotePath> {
+    made_platform::tui_data_roots(home, environment)
+        .into_iter()
+        .filter_map(|path| remote(&path).ok())
+        .take(16)
+        .collect()
+}
+
 /// One directory subscription made with `WatchDir`.
 struct DirWatch {
     /// Identifies this subscription across a release and re-request of the
@@ -306,7 +316,15 @@ impl Filesystem {
             .collect())
     }
     pub fn preview(&self, path: &RemotePath) -> Result<Vec<Operation>, ErrorCode> {
-        let loaded = self.load_text(path)?;
+        self.preview_with_grant(path, None)
+    }
+
+    pub fn preview_with_grant(
+        &self,
+        path: &RemotePath,
+        grant: Option<&RemotePath>,
+    ) -> Result<Vec<Operation>, ErrorCode> {
+        let loaded = self.load_text(path, grant)?;
         let text = loaded.text.as_str();
         let mut result = Vec::new();
         for (start, end) in text_chunks(text) {
@@ -326,7 +344,15 @@ impl Filesystem {
     /// Read a document for editing: the preview's text plus the version the
     /// server stamped on the bytes it read and whether the file is writable.
     pub fn document(&self, path: &RemotePath) -> Result<Vec<Operation>, ErrorCode> {
-        let loaded = self.load_text(path)?;
+        self.document_with_grant(path, None)
+    }
+
+    pub fn document_with_grant(
+        &self,
+        path: &RemotePath,
+        grant: Option<&RemotePath>,
+    ) -> Result<Vec<Operation>, ErrorCode> {
+        let loaded = self.load_text(path, grant)?;
         let text = loaded.text.as_str();
         let frame = |offset: usize, end: usize, done: bool| -> Result<Operation, ErrorCode> {
             Ok(Operation::DocumentResult {
@@ -349,8 +375,23 @@ impl Filesystem {
         }
         Ok(result)
     }
-    fn load_text(&self, path: &RemotePath) -> Result<LoadedText, ErrorCode> {
+    fn read_guard(&self, grant: Option<&RemotePath>) -> Result<PathGuard, ErrorCode> {
+        let guard = self.guard.detached();
+        if let Some(folder) = grant {
+            guard
+                .add_read_root(native(folder)?)
+                .map_err(|_| ErrorCode::Unauthorized)?;
+        }
+        Ok(guard)
+    }
+
+    fn load_text(
+        &self,
+        path: &RemotePath,
+        grant: Option<&RemotePath>,
+    ) -> Result<LoadedText, ErrorCode> {
         let native = native(path)?;
+        let guard = self.read_guard(grant)?;
         let plain = |kind| LoadedText {
             kind,
             text: String::new(),
@@ -358,14 +399,13 @@ impl Filesystem {
             writable: false,
         };
         // Keep missing classification in PreviewLoader, but never open a special entry.
-        if let Ok(canonical) = self.guard.resolve_existing(&native) {
-            if std::fs::metadata(canonical).is_ok_and(|m| !m.is_file()) {
+        if let Ok(target) = guard.resolve_read_existing(&native) {
+            if std::fs::metadata(target.path).is_ok_and(|m| !m.is_file()) {
                 return Ok(plain(PreviewKind::NotRegular));
             }
         }
         let preview =
-            PreviewLoader::from_guard(self.guard.clone(), RootGeneration::new(self.generation))
-                .load(native);
+            PreviewLoader::from_guard(guard, RootGeneration::new(self.generation)).load(native);
         let kind = match &preview {
             Preview::Text { .. } => PreviewKind::Text,
             Preview::Binary { .. } => PreviewKind::Binary,
@@ -385,16 +425,23 @@ impl Filesystem {
     /// Read image, SVG or font bytes under the media cap. Only the extension
     /// classification and the size cap run here: decoding stays on the client.
     pub fn media(&self, path: &RemotePath) -> Result<Vec<Operation>, ErrorCode> {
+        self.media_with_grant(path, None)
+    }
+
+    pub fn media_with_grant(
+        &self,
+        path: &RemotePath,
+        grant: Option<&RemotePath>,
+    ) -> Result<Vec<Operation>, ErrorCode> {
         let native = native(path)?;
-        let (state, size, bytes) = if self
-            .guard
-            .resolve_existing(&native)
-            .is_ok_and(|canonical| std::fs::metadata(canonical).is_ok_and(|m| !m.is_file()))
+        let guard = self.read_guard(grant)?;
+        let (state, size, bytes) = if guard
+            .resolve_read_existing(&native)
+            .is_ok_and(|target| std::fs::metadata(target.path).is_ok_and(|m| !m.is_file()))
         {
             (MediaState::NotRegular, 0, Vec::new())
         } else {
-            match MediaLoader::from_guard(self.guard.clone(), RootGeneration::new(self.generation))
-                .load(native)
+            match MediaLoader::from_guard(guard, RootGeneration::new(self.generation)).load(native)
             {
                 MediaLoad::Loaded(file) => (MediaState::Loaded, file.size, file.bytes),
                 MediaLoad::NotMedia { .. } => (MediaState::NotMedia, 0, Vec::new()),
@@ -423,8 +470,18 @@ impl Filesystem {
         target: &LinkBytes,
         owner: Option<&OwningRoot>,
     ) -> Result<Vec<Operation>, ErrorCode> {
-        let (guard, root) = self.document_root(document, owner)?;
-        let (state, size, bytes) = match target_of(guard, &root, document, target) {
+        self.document_image_with_grant(document, target, owner, None)
+    }
+
+    pub fn document_image_with_grant(
+        &self,
+        document: &RemotePath,
+        target: &LinkBytes,
+        owner: Option<&OwningRoot>,
+        grant: Option<&RemotePath>,
+    ) -> Result<Vec<Operation>, ErrorCode> {
+        let (guard, root) = self.document_root(document, owner, grant)?;
+        let (state, size, bytes) = match target_of(&guard, &root, document, target) {
             Ok((_, canonical)) => read_image(&canonical),
             Err(LinkAnswer::OutsideRoot) => return Err(ErrorCode::Unauthorized),
             Err(LinkAnswer::Missing) => (MediaState::Missing, 0, Vec::new()),
@@ -451,8 +508,18 @@ impl Filesystem {
         target: &LinkBytes,
         owner: Option<&OwningRoot>,
     ) -> Result<Operation, ErrorCode> {
-        let (guard, root) = self.document_root(document, owner)?;
-        let answer = match target_of(guard, &root, document, target) {
+        self.resolve_link_with_grant(document, target, owner, None)
+    }
+
+    pub fn resolve_link_with_grant(
+        &self,
+        document: &RemotePath,
+        target: &LinkBytes,
+        owner: Option<&OwningRoot>,
+        grant: Option<&RemotePath>,
+    ) -> Result<Operation, ErrorCode> {
+        let (guard, root) = self.document_root(document, owner, grant)?;
+        let answer = match target_of(&guard, &root, document, target) {
             Ok((path, canonical)) => match std::fs::metadata(canonical) {
                 Ok(metadata) if metadata.is_dir() => LinkAnswer::Folder { path },
                 Ok(metadata) if metadata.is_file() => LinkAnswer::File { path },
@@ -468,14 +535,25 @@ impl Filesystem {
     }
 
     /// The root a rendered document is confined to, which it is inside of.
+    /// With an explicit outside grant the document may be inside that folder
+    /// as well, read-only.
     fn document_root(
         &self,
         document: &RemotePath,
         owner: Option<&OwningRoot>,
-    ) -> Result<(&PathGuard, RemotePath), ErrorCode> {
-        let guard = self.guard_for(owner)?;
+        grant: Option<&RemotePath>,
+    ) -> Result<(PathGuard, RemotePath), ErrorCode> {
+        let guard = self.guard_for(owner)?.detached();
         let root = remote(guard.root())?;
-        if !document.is_within(&root) || document == &root {
+        if let Some(folder) = grant {
+            guard
+                .add_read_root(native(folder)?)
+                .map_err(|_| ErrorCode::Unauthorized)?;
+        }
+        let inside = document != &root
+            && (document.is_within(&root)
+                || grant.is_some_and(|folder| document.is_within(folder)));
+        if !inside {
             return Err(ErrorCode::Unauthorized);
         }
         Ok((guard, root))
@@ -1590,7 +1668,7 @@ fn target_of(
             // From where the folder is, as in the local view: it may be named
             // through a symlink.
             let folder = native(&joined(&full)?).map_err(unsupported)?;
-            let folder = guard.resolve_existing(folder).map_err(refused)?;
+            let folder = guard.resolve_read_existing(folder).map_err(refused)?.path;
             full = names_of(&remote(&folder).map_err(unsupported)?);
         }
     }
@@ -1600,12 +1678,14 @@ fn target_of(
     full.truncate(full.len() - climbs);
     full.extend(names);
     let path = joined(&full)?;
-    if !path.is_within(root) {
+    let native_path = native(&path).map_err(unsupported)?;
+    if !path.is_within(root) && !guard.contains_read(&native_path) {
         return Err(LinkAnswer::OutsideRoot);
     }
     let found = guard
-        .resolve_existing(native(&path).map_err(unsupported)?)
-        .map_err(refused)?;
+        .resolve_read_existing(native_path)
+        .map_err(refused)?
+        .path;
     Ok((path, found))
 }
 

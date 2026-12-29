@@ -2055,6 +2055,17 @@ fn paint_image(
             paint_words(ui, inner, "Loading image…", kit::font(12.5), color);
         }
         Look::Missing => {
+            let file = match &image.source {
+                ImageSource::File(path) => Some(path.clone()),
+                _ => None,
+            };
+            let activation = file.as_ref().map(|_| {
+                let label = name.as_ref().map_or(
+                    "Open the file in the file view".to_owned(),
+                    |name| format!("Open file {name} in the file view"),
+                );
+                row_button(ui, rect, id, &label, cx)
+            });
             let text = name.map_or("An image cannot be shown".to_owned(), |name| {
                 format!("The image {name} cannot be shown")
             });
@@ -2064,6 +2075,19 @@ fn paint_image(
             paint_line_icon(ui.painter(), mark, 17.0, LineIcon::Image, color);
             let inner = rect.with_min_x(rect.left() + 39.0);
             paint_words(ui, inner, &text, kit::font(13.0), color);
+            if let Some((response, pressed)) = activation {
+                if response.has_focus() {
+                    theme::paint_inside_focus_ring(ui.painter(), rect, radius);
+                }
+                if pressed {
+                    if let Some(path) = file {
+                        cx.intents.push(ChatIntent::OpenFile {
+                            path: cx.folder.join(path.as_path()),
+                            line: None,
+                        });
+                    }
+                }
+            }
         }
         Look::Unasked => {
             let ImageSource::Remote(address) = &image.source else {

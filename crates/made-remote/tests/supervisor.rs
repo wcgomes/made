@@ -1878,6 +1878,7 @@ mod editing {
             3,
             Operation::DocumentOpen {
                 path: path_in(&session, "a.txt"),
+                grant: None,
             },
         );
         assert!(matches!(
@@ -1900,6 +1901,7 @@ mod editing {
                 &stale,
                 Operation::DocumentOpen {
                     path: path_in(&session, "a.txt"),
+                    grant: None,
                 },
             ),
             (
@@ -1921,6 +1923,7 @@ mod editing {
                 &foreign_tab,
                 Operation::MediaRead {
                     path: path_in(&session, "a.png"),
+                    grant: None,
                 },
             ),
             (&foreign_epoch, Operation::BranchRead),
@@ -1970,7 +1973,10 @@ mod editing {
             .ask(
                 &mut stream,
                 2,
-                Operation::DocumentOpen { path: path.clone() },
+                Operation::DocumentOpen {
+                    path: path.clone(),
+                    grant: None,
+                },
             )
             .into_iter()
             .next()
@@ -2144,6 +2150,7 @@ mod editing {
             2,
             Operation::MediaRead {
                 path: path_in(&session, "big.png"),
+                grant: None,
             },
         );
         assert_eq!(
@@ -2172,6 +2179,7 @@ mod editing {
             3,
             Operation::MediaRead {
                 path: path_in(&session, "huge.png"),
+                grant: None,
             },
         );
         assert!(matches!(
@@ -5940,6 +5948,7 @@ mod rendered_documents {
             document: wire(document),
             target: LinkBytes::new(target).unwrap(),
             owner: None,
+            grant: None,
         }
     }
 
@@ -6248,6 +6257,7 @@ mod rendered_documents {
                 document: wire(&old.join("a.md")),
                 target: LinkBytes::new("old.png").unwrap(),
                 owner: Some(owner.clone()),
+                grant: None,
             },
         );
         assert_eq!(
@@ -6384,6 +6394,7 @@ mod rendered_documents {
             document: wire(document),
             target: LinkBytes::new(target).unwrap(),
             owner,
+            grant: None,
         }
     }
 
@@ -6583,7 +6594,7 @@ mod rendered_documents {
                 let path = wire(&root.join(format!("{mib}.png")));
                 let marker = format!("echo-{mib}-{media}");
                 let image = if media {
-                    Operation::MediaRead { path }
+                    Operation::MediaRead { path, grant: None }
                 } else {
                     read_of(&root.join("a.md"), format!("{mib}.png").as_bytes())
                 };
@@ -6602,6 +6613,7 @@ mod rendered_documents {
                         first + 3,
                         Operation::DocumentOpen {
                             path: wire(&root.join("a.md")),
+                            grant: None,
                         },
                     ),
                 ] {
@@ -6647,6 +6659,7 @@ mod rendered_documents {
         let small = read_of(&root.join("a.md"), b"small.png");
         let media = |name: &str| Operation::MediaRead {
             path: wire(&root.join(name)),
+            grant: None,
         };
         for (big, then) in [
             (big.clone(), None),
@@ -6721,6 +6734,7 @@ mod rendered_documents {
         let image = read_of(&root.join("a.md"), b"5.png");
         let media = Operation::MediaRead {
             path: wire(&root.join("5.png")),
+            grant: None,
         };
         for (one, other) in [(image.clone(), media.clone()), (media, image)] {
             let first = tab.next + 1;

@@ -89,6 +89,30 @@ fn offered(chat: &Chat) -> Vec<String> {
 }
 
 #[test]
+fn an_unnamed_conversation_uses_its_preview_and_then_its_new_name() {
+    let mut chat = Chat::start(|open| open.conversation = Some(THREAD.into()));
+    chat.greet();
+    let asked = chat.expect("thread/resume");
+    chat.begin_thread(
+        &asked,
+        json!({ "status": { "type": "idle" }, "name": null, "preview": "First prompt" }),
+    );
+    chat.lists();
+    let page = chat.expect("thread/turns/list");
+    chat.answer(&page, json!({ "data": [], "nextCursor": null }));
+    chat.idle(Outcome::None);
+    assert_eq!(chat.conversation.title().unwrap().as_str(), "First prompt");
+    chat.say(
+        "thread/name/updated",
+        json!({ "threadName": "Named later" }),
+    );
+    chat.until(|chat| {
+        chat.title()
+            .is_some_and(|title| title.as_str() == "Named later")
+    });
+}
+
+#[test]
 fn a_new_conversation_runs_as_published_and_has_its_name_once_used() {
     let mut chat = Chat::start(|_| {});
     assert_eq!(

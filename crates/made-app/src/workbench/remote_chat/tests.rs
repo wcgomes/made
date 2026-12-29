@@ -943,9 +943,64 @@ fn the_files_of_the_chat_are_those_of_the_server() {
     assert_eq!(file.doc_mode(), Some(DocMode::Source));
     assert_eq!(bench.tab.left_surface, LeftSurface::Preview);
     bench.tab.carry_out(open("../told", None));
-    assert!(bench.tab.notice().unwrap().contains("outside"));
+    assert!(
+        bench.tab.outside_prompt_view().is_some(),
+        "an outside folder asks before reading"
+    );
+    bench.tab.answer_outside_prompt(false);
     let file = bench.tab.remote_file.as_ref().unwrap();
     assert_eq!(file.path(), &remote_path(&notes));
+    bench.tab.carry_out(open("../told", None));
+    assert!(bench.tab.notice().unwrap().contains("declined"));
+
+    // Allowing a folder asks once, opens read-only and remembers subfolders.
+    let allowed_temp = tempfile::tempdir().unwrap();
+    let allowed = std::fs::canonicalize(allowed_temp.path()).unwrap();
+    std::fs::create_dir_all(allowed.join("nested")).unwrap();
+    let guide = allowed.join("guide.md");
+    let second = allowed.join("nested/second.md");
+    std::fs::write(&guide, "# Guide\n\nbody\n").unwrap();
+    std::fs::write(&second, "second\n").unwrap();
+    bench
+        .tab
+        .carry_out(open(guide.to_str().unwrap(), None));
+    let prompt = bench
+        .tab
+        .outside_prompt_view()
+        .expect("asks about the server folder");
+    assert_eq!(prompt.server.as_deref(), Some("workshop"));
+    bench.tab.answer_outside_prompt(true);
+    bench.until("the allowed file", |tab| {
+        tab.remote_file.as_ref().is_some_and(|file| {
+            file.path() == &remote_path(&guide)
+                && !file.is_editing()
+                && file.read_only_text()
+        })
+    });
+    bench
+        .tab
+        .carry_out(open(second.to_str().unwrap(), None));
+    assert!(bench.tab.outside_prompt_view().is_none());
+    bench.until("the subfolder file", |tab| {
+        tab.remote_file.as_ref().is_some_and(|file| {
+            file.path() == &remote_path(&second)
+                && !file.is_editing()
+                && file.read_only_text()
+        })
+    });
+
+    // The conversation's own files can read the allowed folder too.
+    let files = bench.tab.server_files().unwrap();
+    let allowed_file = guide.clone();
+    let asked = thread::spawn(move || {
+        let look = files.look(std::slice::from_ref(&allowed_file)).unwrap();
+        let read = files.read(&allowed_file);
+        (look, read)
+    });
+    bench.until("the allowed files", |_| asked.is_finished());
+    let (look, read) = asked.join().unwrap();
+    assert!(matches!(look[0], FileLook::Here(14, _)));
+    assert_eq!(read.as_deref(), Some(b"# Guide\n\nbody\n".as_slice()));
 
     // The files after an `@`.
     bench

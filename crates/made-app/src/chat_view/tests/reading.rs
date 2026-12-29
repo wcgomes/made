@@ -528,6 +528,10 @@ fn a_background_command_shows_its_output_and_stops_where_it_can() {
     });
     bench.settle_text();
     assert!(bench.has("npm run dev") && bench.has("listening on 8080"));
+    assert!(
+        !bench.texts.iter().any(|text| text.text == "Stop"),
+        "the stop in the bar is an icon with a tooltip"
+    );
     let stop = Action::StopTask("t2".into());
     let at = bench.place("Stop");
     bench.click(at);
@@ -987,6 +991,84 @@ fn a_pill_opens_what_its_task_does_under_the_pointer() {
     rest(&mut bench, "Stop npm run dev");
     bench.wait(1.0);
     assert!(bench.has("ready on 5173"));
+}
+
+#[test]
+fn task_status_marks_stay_aligned_after_the_duration() {
+    let now = std::time::SystemTime::now();
+    let mut bench = Bench::with(vec![user("u", "Go")]);
+    bench.size.x = 760.0;
+    for (name, seconds) in [("alpha", 65), ("beta", 3725)] {
+        subagent(&mut bench, name, |task| {
+            task.background = true;
+            task.can_stop = true;
+            task.model = Some("DeepSeek V4.1 Flash 1214".into());
+            task.started = now.checked_sub(Duration::from_secs(seconds));
+        });
+    }
+    bench.settle_text();
+    rest(&mut bench, "Subagent: alpha");
+    let stops: Vec<Rect> = ["alpha", "beta"]
+        .map(|name| bench.control(&format!("Stop {name}")).unwrap().rect)
+        .to_vec();
+    bench.drawing = Some(Vec::new());
+    bench.frame(Vec::new());
+    let drawn = bench.drawing.take().unwrap();
+    fn circles(shapes: &[egui::epaint::ClippedShape], found: &mut Vec<Pos2>) {
+        fn visit(shape: &Shape, found: &mut Vec<Pos2>) {
+            match shape {
+                Shape::Circle(circle) => found.push(circle.center),
+                Shape::Vec(shapes) => shapes.iter().for_each(|shape| visit(shape, found)),
+                _ => {}
+            }
+        }
+        for clipped in shapes {
+            visit(&clipped.shape, found);
+        }
+    }
+    let mut found = Vec::new();
+    circles(&drawn, &mut found);
+    found.sort_by(|a, b| a.y.total_cmp(&b.y));
+    found.dedup_by(|a, b| (*a - *b).length() < 0.5);
+    let mut marks = Vec::new();
+    for stop in &stops {
+        let mark = found
+            .iter()
+            .find(|at| (at.y - stop.center().y).abs() < 2.0)
+            .unwrap_or_else(|| panic!("a status mark in the row at {}", stop.center().y));
+        marks.push(*mark);
+    }
+    assert!(
+        (marks[0].x - marks[1].x).abs() < 0.5,
+        "the marks share a column: {marks:?}"
+    );
+    let mut models = Vec::new();
+    for (stop, mark) in stops.iter().zip(&marks) {
+        let in_row = |text: &&Painted| (text.rect.center().y - stop.center().y).abs() < 2.0;
+        let duration = bench
+            .texts
+            .iter()
+            .find(|text| {
+                (text.text.contains(" min") || text.text.contains(" h")) && in_row(text)
+            })
+            .unwrap_or_else(|| panic!("a duration in the row at {}", stop.center().y));
+        assert!(
+            mark.x > duration.rect.right(),
+            "the status mark follows the duration: {:?} {mark:?}",
+            duration.rect
+        );
+        let model = bench
+            .texts
+            .iter()
+            .find(|text| text.text == "DeepSeek V4.1 Flash 1214" && in_row(text))
+            .unwrap_or_else(|| panic!("a model in the row at {}", stop.center().y));
+        assert!(model.rect.right() < duration.rect.left());
+        models.push(model.rect);
+    }
+    assert!(
+        (models[0].right() - models[1].right()).abs() < 0.5,
+        "the models share a right edge whatever the counter says: {models:?}"
+    );
 }
 
 #[test]

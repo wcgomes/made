@@ -2104,6 +2104,7 @@ mod tests {
                         document: RemotePath::new(b"/project/a.md".to_vec()).unwrap(),
                         target: LinkBytes::new(name).unwrap(),
                         owner: None,
+                        grant: None,
                     },
                     None,
                 )

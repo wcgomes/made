@@ -211,15 +211,21 @@ pub enum Question {
     /// The files below a folder that answer what was typed after an `@`.
     Files { folder: RemotePath, query: Text },
     /// What became of files that the conversation names. Only what is below
-    /// `root` is looked at, at most [`MAX_LOOKS`] of them.
+    /// `root` or an explicitly allowed read-only folder `grant` is looked at,
+    /// at most [`MAX_LOOKS`] of them.
     Looks {
         root: RemotePath,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant: Option<RemotePath>,
         paths: Vec<RemotePath>,
     },
-    /// Up to [`PIECE`] bytes from `offset` of a file below `root`, for an image
-    /// that the conversation shows.
+    /// Up to [`PIECE`] bytes from `offset` of a file below `root` or an
+    /// explicitly allowed read-only folder `grant`, for an image that the
+    /// conversation shows.
     Piece {
         root: RemotePath,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant: Option<RemotePath>,
         path: RemotePath,
         offset: u64,
     },

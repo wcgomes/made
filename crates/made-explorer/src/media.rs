@@ -294,8 +294,8 @@ impl MediaLoader {
                 path: requested.to_path_buf(),
             };
         };
-        let canonical = match self.guard.resolve_existing(requested) {
-            Ok(path) => path,
+        let canonical = match self.guard.resolve_read_existing(requested) {
+            Ok(target) => target.path,
             Err(error) => return load_from_path_error(error),
         };
 

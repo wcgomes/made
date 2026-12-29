@@ -35,7 +35,7 @@ use made_remote::sessions::{directory_state, valid_session_id, DirectoryState, S
 
 use super::files::Finder;
 use super::{IntegrationState, RootSwitchOrigin, SessionFocusController, SessionMap, Workbench};
-use crate::chat_view::{ChatIntent, ChatView};
+use crate::chat_view::{ChatIntent, ChatView, FarFiles};
 use crate::diagnostics::{DiagnosticLog, LogLevel};
 use crate::folder_trust::{Coverage, Reach};
 use crate::integrations::{
@@ -623,6 +623,16 @@ impl Workbench {
     /// Take part in what the tabs of the window share.
     pub(crate) fn share_modes(&mut self, modes: &TabModes) {
         self.modes.shared = modes.on(self.remote_authority());
+        let allowed: Vec<_> = self
+            .modes
+            .shared
+            .allowed_remote_outside()
+            .into_iter()
+            .filter_map(|path| made_remote::protocol::RemotePath::new(path).ok())
+            .collect();
+        if let Some(remote) = self.remote.as_mut() {
+            remote.workspace.add_read_roots(allowed);
+        }
     }
 
     // ── Start ───────────────────────────────────────────────────────────────
@@ -2717,14 +2727,125 @@ impl Workbench {
             return self.open_server_file(&folder, path, line);
         }
         let path = folder.join(path);
-        let Some(explorer) = self.explorer.as_mut() else {
+        self.open_local_named_file(path, line);
+    }
+
+    /// Open a file the chat named, asking once for a read-only allowance when
+    /// it lies outside the workspace.
+    pub(super) fn open_local_named_file(&mut self, path: PathBuf, line: Option<u32>) {
+        if self.explorer.is_none() {
             return self.set_notice("The file view is not available in this tab.");
+        }
+        let Ok(canonical) = std::fs::canonicalize(&path) else {
+            return self.perform_local_open(path, line);
+        };
+        let (writable, readable) = self.explorer.as_ref().map_or((false, false), |explorer| {
+            (
+                explorer.can_write_path(&canonical),
+                explorer.can_read_path(&canonical),
+            )
+        });
+        if writable || readable {
+            return self.perform_local_open(canonical, line);
+        }
+        let Some(folder) = crate::outside::canonical_folder(&canonical) else {
+            return self.perform_local_open(canonical, line);
+        };
+        let known = crate::outside::under_any(&canonical, &crate::outside::local_tui_roots());
+        if known || self.modes.shared.outside_local(&folder) == Some(true) {
+            self.grant_local_read(&folder);
+            return self.perform_local_open(canonical, line);
+        }
+        if self.modes.shared.outside_local(&folder) == Some(false) {
+            return self
+                .set_notice("Opening files from this folder was declined for this session.");
+        }
+        self.ask_outside_prompt(crate::outside::OutsidePrompt::local(
+            &canonical, &folder, line,
+        ));
+    }
+
+    fn grant_local_read(&mut self, folder: &Path) {
+        if let Some(explorer) = self.explorer.as_mut() {
+            let _ = explorer.allow_read_root(folder);
+        }
+    }
+
+    fn perform_local_open(&mut self, path: PathBuf, line: Option<u32>) {
+        let Some(explorer) = self.explorer.as_mut() else {
+            return;
         };
         match line {
             Some(line) => explorer.open_preview_at(path, line as usize),
             None => explorer.open_preview(path),
         }
         self.wake.wake();
+    }
+
+    /// Queue an outside-workspace question, unless the same pending open
+    /// already waits.
+    pub(super) fn ask_outside_prompt(&mut self, prompt: crate::outside::OutsidePrompt) {
+        if !self
+            .outside_prompts
+            .iter()
+            .any(|waiting| waiting.pending == prompt.pending)
+        {
+            self.outside_prompts.push_back(prompt);
+        }
+        self.wake.wake();
+    }
+
+    /// The outside-workspace question waiting for the user, if any.
+    pub(crate) fn outside_prompt_view(&self) -> Option<&crate::outside::OutsidePrompt> {
+        self.outside_prompts.front()
+    }
+
+    /// Answer the waiting outside-workspace question. The answer is remembered
+    /// per folder for this Made session.
+    pub(crate) fn answer_outside_prompt(&mut self, allow: bool) {
+        let Some(prompt) = self.outside_prompts.pop_front() else {
+            return;
+        };
+        use crate::outside::OutsidePending;
+        match prompt.pending {
+            OutsidePending::LocalOpen { path, folder, line } => {
+                self.modes.shared.remember_outside_local(&folder, allow);
+                if allow {
+                    self.grant_local_read(&folder);
+                    self.perform_local_open(path, line);
+                }
+            }
+            OutsidePending::RemoteOpen {
+                path,
+                folder,
+                mode,
+                line,
+                anchor,
+            } => {
+                self.modes
+                    .shared
+                    .remember_outside_remote(folder.as_bytes(), allow);
+                if allow {
+                    if let Some(remote) = self.remote.as_mut() {
+                        remote.workspace.add_read_root(folder);
+                    }
+                    self.open_remote_outside_file(path, mode, line, anchor);
+                }
+            }
+        }
+        self.wake.wake();
+    }
+
+    /// Where the view of the conversation reads its files: from the server
+    /// for an SSH tab, or from this computer through its read-only gate.
+    pub(super) fn chat_files(&mut self, folder: &Path) -> Option<Arc<dyn FarFiles>> {
+        if self.remote.is_some() {
+            return self.server_files();
+        }
+        Some(Arc::new(crate::chat_view::LocalFiles::new(
+            folder.to_path_buf(),
+            self.modes.shared.clone(),
+        )))
     }
 
     /// Show an image of the conversation large, over the chat.
@@ -3027,7 +3148,7 @@ impl Workbench {
         };
         let branch = self.branch_of(&folder.to_string_lossy());
         let away = self.chat_away();
-        let far = self.server_files();
+        let far = self.chat_files(&folder);
         let Some(chat) = self.modes.chat.as_mut() else {
             return;
         };
@@ -3076,8 +3197,22 @@ impl Workbench {
 
     pub(super) fn show_artifacts(&mut self, ui: &egui::Ui, rect: egui::Rect, id: egui::Id) {
         let active = self.visible && self.modes.ask.is_none();
-        let far = self.server_files();
         let live = self.live_chat().is_some();
+        let folder = self
+            .modes
+            .chat
+            .as_ref()
+            .filter(|_| live)
+            .map(|chat| chat.folder.clone())
+            .or_else(|| {
+                self.modes
+                    .beside
+                    .as_ref()
+                    .map(|beside| beside.folder())
+            });
+        let far = folder
+            .as_deref()
+            .and_then(|folder| self.chat_files(folder));
         let beside = self.modes.beside.as_mut().map(|beside| beside.chat());
         let chat = self.modes.chat.as_deref_mut().filter(|_| live).or(beside);
         if let Some(chat) = chat {
@@ -3433,6 +3568,92 @@ mod tests {
             tab.take_chat_files();
         }
         assert_eq!(tab.chat_view().image_count(), 2);
+    }
+
+    #[test]
+    fn an_outside_file_asks_once_and_opens_read_only() {
+        use made_explorer::root_switch::RootGeneration;
+        // Not under TMPDIR: a sibling test may point it at a directory it deletes.
+        let base: PathBuf = if cfg!(unix) {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let temp = tempfile::tempdir_in(&base).unwrap();
+        let root = temp.path().join("root");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let first = outside.join("first.png");
+        let second = outside.join("second.png");
+        std::fs::write(&first, b"not really a png").unwrap();
+        std::fs::write(&second, b"not really a png").unwrap();
+        let second_canonical = second.canonicalize().unwrap();
+        let mut tab = chat_tab(&root);
+        tab.explorer = Some(crate::explorer_view::ExplorerPane::with_wake(
+            &root,
+            RootGeneration::INITIAL,
+            tab.wake.clone(),
+        ));
+        tab.open_chat_file(&first, None);
+        let prompt = tab.outside_prompt_view().expect("asks about the folder");
+        assert_eq!(
+            prompt.folder,
+            outside.canonicalize().unwrap().display().to_string()
+        );
+        assert!(tab.explorer.as_ref().unwrap().preview_path().is_none());
+        tab.answer_outside_prompt(true);
+        let shown = tab.explorer.as_ref().unwrap().preview_path().unwrap();
+        assert_eq!(shown, first.canonicalize().unwrap());
+
+        // The same folder is remembered for every tab of this Made session.
+        let mut other = chat_tab(&root);
+        other.modes.shared = tab.modes.shared.clone();
+        other.explorer = Some(crate::explorer_view::ExplorerPane::with_wake(
+            &root,
+            RootGeneration::INITIAL,
+            other.wake.clone(),
+        ));
+        other.open_chat_file(&second, None);
+        assert!(other.outside_prompt_view().is_none());
+        assert_eq!(
+            other.explorer.as_ref().unwrap().preview_path().unwrap(),
+            second_canonical
+        );
+        // The answer covers subfolders too.
+        let sub = outside.join("nested");
+        std::fs::create_dir_all(&sub).unwrap();
+        let nested = sub.join("fourth.png");
+        std::fs::write(&nested, b"not really a png").unwrap();
+        other.open_chat_file(&nested, None);
+        assert!(other.outside_prompt_view().is_none());
+        assert_eq!(
+            other.explorer.as_ref().unwrap().preview_path().unwrap(),
+            nested.canonicalize().unwrap()
+        );
+
+        // A refusal is remembered too, for subfolders as well.
+        let refused = temp.path().join("refused");
+        std::fs::create_dir_all(refused.join("child")).unwrap();
+        let file = refused.join("third.png");
+        let child = refused.join("child").join("fifth.png");
+        std::fs::write(&file, b"not really a png").unwrap();
+        std::fs::write(&child, b"not really a png").unwrap();
+        other.open_chat_file(&file, None);
+        assert!(other.outside_prompt_view().is_some());
+        other.answer_outside_prompt(false);
+        assert_eq!(
+            other.explorer.as_ref().unwrap().preview_path().unwrap(),
+            nested.canonicalize().unwrap()
+        );
+        other.open_chat_file(&file, None);
+        assert!(other.outside_prompt_view().is_none());
+        other.open_chat_file(&child, None);
+        assert!(other.outside_prompt_view().is_none());
+        assert_eq!(
+            other.explorer.as_ref().unwrap().preview_path().unwrap(),
+            nested.canonicalize().unwrap()
+        );
     }
 
     #[test]
