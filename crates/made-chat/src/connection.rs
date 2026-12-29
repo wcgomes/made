@@ -40,6 +40,12 @@ pub trait Connection: Send {
         false
     }
 
+    /// The owner took this many events. Only a connection to another computer
+    /// has to know how many wait.
+    fn took(&self, events: usize) {
+        let _ = events;
+    }
+
     /// Ends the connection in the agent's own way, and after `limit` by force,
     /// with the processes that it and the agent started. It returns when they
     /// have ended, so it is called on a worker thread. A pending request is

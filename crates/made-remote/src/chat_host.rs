@@ -5,7 +5,7 @@
 //! each action of the user reaches it once ([`crate::chat_link`]). It writes
 //! nothing to a file or a log.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -15,8 +15,8 @@ use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use made_chat::{
-    Action, Activity, ChatError, Connection, Conversation, ConversationId, Event, ItemId, Open,
-    Reason, ValueId,
+    Action, Activity, ChatError, Connection, Conversation, ConversationId, Event, Item, ItemId,
+    ItemKind, ItemState, Notice, NoticeKind, Open, Reason, RequestId, TaskId, ValueId,
 };
 
 use crate::chat_agents::ChatAgent;
@@ -33,8 +33,12 @@ use made_explorer::paths::{PathError, PathGuard};
 use made_terminal::Wake;
 
 /// Bytes of events that wait for Made. The largest one does not count: a
-/// history can be larger, and would come again after another opening.
+/// history can be larger, and would come again after another opening. Beyond
+/// it the images go first and then the content; see [`State::make_room`].
 const MAX_KEPT: usize = 32 * 1024 * 1024;
+/// Stands where content was that is not kept.
+const NOT_KEPT: &str = "More happened while Made was not connected than the server keeps, and a \
+    part of it is missing here. The conversation is read again when the agent has finished.";
 /// How far pieces of one text that wait are joined.
 const MAX_JOINED: usize = 64 * 1024;
 /// Events that are taken from the agent in one step.
@@ -100,6 +104,13 @@ struct State {
     /// Which connection this is, counted by Made. 0 before the first.
     generation: u64,
     connection: Option<Box<dyn Connection>>,
+    /// The connections that an agent's own function opens now, with how long
+    /// each has to end again when it was closed meanwhile.
+    opening: Vec<(u64, Option<Duration>)>,
+    /// What the user did while the connection opens.
+    early: Vec<Action>,
+    /// Whether the agent goes on without the tab, as it was told last.
+    outlives: bool,
     /// Knows only what the agent can do, for what a refused action becomes.
     abilities: Conversation,
     /// The last action that was given to the agent.
@@ -111,31 +122,101 @@ struct State {
     /// The last event on this link, and on any.
     sent: u64,
     ever_sent: u64,
-    /// Too much waited, and none of it is there any more.
+    /// Too much waited, and a part of it is not there any more.
     behind: bool,
+    /// The items that began since then. Nothing is added to another one: it
+    /// would have a hole.
+    whole: Option<HashSet<ItemId>>,
     /// Connections whose processes are still ending.
     closing: Vec<u64>,
     questions: usize,
-    /// The tab ends: nothing starts any more.
+    /// The tab ends: nothing starts any more, and what still does has until
+    /// then to end.
     ended: bool,
+    ends_at: Option<Instant>,
 }
 
 struct Kept {
     number: u64,
     body: Body,
     size: usize,
+    role: Role,
+}
+
+/// What an event is for, when not all can be kept.
+#[derive(Clone, PartialEq, Eq)]
+enum Role {
+    /// A part of the conversation, which opening it again brings back.
+    Content,
+    /// More of an item or task: worth something only behind the rest of it.
+    More(Option<ItemId>),
+    /// It has no value once a later one of its kind came.
+    State(std::mem::Discriminant<Event>),
+    Task(TaskId),
+    Request(RequestId),
+    RequestEnded(RequestId),
+    /// The answer to something the user did.
+    Answer,
+}
+
+impl Role {
+    fn of(event: &Event) -> Self {
+        match event {
+            Event::History { .. }
+            | Event::Older { .. }
+            | Event::Earlier { .. }
+            | Event::Item(_)
+            | Event::ItemState { .. }
+            | Event::Made { .. } => Self::Content,
+            Event::Append { id, .. } => Self::More(Some(id.clone())),
+            Event::TaskOutput { .. } => Self::More(None),
+            Event::Task(task) => Self::Task(task.id.clone()),
+            Event::Request(request) => Self::Request(request.id.clone()),
+            Event::RequestEnded(id) => Self::RequestEnded(id.clone()),
+            Event::Identity(_)
+            | Event::Title(_)
+            | Event::Directory(_)
+            | Event::Activity(_)
+            | Event::Options(_)
+            | Event::Commands(_)
+            | Event::Servers(_)
+            | Event::Context(_)
+            | Event::Cost(_)
+            | Event::Compacting(_)
+            | Event::Suggestion(_)
+            | Event::Points(_)
+            | Event::Restorable(_) => Self::State(std::mem::discriminant(event)),
+            Event::Opened(_)
+            | Event::AnswerRefused { .. }
+            | Event::PromptAccepted(_)
+            | Event::PromptRefused { .. }
+            | Event::OptionRefused { .. }
+            | Event::ServerRefused { .. }
+            | Event::Preview { .. }
+            | Event::Rewound(_)
+            | Event::Branched(_) => Self::Answer,
+        }
+    }
 }
 
 /// An event of the agent, ready to be kept.
 struct Said {
     opened: Option<Event>,
+    /// The item that it adds or gives whole.
+    item: Option<ItemId>,
     body: Body,
     size: usize,
+    role: Role,
 }
 
 impl From<Event> for Said {
     fn from(event: Event) -> Self {
         let opened = matches!(event, Event::Opened(_)).then(|| event.clone());
+        let role = Role::of(&event);
+        let item = match &event {
+            Event::Item(item) => Some(item.id.clone()),
+            _ => None,
+        };
         let (body, size) = match event {
             Event::Append { id, text } => {
                 let size = text.len() + 128;
@@ -148,7 +229,13 @@ impl From<Event> for Said {
                 (Body::Whole(Arc::new(packed)), size)
             }
         };
-        Self { opened, body, size }
+        Self {
+            opened,
+            item,
+            body,
+            size,
+            role,
+        }
     }
 }
 
@@ -190,10 +277,6 @@ impl ChatHost {
         self.inner.state().link = Some(link.clone());
         let host = Arc::clone(&self.inner);
         spawn("made-chat-link", move || host.serve(&link));
-    }
-
-    pub fn link(&self) -> Option<HostLink> {
-        self.inner.state().link.clone()
     }
 
     /// The connection to Made ended. The agent goes on.
@@ -275,22 +358,22 @@ impl ChatHost {
     /// have ended.
     pub fn end(&self, limit: Duration) {
         self.detach();
+        let deadline = Instant::now() + limit;
         let mut state = self.inner.state();
         state.ended = true;
+        state.ends_at = Some(deadline);
         let connection = state.connection.take();
         drop(state);
         self.inner.changed.notify_all();
-        let deadline = Instant::now() + limit;
         if let Some(connection) = connection {
             connection.close(limit);
         }
         let state = self.inner.state();
         let left = deadline.saturating_duration_since(Instant::now());
-        drop(
-            self.inner
-                .changed
-                .wait_timeout_while(state, left, |state| !state.closing.is_empty()),
-        );
+        drop(self.inner.changed.wait_timeout_while(state, left, |state| {
+            // One that opens is ended by whoever opens it.
+            !state.closing.is_empty() || !state.opening.is_empty()
+        }));
     }
 }
 
@@ -301,6 +384,18 @@ impl Drop for ChatHost {
 }
 
 impl State {
+    /// Give an action to the agent. What it refuses comes back as an event.
+    fn give(&mut self, action: Action) {
+        let refusal = self.abilities.refusal(&action);
+        let sent = match &self.connection {
+            Some(connection) => connection.send(action),
+            None => Err(Reason::Ended.into()),
+        };
+        if let (Err(error), Some(refusal)) = (sent, refusal) {
+            self.keep(refusal(error).into());
+        }
+    }
+
     fn say(&self, message: &ToPanel) {
         if let Some(link) = &self.link {
             link.send(message);
@@ -314,10 +409,21 @@ impl State {
     }
 
     fn keep(&mut self, said: Said) {
-        if self.behind {
-            return;
+        let Said {
+            opened,
+            item,
+            body,
+            size,
+            role,
+        } = said;
+        if let Some(whole) = &mut self.whole {
+            whole.extend(item);
+            if let Role::More(id) = &role {
+                if id.as_ref().is_none_or(|id| !whole.contains(id)) {
+                    return;
+                }
+            }
         }
-        let Said { opened, body, size } = said;
         if let Some(opened) = opened {
             self.abilities.apply(opened);
         }
@@ -349,30 +455,133 @@ impl State {
             number: self.said,
             body,
             size,
+            role,
         });
-        if self.kept_bytes > MAX_KEPT {
-            let largest = self.kept.iter().map(|kept| kept.size).max();
-            if self.kept_bytes - largest.unwrap_or(0) > MAX_KEPT {
-                self.behind = true;
-                self.kept.clear();
-                self.kept_bytes = 0;
-                if self.greeted {
-                    self.say(&ToPanel::Behind {
-                        generation: self.generation,
-                    });
-                }
-            }
+        if self.is_too_much() {
+            self.make_room();
         }
     }
 
-    /// The next event for this link.
-    fn next(&mut self) -> Option<(u64, Arc<Packed>)> {
+    fn is_too_much(&self) -> bool {
+        if self.kept_bytes <= MAX_KEPT {
+            return false;
+        }
+        let largest = self.kept.iter().map(|kept| kept.size).max();
+        self.kept_bytes - largest.unwrap_or(0) > MAX_KEPT
+    }
+
+    /// More waits than may be kept. The agent goes on, and what it asks for
+    /// and what state it is in still arrive: the images go, largest first, and
+    /// when that is not enough the content, with a word in its place.
+    fn make_room(&mut self) {
+        let was_behind = std::mem::replace(&mut self.behind, true);
+        while self.is_too_much() {
+            let images = |kept: &Kept| match &kept.body {
+                Body::Whole(packed) => packed.image_size(),
+                Body::Append { .. } => 0,
+            };
+            let largest = self.kept.iter_mut().max_by_key(|kept| images(kept));
+            let Some(largest) = largest.filter(|kept| images(kept) > 0) else {
+                self.cut_content();
+                break;
+            };
+            if let Body::Whole(packed) = &largest.body {
+                let Some(without) = packed.without_images::<Event>() else {
+                    self.cut_content();
+                    break;
+                };
+                self.kept_bytes -= largest.size;
+                largest.size = without.size();
+                self.kept_bytes += largest.size;
+                largest.body = Body::Whole(Arc::new(without));
+            }
+        }
+        if self.greeted && !was_behind {
+            self.say(&ToPanel::Behind {
+                generation: self.generation,
+            });
+        }
+    }
+
+    fn cut_content(&mut self) {
+        // Only requests that Made may know of have an end to tell.
+        let mut ended: HashMap<RequestId, u64> = HashMap::new();
+        for kept in &self.kept {
+            if let Role::RequestEnded(id) = &kept.role {
+                ended.insert(id.clone(), kept.number);
+            }
+        }
+        let mut unknown = HashSet::new();
+        for kept in &self.kept {
+            if let Role::Request(id) = &kept.role {
+                if ended.contains_key(id) && kept.number > self.ever_sent {
+                    unknown.insert(id.clone());
+                }
+            }
+        }
+        let mut later = Vec::new();
+        let mut kept = VecDeque::new();
+        while let Some(event) = self.kept.pop_back() {
+            let stays = match &event.role {
+                Role::Content | Role::More(_) => false,
+                Role::State(_) | Role::Task(_) => !later.contains(&event.role),
+                Role::Request(id) => !ended.contains_key(id),
+                Role::RequestEnded(id) => !unknown.contains(id),
+                Role::Answer => true,
+            };
+            if stays {
+                if matches!(event.role, Role::State(_) | Role::Task(_)) {
+                    later.push(event.role.clone());
+                }
+                kept.push_front(event);
+            }
+        }
+        self.kept = kept;
+        self.kept_bytes = self.kept.iter().map(|kept| kept.size).sum();
+        self.whole = Some(HashSet::new());
+        let said = Said::from(Event::Item(Item::new(
+            "made-not-kept",
+            ItemKind::Notice(Notice {
+                kind: NoticeKind::Information,
+                text: NOT_KEPT.into(),
+            }),
+            ItemState::Done,
+        )));
+        self.said += 1;
+        self.kept_bytes += said.size;
+        self.kept.push_back(Kept {
+            number: self.said,
+            body: said.body,
+            size: said.size,
+            role: said.role,
+        });
+    }
+
+    /// Whether the agent goes on without the tab, when Made does not know that
+    /// yet.
+    fn note_outlives(&mut self, shared: bool) {
+        let Some(connection) = &self.connection else {
+            return;
+        };
+        let outlives = shared || connection.outlives_tab();
+        if std::mem::replace(&mut self.outlives, outlives) != outlives {
+            self.tell_opened();
+        }
+    }
+
+    fn tell_opened(&self) {
+        self.say(&ToPanel::Opened {
+            generation: self.generation,
+            outlives: self.outlives,
+        });
+    }
+
+    /// The next event for this link, and the number of the one before it.
+    fn next(&mut self) -> Option<(u64, u64, Arc<Packed>)> {
         if !self.greeted {
             return None;
         }
-        // They are numbered without a gap.
-        let first = self.kept.front()?.number;
-        let index = usize::try_from((self.sent + 1).saturating_sub(first)).ok()?;
+        let index = self.kept.partition_point(|kept| kept.number <= self.sent);
         let kept = self.kept.get(index)?;
         let packed = match &kept.body {
             Body::Whole(packed) => Arc::clone(packed),
@@ -381,9 +590,9 @@ impl State {
                 text: text.as_str().into(),
             })),
         };
-        self.sent = kept.number;
+        let after = std::mem::replace(&mut self.sent, kept.number);
         self.ever_sent = self.ever_sent.max(kept.number);
-        Some((kept.number, packed))
+        Some((kept.number, after, packed))
     }
 }
 
@@ -431,7 +640,7 @@ impl Inner {
     fn send_events(&self) {
         let mut state = self.state();
         while !state.ended {
-            let Some((number, packed)) = state.next() else {
+            let Some((number, after, packed)) = state.next() else {
                 state = self
                     .changed
                     .wait(state)
@@ -445,6 +654,7 @@ impl Inner {
                 packed.send(&link, &ToPanel::Part, |content| ToPanel::Event {
                     generation,
                     number,
+                    after,
                     content,
                 });
             }
@@ -493,8 +703,9 @@ impl Inner {
                 }
             };
             if !understood {
-                // Made connects again, and both go on from what they confirmed.
-                link.close();
+                // Made begins another channel, and both go on from what they
+                // confirmed.
+                link.end();
             }
         }
         let mut state = self.state();
@@ -520,8 +731,14 @@ impl Inner {
         });
         // What an earlier connection said is of no use to a later one.
         state.greeted = generation == state.generation;
-        if state.greeted && state.behind {
-            state.say(&ToPanel::Behind { generation });
+        if state.greeted {
+            if state.connection.is_some() {
+                state.note_outlives(self.agent.shared);
+                state.tell_opened();
+            }
+            if state.behind {
+                state.say(&ToPanel::Behind { generation });
+            }
         }
         drop(state);
         self.changed.notify_all();
@@ -538,6 +755,7 @@ impl Inner {
             greeted: true,
             generation,
             closing: std::mem::take(&mut state.closing),
+            opening: std::mem::take(&mut state.opening),
             questions: state.questions,
             ..State::default()
         };
@@ -545,6 +763,7 @@ impl Inner {
         if let Some((generation, connection)) = earlier {
             self.end_connection(&mut state, generation, connection, REPLACED);
         }
+        state.opening.push((generation, None));
         drop(state);
         let (sender, events) = mpsc::channel();
         let opened = native(&spec.folder)
@@ -569,22 +788,39 @@ impl Inner {
                 )
             });
         let mut state = self.state();
+        let index = state.opening.iter().position(|(it, _)| *it == generation);
+        let closed = index.and_then(|index| state.opening.swap_remove(index).1);
+        if closed.is_some() || state.ended || state.generation != generation {
+            // It is not wanted any more.
+            let left = state
+                .ends_at
+                .map(|at| at.saturating_duration_since(Instant::now()));
+            let limit = closed.or(left).unwrap_or(REPLACED);
+            match opened {
+                Ok(connection) => self.end_connection(&mut state, generation, connection, limit),
+                Err(_) => state.say(&ToPanel::Closed { generation }),
+            }
+            drop(state);
+            return self.changed.notify_all();
+        }
+        let early = std::mem::take(&mut state.early);
         match opened {
             Ok(connection) => {
-                let outlives = self.agent.shared || connection.outlives_tab();
-                if state.ended {
-                    return self.end_connection(&mut state, generation, connection, REPLACED);
-                }
+                state.outlives = self.agent.shared || connection.outlives_tab();
                 state.connection = Some(connection);
-                state.say(&ToPanel::Opened {
-                    generation,
-                    outlives,
-                });
+                state.tell_opened();
+                for action in early {
+                    state.give(action);
+                }
                 drop(state);
+                self.changed.notify_all();
                 let host = Arc::clone(self);
                 spawn("made-chat-agent", move || host.listen(generation, &events));
             }
             Err(error) => {
+                for action in early {
+                    state.give(action);
+                }
                 state.keep(Event::Activity(Activity::Ended(error)).into());
                 drop(state);
                 self.changed.notify_all();
@@ -607,6 +843,7 @@ impl Inner {
             if state.generation != generation {
                 return;
             }
+            state.note_outlives(self.agent.shared);
             for said in said {
                 state.keep(said);
             }
@@ -630,13 +867,10 @@ impl Inner {
         }
         // First of all: whatever becomes of it, it is never tried again.
         state.taken = number;
-        let refusal = state.abilities.refusal(&action);
-        let sent = match &state.connection {
-            Some(connection) => connection.send(action),
-            None => Err(Reason::Ended.into()),
-        };
-        if let (Err(error), Some(refusal)) = (sent, refusal) {
-            state.keep(refusal(error).into());
+        if state.opening.iter().any(|(it, _)| *it == generation) {
+            state.early.push(action);
+        } else {
+            state.give(action);
         }
         state.say(&ToPanel::Taken { generation, number });
         drop(state);
@@ -646,6 +880,12 @@ impl Inner {
     fn close(self: &Arc<Self>, generation: u64, limit: Duration) {
         let mut state = self.state();
         if state.closing.contains(&generation) {
+            return;
+        }
+        let opening = state.opening.iter_mut();
+        if let Some((_, closed)) = opening.into_iter().find(|(it, _)| *it == generation) {
+            // Whoever opens it ends it, and tells it then.
+            closed.get_or_insert(limit);
             return;
         }
         let connection = if state.generation == generation {

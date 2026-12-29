@@ -198,7 +198,9 @@ struct State {
     /// The browser's channel, once the tab asked for it.
     browser: Option<PanelLink>,
     /// The same for the chat.
-    chat: Option<chat_link::PanelLink>,
+    chat: Option<chat_link::Carried<chat_link::ToPanel, chat_link::ToHost>>,
+    /// The number of the last one.
+    chats: u32,
 }
 /// Fire what [`State::kick`] or [`State::drained`] returned, outside the lock.
 fn fire(signal: Option<SshSignal>) {
@@ -247,9 +249,9 @@ impl State {
     /// The next piece of the channels of the chat and the browser, behind
     /// everything else.
     fn next_channel_piece(&mut self) -> Option<WireEnvelope> {
-        let chat = self.chat.as_ref().and_then(|chat| chat.next_piece());
+        let chat = self.chat.as_mut().and_then(|chat| chat.next_piece());
         let piece = match chat {
-            Some((credit, data)) => Operation::ChatLink { credit, data },
+            Some(piece) => piece,
             None => {
                 let (credit, data) = self.browser.as_ref()?.next_piece()?;
                 Operation::BrowserLink { credit, data }
@@ -581,9 +583,13 @@ impl State {
                 }
                 return Ok(());
             }
-            Operation::ChatLink { credit, data } => {
-                if let Some(chat) = &self.chat {
-                    let _ = chat.accept(*credit, data.as_bytes());
+            Operation::ChatLink {
+                channel,
+                credit,
+                data,
+            } => {
+                if let Some(chat) = &mut self.chat {
+                    chat.accept(*channel, *credit, data.as_bytes());
                 }
                 return Ok(());
             }
@@ -909,6 +915,7 @@ impl RemoteClient {
             resets: 0,
             browser: None,
             chat: None,
+            chats: 0,
         }));
         let weak = Arc::downgrade(&state);
         std::thread::spawn(move || run(stream, weak, heartbeat));
@@ -1101,7 +1108,8 @@ impl RemoteClient {
         }
         let signal = state.signal.clone();
         let link = chat_link::PanelLink::new(move || fire(signal.clone()));
-        state.chat = Some(link.clone());
+        state.chats += 1;
+        state.chat = Some(chat_link::Carried::new(state.chats, link.clone()));
         Some(link)
     }
     pub fn is_connected(&self) -> bool {

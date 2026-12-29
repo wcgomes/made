@@ -15,7 +15,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::browser_link::{Link, PART};
 use crate::folder_trust::Coverage;
-use crate::protocol::RemotePath;
+use crate::protocol::{Chunk, Operation, RemotePath};
 
 /// The form of these messages, in [`crate::protocol::Capabilities::chat`]. It
 /// changes with every change to what they hold, `made-chat`'s events and
@@ -28,6 +28,60 @@ pub const PIECE: usize = 1024 * 1024;
 
 /// Most bytes of one event or action, images included.
 const MAX_CONTENT: usize = 256 * 1024 * 1024;
+
+/// One end of the channel, for whoever carries its pieces in the connection of
+/// the tab. What makes no sense ends the channel and leaves the tab, and then
+/// the desktop begins another one, with the next number: the pieces of the
+/// earlier one that are still on the way are not for it.
+pub(crate) struct Carried<In, Out> {
+    pub(crate) number: u32,
+    link: Link<In, Out>,
+    /// The other side knows that it ended.
+    end_known: bool,
+}
+
+impl<In: DeserializeOwned, Out: Serialize> Carried<In, Out> {
+    pub(crate) fn new(number: u32, link: Link<In, Out>) -> Self {
+        Self {
+            number,
+            link,
+            end_known: false,
+        }
+    }
+
+    /// The next piece, if one may go now.
+    pub(crate) fn next_piece(&mut self) -> Option<Operation> {
+        let ends = self.link.is_closed() && !self.end_known;
+        let (credit, data) = if ends {
+            self.end_known = true;
+            (0, Chunk::new(Vec::new()).ok()?)
+        } else {
+            self.link.next_piece()?
+        };
+        Some(Operation::ChatLink {
+            channel: self.number,
+            credit,
+            data,
+        })
+    }
+
+    pub(crate) fn accept(&mut self, channel: u32, credit: u32, data: &[u8]) {
+        if channel != self.number {
+            return;
+        }
+        if credit == 0 && data.is_empty() {
+            self.end_known = true;
+            self.link.close();
+        } else {
+            // Nonsense in it ends the channel, not the tab.
+            let _ = self.link.accept(credit, data);
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        self.link.close();
+    }
+}
 
 /// What the desktop tells the server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,7 +134,8 @@ pub enum ToPanel {
         taken: u64,
     },
     /// The agent was started, or reached. Whether it goes on working after the
-    /// connection is closed.
+    /// connection is closed, which some agents know only later: it is told
+    /// again when that changes and on each new channel.
     Opened {
         generation: u64,
         outlives: bool,
@@ -89,6 +144,9 @@ pub enum ToPanel {
     Event {
         generation: u64,
         number: u64,
+        /// The number of the one before it. It is lower by more than one after
+        /// events that are not kept any more.
+        after: u64,
         content: Content,
     },
     /// The actions up to this one are with the agent, or were refused with an
@@ -97,8 +155,9 @@ pub enum ToPanel {
         generation: u64,
         number: u64,
     },
-    /// More happened while the desktop was away than is kept: the conversation
-    /// has to be opened again.
+    /// More happened while the desktop was away than is kept, and a part of the
+    /// conversation is missing. The agent goes on, so the conversation is
+    /// opened again only when it is at rest.
     Behind {
         generation: u64,
     },
@@ -357,6 +416,21 @@ impl Packed {
         (content, self.text)
     }
 
+    pub(crate) fn image_size(&self) -> usize {
+        self.images.iter().map(|image| image.len()).sum()
+    }
+
+    /// The same without the bytes of its images, which are then missing.
+    pub(crate) fn without_images<T: Travels>(&self) -> Option<Self> {
+        let mut value: T = serde_json::from_slice(&self.text).ok()?;
+        for image in value.images() {
+            if matches!(image.source, ImageSource::Data { .. }) {
+                image.source = ImageSource::Missing;
+            }
+        }
+        Some(Self::new(value))
+    }
+
     pub(crate) fn size(&self) -> usize {
         self.text.len() + self.images.iter().map(|image| image.len()).sum::<usize>()
     }
@@ -472,6 +546,7 @@ mod tests {
                 packed.send(&host, &ToPanel::Part, |content| ToPanel::Event {
                     generation: 1,
                     number: 1,
+                    after: 0,
                     content
                 })
             );

@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 
 use made_chat::fake::FakeAgent;
 use made_chat::{
-    Action, Activity, Answer, AnswerText, Capabilities, Choice, Effect, Event, Item, ItemKind,
-    ItemState, Lasts, Opened, Outcome, Permission, Prompt, Request, RequestKind, Subject,
+    Action, Activity, Answer, AnswerText, Capabilities, Choice, Effect, Event, Image, ImageSource,
+    Item, ItemKind, ItemState, Lasts, Opened, Outcome, Permission, Prompt, Request, RequestKind,
+    Subject,
 };
 use made_platform::ssh::SshEvent;
 use made_platform::PlatformFamily;
@@ -25,6 +26,7 @@ use made_remote::supervisor::{capability_bytes, ChildLaunch, Endpoint, Superviso
 
 use super::*;
 use crate::chat_view::ChatIntent;
+use crate::explorer_view::PreviewUiAction;
 use crate::isolated_home::isolated;
 use crate::remote_session::SshFailureClass;
 use crate::ssh_servers::{ServerStorage, StorageError};
@@ -50,9 +52,9 @@ fn runs_elsewhere(name: &str) -> bool {
 /// into `say`.
 const COMPANION: &str = r#"#!/bin/sh
 cd "$(dirname "$0")"
+echo "$*" >> arguments
 { tr -d '\n' < "$2"; echo; } >> plans
-shift 2
-echo "$*" >> told
+if [ "$3" = --told ]; then tr '\0' ' ' < "$4" | cut -d' ' -f2-; else echo; fi >> told
 echo "The agent is here"
 while :; do cat say; done
 "#;
@@ -419,6 +421,12 @@ impl Bench {
     /// The arguments of each start of the program in the terminal, and what
     /// it was told with them.
     fn started(&self) -> Vec<String> {
+        // Every user of the server can read the arguments of the companion.
+        for line in self.lines("arguments") {
+            let words: Vec<_> = line.split(' ').collect();
+            let private = matches!(words[..], ["--child", _] | ["--child", _, "--told", _]);
+            assert!(private, "{line}");
+        }
         let plans = self.lines("plans").into_iter().zip(self.lines("told"));
         plans
             .map(|(plan, told)| {
@@ -660,6 +668,140 @@ fn a_lost_connection_leaves_the_conversation_and_its_agent() {
     bench.settle();
     assert_eq!(bench.messages(), ["Then test it"]);
     assert_eq!(bench.agent.opened().len(), 1);
+    bench.close();
+}
+
+/// CV-10: also an image that was pasted, or that the agent sent as data.
+#[test]
+fn an_image_without_a_file_opens_large_from_its_bytes() {
+    if runs_elsewhere("an_image_without_a_file_opens_large_from_its_bytes") {
+        return;
+    }
+    let mut bench = Bench::chatting();
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(4, 4)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let image = |bytes: Vec<u8>| Image {
+        source: ImageSource::Data {
+            media_type: "image/png".into(),
+            bytes: bytes.into(),
+        },
+        name: Some("shot.png".into()),
+    };
+    bench
+        .tab
+        .carry_out(ChatIntent::OpenImage(image(b"nonsense".to_vec())));
+    assert!(bench.tab.notice().unwrap().contains("cannot be read"));
+    assert!(!bench.tab.remote_has_preview());
+
+    bench
+        .tab
+        .carry_out(ChatIntent::OpenImage(image(png.into_inner())));
+    assert_eq!(bench.tab.left_surface, LeftSurface::Preview);
+    let draw = |bench: &mut Bench| {
+        let ctx = bench.ctx.clone();
+        let layout = crate::theme::Layout::for_window(900.0, 600.0);
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let action = bench.tab.remote_preview_ui(ui, &layout);
+            assert_eq!(action, PreviewUiAction::None, "it stays open");
+        });
+        output.textures_delta.clear();
+    };
+    let limit = Instant::now() + LIMIT;
+    loop {
+        draw(&mut bench);
+        let (_, media) = bench.tab.remote_file.as_mut().unwrap().parts();
+        let media = media.expect("a picture");
+        assert!(media.failure().is_none() && Instant::now() < limit);
+        if !media.is_loading() {
+            break;
+        }
+        bench.tick();
+    }
+    let summary = bench.tab.file_tab_member().unwrap();
+    assert_eq!((summary.label.as_str(), summary.dirty), ("shot.png", false));
+    // It needs nothing of the server.
+    bench.lose_connection();
+    draw(&mut bench);
+    bench.connect();
+    bench.until("the connection", Workbench::chat_reaches_agent);
+    draw(&mut bench);
+    assert_eq!(std::fs::read_dir(&bench.folder).unwrap().count(), 0);
+    bench.tab.request_close_file_view();
+    assert!(!bench.tab.remote_has_preview());
+    bench.close();
+}
+
+/// The connection of the tab goes on, and so does the chat.
+#[test]
+fn a_chat_whose_channel_ended_begins_another_one() {
+    if runs_elsewhere("a_chat_whose_channel_ended_begins_another_one") {
+        return;
+    }
+    let mut bench = Bench::chatting();
+    let end_channel = |bench: &Bench| {
+        let remote = bench.tab.remote.as_ref().unwrap();
+        // Another one takes its place, which nobody has.
+        remote.client.as_ref().unwrap().chat_link().unwrap();
+    };
+    for turn in 1..4 {
+        end_channel(&bench);
+        bench.until("the loss", |tab| {
+            !tab.chat_reaches_agent() || tab.remote.as_ref().unwrap().chat.channels > turn
+        });
+        bench.until("another channel", Workbench::chat_reaches_agent);
+        assert_eq!(bench.tab.chat_away(), None);
+        bench.agent.say(answer(&format!("a{turn}")));
+        bench.until("the answer", |tab| {
+            tab.conversation().unwrap().items(None).len() == usize::from(turn)
+        });
+    }
+    // Not for ever, and the user learns it.
+    end_channel(&bench);
+    bench.until("the word about it", |tab| {
+        let away = tab.chat_away();
+        away.is_some_and(|away| away.contains("chat to workshop failed"))
+    });
+    bench.settle();
+    assert!(!bench.tab.chat_reaches_agent());
+    assert!(!bench.tab.mode_switch().unwrap().enabled);
+    bench.close();
+}
+
+/// CV-20: the agent goes on, also when the conversation has to be read again.
+#[test]
+fn a_conversation_with_a_gap_is_read_again_when_its_agent_rests() {
+    if runs_elsewhere("a_conversation_with_a_gap_is_read_again_when_its_agent_rests") {
+        return;
+    }
+    let mut bench = Bench::chatting();
+    bench.agent.say(Event::Activity(Activity::Working));
+    bench.until("the work", |tab| activity(tab) == Activity::Working);
+    bench.lose_connection();
+    for index in 0..4 {
+        let kind = ItemKind::Answer(AnswerText {
+            text: "x".repeat(15 << 20).into(),
+            images: Vec::new(),
+        });
+        let item = Item::new(format!("long{index}"), kind, ItemState::Done);
+        bench.agent.say(Event::Item(item));
+    }
+    bench.settle();
+    bench.connect();
+    bench.until("the word about it", |tab| {
+        let mut items = tab.conversation().unwrap().items(None).iter();
+        items.any(|item| matches!(item.kind, ItemKind::Notice(_)))
+    });
+    bench.settle();
+    assert_eq!(activity(&bench.tab), Activity::Working);
+    assert_eq!(bench.agent.opened().len(), 1);
+    bench
+        .agent
+        .say(Event::Activity(Activity::Idle(Outcome::Completed)));
+    bench.agent_opens(2, "c1");
+    bench.settle();
+    assert_eq!(bench.agent.opened().len(), 2, "once is enough");
     bench.close();
 }
 

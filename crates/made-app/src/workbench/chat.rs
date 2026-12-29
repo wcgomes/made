@@ -910,6 +910,7 @@ impl Workbench {
         let before = chat.id();
         let mut placed = false;
         chat.conversation.tell_time(SystemTime::now());
+        let count = taken.len();
         for event in taken {
             placed |= matches!(event, Event::Directory(_));
             if matches!(event, Event::PromptAccepted(..)) {
@@ -917,6 +918,9 @@ impl Workbench {
                 chat.unmade = false;
             }
             chat.conversation.apply(event);
+        }
+        if let Link::Open { connection, .. } = &chat.link {
+            connection.took(count);
         }
         let named = chat.id() != before;
         self.last_activity = now;
@@ -2727,7 +2731,7 @@ impl Workbench {
             return self.open_chat_file(path.as_path(), None);
         }
         if self.remote.is_some() {
-            return self.set_notice("An image without a file cannot be shown larger on a server.");
+            return self.open_server_image(image);
         }
         let Some(explorer) = self.explorer.as_mut() else {
             return self.set_notice("The file view is not available in this tab.");

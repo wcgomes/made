@@ -938,6 +938,8 @@ struct Attachment {
     /// A piece of the chat's or the browsers' channel that the data lane had no
     /// room for.
     pending_piece: Option<WireEnvelope>,
+    /// The channel of the chat, the last one of this connection.
+    chat: Option<chat_link::Carried<chat_link::ToHost, chat_link::ToPanel>>,
 }
 
 /// Most bytes of terminal output in the data lane at once. On a slow connection
@@ -1833,6 +1835,7 @@ impl Supervisor {
             pending_stream: std::collections::VecDeque::new(),
             pending_images: std::collections::VecDeque::new(),
             pending_piece: None,
+            chat: None,
         });
         Ok(())
     }
@@ -1963,13 +1966,15 @@ impl Supervisor {
         let child_bytes = serde_json::to_vec(&launch).map_err(io_error)?;
         publish_private(&self.runtime, "child-agent.json", &child_bytes)?;
         let child_path = self.runtime.join("child-agent.json").into_os_string();
+        let mut arguments = vec![OsString::from("--child"), child_path];
+        if !start.told.is_empty() {
+            // Neither a file nor these arguments may have it.
+            let pipe = made_platform::hand_over(&self.runtime, &start.told).map_err(io_error)?;
+            arguments.extend(["--told".into(), pipe.into_os_string()]);
+        }
         let options = PtyOptions::new(&start.folder)
             .with_shell(&self.companion)
-            .with_args(
-                [OsString::from("--child"), child_path]
-                    .into_iter()
-                    .chain(start.told),
-            )
+            .with_args(arguments)
             .with_size(PtySize {
                 rows: self.pty_size.0,
                 cols: self.pty_size.1,
@@ -2652,17 +2657,24 @@ impl Supervisor {
                 let _ = link.accept(*credit, data.as_bytes());
                 return Ok(Vec::new());
             }
-            ChatLink { credit, data } => {
-                let Some(chat) = &self.chat else {
+            ChatLink {
+                channel,
+                credit,
+                data,
+            } => {
+                let (Some(chat), Some(attachment)) = (&self.chat, &mut self.attachment) else {
                     return Ok(Vec::new());
                 };
-                let link = chat.link().unwrap_or_else(|| {
+                let known = attachment.chat.as_ref().map_or(0, |known| known.number);
+                if *channel > known {
                     let bell = Arc::clone(&self.bell);
                     let link = chat_link::HostLink::new(move || bell.ring());
                     chat.attach(link.clone());
-                    link
-                });
-                let _ = link.accept(*credit, data.as_bytes());
+                    attachment.chat = Some(chat_link::Carried::new(*channel, link));
+                }
+                if let Some(carried) = &mut attachment.chat {
+                    carried.accept(*channel, *credit, data.as_bytes());
+                }
                 return Ok(Vec::new());
             }
             StartShell {
@@ -3389,11 +3401,7 @@ impl Supervisor {
     /// Pass on what the chat and the browsers have for Made, behind every other
     /// reply.
     fn flush_channels(&mut self) {
-        let chat = self.chat.as_ref().and_then(|chat| chat.link());
         let browser = self.browser.as_ref().and_then(BrowserHost::link);
-        if chat.is_none() && browser.is_none() {
-            return;
-        }
         while let Some(attachment) = &mut self.attachment {
             let held = &attachment.pending_stream;
             if !held.is_empty()
@@ -3403,9 +3411,10 @@ impl Supervisor {
                 return;
             }
             let frame = attachment.pending_piece.take().or_else(|| {
-                let of_chat = chat.as_ref().and_then(|link| link.next_piece());
+                let chat = &mut attachment.chat;
+                let of_chat = chat.as_mut().and_then(|chat| chat.next_piece());
                 let piece = match of_chat {
-                    Some((credit, data)) => Operation::ChatLink { credit, data },
+                    Some(piece) => piece,
                     None => {
                         let (credit, data) = browser.as_ref()?.next_piece()?;
                         Operation::BrowserLink { credit, data }

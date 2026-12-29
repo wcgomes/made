@@ -9,12 +9,15 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use made_chat::{ChatError, ConversationId, OptionKind, Reason, ValueId};
+use made_chat::{
+    Activity, ChatError, ConversationId, Image, OptionKind, Queued, QueuedState, Reason, ValueId,
+};
 use made_explorer::media::MEDIA_SIZE_LIMIT;
 use made_remote::chat_link::{
     self, Answer, ChildChange, FileSeen, Place, Question, Spec, MAX_LOOKS,
 };
 use made_remote::chat_panel::{Asker, ChatPanel};
+use made_remote::client::RemoteClient;
 use made_remote::protocol::{Capabilities, Operation, RemotePath, TabCapability};
 use made_remote::supervisor::LEAVE_PROGRAM_MODES;
 
@@ -24,11 +27,18 @@ use crate::browser::page_kind;
 use crate::chat_view::{FarFiles, FileLook};
 use crate::folder_trust::Coverage;
 use crate::integrations::ChatDecl;
+use crate::remote_file_view::RemoteFileView;
 use crate::remote_session::{SessionOpen, SshFailureClass};
 use crate::rendered_view::DocMode;
 use crate::sanitize::sanitize_display;
 use crate::tab_mode::{Claim, Ended, TabMode};
 use crate::terminal_view::TerminalPane;
+use crate::unsaved::Intent;
+use crate::wake::AppWake;
+
+/// How often the channel of the chat begins on one connection. One that ends
+/// before the connection does got something that made no sense.
+const MAX_CHANNELS: u8 = 4;
 
 /// What a tab on a server has for its chat.
 #[derive(Default)]
@@ -37,8 +47,8 @@ pub(super) struct RemoteChat {
     panel: Option<ChatPanel>,
     /// Whether it has one; `None` until it said so on this connection.
     able: Option<bool>,
-    /// The panel has the channel of this connection.
-    linked: bool,
+    /// How many channels the panel had on this connection.
+    channels: u8,
     /// Since when the channel is open.
     connected: Option<Instant>,
     /// The session on the server ended, and the agent with it.
@@ -173,10 +183,26 @@ impl RemoteChat {
         self.panel.as_ref().is_some_and(ChatPanel::is_connected)
     }
 
+    fn begin_channel(&mut self, client: &RemoteClient, wake: &AppWake) {
+        if let Some(link) = client.chat_link() {
+            let wake = wake.callback();
+            self.panel
+                .get_or_insert_with(|| ChatPanel::new(move || wake()))
+                .attach(link);
+            self.channels += 1;
+        }
+    }
+
+    /// The channel ended, and the connection goes on.
+    fn has_lost_channel(&self) -> bool {
+        let panel = self.panel.as_ref();
+        self.channels > 0 && panel.is_some_and(|panel| !panel.is_attached())
+    }
+
     /// The transport of the tab is gone, and what the server said of it.
     pub(super) fn transport_lost(&mut self) {
         self.able = None;
-        self.linked = false;
+        self.channels = 0;
         self.connected = None;
         self.wants_switch = None;
     }
@@ -283,7 +309,10 @@ impl Workbench {
             return None;
         }
         let server = self.server_name();
-        Some(if matches!(remote.phase, RemotePhase::Failed) {
+        let given_up = remote.chat.channels == MAX_CHANNELS && remote.chat.has_lost_channel();
+        Some(if given_up {
+            format!("The connection of the chat to {server} failed. The agent goes on there.")
+        } else if matches!(remote.phase, RemotePhase::Failed) {
             format!("Not connected to {server}. The agent goes on there.")
         } else {
             format!("Connecting to {server} again. The agent goes on there.")
@@ -342,20 +371,13 @@ impl Workbench {
         remote: &mut RemoteTab,
         capabilities: &Capabilities,
         client: &made_remote::client::RemoteClient,
-        wake: &crate::wake::AppWake,
+        wake: &AppWake,
     ) {
         let chat = &mut remote.chat;
         let able = capabilities.chat == chat_link::VERSION;
         chat.able = Some(able);
-        if !able || chat.linked {
-            return;
-        }
-        if let Some(link) = client.chat_link() {
-            let wake = wake.callback();
-            chat.panel
-                .get_or_insert_with(|| ChatPanel::new(move || wake()))
-                .attach(link);
-            chat.linked = true;
+        if able && chat.channels == 0 {
+            chat.begin_channel(client, wake);
         }
     }
 
@@ -665,6 +687,32 @@ impl Workbench {
         self.wake.wake();
     }
 
+    /// Show an image of the conversation that is no file of the server.
+    pub(super) fn open_server_image(&mut self, image: Image) {
+        match self.remote_file.as_mut() {
+            // One that has unsaved edits stays until the user answers.
+            Some(file) => {
+                let outcome = file.request(Intent::OpenImage(image));
+                self.drive_remote_file(outcome);
+                self.set_left_surface(LeftSurface::Preview);
+            }
+            None => self.start_server_image(&image),
+        }
+        self.wake.wake();
+    }
+
+    pub(super) fn start_server_image(&mut self, image: &Image) {
+        let _ambient = self.wake.enter();
+        let Some(view) = RemoteFileView::of_image(image) else {
+            return self.set_notice("The image cannot be read.");
+        };
+        self.close_preview();
+        self.remote_preview.clear();
+        self.remote_file = Some(view);
+        self.set_left_surface(LeftSurface::Preview);
+        self.remote_preview_focus_pending = true;
+    }
+
     /// Ask the server for a page that the user wants to see in the browser. It
     /// must be a file inside the folder of the agent once links are followed.
     pub(super) fn look_for_server_page(&mut self, folder: &Path, page: PathBuf) {
@@ -744,15 +792,22 @@ impl Workbench {
 
     /// Go on with what waited for the server.
     pub(super) fn step_server_chat(&mut self, now: Instant) {
-        let Some(chat) = self.server_chat() else {
+        let Some(remote) = self.remote.as_mut() else {
             return;
         };
+        let chat = &mut remote.chat;
+        if chat.has_lost_channel() && chat.channels < MAX_CHANNELS {
+            if let Some(client) = &remote.client {
+                chat.begin_channel(client, &self.wake);
+            }
+        }
         let connected = chat.is_connected();
         chat.connected = connected.then(|| chat.connected.unwrap_or(now));
-        let behind = chat.panel.as_ref().is_some_and(ChatPanel::take_behind);
+        let behind = chat.panel.as_ref().is_some_and(ChatPanel::is_behind);
         let started = chat.starting.as_ref().map(Receiver::try_recv);
-        if behind {
-            // More happened while Made was away than the server keeps.
+        if behind && self.chat_rests() {
+            // More happened while Made was away than the server keeps. Opening
+            // ends the agent, so it waited for the end of the work.
             self.reopen_chat();
         }
         match started {
@@ -776,6 +831,17 @@ impl Workbench {
         self.switch_when_known();
         self.leave_missing_chat();
         self.open_found_page();
+    }
+
+    /// Whether nothing is lost when the chat's agent ends and opens again.
+    fn chat_rests(&self) -> bool {
+        let waits = |queued: &Queued| *queued.state() == QueuedState::Waiting;
+        !self.works()
+            && self.conversation().is_some_and(|it| {
+                matches!(it.activity(), Activity::Idle(_))
+                    && !it.needs_attention()
+                    && !it.queue().iter().any(waits)
+            })
     }
 
     /// The tab opened for a chat that the server turned out not to have: open

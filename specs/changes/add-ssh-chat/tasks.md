@@ -15,15 +15,15 @@ Readiness: `analyze` must pass before implementation; review runs `verify` again
 - [x] 1.4 Replace the child, open without an agent (path: crates/made-remote/src/supervisor.rs) (executor: builder, tier: standard)
 
 ## Checkpoint
-- [ ] Connection lost during an answer, Permission asked while disconnected, Closing: host tests with the scripted agent
+- [x] Connection lost during an answer, Permission asked while disconnected, Closing: host tests with the scripted agent
 
 ## 2. App
-- [ ] 2.1 `RemoteConnection` and questions about the machine (path: crates/made-app/src) (executor: builder, tier: standard)
-- [ ] 2.2 Modes, switch, trust per server, closing for SSH tabs (path: crates/made-app/src/workbench) (executor: builder, tier: standard)
-- [ ] 2.3 Files, images and artifacts from the server (path: crates/made-app/src/chat_view) (executor: builder, tier: standard)
+- [x] 2.1 `RemoteConnection` and questions about the machine (path: crates/made-app/src) (executor: builder, tier: standard)
+- [x] 2.2 Modes, switch, trust per server, closing for SSH tabs (path: crates/made-app/src/workbench) (executor: builder, tier: standard)
+- [x] 2.3 Files, images and artifacts from the server (path: crates/made-app/src/chat_view) (executor: builder, tier: standard)
 
 ## Checkpoint
-- [ ] every scenario of CV-20 maps to a test
+- [x] every scenario of CV-20 maps to a test
 
 ## 3. Real server
 - [ ] 3.1 An Apple `container` with sshd and OpenCode: chat, switch in both directions while working, lost connection; removed afterwards (executor: main)
