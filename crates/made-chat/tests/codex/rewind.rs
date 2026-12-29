@@ -434,20 +434,40 @@ fn a_copy_that_failed_is_told() {
     }
 }
 
+fn parts(told: &[(&str, u64)]) -> Vec<ContextPart> {
+    let parts = told.iter().map(|(name, tokens)| ContextPart {
+        name: (*name).into(),
+        tokens: *tokens,
+    });
+    parts.collect()
+}
+
 #[test]
 fn the_context_in_use_is_as_codex_counts_it() {
     let mut chat = open();
     let usage = |last: u64, window: Value| {
         json!({ "tokenUsage": {
-            "total": { "totalTokens": 900_000 }, "last": { "totalTokens": last },
+            "total": { "totalTokens": 900_000 }, "last": { "totalTokens": last,
+                "inputTokens": last - 500, "cachedInputTokens": 40_000,
+                "outputTokens": 500, "reasoningOutputTokens": 0 },
             "modelContextWindow": window } })
     };
     chat.say("thread/tokenUsage/updated", usage(45_000, json!(258_400)));
     chat.until(|chat| {
         chat.context()
-            == Some(ContextUse {
+            == Some(&ContextUse {
                 used: 45_000,
                 total: 258_400,
+                parts: parts(&[
+                    ("Cached input", 40_000),
+                    ("New input", 4_500),
+                    ("Answer", 500),
+                ]),
+                cache: Some(CacheUse {
+                    read: 40_000,
+                    written: 0,
+                    input: 44_500,
+                }),
             })
     });
     chat.say("thread/tokenUsage/updated", usage(46_000, Value::Null));

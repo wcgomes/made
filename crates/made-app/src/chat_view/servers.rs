@@ -147,6 +147,29 @@ impl Servers {
     }
 }
 
+const SIDES: f32 = 9.0;
+const GAP: f32 = 7.0;
+const DOT: f32 = 6.0;
+
+/// The width of the control besides its number.
+fn around(known: &Known) -> f32 {
+    let dot = trouble(known).map_or(0.0, |_| GAP + DOT);
+    2.0 * SIDES + 15.0 + GAP + dot
+}
+
+/// How wide the control is in its row, if there is one.
+pub(super) fn width(ui: &Ui, cx: &Cx<'_>) -> f32 {
+    let known = cx.conversation.servers();
+    known
+        .filter(|known| !known.list.is_empty())
+        .map_or(0.0, |known| {
+            let ready = known.ready().to_string();
+            let color = theme::TEXT_SECONDARY;
+            let words = ui.painter().layout_no_wrap(ready, kit::font(13.0), color);
+            around(known) + words.size().x
+        })
+}
+
 fn trigger(
     ui: &mut Ui,
     id: Id,
@@ -154,16 +177,12 @@ fn trigger(
     open: bool,
     cx: &mut Cx<'_>,
 ) -> (egui::Response, bool) {
-    const SIDES: f32 = 9.0;
-    const GAP: f32 = 7.0;
-    const DOT: f32 = 6.0;
     let trouble = trouble(known);
     let color = theme::TEXT_SECONDARY;
     let ready = known.ready().to_string();
     let galley = ui.painter().layout_no_wrap(ready, kit::font(13.0), color);
     let words = galley.size();
-    let dot = trouble.map_or(0.0, |_| GAP + DOT);
-    let size = egui::vec2(2.0 * SIDES + 15.0 + GAP + words.x + dot, 30.0);
+    let size = egui::vec2(around(known) + words.x, 30.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let mut name = format!("MCP servers: {}", count(known));
     if let Some((_, what)) = trouble {

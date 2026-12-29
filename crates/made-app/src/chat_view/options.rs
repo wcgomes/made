@@ -3,7 +3,7 @@
 use eframe::egui::{
     self, Color32, CornerRadius, Id, Key, Margin, Rect, RectAlign, Sense, Stroke, Ui,
 };
-use made_chat::{AgentOption, OptionKind, OptionValue, ValueId};
+use made_chat::{AgentOption, Maker, OptionKind, OptionValue, ValueId};
 
 use super::escape::{one_line, readable};
 use super::item::{row_button, Cx};
@@ -17,8 +17,11 @@ use crate::theme::{self, paint_line_icon, LineIcon};
 /// is no answer.
 const SEEN: f64 = 0.5;
 const WIDTH: f32 = 328.0;
-/// Most levels that stand beside each other.
-const BESIDE: usize = 6;
+/// Height of a level of effort, and the least width of one beside others.
+const LEVEL: f32 = 26.0;
+const BESIDE: f32 = 54.0;
+/// Room for the word before the levels.
+const EFFORT: f32 = 56.0;
 
 /// A mode without approvals that the user chose and has not confirmed.
 struct Asked {
@@ -33,6 +36,8 @@ pub(super) struct Options {
     models: Models,
     /// A menu opened, and nothing of it was seen yet.
     fresh: bool,
+    /// The keyboard chose an effort, and goes back to its control.
+    left: bool,
 }
 
 /// The sign of a mode, and its color where it is not the one that asks.
@@ -49,14 +54,17 @@ fn mode_look(value: &OptionValue) -> (LineIcon, Option<Color32>) {
     }
 }
 
-/// How high `value` is among `values`, of four.
-fn level(value: &OptionValue, values: &[OptionValue]) -> usize {
-    kit::effort_level(value.id.as_str())
-        .or_else(|| kit::effort_level(&value.name))
-        .unwrap_or_else(|| {
-            let place = values.iter().position(|known| known.id == value.id);
-            place.map_or(0, |at| ((at + 1) * 4).div_ceil(values.len().max(1)))
-        })
+/// What an option is or changes to, and the words for that.
+fn shown(option: &AgentOption, most: usize) -> (Option<&OptionValue>, String) {
+    let changing = option.changing().and_then(|changing| {
+        let mut values = option.values.iter();
+        values.find(|value| value.id == *changing)
+    });
+    let value = changing.or(option.current_value());
+    let kind = words::option_name(option.kind);
+    let label = value.map_or(kind.to_owned(), |value| one_line(&value.name, most));
+    let more = if changing.is_some() { "…" } else { "" };
+    (value, format!("{label}{more}"))
 }
 
 fn menu_id(field: Id, kind: OptionKind) -> Id {
@@ -64,67 +72,119 @@ fn menu_id(field: Id, kind: OptionKind) -> Id {
 }
 
 impl Options {
-    /// Draws one control for each option into a row.
-    pub(super) fn show(&mut self, ui: &mut Ui, field: Id, cx: &mut Cx<'_>) {
+    /// Draws the controls of the options into a row: one for the model with its
+    /// effort, and one for each other. `after` is what comes behind them.
+    pub(super) fn show(&mut self, ui: &mut Ui, field: Id, after: f32, cx: &mut Cx<'_>) {
         let mut unasked = false;
+        let mut has_model = false;
         for option in cx.conversation.options() {
             if option.values.is_empty() {
                 continue;
             }
+            if matches!(option.kind, OptionKind::Model | OptionKind::Effort) {
+                if !std::mem::replace(&mut has_model, true) {
+                    let is_mode = |option: &&AgentOption| {
+                        let of_model = [OptionKind::Model, OptionKind::Effort];
+                        !option.values.is_empty() && !of_model.contains(&option.kind)
+                    };
+                    let modes = cx.conversation.options().iter().filter(is_mode);
+                    let modes: f32 = modes
+                        .map(|option| {
+                            let words = width(ui, &shown(option, 26).1);
+                            around(ui) + MARK + words + ui.spacing().item_spacing.x
+                        })
+                        .sum();
+                    self.show_model(ui, field, modes + after, cx);
+                }
+                continue;
+            }
             let id = menu_id(field, option.kind);
-            let changing = option.changing().and_then(|changing| {
-                let mut values = option.values.iter();
-                values.find(|value| value.id == *changing)
-            });
-            let value = changing.or(option.current_value());
+            let (value, label) = shown(option, 26);
             let kind = words::option_name(option.kind);
-            let label = value.map_or(kind.to_owned(), |value| one_line(&value.name, 26));
-            let label = if changing.is_some() {
-                format!("{label}…")
-            } else {
-                label
-            };
-            let name = format!("{kind}: {label}");
-            let (response, pressed) = trigger(ui, id, option, value, &label, &name, cx);
-            let open = pressed.then_some(egui::SetOpenCommand::Toggle);
-            let popup = id.with("menu");
+            let mut name = format!("{kind}: {label}");
+            if value.is_some_and(|value| value.skips_approvals) {
+                name.push_str(". Runs without asking");
+            }
+            let look = Look::Mode(value.map_or((LineIcon::Shield, None), mode_look));
+            let (response, pressed) = trigger(ui, id, look, [&label, ""], 0.0, &name, cx);
             if pressed {
                 self.asked = None;
             }
-            let shown = egui::Popup::menu(&response)
-                .id(popup)
-                .open_memory(open)
-                .align(RectAlign::TOP_START)
-                .align_alternatives(&[RectAlign::TOP_END, RectAlign::BOTTOM_START])
-                .gap(8.0)
-                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                .frame(kit::menu_frame().inner_margin(Margin::same(6)))
-                .show(|ui| {
-                    let screen = ui.ctx().content_rect();
-                    let width = match option.kind {
-                        OptionKind::Model => models::WIDTH,
-                        _ => WIDTH,
-                    };
-                    ui.set_width(width.min(screen.width() - 32.0));
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    let most = (response.rect.top() - screen.top() - 40.0).max(80.0);
-                    self.show_menu(ui, popup, option, most, pressed, cx);
-                });
-            if option.kind == OptionKind::Model && self.models.gives_back() {
-                ui.memory_mut(|memory| memory.request_focus(id));
-            }
-            if shown.is_none() {
+            let menu = open_menu(&response, id, pressed, WIDTH, |ui, popup, most| {
+                self.show_menu(ui, popup, option, most, pressed, cx);
+            });
+            if !menu {
                 let ours = self.asked.as_ref();
                 unasked |= ours.is_some_and(|asked| asked.option == option.kind);
-            }
-            if value.is_some_and(|value| value.skips_approvals) {
-                ui.add_space(6.0);
-                note(ui, "Runs without asking", theme::WARNING);
-                ui.add_space(6.0);
             }
         }
         if unasked {
             self.asked = None;
+        }
+    }
+
+    /// Draws the control of the model and its effort, of which an agent may
+    /// have only one. `after` is what follows it in the row.
+    fn show_model(&mut self, ui: &mut Ui, field: Id, after: f32, cx: &mut Cx<'_>) {
+        let options = cx.conversation.options();
+        let of = |kind| {
+            let mut options = options.iter();
+            options.find(|option| option.kind == kind && !option.values.is_empty())
+        };
+        let (model, effort) = (of(OptionKind::Model), of(OptionKind::Effort));
+        let id = menu_id(field, OptionKind::Model);
+        let mut parts = [String::new(), String::new()];
+        let mut names = Vec::new();
+        let mut look = Look::Plain;
+        for (option, part) in [model, effort].into_iter().zip(&mut parts) {
+            let Some(option) = option else { continue };
+            let (value, label) = shown(option, 40);
+            names.push(format!("{}: {label}", words::option_name(option.kind)));
+            if option.kind == OptionKind::Model {
+                look = Look::Maker(value.and_then(|value| value.model.maker));
+            }
+            *part = label;
+        }
+        let [model_name, effort_name] = &parts;
+        let label = if model.is_some() {
+            [model_name.as_str(), effort_name]
+        } else {
+            [words::option_name(OptionKind::Effort), effort_name.as_str()]
+        };
+        let (response, pressed) = trigger(ui, id, look, label, after, &names.join(", "), cx);
+        let width = if model.is_some() {
+            models::WIDTH
+        } else {
+            WIDTH
+        };
+        open_menu(&response, id, pressed, width, |ui, popup, most| {
+            // The first look at a menu measures it only: nothing in it can
+            // have the keyboard.
+            let opened = pressed || self.fresh;
+            self.fresh = opened && ui.is_sizing_pass();
+            let mut most = most;
+            if let Some(model) = model {
+                if model.changes_default {
+                    warn_of_default(ui);
+                }
+                if let Some(effort) = effort {
+                    most -= levels(ui, effort).1 + 18.0;
+                }
+                self.models.show(ui, popup, model, most, pressed, cx);
+            }
+            if let Some(effort) = effort {
+                if model.is_some() {
+                    divide(ui);
+                }
+                if effort.changes_default && model.is_none_or(|model| !model.changes_default) {
+                    warn_of_default(ui);
+                }
+                let takes = opened && model.is_none();
+                self.left = show_levels(ui, popup.with("effort"), effort, takes, cx);
+            }
+        });
+        if self.models.gives_back() || std::mem::take(&mut self.left) {
+            ui.memory_mut(|memory| memory.request_focus(id));
         }
     }
 
@@ -157,33 +217,19 @@ impl Options {
             }
             return;
         }
-        if option.kind != OptionKind::Model {
-            let (head, _) =
-                ui.allocate_exact_size(egui::vec2(ui.available_width(), 27.0), Sense::hover());
-            let at = egui::pos2(head.left() + 10.0, head.center().y + 1.0);
-            let kind = words::option_name(option.kind);
-            let color = theme::TEXT_TERTIARY;
-            kit::text(ui, at, kind, kit::font(12.0), color, head.width());
-        }
+        let (head, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 27.0), Sense::hover());
+        let at = egui::pos2(head.left() + 10.0, head.center().y + 1.0);
+        let kind = words::option_name(option.kind);
+        let color = theme::TEXT_TERTIARY;
+        kit::text(ui, at, kind, kit::font(12.0), color, head.width());
         if option.changes_default {
-            ui.horizontal(|ui| {
-                ui.add_space(10.0);
-                let words = "Also changes the default for later conversations.";
-                note(ui, words, theme::WARNING);
-            });
-        }
-        if option.kind == OptionKind::Model {
-            self.models.show(ui, id, option, most, opened, cx);
-            return;
+            warn_of_default(ui);
         }
         // The first look at a menu measures it only: nothing in it can have
         // the keyboard.
         let opened = opened || self.fresh;
         self.fresh = opened && ui.is_sizing_pass();
-        if option.kind == OptionKind::Effort && option.values.len() <= BESIDE {
-            show_levels(ui, id, option, opened, cx);
-            return;
-        }
         ui.spacing_mut().scroll.kinetic.rubber_band = false;
         egui::ScrollArea::vertical()
             .max_height(most - 40.0)
@@ -203,7 +249,7 @@ impl Options {
                     {
                         divide(ui);
                     }
-                    if !show_value(ui, id, option.kind, value, current, cx) {
+                    if !show_value(ui, id, value, current, cx) {
                         continue;
                     }
                     if current {
@@ -309,31 +355,130 @@ fn divide(ui: &mut Ui) {
     ui.painter().hline(across, rect.center().y, line);
 }
 
-/// The control that opens a menu.
+fn warn_of_default(ui: &mut Ui) {
+    ui.horizontal(|ui| {
+        ui.add_space(10.0);
+        let words = "Also changes the default for later conversations.";
+        note(ui, words, theme::WARNING);
+    });
+}
+
+/// Shows the menu of a control while it is open. `show` gets its identifier
+/// and the room that it has. Returns whether it is open.
+fn open_menu(
+    control: &egui::Response,
+    id: Id,
+    pressed: bool,
+    width: f32,
+    show: impl FnOnce(&mut Ui, Id, f32),
+) -> bool {
+    let popup = id.with("menu");
+    let screen = control.ctx.content_rect();
+    let width = width.min(screen.width() - 32.0);
+    // With its frame it keeps off the edge of the window.
+    let left = control.rect.left().min(screen.right() - width - 22.0);
+    let shown = egui::Popup::menu(control)
+        .id(popup)
+        .open_memory(pressed.then_some(egui::SetOpenCommand::Toggle))
+        .anchor(control.rect.with_min_x(left))
+        .align(RectAlign::TOP_START)
+        .align_alternatives(&[RectAlign::TOP_END, RectAlign::BOTTOM_START])
+        .gap(8.0)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .frame(kit::menu_frame().inner_margin(Margin::same(6)))
+        .show(|ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let most = (control.rect.top() - screen.top() - 40.0).max(80.0);
+            show(ui, popup, most);
+        });
+    shown.is_some()
+}
+
+/// What stands before the words of a control.
+enum Look {
+    Plain,
+    Maker(Option<Maker>),
+    /// Its sign, and its color where it has one.
+    Mode((LineIcon, Option<Color32>)),
+}
+
+/// In a row less wide than this the controls have no arrow.
+const ARROWS: f32 = 330.0;
+const ARROW: f32 = 13.0;
+const PAD: f32 = 9.0;
+const GAP: f32 = 7.0;
+/// The sign before them, with its gap.
+const MARK: f32 = SIGN + GAP;
+const SIGN: f32 = 15.0;
+/// Least room for a long name.
+const LEAST: f32 = 40.0;
+
+fn has_arrows(ui: &Ui) -> bool {
+    ui.max_rect().width() >= ARROWS
+}
+
+/// What a control has around its words: its edges and its arrow.
+fn around(ui: &Ui) -> f32 {
+    let arrow = if has_arrows(ui) { GAP + ARROW } else { 0.0 };
+    2.0 * PAD + arrow
+}
+
+/// The width of the words of a control.
+fn width(ui: &Ui, words: &str) -> f32 {
+    let color = theme::TEXT_SECONDARY;
+    let words = ui
+        .painter()
+        .layout_no_wrap(words.to_owned(), kit::font(13.0), color);
+    words.size().x
+}
+
+/// The control that opens a menu, with a second word of less weight where
+/// there is one. A long name leaves room in the row for what comes `after`.
 fn trigger(
     ui: &mut Ui,
     id: Id,
-    option: &AgentOption,
-    value: Option<&OptionValue>,
-    label: &str,
+    look: Look,
+    [label, more]: [&str; 2],
+    after: f32,
     name: &str,
     cx: &mut Cx<'_>,
 ) -> (egui::Response, bool) {
-    const PAD: f32 = 9.0;
-    const GAP: f32 = 7.0;
-    let is_mode = matches!(option.kind, OptionKind::Mode | OptionKind::Permission);
-    let (icon, tone) = value.map_or((LineIcon::Shield, None), mode_look);
-    let tone = tone.filter(|_| is_mode);
-    let color = tone.unwrap_or(theme::TEXT_SECONDARY);
-    let mark = match option.kind {
-        OptionKind::Effort => kit::BARS.x,
-        _ => 15.0,
+    let tone = match look {
+        Look::Mode((_, tone)) => tone,
+        _ => None,
     };
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), kit::font(13.0), color);
-    let words = galley.size();
-    let size = egui::vec2(2.0 * PAD + mark + GAP + words.x + GAP + 13.0, 30.0);
+    let color = tone.unwrap_or(theme::TEXT_SECONDARY);
+    let mark = match look {
+        Look::Plain => 0.0,
+        _ => MARK,
+    };
+    let around = around(ui) + mark;
+    let more = if more.is_empty() {
+        String::new()
+    } else {
+        format!(" \u{b7} {more}")
+    };
+    let quiet = theme::TEXT_TERTIARY;
+    let lay = |words: String| ui.painter().layout_no_wrap(words, kit::font(13.0), quiet);
+    let mut more = lay(more);
+    let row = ui.max_rect();
+    let least = width(ui, label).min(LEAST);
+    let beside = row.right() - ui.cursor().left() - after - around - 1.0;
+    let mut room = beside - more.size().x;
+    if room < least {
+        // The second word is in the name of the control and in its menu.
+        if beside >= least {
+            more = lay(String::new());
+            room = beside;
+        } else {
+            // They go into a row of their own.
+            room = (row.width() - around - more.size().x).max(40.0);
+        }
+    }
+    let job = theme::ellipsized_job(label, kit::font(13.0), color, room);
+    let words = ui.painter().layout_job(job);
+    let size = egui::vec2(around + words.size().x + more.size().x, 30.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let (response, pressed) = row_button(ui, rect, id, name, cx);
     let response = response.on_hover_text(name);
@@ -347,45 +492,60 @@ fn trigger(
     };
     ui.painter().rect_filled(rect, radius, fill);
     let center = rect.center().y;
-    let mut left = rect.left() + PAD;
-    let middle = egui::pos2(left + mark / 2.0, center);
-    match option.kind {
-        OptionKind::Model => {
-            models::maker_mark(ui, middle, mark, value.and_then(|value| value.model.maker));
-        }
-        OptionKind::Effort => {
-            let level = value.map_or(0, |value| level(value, &option.values));
-            kit::bars(ui, egui::pos2(left, center), level, theme::ACCENT);
-        }
-        _ => paint_line_icon(ui.painter(), middle, mark, icon, color),
+    let left = rect.left() + PAD;
+    let middle = egui::pos2(left + SIGN / 2.0, center);
+    match look {
+        Look::Plain => {}
+        Look::Maker(maker) => models::maker_mark(ui, middle, SIGN, maker),
+        Look::Mode((icon, _)) => paint_line_icon(ui.painter(), middle, SIGN, icon, color),
     }
-    left += mark + GAP;
-    let at = egui::pos2(left, center - words.y / 2.0);
-    ui.painter().galley(at, galley, color);
-    let at = egui::pos2(rect.right() - PAD - 6.5, center);
-    let color = tone.unwrap_or(theme::TEXT_TERTIARY);
-    paint_line_icon(ui.painter(), at, 13.0, LineIcon::ChevronDown, color);
+    let mut at = egui::pos2(left + mark, center - words.size().y / 2.0);
+    let next = at.x + words.size().x;
+    ui.painter().galley(at, words, color);
+    at.x = next;
+    ui.painter().galley(at, more, quiet);
+    if has_arrows(ui) {
+        let at = egui::pos2(rect.right() - PAD - ARROW / 2.0, center);
+        let color = tone.unwrap_or(quiet);
+        paint_line_icon(ui.painter(), at, ARROW, LineIcon::ChevronDown, color);
+    }
     if response.has_focus() {
         theme::paint_inside_focus_ring(ui.painter(), rect, radius);
     }
     (response, pressed)
 }
 
-/// The levels of effort beside each other.
-fn show_levels(ui: &mut Ui, id: Id, option: &AgentOption, opened: bool, cx: &mut Cx<'_>) {
-    let size = egui::vec2(ui.available_width(), 60.0);
+/// How many levels of effort stand beside each other, and how high all are.
+fn levels(ui: &Ui, option: &AgentOption) -> (usize, f32) {
+    let room = ui.available_width() - EFFORT - 14.0;
+    let most = (room / BESIDE).floor().max(1.0) as usize;
+    let rows = option.values.len().div_ceil(most);
+    (most.min(option.values.len()), rows as f32 * LEVEL + 6.0)
+}
+
+/// The levels of effort beside each other. Returns whether the keyboard chose
+/// one.
+fn show_levels(ui: &mut Ui, id: Id, option: &AgentOption, opened: bool, cx: &mut Cx<'_>) -> bool {
+    let (beside, height) = levels(ui, option);
+    let size = egui::vec2(ui.available_width(), height);
     let (whole, _) = ui.allocate_exact_size(size, Sense::hover());
-    let whole = whole.shrink2(egui::vec2(4.0, 0.0));
+    let kind = words::option_name(option.kind);
+    let at = egui::pos2(whole.left() + 10.0, whole.top() + 3.0 + LEVEL / 2.0);
+    let color = theme::TEXT_TERTIARY;
+    kit::text(ui, at, kind, kit::font(12.5), color, EFFORT - 10.0);
+    let whole = whole.with_min_x(whole.left() + EFFORT + 4.0);
+    let whole = whole.with_max_x(whole.right() - 4.0);
     let ground = Color32::from_rgb(0x19, 0x1D, 0x23);
     ui.painter()
-        .rect_filled(whole, CornerRadius::same(11), ground);
+        .rect_filled(whole, CornerRadius::same(9), ground);
     let inner = whole.shrink(3.0);
-    let width = inner.width() / option.values.len() as f32;
-    let mut told = option.current_value();
+    let width = inner.width() / beside as f32;
+    let mut by_key = false;
     for (index, value) in option.values.iter().enumerate() {
         let current = option.current.as_ref() == Some(&value.id);
-        let at = egui::pos2(inner.left() + index as f32 * width, inner.top());
-        let rect = Rect::from_min_size(at, egui::vec2(width, inner.height()));
+        let place = egui::vec2((index % beside) as f32, (index / beside) as f32);
+        let at = inner.min + place * egui::vec2(width, LEVEL);
+        let rect = Rect::from_min_size(at, egui::vec2(width, LEVEL));
         let id = id.with(index);
         if opened && (current || (index == 0 && option.current.is_none())) {
             ui.memory_mut(|memory| memory.request_focus(id));
@@ -393,38 +553,36 @@ fn show_levels(ui: &mut Ui, id: Id, option: &AgentOption, opened: bool, cx: &mut
         let response = ui.interact(rect, id, Sense::click());
         cx.stop(id);
         let lit = response.hovered() || response.has_focus();
-        if lit {
-            told = Some(value);
-        }
-        let radius = CornerRadius::same(9);
+        let radius = CornerRadius::same(7);
         if current {
             let fill = Color32::from_rgb(0x32, 0x3A, 0x46);
             ui.painter().rect_filled(rect, radius, fill);
         } else if lit {
             ui.painter().rect_filled(rect, radius, kit::SOFT);
         }
-        let bars = egui::pos2(rect.center().x - kit::BARS.x / 2.0, rect.top() + 16.0);
-        let color = if current {
-            theme::ACCENT
-        } else {
-            theme::TEXT_SECONDARY
-        };
-        kit::bars(ui, bars, level(value, &option.values), color);
         let name = one_line(&value.name, 40);
-        let (font, color) = if current {
-            (kit::bold(12.5), theme::TEXT_PRIMARY)
-        } else {
-            (kit::font(12.5), theme::TEXT_TERTIARY)
+        let (font, color) = match (current, lit) {
+            (true, _) => (kit::bold(12.5), theme::ACCENT),
+            (false, true) => (kit::font(12.5), theme::TEXT_PRIMARY),
+            (false, false) => (kit::font(12.5), theme::TEXT_SECONDARY),
         };
         let job = theme::ellipsized_job(name.as_str(), font, color, width - 4.0);
         let galley = ui.painter().layout_job(job);
-        let at = egui::pos2(rect.center().x - galley.size().x / 2.0, rect.top() + 30.0);
+        let at = rect.center() - galley.size() / 2.0;
+        let cut = galley.elided;
         ui.painter().galley(at, galley, color);
         if response.has_focus() {
             theme::paint_inside_focus_ring(ui.painter(), rect, radius);
         }
+        let details = value.description.as_ref();
+        let details = details.map_or(String::new(), |text| readable(text));
+        let details = details.trim();
         let role = egui::Role::RadioButton;
-        response.widget_info(|| egui::WidgetInfo::selected(role, true, current, &name));
+        response.widget_info(|| {
+            let name = format!("{kind}: {name}. {details}");
+            let name = name.trim_end_matches([' ', '.']);
+            egui::WidgetInfo::selected(role, true, current, name)
+        });
         if chosen(ui, &response) {
             if !current {
                 cx.intents.push(ChatIntent::SetOption {
@@ -432,23 +590,19 @@ fn show_levels(ui: &mut Ui, id: Id, option: &AgentOption, opened: bool, cx: &mut
                     value: value.id.clone(),
                 });
             }
+            by_key = !ui.input(|input| input.pointer.any_click());
             ui.close();
         }
-    }
-    let details = told.and_then(|value| value.description.as_ref());
-    match details.filter(|text| !text.trim().is_empty()) {
-        Some(details) => {
-            egui::Frame::new()
-                .inner_margin(Margin {
-                    left: 10,
-                    right: 10,
-                    top: 7,
-                    bottom: 7,
-                })
-                .show(ui, |ui| note(ui, &readable(details), theme::TEXT_TERTIARY));
+        let told = match (cut, details.is_empty()) {
+            (true, false) => format!("{name}\n{details}"),
+            (true, true) => name,
+            (false, _) => details.to_owned(),
+        };
+        if !told.is_empty() {
+            response.on_hover_text(told);
         }
-        None => ui.add_space(4.0),
     }
+    by_key
 }
 
 /// Whether a row of a menu was chosen. The key that opened the menu gives the
@@ -460,14 +614,7 @@ pub(super) fn chosen(ui: &Ui, response: &egui::Response) -> bool {
         || (response.has_focus() && !response.gained_focus() && ui.input(pressed))
 }
 
-fn show_value(
-    ui: &mut Ui,
-    id: Id,
-    kind: OptionKind,
-    value: &OptionValue,
-    current: bool,
-    cx: &mut Cx<'_>,
-) -> bool {
+fn show_value(ui: &mut Ui, id: Id, value: &OptionValue, current: bool, cx: &mut Cx<'_>) -> bool {
     let width = ui.available_width();
     let room = width - 10.0 - 39.0 - 36.0;
     let name = one_line(&value.name, 80);
@@ -504,15 +651,8 @@ fn show_value(
         egui::pos2(rect.left() + 24.0, center),
         egui::Vec2::splat(28.0),
     );
-    if matches!(kind, OptionKind::Mode | OptionKind::Permission) {
-        let (icon, tone) = mode_look(value);
-        kit::tile(ui, slot, icon, tone.unwrap_or(theme::TEXT_SECONDARY));
-    } else {
-        let ground = kit::tint(theme::TEXT_SECONDARY);
-        ui.painter()
-            .rect_filled(slot, CornerRadius::same(8), ground);
-        kit::agent_mark(ui, slot.center(), 16.0, cx);
-    }
+    let (icon, tone) = mode_look(value);
+    kit::tile(ui, slot, icon, tone.unwrap_or(theme::TEXT_SECONDARY));
     if current {
         let at = egui::pos2(rect.right() - 18.0, center);
         paint_line_icon(ui.painter(), at, 16.0, LineIcon::Check, theme::ACCENT);

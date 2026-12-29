@@ -44,6 +44,9 @@ pub const ACTIVE_REPAINT_INTERVAL: Duration = Duration::from_millis(14);
 /// Time between the frames of the globe that turns while an agent uses the
 /// browser, which can go on for hours: a frame draws the whole window.
 pub const BUSY_REPAINT_INTERVAL: Duration = Duration::from_millis(50);
+/// Between two frames of the light that runs over the words for what an agent
+/// does now. They are seen for minutes.
+pub const WORK_REPAINT_INTERVAL: Duration = Duration::from_millis(66);
 
 /// Maximum retained frame samples.
 pub const MAX_FRAME_SAMPLES: usize = 240;

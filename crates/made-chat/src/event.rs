@@ -5,6 +5,7 @@ use crate::{
     OptionKind, OwnFunctions, PointId, Points, Preview, PromptId, Request, RequestId, Rewound,
     ServerId, Servers, Task, TaskId, Text,
 };
+use serde_json::Value;
 
 /// A connection reports everything as one of these, in the order in which it
 /// happened.
@@ -133,6 +134,13 @@ pub enum Event {
     /// `None` when the agent does not tell, such as after messages were taken
     /// back.
     Context(Option<ContextUse>),
+    /// What the conversation has cost so far.
+    Cost(Cost),
+    /// The agent began to shorten the conversation it works from, or ended.
+    Compacting(bool),
+    /// What the user may want to write next, told after an answer. It is
+    /// forgotten once the next message is taken.
+    Suggestion(Text),
     /// The answer to `Action::ListPoints`.
     Points(Result<Points, ChatError>),
     /// The answer to `Action::Preview`.
@@ -195,10 +203,77 @@ pub struct Capabilities {
 }
 
 /// Tokens of the model's context, as the agent counts them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextUse {
     pub used: u64,
     pub total: u64,
+    /// What the used ones are, in the agent's order. Empty when it does not
+    /// tell.
+    pub parts: Vec<ContextPart>,
+    pub cache: Option<CacheUse>,
+}
+
+/// What of the input of the last request the provider had in its cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheUse {
+    pub read: u64,
+    pub written: u64,
+    /// All of it: read, written and new.
+    pub input: u64,
+}
+
+impl CacheUse {
+    /// `None` where nothing was read or written: not every model has one, and
+    /// some agents then tell zeros.
+    pub(crate) fn of(read: &Value, written: &Value, input: Option<u64>) -> Option<Self> {
+        let count = |told: &Value| told.as_u64().unwrap_or(0);
+        let (read, written) = (count(read), count(written));
+        let input = input?.max(read.saturating_add(written));
+        (read > 0 || written > 0).then_some(Self {
+            read,
+            written,
+            input,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextPart {
+    pub name: Text,
+    pub tokens: u64,
+}
+
+impl ContextPart {
+    /// The parts that have a count, of names and counts.
+    pub(crate) fn list<const N: usize>(parts: [(&str, Option<u64>); N]) -> Vec<Self> {
+        let parts = parts.into_iter().filter_map(|(name, tokens)| {
+            Some(Self {
+                name: name.into(),
+                tokens: tokens.filter(|tokens| *tokens > 0)?,
+            })
+        });
+        parts.collect()
+    }
+}
+
+/// What a conversation cost, as the agent counts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cost {
+    /// In millionths of a US dollar.
+    pub millionths: u64,
+    /// The agent reckons with list prices: a plan may cost something else.
+    pub estimate: bool,
+}
+
+impl Cost {
+    /// `None` for no cost, which an agent also tells when it does not know.
+    pub(crate) fn of(dollars: f64, estimate: bool) -> Option<Self> {
+        let millionths = (dollars * 1e6).round();
+        (1.0..1e15).contains(&millionths).then_some(Self {
+            millionths: millionths as u64,
+            estimate,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

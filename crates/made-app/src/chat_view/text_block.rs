@@ -25,6 +25,9 @@ const MARKER_WIDTH: f32 = 32.0;
 const BLEED: f32 = 13.0;
 const NUMBER: Color32 = Color32::from_rgb(0x7F, 0x88, 0x98);
 
+/// The ground of code in a line of words.
+const CODE: Color32 = Color32::from_rgb(0x15, 0x18, 0x1E);
+
 /// Parts of a text with a color of their own, in order and apart.
 pub(super) type Colors = Vec<(Range<usize>, Color32)>;
 
@@ -104,6 +107,8 @@ pub(super) struct TextBlock {
     text: String,
     marks: Vec<Range<usize>>,
     colors: Colors,
+    /// Parts that are code, in order and apart.
+    code: Vec<Range<usize>>,
     lines: Vec<Line>,
     rows: Vec<Row>,
     /// Lines that `rows` has.
@@ -130,6 +135,7 @@ impl TextBlock {
             text: String::new(),
             marks: Vec::new(),
             colors: Vec::new(),
+            code: Vec::new(),
             lines: Vec::new(),
             rows: Vec::new(),
             broken: 0,
@@ -211,6 +217,15 @@ impl TextBlock {
         self.colors = colors;
     }
 
+    /// Shows parts of the text as code. It is not laid out yet.
+    pub(super) fn set_code(&mut self, code: Vec<Range<usize>>) {
+        self.code = code;
+    }
+
+    fn code_font(&self) -> FontId {
+        FontId::monospace((self.style.font.size * 0.87).round())
+    }
+
     /// Whether something in it was written out because it would not show.
     pub(super) fn has_marks(&self) -> bool {
         !self.marks.is_empty()
@@ -287,6 +302,7 @@ impl TextBlock {
         if self.broken < self.lines.len() {
             // Room for what rounding adds.
             let room = (width - self.gutter() - 2.0).max(self.style.font.size * 2.0);
+            let code_font = self.code_font();
             let style = &self.style;
             ui.fonts_mut(|fonts| {
                 let ascii = *self.ascii.get_or_insert_with(|| {
@@ -299,8 +315,20 @@ impl TextBlock {
                     let mut used = 0.0;
                     // Where a word could end, and the width up to there.
                     let mut space = None;
+                    let first = line.range.start;
+                    let mut code = self.code.partition_point(|part| part.end <= first);
                     for (at, character) in text.char_indices() {
+                        while self
+                            .code
+                            .get(code)
+                            .is_some_and(|part| part.end <= first + at)
+                        {
+                            code += 1;
+                        }
+                        let part = self.code.get(code);
+                        let is_code = part.is_some_and(|part| part.start <= first + at);
                         let wide = match ascii.get(character as usize) {
+                            _ if is_code => fonts.glyph_width(&code_font, character),
                             Some(width) => *width,
                             None => fonts.glyph_width(&style.font, character),
                         };
@@ -344,8 +372,12 @@ impl TextBlock {
         let mut tone = self
             .colors
             .partition_point(|(part, _)| part.end <= range.start);
+        let mut code = self.code.partition_point(|part| part.end <= range.start);
         let mut at = range.start;
         while at < range.end {
+            while self.code.get(code).is_some_and(|part| part.end <= at) {
+                code += 1;
+            }
             while self.marks.get(mark).is_some_and(|mark| mark.end <= at) {
                 mark += 1;
             }
@@ -366,11 +398,19 @@ impl TextBlock {
                     end = end.min(part.start);
                 }
             }
+            if let Some(part) = self.code.get(code) {
+                if part.start <= at {
+                    format.font_id = self.code_font();
+                    end = end.min(part.end);
+                } else {
+                    end = end.min(part.start);
+                }
+            }
             if let Some(mark) = self.marks.get(mark) {
                 if mark.start <= at {
                     format.color = theme::WARNING;
                     format.background = theme::WARNING.gamma_multiply(0.25);
-                    end = range.end.min(mark.end);
+                    end = end.min(mark.end);
                 } else {
                     end = end.min(mark.start);
                 }
@@ -479,6 +519,24 @@ impl TextBlock {
                 }
             }
             let galley = painter.layout_job(self.row_job(&row.range, color));
+            let count = |end: usize| self.text[row.range.start..end].chars().count();
+            let x = |end: usize| {
+                let cursor = egui::text::CCursor::new(count(end));
+                galley.pos_from_cursor(cursor).left()
+            };
+            let code = self
+                .code
+                .partition_point(|part| part.end <= row.range.start);
+            let code = self.code[code..].iter();
+            for part in code.take_while(|part| part.start < row.range.end) {
+                let from = left + x(part.start.max(row.range.start));
+                let to = left + x(part.end.min(row.range.end));
+                let ground = Rect::from_min_max(
+                    egui::pos2(from - 2.0, top + 2.0),
+                    egui::pos2(to + 2.0, top + row_height - 2.0),
+                );
+                painter.rect_filled(ground, CornerRadius::same(4), CODE);
+            }
             if let Some(range) = &selection {
                 let (from, to) = (
                     range.start.max(row.range.start),
@@ -486,11 +544,6 @@ impl TextBlock {
                 );
                 let whole = range.start <= row.range.end && range.end > row.range.end;
                 if from < to || (whole && from <= to) {
-                    let count = |end: usize| self.text[row.range.start..end].chars().count();
-                    let x = |end: usize| {
-                        let cursor = egui::text::CCursor::new(count(end));
-                        galley.pos_from_cursor(cursor).left()
-                    };
                     let (start, mut end) = (x(from), x(to));
                     if whole {
                         end += 5.0;

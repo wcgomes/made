@@ -8,9 +8,9 @@ use serde_json::{json, Value};
 use super::content::{self, error_text, list, string, REPLY};
 use super::session::{refused, Ours, Session};
 use crate::{
-    Branch, Branching, ChatError, ContextUse, EscapeTwice, Event, FileRule, Function, ItemKind,
-    OwnCommand, OwnFunctions, Part, Point, PointId, Points, Preview, Reason, Rewound, Scope,
-    TakingBack, Text, UserMessage,
+    Branch, Branching, CacheUse, ChatError, ContextPart, ContextUse, EscapeTwice, Event, FileRule,
+    Function, ItemKind, OwnCommand, OwnFunctions, Part, Point, PointId, Points, Preview, Reason,
+    Rewound, Scope, TakingBack, Text, UserMessage,
 };
 
 /// Messages that a list offers.
@@ -389,9 +389,31 @@ impl Session {
         let total = usage["modelContextWindow"].as_u64();
         let context = used
             .zip(total.filter(|total| *total > 0))
-            .map(|(used, total)| ContextUse { used, total });
+            .map(|(used, total)| ContextUse {
+                used,
+                total,
+                parts: parts(&usage["last"]),
+                cache: CacheUse::of(
+                    &usage["last"]["cachedInputTokens"],
+                    &usage["last"]["cacheWriteInputTokens"],
+                    usage["last"]["inputTokens"].as_u64(),
+                ),
+            });
         self.emit(Event::Context(context));
     }
+}
+
+/// What the tokens of an answer are. The input counts what was cached, and the
+/// output the reasoning.
+fn parts(last: &Value) -> Vec<ContextPart> {
+    let count = |key: &str| last[key].as_u64();
+    let rest = |all: &str, part: &str| Some(count(all)?.saturating_sub(count(part).unwrap_or(0)));
+    ContextPart::list([
+        ("Cached input", count("cachedInputTokens")),
+        ("New input", rest("inputTokens", "cachedInputTokens")),
+        ("Reasoning", count("reasoningOutputTokens")),
+        ("Answer", rest("outputTokens", "reasoningOutputTokens")),
+    ])
 }
 
 /// The message that began an answer, as it is stored and as it was written.

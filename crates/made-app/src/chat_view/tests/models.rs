@@ -179,6 +179,7 @@ fn rows(bench: &Bench) -> Vec<String> {
     let controls = bench.controls.iter();
     let mut rows: Vec<&Control> = controls
         .filter(|known| known.role == accesskit::Role::RadioButton)
+        .filter(|known| !known.name.starts_with("Effort: "))
         .collect();
     rows.sort_by(|one, other| one.rect.top().total_cmp(&other.rect.top()));
     rows.into_iter().map(|row| row.name.clone()).collect()
@@ -212,10 +213,7 @@ fn marks(bench: &Bench) -> Vec<String> {
 #[test]
 fn a_model_of_two_providers_is_found_under_each() {
     let mut bench = opened(opencode());
-    assert!(
-        bench.has("OpenCode Zen")
-            && bench.has("Context in tokens · US$ per million tokens, in / out")
-    );
+    assert!(bench.has("OpenCode Zen") && bench.has("Prices in US$ per million tokens"));
     // It has the keyboard at once, and shows the model in use.
     assert_eq!(bench.focused_name(), "Filter models");
     assert!(bench.has("Claude Opus 5.6"));
@@ -223,8 +221,8 @@ fn a_model_of_two_providers_is_found_under_each() {
     assert_eq!(
         rows(&bench),
         [
-            "Claude Sonnet 5.6. OpenCode Zen. 1M context · $3 in / $15 out",
-            "Claude Sonnet 5.6. GitHub Copilot. 200K context",
+            "Claude Sonnet 5.6. OpenCode Zen. 1M-token context · $3 in / $15 out",
+            "Claude Sonnet 5.6. GitHub Copilot. 200K-token context",
         ]
     );
     let above = |one: &str, other: &str| bench.at(one).top() < bench.at(other).top();
@@ -237,7 +235,10 @@ fn a_model_of_two_providers_is_found_under_each() {
     assert_eq!(bench.intents, [change]);
     bench.settle();
     assert!(bench.control("Filter models").is_none());
-    assert_eq!(bench.focused_name(), "Model: Claude Sonnet 5.6…");
+    assert_eq!(
+        bench.focused_name(),
+        "Model: Claude Sonnet 5.6…, Effort: High"
+    );
 }
 
 /// Scenario: Another maker's model.
@@ -269,25 +270,28 @@ fn only_what_the_agent_told_shows() {
     assert_eq!(rows(&bench)[2], "Sonnet 5.6. Efficient for routine tasks");
     assert!(!bench.has("context") && !bench.has("$"));
     let bench = opened(grok());
-    assert_eq!(rows(&bench), ["Grok 4.7. 256K context"]);
+    assert_eq!(rows(&bench), ["Grok 4.7. 256K-token context"]);
 
     let mut bench = opened(opencode());
     bench.write("zen");
     let shown = rows(&bench);
     assert_eq!(
         shown[0],
-        "DeepSeek V4.1 Flash. OpenCode Zen. 200K context. Free"
+        "DeepSeek V4.1 Flash. OpenCode Zen. 200K-token context. Free"
     );
     assert!(bench.has("9"), "how many it sells");
     bench.key(Key::Escape);
     bench.write("helium");
     assert_eq!(
         rows(&bench),
-        ["Gemini Helium. OpenCode Zen. 1M context · from $1.25 in / $10 out"]
+        ["Gemini Helium. OpenCode Zen. 1M-token context · from $1.25 in / $10 out"]
     );
     bench.key(Key::Escape);
     bench.write("minimax");
-    assert_eq!(rows(&bench), ["MiniMax M3. OpenCode Zen. 200K context"]);
+    assert_eq!(
+        rows(&bench),
+        ["MiniMax M3. OpenCode Zen. 200K-token context"]
+    );
     assert!(!bench.has("Prices in") && !bench.has("Free"));
 }
 
@@ -307,14 +311,17 @@ fn escape_clears_the_filter_and_then_closes_the_list() {
     bench.settle();
     assert!(bench.control("Filter models").is_none());
     assert!(bench.intents.is_empty(), "the answer is not stopped");
-    assert_eq!(bench.focused_name(), "Model: Claude Opus 5.6");
+    assert_eq!(bench.focused_name(), "Model: Claude Opus 5.6, Effort: High");
 }
 
 #[test]
 fn a_filter_takes_words_of_the_model_and_its_provider() {
     let mut bench = opened(opencode());
     bench.write("copilot GPT");
-    assert_eq!(rows(&bench), ["GPT-6 Sol. GitHub Copilot. 400K context"]);
+    assert_eq!(
+        rows(&bench),
+        ["GPT-6 Sol. GitHub Copilot. 400K-token context"]
+    );
     bench.key(Key::Enter);
     assert_eq!(bench.intents, [choice("github-copilot/gpt-6-sol")]);
 }
@@ -372,7 +379,7 @@ fn the_model_in_use_is_in_sight_and_the_keys_reach_every_other() {
 #[test]
 fn the_list_stands_on_its_control_while_it_shrinks() {
     let mut bench = opened(opencode());
-    let end = |bench: &Bench| bench.at("Context in tokens").bottom();
+    let end = |bench: &Bench| bench.at("Prices in US$").bottom();
     let before = end(&bench);
     for letter in "sonnet".chars() {
         bench.frame(vec![egui::Event::Text(letter.to_string())]);

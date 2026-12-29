@@ -356,20 +356,103 @@ fn a_mode_without_approvals_asks_first_and_stays_marked() {
     options[2].current = Some("free".into());
     bench.say(Event::Options(options));
     bench.frames(3);
-    assert!(bench.has("Runs without asking"));
+    // Its own name and color mark it, and the words are there on request.
+    assert!(bench.has("Bypass") && !bench.has("Runs without asking"));
+    let control = "Permissions: Bypass. Runs without asking";
+    assert!(bench.control(control).is_some());
 }
 
 #[test]
 fn a_menu_that_the_mouse_opened_takes_the_keys() {
     for (control, current) in [
         ("Permissions: Ask first", "Ask first"),
-        ("Effort: High", "High"),
+        ("Model: Large 5, Effort: High", "Large 5"),
     ] {
         let mut bench = ready();
         bench.press(control);
         bench.settle();
         let name = bench.focused_name();
         assert!(name.contains(current) && name != control, "{name}");
+    }
+}
+
+#[test]
+fn the_effort_is_chosen_in_the_menu_of_the_model() {
+    let effort = |value: &str| ChatIntent::SetOption {
+        option: OptionKind::Effort,
+        value: value.into(),
+    };
+    let control = "Model: Large 5, Effort: High";
+    let mut bench = ready();
+    bench.press(control);
+    bench.settle();
+    assert!(bench.has("Small 5") && bench.has("Low"));
+    bench.press("Effort: Low");
+    assert_eq!(bench.intents, [effort("low")]);
+    bench.settle();
+    assert!(!bench.has("Small 5"));
+    assert!(bench.control("Model: Large 5, Effort: Low…").is_some());
+
+    // The keyboard goes back to where it came from.
+    let mut bench = ready();
+    bench.press(control);
+    bench.settle();
+    let mut steps = 0;
+    while !bench.focused_name().starts_with("Effort: Max") {
+        bench.key(Key::Tab);
+        bench.frames(1);
+        steps += 1;
+        assert!(steps < 12, "{}", bench.focused_name());
+    }
+    bench.key(Key::Enter);
+    assert_eq!(bench.intents, [effort("max")]);
+    bench.settle();
+    assert_eq!(bench.focused_name(), "Model: Large 5, Effort: Max…");
+}
+
+#[test]
+fn an_agent_without_models_still_has_its_effort() {
+    let mut bench = ready();
+    let Event::Options(mut options) = options() else {
+        unreachable!()
+    };
+    options.remove(0);
+    bench.say(Event::Options(options));
+    bench.frames(2);
+    bench.press("Effort: High");
+    bench.settle();
+    assert_eq!(
+        bench.focused_name(),
+        "Effort: High. Thinks longer before it acts"
+    );
+}
+
+#[test]
+fn a_long_model_name_leaves_the_controls_in_one_row() {
+    let mut bench = ready();
+    let Event::Options(mut options) = options() else {
+        unreachable!()
+    };
+    options[0].values[0].name = "A model with quite a long name".into();
+    bench.say(Event::Options(options));
+    for width in [1000.0, 420.0, 330.0] {
+        bench.size.x = width;
+        bench.settle();
+        let model = bench.place("Model: ");
+        let mode = bench.place("Permissions: ");
+        assert_eq!(model.y, mode.y, "{width} wide");
+        assert_eq!(bench.has("High"), width > 350.0, "{width} wide");
+        assert!(bench.has("Ask first"));
+        assert!(mode.x < bench.place("Send").x);
+    }
+    // With everything that can stand there.
+    bench.size.x = 420.0;
+    bench.say(super::servers::plain());
+    bench.say(super::pictures::context(true));
+    bench.settle();
+    let row = bench.place("Model: ").y;
+    for control in ["Permissions: ", "MCP servers"] {
+        assert_eq!(bench.place(control).y, row, "{control}");
     }
 }
 
@@ -390,4 +473,74 @@ fn an_option_that_changes_the_default_says_so_first() {
     bench.press("Model: Large 5");
     bench.settle();
     assert!(bench.has("Also changes the default for later conversations"));
+}
+
+#[test]
+fn enter_begins_a_line_within_lines_of_code() {
+    let mut bench = ready();
+    bench.write("```");
+    bench.key(Key::Enter);
+    bench.write("ls @src");
+    bench.frames(2);
+    let asked = |bench: &Bench| {
+        let mut intents = bench.intents.iter();
+        intents.any(|intent| matches!(intent, ChatIntent::FindFiles(_)))
+    };
+    assert!(!asked(&bench), "no list opens in code");
+    bench.key(Key::Enter);
+    assert!(sent(&bench).is_empty());
+    bench.write("```");
+    assert_eq!(bench.view.composer.text(), "```\nls @src\n```");
+    // After its end it sends, and before it with the key for commands.
+    bench.key(Key::Enter);
+    bench.write("```");
+    bench.key(Key::Enter);
+    bench.write("ls");
+    bench.key_with(Key::Enter, Modifiers::COMMAND);
+    let texts: Vec<_> = sent(&bench)
+        .iter()
+        .map(|one| one.text.to_string())
+        .collect();
+    assert_eq!(texts, ["```\nls @src\n```", "```\nls"]);
+}
+
+#[test]
+fn what_the_agent_suggests_is_written_with_tab_and_never_sent_by_itself() {
+    let mut bench = ready();
+    let next = || Event::Suggestion("run the tests".into());
+    bench.say(next());
+    bench.frames(2);
+    assert!(bench.has("run the tests") && bench.has("Tab"));
+    let named = "Message Agent. Tab writes: run the tests";
+    assert!(bench.control(named).is_some());
+    assert_eq!(bench.view.composer.text(), "");
+    bench.key(Key::Enter);
+    assert!(sent(&bench).is_empty(), "nothing was written");
+    bench.key(Key::Tab);
+    assert_eq!(bench.view.composer.text(), "run the tests");
+    assert!(bench.writes());
+    bench.key(Key::Enter);
+    assert_eq!(sent(&bench)[0].text.as_str(), "run the tests");
+
+    // The keys are their own again without one, and while something is
+    // written.
+    for (written, at_work) in [("", true), ("a", false)] {
+        let mut bench = ready();
+        bench.say(next());
+        bench.write(written);
+        if at_work {
+            bench.say(Event::Activity(Activity::Working));
+        }
+        bench.frames(2);
+        assert!(!bench.has("run the tests") && bench.control(named).is_none());
+        bench.key(Key::Tab);
+        assert_eq!(bench.view.composer.text(), written);
+        assert!(!bench.writes(), "Tab leads on");
+    }
+    let mut bench = ready();
+    bench.say(next());
+    bench.frames(2);
+    bench.key_with(Key::Tab, Modifiers::SHIFT);
+    bench.frames(2);
+    assert!(!bench.writes() && bench.view.composer.text().is_empty());
 }

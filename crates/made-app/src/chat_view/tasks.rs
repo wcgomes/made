@@ -22,11 +22,13 @@ use crate::theme::{self, paint_line_icon, LineIcon};
 pub(super) const CARD: f32 = 62.0;
 const CARD_GAP: f32 = 6.0;
 /// A row of the panel above the message field, where many may stand.
-const ROW: f32 = 36.0;
+const ROW: f32 = 27.0;
 const ROW_GAP: f32 = 1.0;
 /// Rows of the panel that show at once.
-const ROWS: f32 = 8.5;
-const PANEL: f32 = 460.0;
+const ROWS: f32 = 10.5;
+const PANEL: f32 = 640.0;
+/// Least room in a row for what a task does: before that its model gives way.
+const DOES: f32 = 110.0;
 /// How long the pointer rests before the panel opens, and how long it may be
 /// away before that closes.
 const REST: f64 = 0.25;
@@ -144,8 +146,11 @@ fn model(task: &Task) -> Option<String> {
 }
 
 fn effort(task: &Task) -> Option<String> {
-    let effort = task.effort.as_ref().map(|effort| one_line(effort, 30));
-    effort.filter(|effort| !effort.is_empty())
+    let effort = task.effort.as_ref().map(|effort| one_line(effort, 30))?;
+    // As the menu of the efforts writes it.
+    let mut letters = effort.chars();
+    let first = letters.next()?;
+    Some(first.to_uppercase().chain(letters).collect())
 }
 
 /// What a subagent does right now, when it tells.
@@ -188,33 +193,35 @@ fn paint_words(ui: &Ui, left: egui::Pos2, task: &Task, room: f32) -> egui::Pos2 
         );
         return at;
     }
-    let model = model(task);
-    let effort = effort(task);
     // The name comes first where there is little room.
     let color = color(task);
     at.x = kit::text(ui, at, &title(task), kit::bold(14.0), color, room);
-    if let Some(model) = model.filter(|_| end - at.x > 50.0) {
+    let told: Vec<String> = [model(task), effort(task)].into_iter().flatten().collect();
+    if !told.is_empty() && end - at.x > 50.0 {
         at.x += 9.0;
-        at.x = kit::text(ui, at, &model, kit::font(12.5), quiet, end - at.x);
-    }
-    if let Some(effort) = effort.filter(|_| end - at.x > 40.0) {
-        at.x += 7.0;
-        match kit::effort_level(&effort) {
-            Some(level) => {
-                kit::bars(ui, at, level, quiet);
-                let place = Rect::from_center_size(
-                    at + egui::vec2(kit::BARS.x / 2.0, 0.0),
-                    kit::BARS + egui::vec2(6.0, 6.0),
-                );
-                let id = Id::unique(("made-chat-effort", place.min.x.to_bits(), task.id.as_str()));
-                let response = ui.interact(place, id, Sense::hover());
-                response.on_hover_text(format!("Effort: {effort}"));
-                at.x += kit::BARS.x;
-            }
-            None => at.x = kit::text(ui, at, &effort, kit::font(12.5), quiet, end - at.x),
-        }
+        let told = told.join(" \u{b7} ");
+        at.x = kit::text(ui, at, &told, kit::font(12.5), quiet, end - at.x);
     }
     at
+}
+
+/// Paints the model and the effort of a task up to `right`, as far as there is
+/// room for whole words. Returns where they begin, with a gap.
+fn paint_model(ui: &Ui, right: egui::Pos2, task: &Task, room: f32) -> f32 {
+    let model = model(task);
+    let both = [model.clone(), effort(task)];
+    let both: Vec<String> = both.into_iter().flatten().collect();
+    let color = theme::TEXT_TERTIARY;
+    for words in [both.join(" \u{b7} "), model.unwrap_or_default()] {
+        let words = ui.painter().layout_no_wrap(words, kit::font(12.0), color);
+        let size = words.size();
+        if size.x > 0.0 && size.x + 12.0 <= room {
+            let at = egui::pos2(right.x - size.x, right.y - size.y / 2.0);
+            ui.painter().galley(at, words, color);
+            return at.x - 12.0;
+        }
+    }
+    right.x
 }
 
 fn paint_badge(ui: &Ui, mut at: egui::Pos2, task: &Task, end: f32) {
@@ -244,14 +251,6 @@ fn paint_tile(ui: &Ui, slot: Rect, task: &Task) {
     kit::tile(ui, slot, icon, color(task));
 }
 
-/// The mark of the state of a task, in its color while it is at work.
-fn paint_task_state(ui: &Ui, center: egui::Pos2, task: &Task) {
-    match (&task.kind, task.state) {
-        (TaskKind::Subagent, TaskState::Running) => kit::pulse(ui, center, color(task)),
-        (_, known) => paint_state(ui, center, state(known)),
-    }
-}
-
 /// Draws a task as a card that opens it.
 pub(super) fn show_card(ui: &Ui, rect: Rect, id: Id, task: &Task, cx: &mut Cx<'_>) {
     let (response, pressed) = row_button(ui, rect, id, &spoken(ui, task), cx);
@@ -277,7 +276,7 @@ pub(super) fn show_card(ui: &Ui, rect: Rect, id: Id, task: &Task, cx: &mut Cx<'_
     let right = egui::pos2(rect.right() - 51.0, center);
     let begins = kit::text_before(ui, right, &told_short(ui, task), kit::font(12.5), quiet);
     let mark = egui::pos2((right.x - 61.0).min(begins - 16.0), center);
-    paint_task_state(ui, mark, task);
+    paint_state(ui, mark, state(task.state));
     let left = rect.left() + 58.0;
     let room = mark.x - 16.0 - left;
     let mut below = Vec::new();
@@ -749,7 +748,7 @@ impl Panel {
             let words = told_short(ui, task);
             let begins = kit::text_before(ui, right, &words, kit::font(12.5), quiet);
             let mark = (right.x - 54.0).min(begins - 14.0);
-            paint_task_state(ui, egui::pos2(mark, center), task);
+            paint_state(ui, egui::pos2(mark, center), state(task.state));
             right.x = mark - 8.0;
         }
         let icon = if is_subagent(task) {
@@ -757,32 +756,25 @@ impl Panel {
         } else {
             LineIcon::Prompt
         };
-        let mark = egui::pos2(rect.left() + 19.0, center);
-        paint_line_icon(ui.painter(), mark, 16.0, icon, color(task));
-        let left = rect.left() + 38.0;
+        let mark = egui::pos2(rect.left() + 17.0, center);
+        paint_line_icon(ui.painter(), mark, 15.0, icon, color(task));
         let end = right.x - 8.0;
-        let now = match task.kind {
-            TaskKind::Subagent => activity(task, cx),
-            TaskKind::Command(_) => Some(last_line(&task.output)).filter(|line| !line.is_empty()),
+        let mut at = egui::pos2(rect.left() + 33.0, center);
+        let (font, tone) = match task.kind {
+            TaskKind::Subagent => (kit::bold(13.0), color(task)),
+            TaskKind::Command(_) => (kit::mono(12.5), theme::TEXT_PRIMARY),
         };
-        let purpose = purpose(task);
-        let below = purpose.is_some() || now.is_some();
-        let first = if below { center - 8.0 } else { center };
-        paint_words(ui, egui::pos2(left, first), task, end - left);
-        let mut at = egui::pos2(left, center + 8.0);
-        let between = purpose.is_some();
-        if let Some(purpose) = purpose {
+        at.x = kit::text(ui, at, &title(task), font, tone, end - at.x) + 9.0;
+        let does = purpose(task).or_else(|| match task.kind {
+            TaskKind::Subagent => activity(task, cx),
+            TaskKind::Command(_) => Some(last_line(&task.output)),
+        });
+        let does = does.filter(|does| !does.is_empty());
+        let least = if does.is_some() { DOES } else { 0.0 };
+        let begins = paint_model(ui, egui::pos2(end, center), task, end - at.x - least);
+        if let Some(does) = does.filter(|_| begins - at.x > 40.0) {
             let color = theme::TEXT_SECONDARY;
-            at.x = kit::text(ui, at, &purpose, kit::font(12.0), color, end - at.x) + 6.0;
-        }
-        if let Some(now) = now.filter(|_| end - at.x > 40.0) {
-            let now = if between {
-                format!("\u{b7} {now}")
-            } else {
-                now
-            };
-            let color = theme::TEXT_TERTIARY;
-            kit::text(ui, at, &now, kit::font(12.0), color, end - at.x);
+            kit::text(ui, at, &does, kit::font(12.5), color, begins - at.x);
         }
         // A key that is still down from the answer does not open it.
         if pressed && asked.is_none() && !is_held(ui.ctx()) {
@@ -859,7 +851,7 @@ fn show_question(
 }
 
 /// Side of a small control in a row.
-const SLOT: f32 = 26.0;
+const SLOT: f32 = 24.0;
 
 /// Brings what the keyboard went to on screen, from inside of a scroll area.
 fn bring_up(ui: &Ui, range: Option<Rangef>) {
@@ -1587,7 +1579,7 @@ fn show_bar(
         right.x -= 9.0;
     }
     right.x -= 7.0;
-    paint_task_state(ui, right, task);
+    paint_state(ui, right, state(task.state));
     let tile = Rect::from_center_size(
         egui::pos2(column.left() + 57.0, center),
         egui::Vec2::splat(30.0),

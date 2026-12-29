@@ -6,9 +6,9 @@ use std::time::{Duration, SystemTime};
 
 use jiff::tz::TimeZone;
 use made_chat::{
-    Access, ChatError, Choice, Cover, Effect, FileChangeKind, Incomplete, Item, ItemKind,
-    ItemState, Lasts, OptionKind, Permission, Reason, Subject, Task, TaskKind, TaskState, Tool,
-    ToolUse,
+    Access, ChatError, Choice, Conversation, Cover, Effect, FileChangeKind, Incomplete, Item,
+    ItemKind, ItemState, Lasts, NoticeKind, OptionKind, Permission, Reason, StepState, Subject,
+    Task, TaskKind, TaskState, Tool, ToolUse,
 };
 
 use super::escape::{one_line, path, readable, reveal};
@@ -156,6 +156,95 @@ pub(super) fn tool(tool: &Tool, state: ItemState, folder: &Path) -> Phrase {
         file,
         end,
     }
+}
+
+/// What the agent does now, in one line.
+pub(super) fn doing(conversation: &Conversation, folder: &Path) -> String {
+    /// Enough for what belongs to one answer of any use.
+    const LOOK: usize = 400;
+    let items = conversation.items(None).iter().rev().take(LOOK);
+    let mut compacts = conversation.is_compacting();
+    let (mut call, mut calls) = (None, 0);
+    let (mut subagent, mut subagents) = (None, 0);
+    let (mut thought, mut writes) = (None, false);
+    let mut steps = None;
+    let mut before = false;
+    for item in items {
+        if let ItemKind::Plan(plan) = &item.kind {
+            // The last ones count, also when an earlier answer began them.
+            steps = steps.or(Some(&plan.steps).filter(|steps| !steps.is_empty()));
+        }
+        before |= matches!(item.kind, ItemKind::User(_));
+        if before || item.state != ItemState::Running {
+            continue;
+        }
+        match &item.kind {
+            ItemKind::Notice(notice) => compacts |= notice.kind == NoticeKind::Compaction,
+            ItemKind::Tool(tool) if matches!(tool.what, ToolUse::Delegate(_)) => {
+                subagent = subagent.or(Some(tool));
+                subagents += 1;
+            }
+            ItemKind::Tool(tool) => {
+                call = call.or(Some(tool));
+                calls += 1;
+            }
+            ItemKind::Thinking(thinking) => thought = thought.or(Some(&thinking.text)),
+            ItemKind::Answer(_) => writes = true,
+            _ => {}
+        }
+    }
+    let say = |known: &Tool| {
+        let own = known.description.as_deref().map(str::trim);
+        let own = own.filter(|words| !words.is_empty());
+        match (&known.what, own) {
+            // Easier to read than the command.
+            (ToolUse::Command { .. }, Some(words)) => one_line(words, 160),
+            _ => {
+                let Phrase { verb, object, .. } = tool(known, ItemState::Running, folder);
+                format!("{verb} {}", one_line(&object, 160))
+            }
+        }
+    };
+    let words = if compacts {
+        "Summarizing the conversation".to_owned()
+    } else if let Some(call) = call {
+        let more = if calls > 1 {
+            format!(" and {} more", calls - 1)
+        } else {
+            String::new()
+        };
+        say(call) + &more
+    } else if let (Some(subagent), 1) = (subagent, subagents) {
+        say(subagent)
+    } else if subagents > 1 {
+        format!("{subagents} subagents at work")
+    } else if let Some(thought) = thought {
+        heading(thought).unwrap_or_else(|| "Thinking".to_owned())
+    } else if writes {
+        "Writing the answer".to_owned()
+    } else if let Some(step) = steps.and_then(|steps| {
+        let mut steps = steps.iter();
+        steps.find(|step| step.state == StepState::Running)
+    }) {
+        one_line(&step.text, 160)
+    } else {
+        "Working".to_owned()
+    };
+    let words = words.trim_end_matches(['.', '…', ':']);
+    format!("{words}…")
+}
+
+/// The last title in what an agent thinks, where it writes titles.
+fn heading(thought: &str) -> Option<String> {
+    // The end is enough: it is read again for each frame.
+    let from = thought.len().saturating_sub(4000);
+    let from = (from..thought.len()).find(|at| thought.is_char_boundary(*at))?;
+    let mut lines = thought[from..].lines().rev().map(str::trim);
+    let title = lines.find_map(|line| {
+        let title = line.strip_prefix("**")?.strip_suffix("**")?;
+        (!title.contains("**") && !title.trim().is_empty()).then_some(title)
+    })?;
+    Some(one_line(title, 160))
 }
 
 /// Whether a call only looked at something and all went well: such calls,
@@ -430,6 +519,16 @@ pub(super) fn tokens(count: u64) -> String {
         0..1_000 => count.to_string(),
         1_000..999_500 => short(count as f64 / 1e3, "K"),
         _ => short(count as f64 / 1e6, "M"),
+    }
+}
+
+/// What was paid, from millionths of a dollar.
+pub(super) fn cost(millionths: u64) -> String {
+    let dollars = millionths as f64 / 1e6;
+    match millionths {
+        0..100 => "less than $0.0001".to_owned(),
+        100..10_000 => format!("${dollars:.4}"),
+        _ => format!("${dollars:.2}"),
     }
 }
 

@@ -476,9 +476,11 @@ fn the_context_in_use_is_as_the_program_counts_it() {
     );
     chat.until(|chat| {
         chat.context()
-            == Some(ContextUse {
+            == Some(&ContextUse {
                 used: 12_981,
                 total: 256_000,
+                parts: Vec::new(),
+                cache: None,
             })
     });
     // Another model has another size.
@@ -489,9 +491,11 @@ fn the_context_in_use_is_as_the_program_counts_it() {
     );
     chat.until(|chat| {
         chat.context()
-            == Some(ContextUse {
+            == Some(&ContextUse {
                 used: 12_981,
                 total: 64_000,
+                parts: Vec::new(),
+                cache: None,
             })
     });
 
@@ -499,14 +503,32 @@ fn the_context_in_use_is_as_the_program_counts_it() {
     chat.update("usage_update", json!({ "used": 0, "size": 1_048_576 }));
     chat.settle();
     assert_eq!(chat.conversation.context(), None);
-    chat.update("usage_update", json!({ "used": 15_490, "size": 1_048_576 }));
+    let cost = json!({ "amount": 2, "currency": "EUR" });
+    chat.update(
+        "usage_update",
+        json!({ "used": 0, "size": 1_048_576, "cost": cost }),
+    );
+    chat.settle();
+    assert_eq!(chat.conversation.cost(), None);
+    let cost = json!({ "amount": 0.42, "currency": "USD" });
+    chat.update(
+        "usage_update",
+        json!({ "used": 15_490, "size": 1_048_576, "cost": cost }),
+    );
     chat.until(|chat| {
         chat.context()
-            == Some(ContextUse {
+            == Some(&ContextUse {
                 used: 15_490,
                 total: 1_048_576,
+                parts: Vec::new(),
+                cache: None,
             })
     });
+    let cost = Cost {
+        millionths: 420_000,
+        estimate: false,
+    };
+    assert_eq!(chat.conversation.cost(), Some(cost));
 }
 
 #[test]

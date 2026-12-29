@@ -1211,6 +1211,8 @@ impl Origin {
 
 /// One workspace owner; siblings share no process, bridge or load receiver.
 pub struct Workbench {
+    /// Whether the system draws a material behind the window.
+    pub(crate) native_backdrop_applied: bool,
     pub(crate) platform: made_platform::HostPlatform,
     pub(crate) plan: Option<LaunchPlan>,
     pub(crate) workspace_error: Option<WorkspaceError>,
@@ -1804,6 +1806,7 @@ impl Workbench {
                 std::process::id(),
                 NEXT_PANE.fetch_add(1, Ordering::Relaxed)
             ),
+            native_backdrop_applied: false,
             visible: true,
             left_surface: LeftSurface::Terminal,
             explorer_visible: true,
@@ -14221,6 +14224,7 @@ mod tests {
             }),
             instrumentation: RuntimeInstrumentation::new(),
             pane_id: "grok-running-probe".to_owned(),
+            native_backdrop_applied: false,
             visible: false,
             left_surface: LeftSurface::Terminal,
             explorer_visible: false,

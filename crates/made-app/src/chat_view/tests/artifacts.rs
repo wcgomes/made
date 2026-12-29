@@ -502,11 +502,73 @@ fn the_context_in_use_shows_only_when_it_is_known() {
     bench.say(Event::Context(Some(made_chat::ContextUse {
         used: 148_000,
         total: 200_000,
+        parts: Vec::new(),
+        cache: None,
     })));
     bench.settle();
     let ring = bench.control("74% of the context").unwrap().rect;
-    assert!(ring.width() <= 30.0 && !bench.has("Context: 74%"));
+    assert!(ring.width() <= 30.0 && !bench.has("148K of 200K tokens"));
     bench.press("74% of the context");
     bench.settle();
-    assert!(bench.has("148K of 200K tokens are in use."));
+    assert!(bench.has("74%") && bench.has("148K of 200K tokens"));
+    // No more than the agent told.
+    for word in ["cost", "cache", "Messages"] {
+        assert!(!bench.has(word), "{word}");
+    }
+}
+
+#[test]
+fn the_context_in_use_shows_its_parts_and_what_was_paid() {
+    let mut bench = Bench::new();
+    bench.say(super::pictures::context(true));
+    let cost = |millionths, estimate| {
+        Event::Cost(made_chat::Cost {
+            millionths,
+            estimate,
+        })
+    };
+    bench.say(cost(4_301_250, true));
+    bench.settle();
+    bench.press("30% of the context");
+    bench.settle();
+    assert!(bench.has("301K of 1M tokens"));
+    assert!(bench.has("Estimated session cost") && bench.has("$4.30"));
+    assert!(bench.has("Last request from cache") && bench.has("99%"));
+    assert!(bench.has("296K read  ·  1.2K written  ·  4 new"));
+    let summary = bench.at("296K read").bottom();
+    for (part, tokens, share) in [
+        ("Messages", "275K", "28%"),
+        ("System prompt", "3.6K", "0.4%"),
+    ] {
+        let line = bench.at(part);
+        assert!(line.top() > summary, "{part} is below the summary");
+        for number in [tokens, share] {
+            let at = bench.at(number).center().y;
+            assert!((at - line.center().y).abs() < 2.0, "{number} of {part}");
+        }
+    }
+    bench.say(cost(4_200, false));
+    bench.frames(2);
+    assert!(bench.has("Session cost") && bench.has("$0.0042"));
+}
+
+#[test]
+fn many_parts_of_the_context_end_in_one() {
+    let mut bench = Bench::new();
+    let parts = (1..=12).map(|at| made_chat::ContextPart {
+        name: format!("Part {at}").into(),
+        tokens: 1_000,
+    });
+    bench.say(Event::Context(Some(made_chat::ContextUse {
+        used: 12_000,
+        total: 100_000,
+        parts: parts.collect(),
+        cache: None,
+    })));
+    bench.settle();
+    bench.press("12% of the context");
+    bench.settle();
+    assert!(bench.has("Part 7") && !bench.has("Part 8"));
+    let rest = bench.at("Other").center().y;
+    assert!((bench.at("5%").center().y - rest).abs() < 2.0);
 }

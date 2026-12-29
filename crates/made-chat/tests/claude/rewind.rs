@@ -735,6 +735,14 @@ fn commands_of_the_interface_never_reach_the_model() {
     assert_eq!(chat.ask("Real")["message"]["content"][0]["text"], "Real");
 }
 
+fn parts(told: &[(&str, u64)]) -> Vec<ContextPart> {
+    let parts = told.iter().map(|(name, tokens)| ContextPart {
+        name: (*name).into(),
+        tokens: *tokens,
+    });
+    parts.collect()
+}
+
 #[test]
 fn the_context_in_use_is_asked_for_after_each_answer() {
     let mut chat = open();
@@ -743,13 +751,26 @@ fn the_context_in_use_is_asked_for_after_each_answer() {
     assert_eq!(asked["request"]["detail"], "summary");
     chat.respond(
         &asked,
-        json!({ "totalTokens": 1200, "maxTokens": 160_000, "rawMaxTokens": 200_000 }),
+        json!({ "totalTokens": 1200, "maxTokens": 160_000, "rawMaxTokens": 200_000, "categories": [
+            { "id": "system_prompt", "name": "System prompt", "tokens": 900, "kind": "used" },
+            { "id": "deferred", "name": "MCP tools (deferred)", "tokens": 70, "kind": "deferred" },
+            { "id": "skills", "name": "Skills", "tokens": 0, "kind": "used" },
+            { "id": "messages", "name": "Messages", "tokens": 300, "kind": "used" },
+            { "id": "free_space", "name": "Free space", "tokens": 9, "kind": "free" },
+        ], "apiUsage": { "input_tokens": 4, "output_tokens": 50,
+            "cache_creation_input_tokens": 96, "cache_read_input_tokens": 900 } }),
     );
     chat.until(|chat| {
         chat.context()
-            == Some(ContextUse {
+            == Some(&ContextUse {
                 used: 1200,
                 total: 200_000,
+                parts: parts(&[("System prompt", 900), ("Messages", 300)]),
+                cache: Some(CacheUse {
+                    read: 900,
+                    written: 96,
+                    input: 1000,
+                }),
             })
     });
     chat.finish(json!({ "user_message_uuids": [sent["uuid"]] }));
@@ -758,6 +779,62 @@ fn the_context_in_use_is_asked_for_after_each_answer() {
     let asked = chat.context.take().expect("asked after the answer");
     chat.respond_error(&asked, "unknown request");
     chat.until(|chat| chat.context().is_none());
+}
+
+#[test]
+fn the_cost_goes_on_from_that_of_a_stored_conversation() {
+    let mut chat = open();
+    let of = |millionths| {
+        Some(Cost {
+            millionths,
+            estimate: true,
+        })
+    };
+    let first = chat.ask("Hello");
+    assert_eq!(chat.conversation.cost(), None);
+    let asked = chat.cost.take().expect("asked when it opened");
+    let text = "Estimated cost:        $1,429.77\nTotal duration (API):  6s";
+    chat.respond(&asked, json!({ "text": text }));
+    chat.until(|chat| chat.cost() == of(1_429_770_000));
+    chat.finish(json!({ "user_message_uuids": [first["uuid"]], "total_cost_usd": 1430.5 }));
+    chat.idle(Outcome::Completed);
+    assert_eq!(chat.conversation.cost(), of(1_430_500_000));
+
+    // Other words, or an older program, tell none.
+    for told in [Some("Costs unknown"), None] {
+        let mut chat = open();
+        let sent = chat.ask("Hello");
+        let asked = chat.cost.take().expect("asked when it opened");
+        match told {
+            Some(text) => chat.respond(&asked, json!({ "text": text })),
+            None => chat.respond_error(&asked, "unknown request"),
+        }
+        chat.finish(json!({ "user_message_uuids": [sent["uuid"]] }));
+        chat.idle(Outcome::Completed);
+        assert_eq!(chat.conversation.cost(), None);
+    }
+}
+
+#[test]
+fn what_to_write_next_is_told_after_an_answer() {
+    let mut chat = open();
+    let next = |text: &str| json!({ "type": "prompt_suggestion", "suggestion": text });
+    let sent = chat.ask("Hello");
+    // It belongs to an answer that others came after.
+    chat.say(next("Too late"));
+    chat.say(json!({ "type": "system", "subtype": "status", "status": "compacting" }));
+    chat.until(|chat| chat.is_compacting());
+    assert_eq!(chat.conversation.suggestion(), None);
+    chat.say(json!({ "type": "system", "subtype": "status", "status": null }));
+    chat.until(|chat| !chat.is_compacting());
+    chat.finish(json!({ "user_message_uuids": [sent["uuid"]] }));
+    chat.say(next(" "));
+    chat.say(next("Run the tests"));
+    chat.until(|chat| chat.suggestion().is_some());
+    let told = chat.conversation.suggestion().map(|text| text.as_str());
+    assert_eq!(told, Some("Run the tests"));
+    chat.ask("Something else");
+    assert_eq!(chat.conversation.suggestion(), None);
 }
 
 #[test]

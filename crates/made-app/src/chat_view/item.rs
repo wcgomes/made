@@ -23,6 +23,7 @@ use made_explorer::markup::links::{
 };
 
 use super::changes::{self, Changed};
+use super::code::{self, Piece};
 use super::escape::{one_line, path, plain, readable, reveal, Shown};
 use super::files::{files_of, images_of, FileLook, Files, Thing};
 use super::images::{Images, Look};
@@ -281,6 +282,8 @@ enum Content {
     Tail(TextBlock),
     /// A message of the user, as wide as its text.
     Bubble(TextBlock),
+    /// Lines of code in it.
+    BubbleCode(TextBlock),
     /// Lines on a dark ground, in a box that scrolls when they are many.
     Lines {
         block: TextBlock,
@@ -594,10 +597,20 @@ impl Body {
                     }
                 }
                 let text = user_words(user, cx.conversation);
-                if !text.is_empty() {
-                    let block = TextBlock::of(Style::reading(theme::TEXT_PRIMARY), &text);
+                for piece in code::pieces(&text) {
+                    let content = match piece {
+                        Piece::Words(words, code) => {
+                            let style = Style::reading(theme::TEXT_PRIMARY);
+                            let mut block = TextBlock::of(style, &words);
+                            block.set_code(code);
+                            Content::Bubble(block)
+                        }
+                        Piece::Lines(lines) => {
+                            Content::BubbleCode(TextBlock::of(Style::code(), &lines))
+                        }
+                    };
                     let gap = if self.rest.is_empty() { 0.0 } else { 7.0 };
-                    self.rest.push(part(Content::Bubble(block), gap, 0.0));
+                    self.rest.push(part(content, gap, 0.0));
                 }
             }
             ItemKind::Answer(answer) => {
@@ -1039,6 +1052,7 @@ impl Body {
                 (
                     Target::Words { words, .. },
                     Content::Bubble(block)
+                    | Content::BubbleCode(block)
                     | Content::Block(block)
                     | Content::Told {
                         text: Some(block), ..
@@ -1047,7 +1061,7 @@ impl Body {
                     Ok(place) => {
                         cx.owner = Some(owner);
                         let inset = match &part.content {
-                            Content::Bubble(_) => BUBBLE_PAD.y,
+                            Content::Bubble(_) | Content::BubbleCode(_) => BUBBLE_PAD.y,
                             Content::Told { .. } => TOLD_TEXT,
                             _ => 0.0,
                         };
@@ -1701,7 +1715,7 @@ impl Part {
         let height = match &mut self.content {
             Content::Doc(doc) => return doc.lay_out(ui, width, visible),
             Content::Block(block) => block.lay_out(ui, width),
-            Content::Bubble(block) => {
+            Content::Bubble(block) | Content::BubbleCode(block) => {
                 let most = (width * 0.86).min(BUBBLE_WIDTH) - 2.0 * BUBBLE_PAD.x;
                 block.lay_out(ui, most.max(60.0)) + 2.0 * BUBBLE_PAD.y
             }
@@ -1770,7 +1784,11 @@ impl Part {
         match &mut self.content {
             Content::Doc(_) => {}
             Content::Block(block) => paint_block(ui, block, rect.min, id, cx),
-            Content::Bubble(block) => {
+            content @ (Content::Bubble(_) | Content::BubbleCode(_)) => {
+                let is_code = matches!(content, Content::BubbleCode(_));
+                let (Content::Bubble(block) | Content::BubbleCode(block)) = content else {
+                    return;
+                };
                 let size = egui::vec2(block.used_width() + 2.0 * BUBBLE_PAD.x, rect.height());
                 let bubble =
                     Rect::from_min_size(egui::pos2(rect.right() - size.x, rect.top()), size);
@@ -1778,7 +1796,14 @@ impl Part {
                     se: 5,
                     ..CornerRadius::same(16)
                 };
-                ui.painter().rect_filled(bubble, radius, BUBBLE);
+                if is_code {
+                    let radius = CornerRadius::same(10);
+                    let line = Stroke::new(1.0, kit::LINE);
+                    let painter = ui.painter();
+                    painter.rect(bubble, radius, kit::CODE, line, StrokeKind::Inside);
+                } else {
+                    ui.painter().rect_filled(bubble, radius, BUBBLE);
+                }
                 paint_block(ui, block, bubble.min + BUBBLE_PAD, id, cx);
             }
             Content::Tail(block) => {

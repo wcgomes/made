@@ -570,7 +570,7 @@ fn the_states_of_a_connection_are_distinct() {
     bench.say(Event::Activity(Activity::Working));
     bench.say(Event::Item(answer("a", "I begin with", ItemState::Running)));
     bench.settle_text();
-    assert!(bench.has("Working"));
+    assert!(bench.has("Writing the answer…"));
     bench.say(Event::Activity(Activity::Ended(Reason::Ended.into())));
     bench.settle();
     assert!(bench.has("I begin with") && bench.has("Interrupted"));
@@ -978,7 +978,7 @@ fn a_pill_opens_what_its_task_does_under_the_pointer() {
     assert!(bench.has("Work of builder"));
     assert!(!bench.has("Sonnet") && !bench.has("ready on 5173"));
     rest(&mut bench, "Subagent: builder");
-    assert!(bench.has("Sonnet") && bench.has("cargo test"));
+    assert!(bench.has("Sonnet"));
     away(&mut bench);
     assert!(!bench.has("Sonnet"));
     rest(&mut bench, "Command: npm run dev");
@@ -1408,4 +1408,52 @@ fn the_keyboard_brings_the_rows_of_a_panel_on_screen() {
     assert!(bench.focused_name().starts_with("Command: watch 19"));
     let words = bench.texts.iter().find(|item| item.text == "watch 19");
     assert!(words.is_some_and(|item| item.seen.height() > 8.0));
+}
+
+#[test]
+fn code_in_a_message_of_the_user_is_shown_as_code() {
+    let text = "Run `cargo test`:\n```sh\nls -la\n```\nThen stop";
+    let bench = Bench::with(vec![user("u", text)]);
+    assert!(bench.has("Run cargo test:") && bench.has("ls -la") && bench.has("Then stop"));
+    assert!(!bench.has("`"));
+    assert!(bench.at("ls -la").top() > bench.at("Run cargo test:").bottom());
+}
+
+#[test]
+fn the_line_says_what_the_agent_does_now() {
+    let mut bench = Bench::with(vec![user("u", "Hello")]);
+    let mut now = |events: Vec<Event>, words: &str| {
+        for event in events {
+            bench.say(event);
+        }
+        // Each stays for a moment.
+        bench.frames(50);
+        bench.at(words);
+    };
+    let item = |item: Item| vec![Event::Item(item)];
+    let running = ItemState::Running;
+    now(vec![Event::Activity(Activity::Working)], "Working…");
+    now(item(thinking("t", "Hm", running)), "Thinking…");
+    let titles = "**First**\n\nIt\n\n**Reading the parser**\n\nand more";
+    now(item(thinking("t2", titles, running)), "Reading the parser…");
+    let mut tests = command("cargo test --workspace");
+    now(
+        item(call("c", tests.clone(), running)),
+        "Running cargo test --workspace…",
+    );
+    tests.description = Some("Run all tests".into());
+    now(item(call("c", tests.clone(), running)), "Run all tests…");
+    now(
+        item(call("d", command("ls"), running)),
+        "Running ls and 1 more…",
+    );
+    now(
+        vec![Event::Compacting(true)],
+        "Summarizing the conversation…",
+    );
+    now(
+        vec![Event::Activity(Activity::Idle(Outcome::Completed))],
+        "Hello",
+    );
+    assert!(!bench.has("Summarizing") && !bench.has("Working…"));
 }
