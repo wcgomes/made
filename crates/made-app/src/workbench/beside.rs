@@ -35,7 +35,6 @@ impl Beside {
         &mut self.chat
     }
 
-    #[cfg(test)]
     pub(super) fn conversation(&self) -> &Conversation {
         &self.chat.conversation
     }
@@ -46,6 +45,12 @@ impl Beside {
 }
 
 impl Workbench {
+    /// What was found of the conversation in the terminal.
+    #[doc(hidden)]
+    pub fn conversation_beside(&self) -> Option<&Conversation> {
+        self.modes.beside.as_ref().map(Beside::conversation)
+    }
+
     /// Follows the conversation in the terminal.
     pub(super) fn step_beside(&mut self) {
         let shows = self.mode() == TabMode::Terminal && self.content() == Content::Terminal;
