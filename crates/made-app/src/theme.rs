@@ -3794,8 +3794,6 @@ pub fn format_bytes(bytes: u64) -> String {
 mod tests {
     use super::*;
 
-    /// The card fill and its border share one rect and radius, and the header
-    /// layer on top never passes the border's curve at the top corners.
     #[test]
     fn the_faster_of_two_motions_sets_the_frames_in_any_order() {
         let [fast, slow] = [50, 66].map(std::time::Duration::from_millis);
@@ -3824,6 +3822,8 @@ mod tests {
         }
     }
 
+    /// The card fill and its border share one rect and radius, and the header
+    /// layer on top never passes the border's curve at the top corners.
     #[test]
     fn explorer_glass_layers_stay_inside_the_border() {
         fn rects(shape: &egui::Shape, out: &mut Vec<egui::epaint::RectShape>) {

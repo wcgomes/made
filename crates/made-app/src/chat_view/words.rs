@@ -166,6 +166,7 @@ pub(super) fn doing(conversation: &Conversation, folder: &Path) -> String {
     let mut compacts = conversation.is_compacting();
     let (mut call, mut calls) = (None, 0);
     let (mut subagent, mut subagents) = (None, 0);
+    let mut behind = None;
     let (mut thought, mut writes) = (None, false);
     let mut steps = None;
     let mut before = false;
@@ -183,6 +184,10 @@ pub(super) fn doing(conversation: &Conversation, folder: &Path) -> String {
             // answer goes on.
             let task = tool.task.as_ref().and_then(|id| conversation.task(id));
             if task.is_some_and(|task| task.background) {
+                // Some agents say so also of one they wait for.
+                if matches!(tool.what, ToolUse::Delegate(_)) {
+                    behind = behind.or(Some(tool));
+                }
                 continue;
             }
         }
@@ -235,6 +240,8 @@ pub(super) fn doing(conversation: &Conversation, folder: &Path) -> String {
         steps.find(|step| step.state == StepState::Running)
     }) {
         one_line(&step.text, 160)
+    } else if let Some(subagent) = behind {
+        say(subagent)
     } else {
         "Working".to_owned()
     };

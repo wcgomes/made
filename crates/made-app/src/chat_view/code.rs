@@ -32,7 +32,7 @@ fn closing(line: &str, fence: usize) -> Option<(usize, usize)> {
     let line = line.trim_end();
     let before = line.trim_end_matches('`');
     let count = line.len() - before.len();
-    (count >= fence && !before.contains('`')).then_some((before.len(), count))
+    (count >= fence && !before.contains("```")).then_some((before.len(), count))
 }
 
 /// The code in `text`, in order.
@@ -43,6 +43,8 @@ pub(super) fn find(text: &str) -> Vec<Code> {
     }
     // The open block without its end, and its backticks.
     let mut block: Option<(Code, usize)> = None;
+    // The fewest backticks that end nothing further down.
+    let mut endless = usize::MAX;
     let mut at = 0;
     for line in text.split_inclusive('\n') {
         let start = at;
@@ -67,7 +69,8 @@ pub(super) fn find(text: &str) -> Vec<Code> {
         in_line(line, start, &mut found);
         let known = found.last().map_or(0, |code| code.whole.end);
         let rest = known.max(start) - start;
-        block = opening(&line[rest..], start + rest, rest == 0, &text[at..]);
+        let after = (&text[at..], &mut endless);
+        block = opening(&line[rest..], start + rest, rest == 0, after);
     }
     if let Some((mut code, _)) = block {
         code.whole.end = text.len();
@@ -81,9 +84,14 @@ pub(super) fn find(text: &str) -> Vec<Code> {
 }
 
 /// The block that begins in `line`, which stands at `start` and is a `whole` line
-/// or what follows other code in one, with `after` below it. Its end is not
-/// known yet.
-fn opening(line: &str, start: usize, whole: bool, after: &str) -> Option<(Code, usize)> {
+/// or what follows other code in one, with `after` below it, where as many
+/// backticks as `endless` end nothing. Its end is not known yet.
+fn opening(
+    line: &str,
+    start: usize,
+    whole: bool,
+    (after, endless): (&str, &mut usize),
+) -> Option<(Code, usize)> {
     let begins = line.find("```")?;
     let fence = ticks(&line[begins..]);
     let told = begins + fence;
@@ -94,8 +102,12 @@ fn opening(line: &str, start: usize, whole: bool, after: &str) -> Option<(Code, 
     }
     // Words before it may just speak of backticks.
     let alone = whole && line[..begins].trim().is_empty() || !about.contains(char::is_whitespace);
-    if !alone && !after.lines().any(|line| closing(line, fence).is_some()) {
-        return None;
+    if !alone {
+        let ends = |line: &str| closing(line, fence).is_some();
+        if fence >= *endless || !after.lines().any(ends) {
+            *endless = fence.min(*endless);
+            return None;
+        }
     }
     let inner = start + line.len();
     let code = Code {
@@ -253,6 +265,9 @@ mod tests {
         assert_eq!(shown("```\nab```\nc"), [("ab", true, false)]);
         assert_eq!(shown("Fix ```npm ERR! a\nb\n```\nc"), [("b", true, false)]);
         assert_eq!(shown("use ``` to begin"), []);
+        assert_eq!(shown("```\na(`b`);```\nc"), [("a(`b`);", true, false)]);
+        let twice = "use ``` to begin\n".repeat(2) + "and `x`";
+        assert_eq!(shown(&twice), [("x", false, true)]);
         assert_eq!(
             shown("`a` and ```\nb"),
             [("a", false, false), ("b", true, true)]

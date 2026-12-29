@@ -1447,6 +1447,8 @@ fn code_in_a_message_of_the_user_is_shown_as_code() {
     assert!(!bench.has("`"));
     assert!(bench.at("ls -la").top() > bench.at("Run cargo test:").bottom());
     let mut bench = bench;
+    let control = bench.control("Copy code").unwrap().rect;
+    assert!(!control.intersects(bench.at("ls -la")), "it covers no code");
     bench.press("Copy code");
     assert_eq!(bench.copied.as_deref(), Some("ls -la"));
 }
@@ -1463,6 +1465,19 @@ fn what_runs_in_the_background_is_not_what_the_agent_does_now() {
     bench.say(Event::Item(call("c", tool, ItemState::Running)));
     bench.frames(50);
     assert!(bench.has("Working…") && !bench.has("Running npm run dev"));
+    // A subagent is told when there is nothing else to tell.
+    let mut task = Task::new("a", TaskKind::Subagent, "Look");
+    task.background = true;
+    bench.say(Event::Task(task));
+    let mut tool = Tool::new(ToolUse::Delegate("Read the parser".into()));
+    tool.task = Some("a".into());
+    bench.say(Event::Item(call("d", tool, ItemState::Running)));
+    bench.frames(50);
+    assert!(bench.has("Read the parser") && !bench.has("Working…"));
+    let titles = "**Planning the change**";
+    bench.say(Event::Item(thinking("t", titles, ItemState::Running)));
+    bench.frames(50);
+    bench.at("Planning the change…");
 }
 
 #[test]

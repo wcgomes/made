@@ -1806,7 +1806,11 @@ impl Part {
                 }
                 paint_block(ui, block, bubble.min + BUBBLE_PAD, id, cx);
                 if is_code {
-                    paint_copy(ui, block, bubble, id.with("copy"), "Code", cx);
+                    // Beside it: over short code it would cover all of it.
+                    let mut around = bubble;
+                    around.min.x -= 30.0;
+                    let at = egui::pos2(around.left(), bubble.top() + 6.0);
+                    paint_copy(ui, block, (around, at), id.with("copy"), "Code", cx);
                 }
             }
             Content::Tail(block) => {
@@ -2556,7 +2560,8 @@ pub(super) fn paint_lines(
         let at = inner.min + egui::vec2(PAD.x, 0.0);
         paint_block(&mut place, block, at, id, cx);
     }
-    paint_copy(ui, block, rect, id.with("copy"), name, cx);
+    let at = egui::pos2(rect.right() - 28.0, rect.top() + 4.0);
+    paint_copy(ui, block, (rect, at), id.with("copy"), name, cx);
 }
 
 /// Lets the keyboard scroll the box at `rect`, from inside of its scroll
@@ -2672,10 +2677,16 @@ fn paint_copy_answer(
     response.on_hover_text(if copied { "Copied" } else { "Copy answer" });
 }
 
-/// The control that copies a box, in its corner while the pointer or the
-/// keyboard is there.
-fn paint_copy(ui: &Ui, block: &TextBlock, rect: Rect, id: Id, name: &str, cx: &mut Cx<'_>) {
-    let at = egui::pos2(rect.right() - 28.0, rect.top() + 4.0);
+/// The control that copies a box, with its corner at `at`, while the pointer is
+/// in `rect` or the keyboard on it.
+fn paint_copy(
+    ui: &Ui,
+    block: &TextBlock,
+    (rect, at): (Rect, Pos2),
+    id: Id,
+    name: &str,
+    cx: &mut Cx<'_>,
+) {
     let corner = Rect::from_min_size(at, egui::Vec2::splat(24.0));
     let name = format!("Copy {}", name.to_lowercase());
     let (response, pressed) = row_button(ui, corner, id, &name, cx);

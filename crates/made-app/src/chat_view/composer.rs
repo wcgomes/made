@@ -1682,7 +1682,12 @@ fn paint_code(ui: &Ui, text: &str, output: &egui::text_edit::TextEditOutput) -> 
     for code in codes {
         // The line that begins a block may have words before its backticks.
         let block = code.block.is_some();
-        let alone = text[..code.whole.start].ends_with('\n') || code.whole.start == 0;
+        let before = text[..code.whole.start].rsplit('\n').next();
+        let alone = before.is_none_or(|words| words.trim().is_empty());
+        if block && !alone && !text[..code.inner.start].ends_with('\n') {
+            // It has no line of its own yet.
+            continue;
+        }
         let begins = if block && !alone {
             code.inner.start
         } else {
