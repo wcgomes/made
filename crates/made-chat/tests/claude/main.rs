@@ -2864,3 +2864,23 @@ fn a_look_back_finds_files_before_the_loaded_items() {
     chat.load_all();
     assert_eq!(chat.texts().len(), 122);
 }
+
+#[test]
+fn a_look_from_outside_needs_no_program() {
+    let mut store = Store::new();
+    store.user("u", "Make a page");
+    store.text("a", "It is [here](page.html).");
+    store.write();
+    let (mut open, listener) = open_with(store.home.path(), |open| {
+        open.conversation = Some(RESUMED.into());
+    });
+    let found = claude::look(&open).unwrap();
+    assert!(found.whole);
+    let items: Vec<_> = found.items.iter().map(described).collect();
+    assert_eq!(items, ["answer: It is [here](page.html)."]);
+
+    open.conversation = Some("not-stored".into());
+    assert!(claude::look(&open).is_none());
+    listener.set_nonblocking(true).unwrap();
+    assert!(listener.accept().is_err(), "it started the program");
+}

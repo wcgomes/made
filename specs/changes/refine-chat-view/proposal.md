@@ -16,7 +16,7 @@ Remove what disturbed the user in daily use of the chat, tell more about how an 
 
 ## Approach
 
-A connection looks through the earlier messages on its own thread after it opened and hands over only those that may name a file. In terminal mode Made keeps a read-only view of the stored conversation, the same one that the chat uses while an interface works behind it, and shows only its artifacts.
+A connection looks through the earlier messages on its own thread after it opened and hands over only those that may name a file. In terminal mode Made reads the conversation once when the terminal shows it and once after each answer ended, and keeps only its artifacts; nothing stays connected in between.
 
 ## Decision index
 

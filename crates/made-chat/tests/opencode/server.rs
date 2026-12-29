@@ -393,7 +393,7 @@ impl User {
         Self::from(open, state)
     }
 
-    fn opening(
+    pub fn opening(
         server: &Server,
         conversation: Option<&str>,
         options: Vec<(OptionKind, ValueId)>,

@@ -2298,4 +2298,9 @@ fn a_look_back_finds_files_before_the_loaded_messages() {
     };
     assert_eq!((items.len(), *whole), (1, true));
     assert_eq!(user.lines().len(), loaded);
+
+    // From outside, with the service that runs.
+    let (_state, open) = User::opening(&server, Some(SESSION), Vec::new());
+    let found = opencode::look(&open).unwrap();
+    assert_eq!((found.items.len(), found.whole), (1, true));
 }
