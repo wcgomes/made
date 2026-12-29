@@ -2913,6 +2913,18 @@ fn an_idle_interface_with_background_work_is_not_ended() {
     along(&it);
     it.app.settle();
     assert!(it.tab(id).terminal().is_some(), "it still goes on");
+
+    // And once more, before the chat has the conversation either.
+    it.toggle(id);
+    it.app.settle();
+    it.toggle(id);
+    it.app.render();
+    it.toggle(id);
+    it.app.settle();
+    it.toggle(id);
+    it.app.settle();
+    assert_eq!(it.tab(id).mode(), TabMode::Chat);
+    assert!(it.tab(id).terminal().is_some(), "and goes on");
 }
 
 #[test]

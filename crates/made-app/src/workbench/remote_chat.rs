@@ -36,9 +36,12 @@ use crate::terminal_view::TerminalPane;
 use crate::unsaved::Intent;
 use crate::wake::AppWake;
 
-/// How often the channel of the chat begins on one connection. One that ends
-/// before the connection does got something that made no sense.
+/// How often the channel of the chat begins by itself, one soon after the
+/// other. One that ends before the connection does got something that made no
+/// sense.
 const MAX_CHANNELS: u8 = 4;
+/// A channel that was open for this long worked.
+const WORKED: Duration = Duration::from_secs(30);
 
 /// What a tab on a server has for its chat.
 #[derive(Default)]
@@ -47,7 +50,7 @@ pub(super) struct RemoteChat {
     panel: Option<ChatPanel>,
     /// Whether it has one; `None` until it said so on this connection.
     able: Option<bool>,
-    /// How many channels the panel had on this connection.
+    /// How many channels the panel had on this connection since one worked.
     channels: u8,
     /// Since when the channel is open.
     connected: Option<Instant>,
@@ -199,6 +202,11 @@ impl RemoteChat {
         self.channels > 0 && panel.is_some_and(|panel| !panel.is_attached())
     }
 
+    /// It ended too often to begin by itself again.
+    fn gave_up(&self) -> bool {
+        self.channels == MAX_CHANNELS && self.has_lost_channel()
+    }
+
     /// The transport of the tab is gone, and what the server said of it.
     pub(super) fn transport_lost(&mut self) {
         self.able = None;
@@ -309,8 +317,7 @@ impl Workbench {
             return None;
         }
         let server = self.server_name();
-        let given_up = remote.chat.channels == MAX_CHANNELS && remote.chat.has_lost_channel();
-        Some(if given_up {
+        Some(if remote.chat.gave_up() {
             format!("The connection of the chat to {server} failed. The agent goes on there.")
         } else if matches!(remote.phase, RemotePhase::Failed) {
             format!("Not connected to {server}. The agent goes on there.")
@@ -340,7 +347,24 @@ impl Workbench {
     /// The chat stays without its connection, which only the user can have
     /// back now.
     pub(super) fn waits_for_reconnect(&self) -> bool {
-        self.is_outside_terminal() && self.remote_can_reconnect() && !self.chat_session_is_gone()
+        let chat = self.remote.as_ref().map(|remote| &remote.chat);
+        self.is_outside_terminal()
+            && (self.remote_can_reconnect() || chat.is_some_and(RemoteChat::gave_up))
+            && !self.chat_session_is_gone()
+    }
+
+    /// The user wants the connection back.
+    pub(super) fn reconnect_chat(&mut self) {
+        match self.remote.as_mut().filter(|remote| remote.chat.gave_up()) {
+            // Only its channel is missing.
+            Some(remote) => {
+                remote.chat.channels = MAX_CHANNELS - 1;
+                self.wake.wake();
+            }
+            None => {
+                self.reconnect_remote();
+            }
+        }
     }
 
     pub(super) fn server_name(&self) -> String {
@@ -802,6 +826,10 @@ impl Workbench {
             }
         }
         let connected = chat.is_connected();
+        let worked = |since| now.saturating_duration_since(since) >= WORKED;
+        if connected && chat.connected.is_some_and(worked) {
+            chat.channels = 1;
+        }
         chat.connected = connected.then(|| chat.connected.unwrap_or(now));
         let behind = chat.panel.as_ref().is_some_and(ChatPanel::is_behind);
         let started = chat.starting.as_ref().map(Receiver::try_recv);

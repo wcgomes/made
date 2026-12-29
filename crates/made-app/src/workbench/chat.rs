@@ -1633,6 +1633,7 @@ impl Workbench {
         if !stored || !(self.agent_works() || self.terminal_runs_more()) {
             return false;
         }
+        self.modes.ran_behind = self.terminal_runs_more();
         self.keep_name();
         self.modes.failure = None;
         self.modes.opening = false;
@@ -1651,8 +1652,12 @@ impl Workbench {
 
     /// Show the interface again that worked behind the chat.
     fn show_what_is_behind(&mut self) {
-        let ran = self.background_tasks().next().is_some();
-        self.modes.ran_behind = ran;
+        // Before the chat has the conversation it does not know that.
+        let activity = self.conversation().map(Conversation::activity);
+        if !matches!(activity, Some(Activity::Connecting | Activity::Loading)) {
+            let ran = self.background_tasks().next().is_some();
+            self.modes.ran_behind = ran;
+        }
         self.keep_name();
         self.close_connection();
         let mut note = None;
@@ -2326,9 +2331,7 @@ impl Workbench {
         let ask = self.modes.ask.take();
         match reply {
             Reply::Toggle => self.request_switch(),
-            Reply::Reconnect => {
-                self.reconnect_remote();
-            }
+            Reply::Reconnect => self.reconnect_chat(),
             Reply::AnswerThere => {
                 if self.modes.behind && self.modes.step.is_none() {
                     self.show_what_is_behind();

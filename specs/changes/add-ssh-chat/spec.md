@@ -12,7 +12,7 @@ The remembered choice of mode (CV-02) MUST hold for tabs on servers too. The que
 
 Files, images and artifacts that the chat names MUST be those of the server, read only under the guards of SSH-03, and MUST open in Made's remote preview. One that these guards refuse MUST stay named and say that it cannot be shown. A page that the agent made opens as the tab's browser on that server allows.
 
-While the connection is lost, the conversation MUST stay readable, sending and answering MUST be unavailable, what the user writes MUST be kept, and the agent MUST go on with its answer. After the reconnect the chat MUST show everything that happened meanwhile, each item once and in order, and a request that still waits MUST be answerable. An answer to a request, a message or a stop MUST reach the agent at most once. When the session on the server is gone, the chat MUST say so and offer to open the stored conversation again.
+While the connection is lost, the conversation MUST stay readable, sending and answering MUST be unavailable, what the user writes MUST be kept, and the agent MUST go on with its answer. After the reconnect the chat MUST show everything that happened meanwhile, each item once and in order; what is more than the server keeps for it (32 MB) MUST be told, and shown once the agent is at rest. A request that still waits MUST be answerable. An answer to a request, a message or a stop MUST reach the agent at most once. When the session on the server is gone, the chat MUST say so and offer to open the stored conversation again.
 
 A switch in an SSH tab MUST keep the tab's connection, and MUST follow CV-03. Closing with `Keep running in background` MUST keep the tab connected until the work has finished; `Stop and close` and quitting Made MUST end the agent on the server as SSH-07 requires. Quitting without a connection leaves it to the lease of SSH-07.
 
@@ -61,7 +61,7 @@ In the purpose, an agent tab is a tab that Made opened with an agent as its prog
 
 ### Requirement: Remote security and private state (SSH-08)
 
-Adds: In chat mode (CV-20) the companion also runs the agent's own program with the arguments of its chat interface, connects to the agent's own service on the server's loopback or private socket with that service's credential, and reads the stored conversation that the tab shows. It does so only for the conversation and folder of the tab and after the user trusted the folder. In terminal mode it only reads that conversation, for the artifacts of CV-17, and starts nothing for it. It writes nothing of the agent's files itself.
+Adds: In chat mode (CV-20) the companion also runs the agent's own program with the arguments of its chat interface, connects to the agent's own service on the server's loopback or private socket with that service's credential, and reads the stored conversation that the tab shows. Made asks it to only for the conversation and folder of the tab and after the user trusted the folder. In terminal mode it only reads that conversation, for the artifacts of CV-17, and starts nothing for it. It writes nothing of the agent's files itself.
 
 ### Requirement: Remote isolation and disconnection (SSH-07)
 

@@ -766,6 +766,14 @@ fn a_chat_whose_channel_ended_begins_another_one() {
     bench.settle();
     assert!(!bench.tab.chat_reaches_agent());
     assert!(!bench.tab.mode_switch().unwrap().enabled);
+    let card = bench.tab.tab_card().expect("a way back");
+    assert_eq!(
+        card.actions,
+        [(super::super::Reply::Reconnect, "Reconnect")]
+    );
+    bench.tab.answer_card(super::super::Reply::Reconnect);
+    bench.until("the channel", Workbench::chat_reaches_agent);
+    assert_eq!(bench.tab.chat_away(), None);
     bench.close();
 }
 
