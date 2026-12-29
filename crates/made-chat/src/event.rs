@@ -1,5 +1,7 @@
 //! What a connection reports.
 
+use std::collections::VecDeque;
+
 use crate::{
     AgentOption, Branch, ChatError, Command, ConversationId, FilePath, Item, ItemId, ItemState,
     Made, OptionKind, OwnFunctions, PointId, Points, Preview, PromptId, Request, RequestId,
@@ -85,6 +87,14 @@ pub enum Event {
         items: Vec<Item>,
         more: bool,
     },
+    /// The answer to `Action::LookBack`: the items of the main conversation that
+    /// may name a file or have an image, without the rest of them. Oldest
+    /// first; loaded ones may be among them.
+    Earlier {
+        items: VecDeque<Item>,
+        /// Nothing before them was left out.
+        whole: bool,
+    },
     /// Adds an item at the end of its list, or updates the one with its
     /// identifier in its place. An empty text leaves what was received.
     Item(Item),
@@ -169,6 +179,7 @@ impl Event {
             self,
             Self::History { .. }
                 | Self::Older { .. }
+                | Self::Earlier { .. }
                 | Self::Item(_)
                 | Self::Append { .. }
                 | Self::ItemState { .. }

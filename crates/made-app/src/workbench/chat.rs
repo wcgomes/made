@@ -2340,6 +2340,7 @@ impl Workbench {
             ChatIntent::SwitchServer { server, on } => conversation.switch_server(&server, on),
             ChatIntent::ReconnectServer(server) => conversation.reconnect_server(&server),
             ChatIntent::FollowTask { task, open } => Some(Action::Follow { task, open }),
+            ChatIntent::LookBack => conversation.look_back(),
             ChatIntent::LoadOlder { parent } => conversation.load_older(parent.as_ref()),
             ChatIntent::ListPoints => conversation.list_points(),
             ChatIntent::Preview(point) => conversation.preview(&point),

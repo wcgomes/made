@@ -76,6 +76,9 @@ pub enum Action {
         on: bool,
     },
     ReconnectServer(ServerId),
+    /// Looks through what is before the loaded items for files and images. It
+    /// loads nothing, and the answer is `Event::Earlier`.
+    LookBack,
     /// Asks for the items before the oldest one of a list.
     LoadOlder {
         parent: Option<TaskId>,

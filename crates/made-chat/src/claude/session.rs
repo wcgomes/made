@@ -17,6 +17,7 @@ use super::transcript::{
     first_field, last_field, level, model_of, said, task_state, Files, Page, Pages,
 };
 use super::{is_supported, mode, new_id, option, NEEDED};
+use crate::look::Finds;
 use crate::process::{Input, Process};
 use crate::watch::{refused, Watch};
 use crate::wire::Message;
@@ -1550,6 +1551,13 @@ impl Session {
                 if let Some(known) = self.tasks.get(&task) {
                     let request = json!({ "subtype": "stop_task", "task_id": known.raw });
                     self.ask(request, Ours::Other);
+                }
+            }
+            Action::LookBack => {
+                let (cut, outlet) = (self.cut.clone(), self.outlet.clone());
+                match self.files() {
+                    Some(files) => files.look_back(cut, outlet),
+                    None => self.emit(Finds::default().event(false)),
                 }
             }
             Action::LoadOlder { parent } => self.older(parent),

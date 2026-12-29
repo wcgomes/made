@@ -314,6 +314,29 @@ fn a_stored_conversation_opens_in_pages() {
     let task = position(&chat, |event| matches!(event, Event::Task(_)));
     assert!(loading < history && history < task);
 
+    // What is before is looked through without loading it, also in parts.
+    let action = chat.conversation.look_back().unwrap();
+    chat.act(action);
+    let page = chat.expect("thread/turns/list");
+    assert_eq!(page["params"]["cursor"], "older-1");
+    chat.answer(&page, json!({ "data": [], "filler": "x".repeat(9 << 20) }));
+    let smaller = chat.expect("thread/turns/list");
+    assert!(smaller["params"]["limit"].as_u64() < page["params"]["limit"].as_u64());
+    let text_of = |id: &str, text: &str| turn(id, "completed", json!([message("x", text)]));
+    chat.answer(
+        &smaller,
+        json!({ "data": [text_of("t0", "Nothing")], "nextCursor": "older-0" }),
+    );
+    let last = chat.expect("thread/turns/list");
+    assert_eq!(last["params"]["cursor"], "older-0");
+    chat.answer(
+        &last,
+        json!({ "data": [text_of("t", "[page](page.html)")], "nextCursor": null }),
+    );
+    chat.until(|chat| {
+        matches!(chat.earlier(), made_chat::Earlier::Found { items, whole: true } if items.len() == 1)
+    });
+
     // Older ones, and a page that is too large comes in parts.
     let action = chat.conversation.load_older(None).unwrap();
     chat.act(action);

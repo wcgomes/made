@@ -22,11 +22,14 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::tools::{asked_effort, called, finish, flag, image, list, string, Ending};
+use crate::look::{Finds, MOST_READ};
+use crate::process::start;
 use crate::text::moment;
 use crate::wire::MAX_MESSAGE;
 use crate::{
-    AnswerText, CommandId, Item, ItemKind, ItemState, Made, Notice, NoticeKind, Output, Task,
-    TaskId, TaskKind, TaskState, Text, Thinking, Tool, ToolUse, Unknown, UserMessage, MAX_OUTPUT,
+    AnswerText, CommandId, Item, ItemKind, ItemState, Made, Notice, NoticeKind, Outlet, Output,
+    Task, TaskId, TaskKind, TaskState, Text, Thinking, Tool, ToolUse, Unknown, UserMessage,
+    MAX_OUTPUT,
 };
 
 /// A page ends at a message of the user when it has this many items,
@@ -60,6 +63,7 @@ pub(super) fn data_directory(environment: &[(OsString, OsString)]) -> Option<Pat
 }
 
 /// The files of one conversation.
+#[derive(Clone)]
 pub(super) struct Files {
     /// The data directory, without links.
     root: PathBuf,
@@ -171,6 +175,32 @@ impl Files {
             pages.wanted = Wanted::Uuid(until.to_owned());
         }
         Some(pages)
+    }
+
+    /// Looks for files and images in the conversation up to the entry `until`,
+    /// on a thread of its own: it may be very long.
+    pub(super) fn look_back(&self, until: Option<String>, outlet: Outlet) {
+        let files = self.clone();
+        let started = start("made-chat", {
+            let outlet = outlet.clone();
+            move || {
+                let mut finds = Finds::default();
+                let Some(mut pages) = files.conversation(until.as_deref()) else {
+                    return finds.tell(&outlet, false);
+                };
+                let end = pages.lines.end;
+                loop {
+                    let page = pages.next(&files, None);
+                    let within = finds.take(page.items);
+                    if !page.more || !within || end - pages.lines.end > MOST_READ {
+                        return finds.tell(&outlet, within && !page.more);
+                    }
+                }
+            }
+        });
+        if started.is_err() {
+            Finds::default().tell(&outlet, false);
+        }
     }
 
     /// The last messages of the user up to the entry `until`.

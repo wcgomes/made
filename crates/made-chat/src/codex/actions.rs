@@ -44,6 +44,7 @@ impl Session {
             }
             Action::SetOption { option, value } => self.set_option(option, value),
             Action::StopTask(task) => self.stop_task(&task),
+            Action::LookBack => self.look_back(),
             Action::LoadOlder { parent } => self.older(parent.as_ref()),
             Action::Follow { task, open } => {
                 if open {

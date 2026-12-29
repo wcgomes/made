@@ -18,6 +18,7 @@ use super::rewind::{own, Look, Rewind};
 use super::settings::{Catalog, Settings};
 use super::threads::{Agent, Background, Facts, Pages};
 use super::{greeting, is_supported, version_in, NEEDED};
+use crate::look::Finds;
 use crate::process::Input;
 use crate::watch::Watch;
 use crate::wire::Message;
@@ -152,6 +153,14 @@ pub(super) enum Ours {
         thread: String,
         older: bool,
         limit: u32,
+    },
+    /// Stored items that are looked through for files and images.
+    LookBack {
+        cursor: String,
+        limit: u32,
+        finds: Finds,
+        /// Pages that may still be read.
+        left: u32,
     },
     Terminals(String),
     /// Stored answers with the messages that can be taken back.
@@ -625,6 +634,15 @@ impl Session {
                     older,
                     limit,
                 } => self.page_too_large(&thread, older, limit),
+                Ours::LookBack {
+                    cursor,
+                    limit,
+                    finds,
+                    left,
+                } if limit > 1 => {
+                    self.ask_look_back(cursor, limit / 4, finds, left);
+                }
+                Ours::LookBack { finds, .. } => self.emit(finds.event(false)),
                 Ours::Turns {
                     look,
                     cursor,
@@ -744,6 +762,14 @@ impl Session {
                 self.emit(Event::OptionRefused { option, error });
             }
             (Ours::Page { thread, older, .. }, answer) => self.page(&thread, older, answer),
+            (
+                Ours::LookBack {
+                    finds, left, limit, ..
+                },
+                answer,
+            ) => {
+                self.looked_back(finds, left, limit, answer);
+            }
             (Ours::Terminals(thread), Ok(answer)) => {
                 self.terminals(&thread, list(&answer, "data"));
             }

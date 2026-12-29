@@ -8,12 +8,15 @@ use serde_json::{json, Value};
 use super::content::{self, agent_name, error_text, failure, list, notice, replies, string, REPLY};
 use super::requests;
 use super::session::{question_id, Ours, Phase, Session};
+use crate::look::Finds;
 use crate::{
     Event, Item, ItemKind, ItemState, NoticeKind, Task, TaskId, TaskKind, TaskState, Text, ToolUse,
 };
 
 /// How many answers one page of a stored conversation has.
 const PAGE: u32 = 20;
+/// How many pages are looked through for files and images.
+const LOOK_BACK: u32 = 200;
 const MS: fn(u64) -> Duration = Duration::from_millis;
 
 pub(super) struct Agent {
@@ -229,6 +232,55 @@ impl Session {
             self.is_active = true;
         } else {
             self.agent_begins(thread, turn);
+        }
+    }
+
+    /// Looks for files and images before the loaded items, page by page.
+    pub(super) fn look_back(&mut self) {
+        let page = self.pages.get(&self.thread);
+        match page.and_then(|page| page.cursor.clone()) {
+            Some(cursor) => self.ask_look_back(cursor, PAGE, Finds::default(), LOOK_BACK),
+            None => self.emit(Finds::default().event(false)),
+        }
+    }
+
+    pub(super) fn ask_look_back(&mut self, cursor: String, limit: u32, finds: Finds, left: u32) {
+        let params = json!({
+            "threadId": self.thread,
+            "limit": limit.max(1),
+            "sortDirection": "desc",
+            "itemsView": "full",
+            "cursor": cursor,
+        });
+        let what = Ours::LookBack {
+            cursor,
+            limit: limit.max(1),
+            finds,
+            left,
+        };
+        self.ask("thread/turns/list", params, what);
+    }
+
+    pub(super) fn looked_back(
+        &mut self,
+        mut finds: Finds,
+        left: u32,
+        limit: u32,
+        answer: Result<Value, Value>,
+    ) {
+        let place = self.place(&self.thread);
+        let (Ok(answer), Some(place)) = (answer, place) else {
+            return self.emit(finds.event(false));
+        };
+        let turns = list(&answer, "data").iter().rev();
+        let items = turns.flat_map(|turn| list(turn, "items"));
+        let items = items.filter_map(|value| content::item(value, &place));
+        let within = finds.take(items.collect());
+        match string(&answer, "nextCursor") {
+            Some(cursor) if within && left > 0 => {
+                self.ask_look_back(cursor.to_owned(), limit, finds, left - 1);
+            }
+            next => self.emit(finds.event(within && next.is_none())),
         }
     }
 

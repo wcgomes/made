@@ -55,6 +55,7 @@ pub struct Conversation {
     changing: Option<(Function, Scope)>,
     rewound: Option<Rewound>,
     branched: Option<Result<Branch, ChatError>>,
+    earlier: Earlier,
 }
 
 /// Something that the view asked the agent for.
@@ -79,6 +80,20 @@ pub enum Older {
     No,
     Yes,
     Loading,
+}
+
+/// What is known of the files and images before the loaded items.
+#[derive(Debug, Default)]
+pub enum Earlier {
+    #[default]
+    Unasked,
+    Looking,
+    /// The items that have some, oldest first.
+    Found {
+        items: VecDeque<Item>,
+        /// Nothing before them was left out.
+        whole: bool,
+    },
 }
 
 /// Why an answer was not given to the agent.
@@ -143,6 +158,7 @@ impl Conversation {
             changing: None,
             rewound: None,
             branched: None,
+            earlier: Earlier::Unasked,
         }
     }
 
@@ -165,6 +181,12 @@ impl Conversation {
             .iter()
             .find(|(list, _)| list.as_ref() == parent)
             .map_or(Older::No, |(_, older)| *older)
+    }
+
+    /// The files and images before the loaded items, see
+    /// [`Conversation::look_back`].
+    pub fn earlier(&self) -> &Earlier {
+        &self.earlier
     }
 
     pub fn activity(&self) -> &Activity {
@@ -342,6 +364,10 @@ impl Conversation {
                     error,
                 }))
             }
+            Action::LookBack => Some(Box::new(|_| Event::Earlier {
+                items: VecDeque::new(),
+                whole: false,
+            })),
             Action::LoadOlder { parent } => {
                 let parent = parent.clone();
                 Some(Box::new(move |_| Event::Older {
@@ -532,6 +558,15 @@ impl Conversation {
         })
     }
 
+    /// Asks once for the files and images before the loaded items.
+    pub fn look_back(&mut self) -> Option<Action> {
+        if self.older(None) == Older::No || !matches!(self.earlier, Earlier::Unasked) {
+            return None;
+        }
+        self.earlier = Earlier::Looking;
+        Some(Action::LookBack)
+    }
+
     /// Asks which messages can be taken back or branched at. It changes
     /// nothing.
     pub fn list_points(&mut self) -> Option<Action> {
@@ -666,6 +701,7 @@ impl Conversation {
                     change.tasks = !self.tasks.is_empty();
                     self.tasks.clear();
                     self.older.clear();
+                    self.earlier = Earlier::Unasked;
                     self.suggestion = None;
                 }
                 self.items.replace(parent.as_ref(), items);
@@ -688,6 +724,13 @@ impl Conversation {
                     parent,
                     what: ListWhat::Older(added),
                 });
+            }
+            // One that was asked for before the list was replaced is of another.
+            Event::Earlier { items, whole } => {
+                if matches!(self.earlier, Earlier::Looking) {
+                    self.earlier = Earlier::Found { items, whole };
+                    change.about = true;
+                }
             }
             Event::Item(item) => {
                 let id = item.id.clone();

@@ -18,6 +18,7 @@ use super::options::{self, Settings};
 use super::requests::{self, Asked, Form};
 use super::{is_supported, list, string, text_block, Agent, Change, Extra, Role, Started};
 use crate::items::Items;
+use crate::look::Finds;
 use crate::process::{Input, Process};
 use crate::watch::{refused, Watch};
 use crate::wire::Message;
@@ -1445,6 +1446,8 @@ impl Session {
                 }
             }
             // The history always comes whole.
+            // All of it is loaded when it opens.
+            Action::LookBack => self.emit(Finds::default().event(true)),
             Action::LoadOlder { parent } => self.emit(Event::Older {
                 parent,
                 items: Vec::new(),

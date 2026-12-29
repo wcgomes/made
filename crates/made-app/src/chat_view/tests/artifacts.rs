@@ -261,12 +261,72 @@ fn opening_the_panel_loads_nothing_from_the_web_and_offers_earlier_messages() {
     };
     assert_eq!(loads(&bench), 0);
     assert!(bench.has("From example.org"));
+    // All of it is looked through, up to a limit.
+    assert!(bench.taken().contains(&Action::LookBack));
+    assert!(!bench.has("Earlier messages are not loaded"));
+    bench.say(Event::Earlier {
+        items: Default::default(),
+        whole: false,
+    });
+    bench.settle();
     assert!(bench.has("Earlier messages are not loaded"));
     bench.press("Load them");
     let more = ChatIntent::LoadOlder { parent: None };
     assert_eq!(bench.intents.last(), Some(&more));
     bench.press("Load chart");
     assert_eq!(loads(&bench), 1);
+}
+
+#[test]
+fn what_was_made_before_the_loaded_messages_shows_and_is_gone_to() {
+    let kept = folder(&["report.html"]);
+    let page = made("page", &kept.path().join("report.html"));
+    let mut bench = Bench::connecting(FakeAgent::silent());
+    bench.folder = kept.path().to_path_buf();
+    bench.open(long(40), true);
+    bench.settle();
+    assert!(bench.control("Artifacts, 1").is_none());
+    let looks = |bench: &Bench| {
+        let taken = bench.taken().into_iter();
+        taken.filter(|action| *action == Action::LookBack).count()
+    };
+    bench.frames(5);
+    assert_eq!(looks(&bench), 1);
+    bench.say(Event::Earlier {
+        items: [page.clone()].into(),
+        whole: true,
+    });
+    bench.settle();
+    bench.press("Artifacts, 1");
+    bench.settle();
+    assert!(bench.has("report.html") && !bench.has("Earlier messages are not loaded"));
+
+    // Its place is two pages away.
+    bench.press("Show report.html in chat");
+    bench.frames(2);
+    let loads = |bench: &Bench| {
+        let taken = bench.taken().into_iter();
+        let loads = taken.filter(|action| matches!(action, Action::LoadOlder { .. }));
+        loads.count()
+    };
+    assert_eq!(loads(&bench), 1);
+    bench.say(Event::Older {
+        parent: None,
+        items: (0..30).map(|n| user(&format!("m{n}"), "Between")).collect(),
+        more: true,
+    });
+    bench.frames(2);
+    assert_eq!(loads(&bench), 2);
+    bench.say(Event::Older {
+        parent: None,
+        items: vec![user("first", "Make a report"), page],
+        more: false,
+    });
+    bench.settle();
+    assert!(bench.has("Make a report"));
+    assert!(bench.control("Artifacts, 1").is_some());
+    bench.frames(5);
+    assert_eq!((loads(&bench), looks(&bench)), (2, 1));
 }
 
 #[test]

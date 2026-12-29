@@ -35,12 +35,12 @@ use std::time::Duration;
 
 use eframe::egui::{self, Id, Key, Modifiers, Rect, Ui};
 use made_chat::{
-    Activity, Answer, ChatError, Conversation, Function, Image, OptionKind, PointId, Prompt,
-    PromptId, Rewound, Scope, ServerId, TaskId, Text, Ticket, UserMessage, ValueId,
+    Activity, Answer, ChatError, Conversation, Function, Image, ItemId, Older, OptionKind, PointId,
+    Prompt, PromptId, Rewound, Scope, ServerId, TaskId, Text, Ticket, UserMessage, ValueId,
 };
 
 use composer::{Composer, Given};
-use files::Files;
+use files::{Files, Thing};
 use gallery::{Gallery, Wish};
 use images::Images;
 use item::{Cx, Target};
@@ -96,6 +96,8 @@ pub enum ChatIntent {
         task: TaskId,
         open: bool,
     },
+    /// The files and images before the loaded messages.
+    LookBack,
     LoadOlder {
         parent: Option<TaskId>,
     },
@@ -184,6 +186,8 @@ pub struct ChatView {
     files: Files,
     gallery: Gallery,
     search: Search,
+    /// The artifact whose place is wanted and not loaded yet.
+    away: Option<(ItemId, Thing)>,
     /// Why a page that the user wanted to open did not.
     pages: HashMap<PathBuf, &'static str>,
     /// The part of the conversation whose text is selected.
@@ -213,6 +217,7 @@ impl Default for ChatView {
             files: Files::default(),
             gallery: Gallery::default(),
             search: Search::default(),
+            away: None,
             pages: HashMap::new(),
             owner: None,
             fed: f64::NEG_INFINITY,
@@ -220,6 +225,26 @@ impl Default for ChatView {
             note: None,
         }
     }
+}
+
+/// Brings the artifact that is wanted on screen, and loads the messages up to
+/// it before.
+fn go_back_to(away: &mut Option<(ItemId, Thing)>, thread: &mut Thread, cx: &mut Cx<'_>) {
+    let Some((item, thing)) = away.take() else {
+        return;
+    };
+    let conversation = cx.conversation;
+    if conversation.item(&item).is_some() {
+        thread.seek(item, Target::Thing(thing), cx.now);
+        cx.ctx.request_repaint();
+        return;
+    }
+    match conversation.older(None) {
+        Older::No => return,
+        Older::Yes => cx.intents.push(ChatIntent::LoadOlder { parent: None }),
+        Older::Loading => {}
+    }
+    *away = Some((item, thing));
 }
 
 /// Whether anything may move. Made turns motion off with the system.
@@ -286,7 +311,8 @@ impl ChatView {
         };
         let base = Id::unique(("made-chat", self.serial));
         let field = field_id(self.serial);
-        self.gallery.update(&cx);
+        go_back_to(&mut self.away, &mut self.thread, &mut cx);
+        self.gallery.update(&mut cx);
 
         // What is below has the height that it had. When that changes, the
         // frame is done again before anyone sees it.
@@ -475,6 +501,7 @@ impl ChatView {
                 self.go_back(&mut intents);
             }
             self.thread.follow();
+            self.away = None;
             self.rewind.go_on();
             ui.ctx().request_repaint();
         }
@@ -516,11 +543,10 @@ impl ChatView {
                 self.open_task(task, intents);
             }
         }
-        let thread = match self.tasks.last_mut() {
-            Some(open) => open.thread(),
-            None => &mut self.thread,
-        };
-        thread.seek(item, Target::Thing(thing), now);
+        match self.tasks.last_mut() {
+            Some(open) => open.thread().seek(item, Target::Thing(thing), now),
+            None => self.away = Some((item, thing)),
+        }
     }
 
     /// How wide the control of the artifacts is, for the tab, which draws the

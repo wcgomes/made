@@ -49,6 +49,10 @@ impl Worker {
             Action::Stop => self.stop(),
             Action::SetOption { option, value } => self.set_option(option, &value),
             Action::StopTask(task) => self.stop_task(&task),
+            Action::LookBack => {
+                self.look_back();
+                Ok(())
+            }
             Action::LoadOlder { parent } => self.load_older(parent),
             Action::Follow { task, open } => self.follow(task, open),
             Action::ListPoints => self.list_points(),

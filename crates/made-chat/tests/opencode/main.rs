@@ -2273,3 +2273,29 @@ fn an_answer_tells_what_wrote_it() {
         user.conversation.items(None).back().unwrap().made == Some(told.clone())
     });
 }
+
+#[test]
+fn a_look_back_finds_files_before_the_loaded_messages() {
+    let server = Server::new();
+    let mut messages = vec![
+        message("m", "Make a page"),
+        said("n", "It is [here](page.html)."),
+    ];
+    messages.extend((0..150).map(|turn| said(&format!("m{turn}"), "Nothing new.")));
+    server.state().messages.insert(SESSION.into(), messages);
+    let mut user = fresh(&server);
+    let loaded = user.lines().len();
+    let action = user.conversation.look_back().unwrap();
+    user.act(action);
+    user.until("what was found", |user| {
+        matches!(
+            user.conversation.earlier(),
+            made_chat::Earlier::Found { .. }
+        )
+    });
+    let made_chat::Earlier::Found { items, whole } = user.conversation.earlier() else {
+        unreachable!()
+    };
+    assert_eq!((items.len(), *whole), (1, true));
+    assert_eq!(user.lines().len(), loaded);
+}

@@ -2837,3 +2837,30 @@ fn a_live_answer_tells_what_wrote_it() {
     assert_eq!(made.model.as_deref(), Some("unlisted-1"));
     assert_eq!(made.written.unwrap().0, 7);
 }
+
+#[test]
+fn a_look_back_finds_files_before_the_loaded_items() {
+    let mut store = Store::new();
+    store.user("u", "Make a page");
+    store.text("a", "It is [here](page.html).");
+    for turn in 0..60 {
+        store.user(&format!("u{turn}"), "And?");
+        store.text(&format!("a{turn}"), "Nothing new.");
+    }
+    let mut chat = store.open();
+    assert_eq!(chat.texts().len(), 40);
+    let action = chat.conversation.look_back().unwrap();
+    assert!(chat.conversation.look_back().is_none(), "once");
+    chat.act(action);
+    chat.until(|chat| matches!(chat.earlier(), made_chat::Earlier::Found { .. }));
+    let made_chat::Earlier::Found { items, whole } = chat.conversation.earlier() else {
+        unreachable!()
+    };
+    assert!(*whole);
+    let found: Vec<_> = items.iter().map(described).collect();
+    assert_eq!(found, ["answer: It is [here](page.html)."]);
+    // It loads nothing, and older items still come in their order.
+    assert_eq!(chat.texts().len(), 40);
+    chat.load_all();
+    assert_eq!(chat.texts().len(), 122);
+}

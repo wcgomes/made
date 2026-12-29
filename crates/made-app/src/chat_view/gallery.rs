@@ -1,8 +1,9 @@
 //! The images, pages and files that the agent made or showed, in a panel over
 //! the conversation, and the control that opens it.
 //!
-//! They come from the loaded items alone. No folder is searched, nothing is
-//! kept on disk, and no thumbnail is read while the panel is closed.
+//! They come from the loaded items and from what the connection found before
+//! those. No folder is searched, nothing is kept on disk, and no thumbnail is
+//! read while the panel is closed.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -14,8 +15,8 @@ use eframe::egui::{
     self, Color32, CornerRadius, Id, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder,
 };
 use made_chat::{
-    Activity, Conversation, Image, ImageSource, Item, ItemId, ItemKind, ItemState, Older, TaskId,
-    TaskState,
+    Activity, Conversation, Earlier, Image, ImageSource, Item, ItemId, ItemKind, ItemState, Older,
+    TaskId, TaskState,
 };
 
 use super::escape::one_line;
@@ -148,6 +149,8 @@ pub(super) enum Wish {
 #[derive(Default)]
 pub(super) struct Gallery {
     main: Scope,
+    /// Of the items that are not loaded.
+    earlier: Scope,
     tasks: HashMap<TaskId, Scope>,
     /// Newest first.
     list: Vec<Artifact>,
@@ -182,9 +185,17 @@ impl Gallery {
     }
 
     /// Takes what is new in the conversation, once a frame.
-    pub(super) fn update(&mut self, cx: &Cx<'_>) {
+    pub(super) fn update(&mut self, cx: &mut Cx<'_>) {
         let conversation = cx.conversation;
         let mut changed = self.main.update(conversation.items(None), cx);
+        match conversation.earlier() {
+            Earlier::Unasked if conversation.older(None) != Older::No => {
+                cx.intents.push(ChatIntent::LookBack);
+            }
+            Earlier::Found { items, .. } => changed |= self.earlier.update(items, cx),
+            // Until the answer is here, what was found stays.
+            _ => {}
+        }
         let tasks = conversation.tasks();
         for task in tasks {
             if !self.tasks.contains_key(&task.id) {
@@ -209,7 +220,16 @@ impl Gallery {
         let mut found: Vec<Found<'_>> = Vec::new();
         // Where the subagents were started.
         let mut calls: HashMap<&TaskId, usize> = HashMap::new();
+        if let Earlier::Found { items, .. } = conversation.earlier() {
+            let away = |item: &&Item| conversation.item(&item.id).is_none();
+            for (index, item) in items.iter().filter(away).enumerate() {
+                for thing in self.earlier.things.get(&item.id).into_iter().flatten() {
+                    found.push(((0, index), None, &item.id, thing));
+                }
+            }
+        }
         for (index, item) in conversation.items(None).iter().enumerate() {
+            let index = index + 1;
             if let ItemKind::Tool(tool) = &item.kind {
                 if let Some(task) = &tool.task {
                     calls.insert(task, index);
@@ -400,9 +420,15 @@ impl Gallery {
     }
 
     fn foot(&self, cx: &Cx<'_>) -> f32 {
-        match cx.conversation.older(None) {
-            Older::No => 0.0,
-            _ => FOOT,
+        let conversation = cx.conversation;
+        let all_known = match conversation.earlier() {
+            Earlier::Unasked | Earlier::Looking => true,
+            Earlier::Found { whole, .. } => *whole,
+        };
+        if all_known || conversation.older(None) == Older::No {
+            0.0
+        } else {
+            FOOT
         }
     }
 
