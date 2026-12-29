@@ -1216,8 +1216,11 @@ pub enum Operation {
         credit: u32,
         data: Chunk,
     },
-    /// The same for the channel of the chat (`crate::chat_link`).
+    /// The same for the channel of the chat (`crate::chat_link`), which can
+    /// end and begin again: each has a higher number than the one before it,
+    /// and a piece without anything in it tells that it ended.
     ChatLink {
+        channel: u32,
         credit: u32,
         data: Chunk,
     },

@@ -353,7 +353,7 @@ impl<In: DeserializeOwned, Out: Serialize> Link<In, Out> {
             Some((header, message[end + 1..].to_vec()))
         });
         if parsed.is_none() {
-            self.close();
+            self.end();
         }
         parsed
     }
@@ -384,6 +384,13 @@ impl<In, Out> Link<In, Out> {
         };
         drop(state);
         self.inner.changed.notify_all();
+    }
+
+    /// The same, and whoever carries the pieces learns it. Not for that one
+    /// itself.
+    pub fn end(&self) {
+        self.close();
+        (self.inner.wake)();
     }
 
     /// For whoever carries the pieces: the next one, if one may go now.

@@ -3772,6 +3772,7 @@ mod rendered_documents {
         let wire = serde_json::to_string(&open(true)).unwrap();
         assert!(serde_json::from_str::<Operation>(&wire).unwrap() == open(true));
         let piece = Operation::ChatLink {
+            channel: 1,
             credit: 1,
             data: Chunk::new(b"private".to_vec()).unwrap(),
         };

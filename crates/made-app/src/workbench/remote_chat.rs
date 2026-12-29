@@ -17,6 +17,7 @@ use made_remote::chat_link::{
     self, Answer, ChildChange, FileSeen, Place, Question, Spec, MAX_LOOKS,
 };
 use made_remote::chat_panel::{Asker, ChatPanel};
+use made_remote::client::RemoteClient;
 use made_remote::protocol::{Capabilities, Operation, RemotePath, TabCapability};
 use made_remote::supervisor::LEAVE_PROGRAM_MODES;
 
@@ -31,6 +32,11 @@ use crate::rendered_view::DocMode;
 use crate::sanitize::sanitize_display;
 use crate::tab_mode::{Claim, Ended, TabMode};
 use crate::terminal_view::TerminalPane;
+use crate::wake::AppWake;
+
+/// How often the channel of the chat begins on one connection. One that ends
+/// before the connection does got something that made no sense.
+const MAX_CHANNELS: u8 = 4;
 
 /// What a tab on a server has for its chat.
 #[derive(Default)]
@@ -39,8 +45,8 @@ pub(super) struct RemoteChat {
     panel: Option<ChatPanel>,
     /// Whether it has one; `None` until it said so on this connection.
     able: Option<bool>,
-    /// The panel has the channel of this connection.
-    linked: bool,
+    /// How many channels the panel had on this connection.
+    channels: u8,
     /// Since when the channel is open.
     connected: Option<Instant>,
     /// The session on the server ended, and the agent with it.
@@ -175,10 +181,26 @@ impl RemoteChat {
         self.panel.as_ref().is_some_and(ChatPanel::is_connected)
     }
 
+    fn begin_channel(&mut self, client: &RemoteClient, wake: &AppWake) {
+        if let Some(link) = client.chat_link() {
+            let wake = wake.callback();
+            self.panel
+                .get_or_insert_with(|| ChatPanel::new(move || wake()))
+                .attach(link);
+            self.channels += 1;
+        }
+    }
+
+    /// The channel ended, and the connection goes on.
+    fn has_lost_channel(&self) -> bool {
+        let panel = self.panel.as_ref();
+        self.channels > 0 && panel.is_some_and(|panel| !panel.is_attached())
+    }
+
     /// The transport of the tab is gone, and what the server said of it.
     pub(super) fn transport_lost(&mut self) {
         self.able = None;
-        self.linked = false;
+        self.channels = 0;
         self.connected = None;
         self.wants_switch = None;
     }
@@ -285,7 +307,10 @@ impl Workbench {
             return None;
         }
         let server = self.server_name();
-        Some(if matches!(remote.phase, RemotePhase::Failed) {
+        let given_up = remote.chat.channels == MAX_CHANNELS && remote.chat.has_lost_channel();
+        Some(if given_up {
+            format!("The connection of the chat to {server} failed. The agent goes on there.")
+        } else if matches!(remote.phase, RemotePhase::Failed) {
             format!("Not connected to {server}. The agent goes on there.")
         } else {
             format!("Connecting to {server} again. The agent goes on there.")
@@ -344,20 +369,13 @@ impl Workbench {
         remote: &mut RemoteTab,
         capabilities: &Capabilities,
         client: &made_remote::client::RemoteClient,
-        wake: &crate::wake::AppWake,
+        wake: &AppWake,
     ) {
         let chat = &mut remote.chat;
         let able = capabilities.chat == chat_link::VERSION;
         chat.able = Some(able);
-        if !able || chat.linked {
-            return;
-        }
-        if let Some(link) = client.chat_link() {
-            let wake = wake.callback();
-            chat.panel
-                .get_or_insert_with(|| ChatPanel::new(move || wake()))
-                .attach(link);
-            chat.linked = true;
+        if able && chat.channels == 0 {
+            chat.begin_channel(client, wake);
         }
     }
 
@@ -746,9 +764,15 @@ impl Workbench {
 
     /// Go on with what waited for the server.
     pub(super) fn step_server_chat(&mut self, now: Instant) {
-        let Some(chat) = self.server_chat() else {
+        let Some(remote) = self.remote.as_mut() else {
             return;
         };
+        let chat = &mut remote.chat;
+        if chat.has_lost_channel() && chat.channels < MAX_CHANNELS {
+            if let Some(client) = &remote.client {
+                chat.begin_channel(client, &self.wake);
+            }
+        }
         let connected = chat.is_connected();
         chat.connected = connected.then(|| chat.connected.unwrap_or(now));
         let behind = chat.panel.as_ref().is_some_and(ChatPanel::is_behind);

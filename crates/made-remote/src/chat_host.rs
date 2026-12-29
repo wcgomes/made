@@ -279,10 +279,6 @@ impl ChatHost {
         spawn("made-chat-link", move || host.serve(&link));
     }
 
-    pub fn link(&self) -> Option<HostLink> {
-        self.inner.state().link.clone()
-    }
-
     /// The connection to Made ended. The agent goes on.
     pub fn detach(&self) {
         let mut state = self.inner.state();
@@ -707,8 +703,9 @@ impl Inner {
                 }
             };
             if !understood {
-                // Made connects again, and both go on from what they confirmed.
-                link.close();
+                // Made begins another channel, and both go on from what they
+                // confirmed.
+                link.end();
             }
         }
         let mut state = self.state();

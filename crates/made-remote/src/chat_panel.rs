@@ -115,6 +115,12 @@ impl ChatPanel {
         self.inner.state().greeted
     }
 
+    /// Whether there is a channel, which may still wait for the server. One in
+    /// which something made no sense ends before the connection does.
+    pub fn is_attached(&self) -> bool {
+        self.inner.state().link.is_some()
+    }
+
     /// Open a conversation on the server. What becomes of it, a failure
     /// included, arrives as events. Without a connection it opens as soon as
     /// there is one.
@@ -359,7 +365,7 @@ impl Inner {
             if let Some((message, data)) = next {
                 let is_event = matches!(message, ToPanel::Event { .. });
                 if !self.take(link, message, &data, &mut arriving) {
-                    link.close();
+                    link.end();
                 }
                 unconfirmed += u64::from(is_event);
             }

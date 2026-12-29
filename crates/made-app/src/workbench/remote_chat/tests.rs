@@ -663,6 +663,42 @@ fn a_lost_connection_leaves_the_conversation_and_its_agent() {
     bench.close();
 }
 
+/// The connection of the tab goes on, and so does the chat.
+#[test]
+fn a_chat_whose_channel_ended_begins_another_one() {
+    if runs_elsewhere("a_chat_whose_channel_ended_begins_another_one") {
+        return;
+    }
+    let mut bench = Bench::chatting();
+    let end_channel = |bench: &Bench| {
+        let remote = bench.tab.remote.as_ref().unwrap();
+        // Another one takes its place, which nobody has.
+        remote.client.as_ref().unwrap().chat_link().unwrap();
+    };
+    for turn in 1..4 {
+        end_channel(&bench);
+        bench.until("the loss", |tab| {
+            !tab.chat_reaches_agent() || tab.remote.as_ref().unwrap().chat.channels > turn
+        });
+        bench.until("another channel", Workbench::chat_reaches_agent);
+        assert_eq!(bench.tab.chat_away(), None);
+        bench.agent.say(answer(&format!("a{turn}")));
+        bench.until("the answer", |tab| {
+            tab.conversation().unwrap().items(None).len() == usize::from(turn)
+        });
+    }
+    // Not for ever, and the user learns it.
+    end_channel(&bench);
+    bench.until("the word about it", |tab| {
+        let away = tab.chat_away();
+        away.is_some_and(|away| away.contains("chat to workshop failed"))
+    });
+    bench.settle();
+    assert!(!bench.tab.chat_reaches_agent());
+    assert!(!bench.tab.mode_switch().unwrap().enabled);
+    bench.close();
+}
+
 /// CV-20: the agent goes on, also when the conversation has to be read again.
 #[test]
 fn a_conversation_with_a_gap_is_read_again_when_its_agent_rests() {

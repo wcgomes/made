@@ -215,14 +215,21 @@ impl Tab {
             assert_eq!(capabilities.chat, chat_link::VERSION);
             true
         });
-        self.panel.attach(client.chat_link().unwrap());
         self.client = Some(client);
+        self.begin_channel();
+    }
+
+    /// The channel of the chat on the connection that there is.
+    fn begin_channel(&mut self) -> chat_link::PanelLink {
+        let link = self.client.as_ref().unwrap().chat_link().unwrap();
+        self.panel.attach(link.clone());
         // The channel follows the picture of the terminal, which the window
         // takes.
         wait("the channel", || {
             self.pump();
             self.panel.is_connected()
         });
+        link
     }
 
     fn lose_connection(&mut self) {
@@ -452,6 +459,46 @@ fn an_answer_goes_on_while_the_tab_has_no_connection() {
     agent.say(Event::Activity(Activity::Idle(Outcome::Completed)));
     tab.connect_again();
     assert_eq!(activity(&events), Activity::Idle(Outcome::Completed));
+    assert_eq!(agent.opened().len(), 1);
+    tab.close();
+}
+
+/// What makes no sense ends the channel for both sides, and only the channel.
+#[test]
+fn a_channel_that_ended_for_nonsense_can_begin_again() {
+    let agent = FakeAgent::silent();
+    let mut tab = Tab::new(scripted(&agent), PROGRAM, true);
+    let (_connection, events) = tab.open();
+    wait("the agent", || agent.is_open());
+    let mut titles = 0;
+    let mut hears = |events: &Receiver<Event>| {
+        titles += 1;
+        let title = format!("title {titles}");
+        agent.say(Event::Title(title.as_str().into()));
+        let heard = events.recv_timeout(LIMIT).expect("the event");
+        assert!(matches!(heard, Event::Title(it) if it.as_str() == title));
+    };
+    hears(&events);
+    for _ in 0..3 {
+        // The server finds it, and says so.
+        let link = tab.begin_channel();
+        let content = serde_json::json!({ "text": 9, "images": [] });
+        link.send(&chat_link::ToHost::Action {
+            generation: 1,
+            number: 1,
+            content: serde_json::from_value(content).unwrap(),
+        });
+        wait("the word of the server", || !tab.panel.is_connected());
+        tab.begin_channel();
+        hears(&events);
+
+        // The desktop finds it, and says so.
+        let link = tab.begin_channel();
+        link.end();
+        wait("the end", || !tab.panel.is_connected());
+        tab.begin_channel();
+        hears(&events);
+    }
     assert_eq!(agent.opened().len(), 1);
     tab.close();
 }
