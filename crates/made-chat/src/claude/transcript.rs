@@ -15,7 +15,7 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use made_platform::Platform as _;
 use serde::Deserialize;
@@ -144,6 +144,12 @@ impl Files {
         made_platform::open_regular_nonblocking(&path).ok()
     }
 
+    /// How long the file of a subagent is.
+    pub(super) fn subagent_length(&self, agent: &str) -> Option<u64> {
+        let pages = self.subagent(agent)?;
+        Some(pages.lines.end)
+    }
+
     /// How long the conversation's file is.
     pub(super) fn length(&self) -> Option<u64> {
         Some(self.open(&self.transcript)?.metadata().ok()?.len())
@@ -175,6 +181,49 @@ impl Files {
             pages.wanted = Wanted::Uuid(until.to_owned());
         }
         Some(pages)
+    }
+
+    /// Since when the interface runs that shows the conversation `id` now, as
+    /// Claude Code notes it for each of its processes.
+    pub(super) fn interface_since(&self, id: &str) -> Option<SystemTime> {
+        const LARGEST: u64 = 64 * 1024;
+        let entries = std::fs::read_dir(self.root.join("sessions")).ok()?;
+        let begun = |entry: std::fs::DirEntry| {
+            let path = entry.path();
+            path.extension().filter(|kind| *kind == "json")?;
+            let mut text = Vec::new();
+            let file = self.open(&path)?;
+            file.take(LARGEST).read_to_end(&mut text).ok()?;
+            let process: Value = serde_json::from_slice(&text).ok()?;
+            if string(&process, "sessionId") != Some(id) {
+                return None;
+            }
+            let begun = Duration::from_millis(process.get("startedAt")?.as_u64()?);
+            SystemTime::UNIX_EPOCH.checked_add(begun)
+        };
+        entries.flatten().filter_map(begun).max()
+    }
+
+    /// What was started in the background since then and has no end.
+    pub(super) fn background(&self, since: SystemTime) -> Vec<Task> {
+        let mut running = Vec::new();
+        let Some(mut pages) = self.conversation(None) else {
+            return running;
+        };
+        let end = pages.lines.end;
+        loop {
+            let page = pages.next(self, None);
+            let mut times = page.items.iter().filter_map(|item| item.at);
+            let earlier = times.any(|at| at < since);
+            let runs = page
+                .tasks
+                .into_iter()
+                .filter(|task| runs_since(task, since));
+            running.extend(runs);
+            if !page.more || earlier || end - pages.lines.end > MOST_READ {
+                return running;
+            }
+        }
     }
 
     /// The files and images in the conversation up to the entry `until`.
@@ -351,6 +400,12 @@ pub(super) fn is_plain(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
+/// Whether it went on in the background, with an interface that runs since
+/// then, and no end of it was written.
+pub(super) fn runs_since(task: &Task, since: SystemTime) -> bool {
+    task.state == TaskState::Lost && task.background && task.started >= Some(since)
+}
+
 /// The items before those already taken, oldest first.
 pub(super) struct Page {
     pub items: Vec<Item>,
@@ -503,6 +558,11 @@ impl Pages {
             titled: None,
             counted: None,
         })
+    }
+
+    /// How a task ended, as far as the lines taken so far tell.
+    pub(super) fn end_of(&self, task: &TaskId) -> Option<&(TaskState, Option<Text>)> {
+        self.ended.get(task.as_str())
     }
 
     /// Whether the file turned out not to have this entry.
@@ -941,6 +1001,9 @@ impl Pages {
                 let id = string(block, "id").unwrap_or_default();
                 let name = string(block, "name").unwrap_or_default();
                 let input = block.get("input").unwrap_or(&Value::Null);
+                if matches!(name, "TaskStop" | "KillShell") {
+                    self.take_stop(id, input);
+                }
                 let (item, task) = self.call(id, name, input, &head.timestamp, taken);
                 taken.add(item);
                 taken.tasks.extend(task);
@@ -951,6 +1014,18 @@ impl Pages {
                     taken.add(item.at(head.at()));
                 }
             }
+        }
+    }
+
+    /// The agent ended a task itself, of which there may be no other word.
+    fn take_stop(&mut self, call: &str, input: &Value) {
+        let done = self.results.get(call);
+        let done =
+            done.is_some_and(|it| !it.refused && !it.stopped && !flag(&it.block, "is_error"));
+        let task = string(input, "task_id").or_else(|| string(input, "shell_id"));
+        if let Some(task) = task.filter(|_| done) {
+            let ended = self.ended.entry(task.to_owned());
+            ended.or_insert((TaskState::Stopped, None));
         }
     }
 

@@ -13,6 +13,8 @@ const WIDTH: f32 = 216.0;
 const PADDING: f32 = 5.0;
 const HEAD: f32 = 24.0;
 const ROW: f32 = 26.0;
+/// The words about quitting, below the first choice.
+const WARNING: f32 = 17.0;
 const RADIUS: u8 = 9;
 const ARROW: f32 = 5.0;
 const GAP: f32 = 3.0;
@@ -39,11 +41,8 @@ pub(crate) fn show(model: &mut AppModel, ctx: &egui::Context, tab: Option<Rect>)
     let agent = workbench.agent_name();
     let goes_on_without_made = workbench.outlives_made();
     let title = format!("{agent} is still working");
-    let keep = if goes_on_without_made {
-        "Open the conversation again to come back to it."
-    } else {
-        "Open the conversation again to come back. Quitting Made stops it."
-    };
+    let keep = "Open the conversation again to come back to it.";
+    let warning = (!goes_on_without_made).then_some("Quitting Made stops it.");
     let screen = ctx.content_rect();
     let anchor = tab.unwrap_or_else(|| {
         Rect::from_center_size(
@@ -67,7 +66,7 @@ pub(crate) fn show(model: &mut AppModel, ctx: &egui::Context, tab: Option<Rect>)
         .constrain(false)
         .show(ctx, |ui| {
             ui.set_opacity(shown);
-            card(ui, width, anchor.center().x, &title, keep)
+            card(ui, width, anchor.center().x, &title, keep, warning)
         });
     let mut answer = area.inner;
     // A press elsewhere leaves the tab open, but not the one that asked.
@@ -88,8 +87,16 @@ pub(crate) fn show(model: &mut AppModel, ctx: &egui::Context, tab: Option<Rect>)
     }
 }
 
-fn card(ui: &mut Ui, width: f32, points_at: f32, title: &str, keep: &str) -> Option<CloseAnswer> {
-    let height = HEAD + 3.0 * ROW + 2.0 * PADDING;
+fn card(
+    ui: &mut Ui,
+    width: f32,
+    points_at: f32,
+    title: &str,
+    keep: &str,
+    warning: Option<&str>,
+) -> Option<CloseAnswer> {
+    let more = warning.map_or(0.0, |_| WARNING);
+    let height = HEAD + 3.0 * ROW + more + 2.0 * PADDING;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
     let radius = CornerRadius::same(RADIUS);
     let border = Stroke::new(1.0, theme::BORDER_CONTROL.gamma_multiply(0.6));
@@ -126,11 +133,12 @@ fn card(ui: &mut Ui, width: f32, points_at: f32, title: &str, keep: &str) -> Opt
     );
     painter.galley(at, title, theme::TEXT_TERTIARY);
 
+    let keep = warning.map_or(keep.to_owned(), |warning| format!("{keep} {warning}"));
     let answers = [
         (
             "keep",
             "Keep running in background",
-            Some(keep),
+            Some(keep.as_str()),
             CloseAnswer::KeepRunning,
         ),
         ("stop", "Stop and close", None, CloseAnswer::Stop),
@@ -141,7 +149,9 @@ fn card(ui: &mut Ui, width: f32, points_at: f32, title: &str, keep: &str) -> Opt
     let moved = ui.data(|data| data.get_temp(close_question_id("moved")).unwrap_or(false));
     let mut answer = None;
     for (index, (name, words, about, choice)) in answers.into_iter().enumerate() {
-        let top = content.top() + HEAD + index as f32 * ROW;
+        // The warning stands below the choice that it is about.
+        let below = if index > 0 { more } else { 0.0 };
+        let top = content.top() + HEAD + index as f32 * ROW + below;
         let rect = Rect::from_min_size(
             Pos2::new(content.left(), top),
             Vec2::new(content.width(), ROW),
@@ -179,6 +189,18 @@ fn card(ui: &mut Ui, width: f32, points_at: f32, title: &str, keep: &str) -> Opt
         if response.clicked() {
             answer = Some(choice);
         }
+    }
+    if let Some(warning) = warning {
+        painter.text(
+            Pos2::new(
+                content.left() + 8.0,
+                content.top() + HEAD + ROW + WARNING / 2.0 - 2.0,
+            ),
+            Align2::LEFT_CENTER,
+            warning,
+            FontId::proportional(11.0),
+            theme::TEXT_TERTIARY,
+        );
     }
     // After the rows: they have to be known before the focus goes to one.
     move_focus(ui, &ids);

@@ -223,10 +223,7 @@ impl Asker {
                 return None;
             }
             if offset == content.size() {
-                return match arriving.finish(content, &piece.bytes)? {
-                    Event::Earlier { items, whole } => Some(Found { items, whole }),
-                    _ => None,
-                };
+                return arriving.finish(content, &piece.bytes);
             }
             if piece.bytes.is_empty() || !arriving.add(&piece.bytes) {
                 return None;

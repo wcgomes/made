@@ -16,6 +16,7 @@ use super::remote_chat::server_path;
 use super::{Content, Workbench};
 use crate::chat_view::{ChatContext, ChatIntent, ChatView};
 use crate::tab_mode::TabMode;
+use crate::terminal_view::TerminalPane;
 
 /// How long the agent may take to store the end of its answer.
 const STORED: Duration = Duration::from_millis(500);
@@ -28,6 +29,8 @@ pub(super) struct Beside {
     /// Something new may be in it.
     due: bool,
     worked: bool,
+    /// Its interface runs something in the background.
+    runs: bool,
 }
 
 impl Beside {
@@ -45,6 +48,13 @@ impl Beside {
 }
 
 impl Workbench {
+    /// Whether the agent that rests in the terminal has work in the background.
+    pub(super) fn terminal_runs_more(&self) -> bool {
+        let beside = self.modes.beside.as_ref();
+        beside.is_some_and(|beside| beside.runs)
+            && self.terminal.as_ref().is_some_and(TerminalPane::is_running)
+    }
+
     /// What was found of the conversation in the terminal.
     #[doc(hidden)]
     pub fn conversation_beside(&self) -> Option<&Conversation> {
@@ -74,6 +84,7 @@ impl Workbench {
                 pending: None,
                 due: true,
                 worked: works,
+                runs: false,
             });
         }
         let server = self.is_remote();
@@ -87,7 +98,10 @@ impl Workbench {
         if let Some(pending) = &beside.pending {
             match pending.try_recv() {
                 Err(TryRecvError::Empty) => return,
-                Ok(Some(found)) => beside.chat.conversation = Conversation::found(found),
+                Ok(Some(found)) => {
+                    beside.runs = found.runs;
+                    beside.chat.conversation = Conversation::found(found);
+                }
                 Ok(None) | Err(TryRecvError::Disconnected) => {}
             }
             beside.pending = None;

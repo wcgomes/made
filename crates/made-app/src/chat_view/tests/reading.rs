@@ -1518,3 +1518,45 @@ fn the_line_says_what_the_agent_does_now() {
     );
     assert!(!bench.has("Summarizing") && !bench.has("Working…"));
 }
+
+/// *Running command*.
+#[test]
+fn what_runs_has_its_own_icon_in_green_and_pulsing() {
+    // The marks left of the words of the line, without their colors.
+    let marks = |bench: &mut Bench| -> (Vec<Rect>, String) {
+        bench.drawing = Some(Vec::new());
+        bench.frame(Vec::new());
+        let words = bench.at("cargo test");
+        let left = Rect::from_min_max(
+            Pos2::new(words.left() - 160.0, words.top() - 6.0),
+            words.left_bottom() + egui::vec2(-1.0, 6.0),
+        );
+        let drawn = bench.drawing.take().unwrap();
+        let shapes = drawn.iter().map(|clipped| &clipped.shape).filter(|shape| {
+            let bounds = shape.visual_bounding_rect();
+            let is_text = matches!(shape, egui::Shape::Text(_));
+            !is_text && bounds.is_positive() && left.contains_rect(bounds)
+        });
+        let shapes: Vec<_> = shapes.collect();
+        let bounds = shapes.iter().map(|shape| shape.visual_bounding_rect());
+        (bounds.collect(), format!("{shapes:?}"))
+    };
+    let item = |state| Event::Item(call("c", command("cargo test"), state));
+    let mut bench = Bench::with(vec![user("u", "Test it")]);
+    bench.say(Event::Activity(Activity::Working));
+    bench.say(item(ItemState::Running));
+    bench.settle_text();
+    let (running, first) = marks(&mut bench);
+    assert!(!running.is_empty(), "{:?}", bench.at("cargo test"));
+    bench.frames(20);
+    assert_ne!(marks(&mut bench).1, first, "it pulses");
+    bench.ctx.all_styles_mut(|style| style.animation_time = 0.0);
+    let steady = marks(&mut bench).1;
+    assert!(steady.contains(&format!("{:?}", theme::ACCENT)), "{steady}");
+    bench.frames(20);
+    assert_eq!(marks(&mut bench).1, steady, "it is steady without motion");
+
+    bench.say(item(ItemState::Done));
+    bench.settle_text();
+    assert_eq!(marks(&mut bench).0, running, "the same icon");
+}

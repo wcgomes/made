@@ -166,7 +166,7 @@ impl Conversation {
     }
 
     /// One that is open elsewhere, with nothing but its files and images.
-    pub fn found(Found { items, whole }: Found) -> Self {
+    pub fn found(Found { items, whole, .. }: Found) -> Self {
         Self {
             earlier: Earlier::Found { items, whole },
             ..Self::new()

@@ -110,6 +110,7 @@ fn found_there(open: &made_chat::Open) -> Option<made_chat::Found> {
     (id == "c1").then(|| made_chat::Found {
         items: [Item::new("i", answer, ItemState::Done)].into(),
         whole: true,
+        runs: false,
     })
 }
 

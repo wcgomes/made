@@ -159,3 +159,26 @@ fn a_sent_reference_looks_as_in_the_field() {
     assert_eq!(shown.0, plain.0);
     assert!(shown.1 > plain.1 + 20.0);
 }
+
+#[test]
+fn what_was_written_to_a_subagent_is_there_again() {
+    let mut bench = opened(task(true));
+    bench.write("Look there");
+    bench.key(Key::Escape);
+    bench.settle();
+    assert_eq!(bench.view.draft().0, "for later");
+    bench.press(AGENT);
+    bench.settle();
+    assert!(bench.has("Look there"));
+    bench.key(Key::Enter);
+    let sent = told(&bench);
+    assert!(
+        sent.len() == 1 && sent[0].contains("Look there"),
+        "{sent:?}"
+    );
+    bench.key(Key::Escape);
+    bench.settle();
+    bench.press(AGENT);
+    bench.settle();
+    assert!(bench.has("Message researcher"), "the field is empty");
+}

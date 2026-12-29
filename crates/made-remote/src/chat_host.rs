@@ -1007,8 +1007,7 @@ impl Inner {
             *found = None;
             let look = self.agent.look?;
             let open = self.open_in(native(&folder).ok()?.to_path_buf(), Some(&conversation));
-            let made_chat::Found { items, whole } = look(&open)?;
-            let (content, bytes) = Packed::new(Event::Earlier { items, whole }).joined();
+            let (content, bytes) = Packed::new(look(&open)?).joined();
             *found = Some(FoundAll {
                 of: (folder.clone(), conversation.clone()),
                 content,
