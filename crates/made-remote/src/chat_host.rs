@@ -179,6 +179,7 @@ impl Role {
             | Event::Activity(_)
             | Event::Options(_)
             | Event::Commands(_)
+            | Event::OnlyThere(_)
             | Event::Servers(_)
             | Event::Context(_)
             | Event::Cost(_)

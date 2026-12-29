@@ -20,7 +20,7 @@ use crate::protocol::{Chunk, Operation, RemotePath};
 /// The form of these messages, in [`crate::protocol::Capabilities::chat`]. It
 /// changes with every change to what they hold, `made-chat`'s events and
 /// actions included: the chat opens only where both sides have the same.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// Most files of one [`Question::Looks`].
 pub const MAX_LOOKS: usize = 128;
 /// Bytes of one [`Question::Piece`].

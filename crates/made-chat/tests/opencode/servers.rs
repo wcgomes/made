@@ -228,7 +228,7 @@ fn its_own_command_shows_them_once() {
     let user = fresh(&server);
     let names = user.conversation.commands().iter();
     let names: Vec<_> = names.map(|command| command.name.as_str()).collect();
-    assert_eq!(names, ["review", "pdf"]);
+    assert_eq!(names, ["compact", "rename", "review", "pdf"]);
     let own = Typed::Own {
         function: Function::Servers,
         name: None,

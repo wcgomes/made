@@ -1182,20 +1182,28 @@ impl Composer {
             let mut own = conversation.own_commands();
             own.any(|own| own.name == name || own.aliases.contains(&name))
         };
-        let mut found: Vec<((bool, usize), &made_chat::Command)> = conversation
-            .commands()
-            .iter()
-            .filter(|command| !is_own(command.name.trim_start_matches('/')))
-            .filter_map(|command| {
-                let name = command.name.trim_start_matches('/').to_lowercase();
-                let skill = command.kind == CommandKind::Skill;
-                name.find(&query).map(|at| ((skill, at.min(1)), command))
-            })
-            .collect();
-        found.sort_by_key(|(rank, _)| *rank);
-        let found = found.into_iter().take(MOST_FOUND);
-        all.extend(found.map(|(_, command)| {
+        let mut found: Vec<((bool, usize), &made_chat::Command, &str)> = Vec::new();
+        for command in conversation.commands() {
             let name = command.name.trim_start_matches('/');
+            if is_own(name) {
+                continue;
+            }
+            let lower = name.to_lowercase();
+            let matched = lower.find(&query).map(|at| (name, at)).or_else(|| {
+                command.aliases.iter().find_map(|alias| {
+                    let alias = alias.trim_start_matches('/');
+                    alias.to_lowercase().find(&query).map(|at| (alias, at))
+                })
+            });
+            let Some((name, at)) = matched else {
+                continue;
+            };
+            let skill = command.kind == CommandKind::Skill;
+            found.push(((skill, at.min(1)), command, name));
+        }
+        found.sort_by_key(|(rank, ..)| *rank);
+        let found = found.into_iter().take(MOST_FOUND);
+        all.extend(found.map(|(_, command, name)| {
             let hint = command.hint.as_ref().map_or("", |hint| hint.as_str());
             let label = one_line(format!("/{name} {hint}").trim_end(), 120);
             let mut typed = typed_part(&label, &query);
@@ -1312,10 +1320,20 @@ impl Composer {
         let mut command = None;
         if let (Some(rest), None) = (text.strip_prefix('/'), &self.to) {
             let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-            let known = conversation.commands().iter();
-            let mut known =
-                known.filter(|known| known.name.trim_start_matches('/') == &rest[..end]);
-            if let Some(known) = known.next() {
+            let typed = &rest[..end];
+            let commands = conversation.commands();
+            let known = commands
+                .iter()
+                .find(|known| known.name.trim_start_matches('/') == typed)
+                .or_else(|| {
+                    commands.iter().find(|known| {
+                        known
+                            .aliases
+                            .iter()
+                            .any(|alias| alias.trim_start_matches('/') == typed)
+                    })
+                });
+            if let Some(known) = known {
                 command = Some(known.id.clone());
                 text = rest[end..].trim_start();
             }

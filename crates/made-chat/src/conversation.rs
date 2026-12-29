@@ -40,6 +40,7 @@ pub struct Conversation {
     tasks: Vec<Task>,
     options: Vec<AgentOption>,
     commands: Vec<Command>,
+    only_there: Vec<Text>,
     servers: Option<Servers>,
     queue: Vec<Queued>,
     /// Messages to subagents that are not accepted yet.
@@ -147,6 +148,7 @@ impl Conversation {
             tasks: Vec::new(),
             options: Vec::new(),
             commands: Vec::new(),
+            only_there: Vec::new(),
             servers: None,
             queue: Vec::new(),
             told: Vec::new(),
@@ -316,7 +318,9 @@ impl Conversation {
     /// What a text asks for. The view looks before it makes a message of it;
     /// [`Conversation::dispatch`] refuses one that is none.
     pub fn typed(&self, text: &str) -> Typed {
-        self.capabilities.own.recognize(text, &self.commands)
+        self.capabilities
+            .own
+            .recognize(text, &self.commands, &self.only_there)
     }
 
     /// The answer to [`Conversation::list_points`], until the next message.
@@ -743,6 +747,7 @@ impl Conversation {
                 }
                 self.version = opened.version;
                 self.capabilities = opened.capabilities;
+                self.only_there.clear();
                 change.about = true;
             }
             Event::Identity(id) => change.about = replace(&mut self.id, Some(id)),
@@ -867,6 +872,7 @@ impl Conversation {
                 }
             }
             Event::Commands(commands) => change.commands = replace(&mut self.commands, commands),
+            Event::OnlyThere(only_there) => self.only_there = only_there,
             Event::Servers(mut servers) => {
                 if let Some(known) = &self.servers {
                     servers.go_on_from(known);

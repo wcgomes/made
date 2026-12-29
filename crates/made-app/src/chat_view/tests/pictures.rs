@@ -84,20 +84,27 @@ pub(super) fn context(split: bool) -> Event {
 }
 
 pub(super) fn commands() -> Event {
-    let command = |id: &str, name: &str, details: &str| made_chat::Command {
+    let command = |id: &str, name: &str, details: &str, aliases: &[&str]| made_chat::Command {
         id: id.into(),
         kind: made_chat::CommandKind::Command,
         name: name.into(),
         description: details.into(),
         hint: None,
+        aliases: aliases.iter().map(|alias| (*alias).into()).collect(),
     };
     Event::Commands(vec![
-        command("1", "review", "Reviews the changes of the branch"),
-        command("2", "compact", "Summarizes the conversation so far"),
+        command("1", "review", "Reviews the changes of the branch", &[]),
+        command(
+            "2",
+            "compact",
+            "Summarizes the conversation so far",
+            &["summarize"],
+        ),
         command(
             "3",
             "release-notes",
             "Writes notes for the changes since a tag",
+            &[],
         ),
     ])
 }
@@ -788,6 +795,7 @@ fn scene(name: &str, bench: &mut Bench) {
                     name: name.into(),
                     description: details.into(),
                     hint: None,
+                    aliases: Vec::new(),
                 });
             }
             bench.say(Event::Commands(known));

@@ -138,6 +138,22 @@ fn a_file_is_found_named_and_sent_as_a_reference() {
 }
 
 #[test]
+fn a_command_can_be_chosen_by_an_alias() {
+    let mut bench = ready();
+    bench.write("/summ");
+    bench.frames(2);
+    assert!(bench.has("/summarize") && !bench.has("/compact"));
+    bench.key(Key::Enter);
+    assert_eq!(bench.view.composer.text(), "/summarize ");
+    bench.write("now");
+    bench.key(Key::Enter);
+    let sent = sent(&bench);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].command.as_ref().map(|id| id.as_str()), Some("2"));
+    assert_eq!(sent[0].text.as_str(), "now");
+}
+
+#[test]
 fn a_command_runs_when_it_is_in_the_list_and_not_otherwise() {
     let mut bench = ready();
     bench.write("/re");

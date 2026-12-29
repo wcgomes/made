@@ -266,7 +266,9 @@ fn events() -> Vec<Event> {
             name: text(),
             description: text(),
             hint: Some(text()),
+            aliases: vec![text()],
         }]),
+        Event::OnlyThere(vec![text()]),
     ];
     events.extend(items().into_iter().map(Event::Item));
     events.extend(requests().into_iter().map(Event::Request));

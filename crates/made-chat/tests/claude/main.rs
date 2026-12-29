@@ -2002,6 +2002,96 @@ fn an_effort_that_does_not_take_effect_is_refused() {
 }
 
 #[test]
+fn command_aliases_and_terminal_only_lists_follow_claude() {
+    let mut chat = Chat::start(|_| {});
+    chat.greet(json!({ "commands": [
+        { "name": "compact", "description": "Shorten", "builtin": true, "aliases": ["summarize"] },
+        { "name": "doctor", "description": "Check", "builtin": true, "aliases": ["checkup"] },
+    ] }));
+    chat.until(|chat| chat.typed("/checkup") == Typed::OnlyThere && chat.commands().len() == 1);
+    let known = chat.conversation.commands();
+    assert_eq!(known.len(), 1);
+    assert_eq!(known[0].name.as_str(), "compact");
+    assert_eq!(known[0].aliases, [Text::from("summarize")]);
+    assert_eq!(chat.conversation.typed("/summarize"), Typed::Message);
+    assert_eq!(chat.conversation.typed("/checkup"), Typed::OnlyThere);
+    assert_eq!(chat.conversation.typed("/hologram"), Typed::Message);
+    chat.system(
+        "init",
+        json!({ "model": "claude-big-1", "permissionMode": "default",
+            "cwd": chat.home.path().join("work"), "skills": [],
+            "terminal_slash_commands": ["hologram"] }),
+    );
+    chat.until(|chat| chat.typed("/hologram") == Typed::OnlyThere);
+    assert_eq!(chat.conversation.typed("/checkup"), Typed::OnlyThere);
+    assert_eq!(chat.conversation.typed("/summarize"), Typed::Message);
+}
+
+#[test]
+fn custom_commands_are_commands_and_skills_are_skills() {
+    let mut chat = Chat::start(|_| {});
+    let long = "word ".repeat(100);
+    chat.greet(json!({ "commands": [
+        {
+            "name": "compact", "description": "Shorten", "builtin": true,
+            "aliases": [" summarize "],
+        },
+        {
+            "name": "make", "description": "  Make\n  it  ", "argumentHint": "  [what]  ",
+            "builtin": false, "aliases": [" mk "],
+        },
+        { "name": "tidy", "description": "Tidy up", "builtin": false },
+        { "name": "long", "description": long, "builtin": false },
+        { "name": "two words", "description": "No", "builtin": false },
+    ] }));
+    chat.system(
+        "init",
+        json!({
+            "model": "claude-big-1", "permissionMode": "default",
+            "cwd": chat.home.path().join("work"),
+            "skills": ["tidy"],
+            "slash_commands": ["compact", "make", "tidy", "long"],
+        }),
+    );
+    chat.until(|conversation| {
+        conversation
+            .commands()
+            .iter()
+            .any(|command| command.name.as_str() == "make" && command.kind == CommandKind::Command)
+    });
+    let commands = chat.conversation.commands();
+    let names: Vec<_> = commands
+        .iter()
+        .map(|command| (command.name.as_str(), command.kind))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("compact", CommandKind::Command),
+            ("make", CommandKind::Command),
+            ("tidy", CommandKind::Skill),
+            ("long", CommandKind::Command),
+        ]
+    );
+    let find = |name: &str| {
+        commands
+            .iter()
+            .find(|command| command.name.as_str() == name)
+            .unwrap()
+    };
+    assert_eq!(find("compact").aliases[0].as_str(), "summarize");
+    assert_eq!(find("make").description.as_str(), "Make it");
+    assert_eq!(
+        find("make").hint.as_ref().map(|hint| hint.as_str()),
+        Some("[what]")
+    );
+    assert_eq!(find("make").aliases[0].as_str(), "mk");
+    let long = find("long").description.as_str();
+    assert!(long.chars().count() <= 300 && long.chars().count() > 250);
+    assert!(!long.contains('\n'));
+}
+
+#[test]
 fn title_folder_commands_and_a_new_beginning_are_reported() {
     let mut chat = Chat::new();
     chat.ask("Work");

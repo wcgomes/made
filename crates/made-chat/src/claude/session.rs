@@ -86,6 +86,7 @@ pub(super) fn run(start: Start, outlet: Outlet, process: Process, inbox: Receive
         ours: HashMap::new(),
         catalog: Catalog::default(),
         commands: Vec::new(),
+        only_there: Vec::new(),
         requests: HashMap::new(),
         each: false,
         leaves_out: false,
@@ -244,6 +245,7 @@ struct Session {
     settings: Settings,
     catalog: Catalog,
     commands: Vec<Command>,
+    only_there: Vec<Text>,
 
     requests: HashMap<String, Asked>,
     /// A question may be left open.
@@ -1257,6 +1259,11 @@ impl Session {
         if commands != self.commands {
             self.commands = commands.clone();
             self.emit(Event::Commands(commands));
+        }
+        let only_there = self.catalog.only_there();
+        if only_there != self.only_there {
+            self.only_there = only_there.clone();
+            self.emit(Event::OnlyThere(only_there));
         }
     }
 }

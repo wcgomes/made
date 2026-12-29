@@ -21,9 +21,10 @@ use serde_json::Value;
 ///   page, collected before it is sent. Then tasks and requests that are
 ///   pending, and the activity. A new conversation has no history event. An
 ///   opening that fails ends with `Activity::Ended` and the reason.
-/// - **Settings:** [`Event::Options`] and [`Event::Commands`] always carry the
-///   complete list, again whenever it changes, such as the efforts of another
-///   model. They may come at any time after `Opened`.
+/// - **Settings:** [`Event::Options`], [`Event::Commands`] and
+///   [`Event::OnlyThere`] always carry the complete list, again whenever it
+///   changes, such as the efforts of another model. They may come at any time
+///   after `Opened`.
 /// - **Servers:** [`Event::Servers`] comes soon after `Opened` where the agent
 ///   tells about its MCP servers, and again when it changed as far as the
 ///   agent says so. It always carries the complete list. An
@@ -140,6 +141,10 @@ pub enum Event {
         error: ChatError,
     },
     Commands(Vec<Command>),
+    /// Commands the agent has only in its own interface, as typed after `/`.
+    /// Never listed as commands that work in the chat; typing one offers the
+    /// terminal instead of sending it to the model.
+    OnlyThere(Vec<Text>),
     /// All MCP servers.
     Servers(Servers),
     /// The answer to a `SwitchServer` or `ReconnectServer` that did not work.
@@ -215,6 +220,7 @@ impl Event {
                 | Self::Options(_)
                 | Self::OptionRefused { .. }
                 | Self::Commands(_)
+                | Self::OnlyThere(_)
                 | Self::Servers(_)
                 | Self::ServerRefused { .. }
                 | Self::Context(_)

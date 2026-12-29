@@ -525,6 +525,47 @@ fn a_new_conversation_opens_with_its_settings_and_commands() {
 }
 
 #[test]
+fn command_text_is_trimmed_and_repeated_updates_are_ignored() {
+    for agent in BOTH {
+        let mut chat = Chat::new(agent);
+        let updates = |chat: &Chat| {
+            chat.seen
+                .iter()
+                .filter(|event| matches!(event, Event::Commands(_)))
+                .count()
+        };
+        let list = |description: &str| {
+            json!({ "availableCommands": [
+                {
+                    "name": " compact ",
+                    "description": description,
+                    "input": { "hint": "  what\n next  " },
+                },
+                { "name": "two words", "description": "No" },
+            ] })
+        };
+        let before = updates(&chat);
+        chat.update("available_commands_update", list("  Shorten\n now  "));
+        chat.until(|conversation| !conversation.commands().is_empty());
+        let commands = chat.conversation.commands();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].name.as_str(), "compact");
+        assert_eq!(commands[0].description.as_str(), "Shorten now");
+        assert_eq!(
+            commands[0].hint.as_ref().map(|hint| hint.as_str()),
+            Some("what next")
+        );
+        let after_first = updates(&chat);
+        assert_eq!(after_first, before + 1);
+
+        chat.update("available_commands_update", list("  Shorten\n now  "));
+        chat.update("available_commands_update", list("Changed"));
+        chat.until(|conversation| conversation.commands()[0].description.as_str() == "Changed");
+        assert_eq!(updates(&chat), after_first + 1);
+    }
+}
+
+#[test]
 fn arguments_are_passed_on_and_no_permission_is_made_up() {
     for (agent, expected) in [
         (Grok, json!(["agent", "--no-leader", "--extra", "stdio"])),

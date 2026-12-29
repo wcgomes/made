@@ -116,7 +116,9 @@ fn a_command_of_the_interface_never_goes_out_as_a_message() {
         name: "review".into(),
         description: "".into(),
         hint: None,
+        aliases: vec!["rev".into()],
     }]));
+    chat.say(Event::OnlyThere(vec!["hologram".into()]));
     let own = |function, name: Option<&str>| Typed::Own {
         function,
         name: name.map(Into::into),
@@ -131,8 +133,10 @@ fn a_command_of_the_interface_never_goes_out_as_a_message() {
         ),
         ("/undo it", Typed::OnlyThere),
         ("/color red", Typed::OnlyThere),
+        ("/hologram now", Typed::OnlyThere),
         // The agent offers it to the chat after all.
         ("/review", Typed::Message),
+        ("/rev", Typed::Message),
         ("/undone", Typed::Message),
         ("undo", Typed::Message),
         ("see /undo", Typed::Message),

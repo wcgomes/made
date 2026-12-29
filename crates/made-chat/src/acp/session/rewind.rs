@@ -225,9 +225,7 @@ impl Session {
         self.close_replay(&mut replay, &running);
         self.tell_history(&replay, true);
         self.tell_options();
-        if let Some(commands) = self.commands.take() {
-            self.emit(Event::Commands(commands));
-        }
+        self.tell_commands();
         if let Some(title) = self.title.take() {
             self.emit(Event::Title(title));
         }
