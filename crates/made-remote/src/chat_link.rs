@@ -140,12 +140,38 @@ pub enum Question {
     },
     /// The files below a folder that answer what was typed after an `@`.
     Files { folder: RemotePath, query: Text },
+    /// Not a question alone: change the program in the tab's terminal. It is
+    /// answered when that is done, and is done once however often it is asked.
+    Change(ChildChange),
+}
+
+/// What becomes of the program in the terminal. Which one that is and how its
+/// options are called is the server's own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChildChange {
+    /// It ends, and the terminal stays without one.
+    End {
+        folder: RemotePath,
+        /// The one it shows, for the permission mode that the agent records.
+        conversation: Option<ConversationId>,
+    },
+    /// The tab's program starts in the place of nothing, or of one that ended.
+    Start {
+        folder: RemotePath,
+        conversation: Option<ConversationId>,
+        options: Vec<(OptionKind, ValueId)>,
+        /// What it is told first.
+        prompt: Option<Text>,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Answer {
     Place(Place),
     Files(Vec<String>),
+    /// The permission mode in which the program ended, where its agent records
+    /// that. An error when it did not start.
+    Changed(Result<Option<ValueId>, ()>),
 }
 
 /// Neither the paths nor what they answer.
@@ -154,6 +180,7 @@ impl std::fmt::Debug for Answer {
         match self {
             Self::Place(_) => f.write_str("Place"),
             Self::Files(files) => write!(f, "Files(<{}>)", files.len()),
+            Self::Changed(changed) => write!(f, "Changed({})", changed.is_ok()),
         }
     }
 }

@@ -19,6 +19,7 @@ fn frontend_handshake_is_bounded_versioned_and_secret_is_not_a_runtime_locator()
             target: LaunchTarget::Shell,
             rows: 24,
             cols: 80,
+            chat: false,
         },
     );
     let mut bytes = Vec::new();

@@ -36,6 +36,7 @@ struct Chat {
 fn agent_of(agent: &FakeAgent) -> ChatAgent {
     let opens = agent.clone();
     ChatAgent {
+        program: made_remote::sessions::SessionProgram::Claude,
         open: Arc::new(move |open, events, waker| opens.open(open, events, waker)),
         watch: None,
         shared: false,

@@ -436,6 +436,12 @@ pub struct Capabilities {
     /// of them without it.
     #[serde(default)]
     pub git_history: bool,
+    /// The form of the chat's channel that the supervisor has
+    /// (`crate::chat_link::VERSION`), 0 for none. Additive within major 1, like
+    /// the others. A client sends `ChatLink` and an `Open` for the chat only
+    /// when it has the same one.
+    #[serde(default)]
+    pub chat: u32,
 }
 impl Capabilities {
     /// A helper that claims nothing: a literal built on this names only what
@@ -464,6 +470,7 @@ impl Capabilities {
             link_resolve: false,
             sync: false,
             git_history: false,
+            chat: 0,
         }
     }
 }
@@ -1009,6 +1016,10 @@ pub enum Operation {
         resume: Option<SessionResume>,
         rows: u16,
         cols: u16,
+        /// The tab opens in the chat: nothing is started in its terminal.
+        /// Omitted from the wire when false, like `resume`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        chat: bool,
     },
     Attach {
         rows: u16,
@@ -1200,6 +1211,11 @@ pub enum Operation {
     /// direction: how many bytes the sender took, and the next ones. No reply.
     /// The client begins; the server's pieces ride the attach id.
     BrowserLink {
+        credit: u32,
+        data: Chunk,
+    },
+    /// The same for the channel of the chat (`crate::chat_link`).
+    ChatLink {
         credit: u32,
         data: Chunk,
     },
@@ -2061,6 +2077,7 @@ impl WireEnvelope {
             | TerminalResize { .. }
             | StartShell { .. }
             | BrowserLink { .. }
+            | ChatLink { .. }
             | UploadBegin { .. }
             | UploadChunk { .. }
             | UploadCommit { .. }

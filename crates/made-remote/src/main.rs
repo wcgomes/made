@@ -6,7 +6,8 @@ use made_platform::{Environment, PathsInputs, Platform, PlatformFamily, PtyReque
 use made_remote::{
     antigravity,
     browser_host::{self, BrowserHost},
-    claude, codex,
+    chat_agents::ChatAgent,
+    chat_link, claude, codex,
     filesystem::{native, remote, Filesystem},
     git::GitRunner,
     git_branch::WriteControl,
@@ -135,6 +136,7 @@ fn capabilities() -> io::Result<Capabilities> {
         watch_dirs: true,
         start_shell: true,
         browser: true,
+        chat: chat_link::VERSION,
         editing: true,
         media: true,
         file_ops: true,
@@ -169,7 +171,7 @@ fn run() -> io::Result<()> {
         }
         Some("--stdio") => frontend(),
         Some("--supervisor") => daemon(),
-        Some("--child") => child(&PathBuf::from(args.next().ok_or_else(fail)?)),
+        Some("--child") => child(&PathBuf::from(args.next().ok_or_else(fail)?), args),
         Some(mode @ ("cwd-report" | "cd-report")) => {
             let socket = PathBuf::from(args.next().ok_or_else(fail)?);
             let path = PathBuf::from(args.next().ok_or_else(fail)?);
@@ -1211,6 +1213,7 @@ fn daemon() -> io::Result<()> {
         cwd,
         env: composed.launch,
     };
+    let agent_program = launch.program.clone();
     let mut supervisor = convert(Supervisor::create(
         &first,
         runtime,
@@ -1254,9 +1257,13 @@ fn daemon() -> io::Result<()> {
             env: composed.follow_up,
             integration,
         });
+    if let Some(agent) = ChatAgent::of(*target) {
+        supervisor = supervisor.with_chat(agent, agent_program, Some(home));
+    }
     convert(supervisor.run())
 }
-fn child(state: &Path) -> io::Result<()> {
+/// `told` are arguments that no file may hold.
+fn child(state: &Path, told: impl Iterator<Item = OsString>) -> io::Result<()> {
     let (directory, name) = state
         .parent()
         .zip(state.file_name().and_then(|name| name.to_str()))
@@ -1270,6 +1277,7 @@ fn child(state: &Path) -> io::Result<()> {
     let launch: ChildLaunch = serde_json::from_slice(&bytes).map_err(|_| fail())?;
     let mut request = PtyRequest::new(launch.program.as_os_str(), launch.cwd);
     request.args = launch.args;
+    request.args.extend(told);
     request.env = launch.env;
     // Platform exec replaces this wrapper; no shell-command concatenation.
     convert(made_platform::exec_remote_child(&request))

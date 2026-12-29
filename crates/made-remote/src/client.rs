@@ -1,6 +1,7 @@
 //! Bounded asynchronous client. A transport break invalidates queues, not the
 //! remote session. Reconnection always constructs a fresh client/epoch.
 use crate::browser_link::PanelLink;
+use crate::chat_link;
 use crate::protocol::*;
 use made_platform::ssh::{SshEvent, SshProcess, SshSignal};
 use made_platform::ssh_askpass::{PromptAnswer, PromptRequest};
@@ -196,6 +197,8 @@ struct State {
     resets: u64,
     /// The browser's channel, once the tab asked for it.
     browser: Option<PanelLink>,
+    /// The same for the chat.
+    chat: Option<chat_link::PanelLink>,
 }
 /// Fire what [`State::kick`] or [`State::drained`] returned, outside the lock.
 fn fire(signal: Option<SshSignal>) {
@@ -241,11 +244,18 @@ impl State {
             slot.put(BackgroundAnswer::Lost);
         }
     }
-    /// The next piece of the browser's channel, behind everything else.
-    fn next_browser_piece(&mut self) -> Option<WireEnvelope> {
-        let (credit, data) = self.browser.as_ref()?.next_piece()?;
+    /// The next piece of the channels of the chat and the browser, behind
+    /// everything else.
+    fn next_channel_piece(&mut self) -> Option<WireEnvelope> {
+        let chat = self.chat.as_ref().and_then(|chat| chat.next_piece());
+        let piece = match chat {
+            Some((credit, data)) => Operation::ChatLink { credit, data },
+            None => {
+                let (credit, data) = self.browser.as_ref()?.next_piece()?;
+                Operation::BrowserLink { credit, data }
+            }
+        };
         let id = self.internal_id().ok()?;
-        let piece = Operation::BrowserLink { credit, data };
         Some(WireEnvelope::new(self.identity.clone(), id, piece))
     }
     fn close_browser(&mut self) {
@@ -253,8 +263,14 @@ impl State {
             browser.close();
         }
     }
-    fn disconnect(&mut self) {
+    fn close_channels(&mut self) {
         self.close_browser();
+        if let Some(chat) = self.chat.take() {
+            chat.close();
+        }
+    }
+    fn disconnect(&mut self) {
+        self.close_channels();
         self.lose_background();
         self.note_wake(Delivery::Other);
         self.connected = false;
@@ -565,6 +581,12 @@ impl State {
                 }
                 return Ok(());
             }
+            Operation::ChatLink { credit, data } => {
+                if let Some(chat) = &self.chat {
+                    let _ = chat.accept(*credit, data.as_bytes());
+                }
+                return Ok(());
+            }
             _ => {}
         }
         // A reset or accepted root transition deliberately abandons old-root
@@ -729,7 +751,7 @@ impl State {
             }
         }
         if closed {
-            self.close_browser();
+            self.close_channels();
             self.lose_background();
             self.note_wake(Delivery::Other);
             self.connected = false;
@@ -886,6 +908,7 @@ impl RemoteClient {
             background: HashMap::new(),
             resets: 0,
             browser: None,
+            chat: None,
         }));
         let weak = Arc::downgrade(&state);
         std::thread::spawn(move || run(stream, weak, heartbeat));
@@ -1066,6 +1089,21 @@ impl RemoteClient {
         state.browser = Some(link.clone());
         Some(link)
     }
+    /// The same for the chat of this tab, and only for a server that announced
+    /// this [`chat_link::VERSION`] in `Capabilities::chat`.
+    pub fn chat_link(&self) -> Option<chat_link::PanelLink> {
+        let mut state = self.state.lock().ok()?;
+        if !state.connected {
+            return None;
+        }
+        if let Some(chat) = state.chat.take() {
+            chat.close();
+        }
+        let signal = state.signal.clone();
+        let link = chat_link::PanelLink::new(move || fire(signal.clone()));
+        state.chat = Some(link.clone());
+        Some(link)
+    }
     pub fn is_connected(&self) -> bool {
         self.state.lock().is_ok_and(|s| s.connected)
     }
@@ -1182,7 +1220,7 @@ fn run(mut stream: impl ClientStream, weak: Weak<Mutex<State>>, heartbeat_interv
             busy = true;
             state.cancel(id);
             if stop {
-                state.close_browser();
+                state.close_channels();
                 state.lose_background();
                 state.connected = false;
                 state.status = TransportStatus::Disconnected;
@@ -1231,7 +1269,7 @@ fn run(mut stream: impl ClientStream, weak: Weak<Mutex<State>>, heartbeat_interv
         if sending.is_none() {
             let frame = state.control.pop_front();
             let frame = frame.or_else(|| state.data.pop_front());
-            if let Some(frame) = frame.or_else(|| state.next_browser_piece()) {
+            if let Some(frame) = frame.or_else(|| state.next_channel_piece()) {
                 match encode(&frame) {
                     Ok(bytes) => sending = Some((bytes, 0)),
                     Err(_) => state.disconnect(),
@@ -2245,6 +2283,7 @@ mod tests {
                     target: LaunchTarget::Shell,
                     rows: 24,
                     cols: 80,
+                    chat: false,
                 },
                 None,
             )

@@ -9456,6 +9456,7 @@ mod discard_on_a_server {
                 target: LaunchTarget::Shell,
                 rows: 24,
                 cols: 80,
+                chat: false,
             };
             let supervisor = Supervisor::create(
                 &WireEnvelope::new(identity.clone(), 1, open.clone()),

@@ -9,6 +9,7 @@ use made_chat::opencode::Instruction;
 use made_chat::{ChatError, Connection, Event, Open, OptionKind, ValueId, Waker};
 
 use crate::protocol::LaunchTarget;
+use crate::sessions::{resume_arguments, SessionProgram};
 
 /// What opens a conversation. It does not wait for the agent.
 pub type OpenChat =
@@ -18,6 +19,7 @@ pub type OpenChat =
 /// conversations, values of options and messages; everything else is here.
 #[derive(Clone)]
 pub struct ChatAgent {
+    pub program: SessionProgram,
     pub open: OpenChat,
     /// Shows a conversation while the program in the terminal works on it.
     pub watch: Option<OpenChat>,
@@ -47,7 +49,8 @@ pub struct Recorded {
 impl ChatAgent {
     /// The agent of a tab. A shell has none.
     pub fn of(target: LaunchTarget) -> Option<Self> {
-        let agent = |open: OpenChat| Self {
+        let agent = |program, open: OpenChat| Self {
+            program,
             open,
             watch: None,
             shared: false,
@@ -60,7 +63,7 @@ impl ChatAgent {
             LaunchTarget::OpenCode => Self {
                 shared: true,
                 prompt: &["--prompt"],
-                ..agent(Arc::new(open_opencode))
+                ..agent(SessionProgram::OpenCode, Arc::new(open_opencode))
             },
             LaunchTarget::Grok => Self {
                 options: &[
@@ -68,7 +71,7 @@ impl ChatAgent {
                     (OptionKind::Effort, "--reasoning-effort"),
                     (OptionKind::Permission, "--permission-mode"),
                 ],
-                ..agent(Arc::new(made_chat::grok::open))
+                ..agent(SessionProgram::Grok, Arc::new(made_chat::grok::open))
             },
             LaunchTarget::Claude => Self {
                 watch: Some(Arc::new(made_chat::claude::watch)),
@@ -83,7 +86,7 @@ impl ChatAgent {
                     since: made_chat::claude::permission_since,
                     strictest: "default",
                 }),
-                ..agent(Arc::new(made_chat::claude::open))
+                ..agent(SessionProgram::Claude, Arc::new(made_chat::claude::open))
             },
             LaunchTarget::Antigravity => Self {
                 options: &[
@@ -91,20 +94,30 @@ impl ChatAgent {
                     (OptionKind::Effort, "--effort"),
                 ],
                 prompt: &["--prompt-interactive"],
-                ..agent(Arc::new(made_chat::antigravity::open))
+                ..agent(
+                    SessionProgram::Antigravity,
+                    Arc::new(made_chat::antigravity::open),
+                )
             },
             LaunchTarget::Codex => Self {
                 options: &[(OptionKind::Model, "--model")],
-                ..agent(Arc::new(made_chat::codex::open))
+                ..agent(SessionProgram::Codex, Arc::new(made_chat::codex::open))
             },
         })
     }
 
-    /// The arguments with which the program in the terminal keeps what the
-    /// chat had. `None` for what the agent has no option for, or a value that
-    /// would be an option itself.
-    pub fn arguments(&self, values: &[(OptionKind, ValueId)]) -> Option<Vec<OsString>> {
-        let mut arguments = Vec::new();
+    /// The arguments with which the program in the terminal opens
+    /// `conversation` and keeps what the chat had. `None` for what the agent
+    /// has no option for, or a value that would be an option itself.
+    pub fn arguments(
+        &self,
+        conversation: Option<&str>,
+        values: &[(OptionKind, ValueId)],
+    ) -> Option<Vec<OsString>> {
+        let mut arguments = match conversation {
+            Some(id) => resume_arguments(self.program, id)?,
+            None => Vec::new(),
+        };
         for (kind, value) in values {
             let (_, option) = self.options.iter().find(|(known, _)| known == kind)?;
             let value = value.as_str();
@@ -114,6 +127,16 @@ impl ChatAgent {
             arguments.extend([OsString::from(option), value.into()]);
         }
         Some(arguments)
+    }
+
+    /// The arguments with which it is told `prompt` first. They go to the
+    /// program alone, never to a file.
+    pub fn prompt_arguments(&self, prompt: &str) -> Option<Vec<OsString>> {
+        let words = !prompt.starts_with('-') && !prompt.contains('\0');
+        words.then(|| {
+            let before = self.prompt.iter().map(OsString::from);
+            before.chain([prompt.into()]).collect()
+        })
     }
 }
 
@@ -155,12 +178,20 @@ mod tests {
     #[test]
     fn a_value_becomes_an_argument_only_after_the_agents_own_option() {
         let claude = ChatAgent::of(LaunchTarget::Claude).unwrap();
-        let model = |value: &str| claude.arguments(&[(OptionKind::Model, value.into())]);
+        let model = |value: &str| claude.arguments(None, &[(OptionKind::Model, value.into())]);
         assert_eq!(model("opus").unwrap(), ["--model", "opus"]);
         assert_eq!(model("--dangerously-skip-permissions"), None);
         assert_eq!(model(""), None);
         assert_eq!(model("a\nb"), None);
-        assert_eq!(claude.arguments(&[(OptionKind::Mode, "x".into())]), None);
+        assert_eq!(
+            claude.arguments(None, &[(OptionKind::Mode, "x".into())]),
+            None
+        );
+        assert_eq!(claude.prompt_arguments("--version"), None);
+        assert_eq!(claude.arguments(Some("../x"), &[]), None);
+        let opencode = ChatAgent::of(LaunchTarget::OpenCode).unwrap();
+        let told = opencode.prompt_arguments("go on").unwrap();
+        assert_eq!(told, ["--prompt", "go on"]);
         assert!(ChatAgent::of(LaunchTarget::Shell).is_none());
     }
 }

@@ -22,6 +22,9 @@
 use crate::{
     antigravity::AntigravityTracker,
     browser_host::BrowserHost,
+    chat_agents::ChatAgent,
+    chat_host::{ChatHost, Start, TerminalStart},
+    chat_link::{self, ChildChange},
     claude::{self, ClaudeSpool, ClaudeTracker, ListingWorker},
     clipboard::Uploads,
     codex,
@@ -35,6 +38,7 @@ use crate::{
     sync_server::Syncs,
 };
 use made_bridge::remote_rpc::{RpcConnection, RpcListener};
+use made_chat::ValueId;
 use made_platform::open_url::{RateDecision, UrlRateGate, UrlRequestSink, UrlToken};
 use made_platform::shell_integration::{CwdReportSink, ShellLaunchPlan};
 use made_platform::PtySize;
@@ -225,7 +229,8 @@ fn publish_private(directory: &Path, name: &str, bytes: &[u8]) -> Result<(), Err
 
 /// Bounded VT plus the PTY child. The attachment does not own this value.
 pub struct NativeSession {
-    process: PtyProcess,
+    /// None while the tab's agent runs in the chat.
+    process: Option<PtyProcess>,
     vt: VtState,
     /// Called after the child's output or exit is queued, for this child and
     /// every child that replaces it.
@@ -241,39 +246,61 @@ impl NativeSession {
         let cols = options.size.cols;
         let process = PtyProcess::spawn(platform, options).map_err(io_error)?;
         Ok(Self {
-            process,
+            process: Some(process),
+            ..Self::empty(rows, cols)
+        })
+    }
+
+    /// A terminal without a program.
+    pub fn empty(rows: u16, cols: u16) -> Self {
+        Self {
+            process: None,
             vt: VtState::new(rows, cols),
             wake: None,
-        })
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.process.is_none()
+    }
+
+    /// Leave the terminal without its program, which the caller ends.
+    fn take_program(&mut self) -> Option<PtyProcess> {
+        self.process.take()
     }
 
     /// Call `wake` after each output chunk or exit of the child is queued for
     /// [`Self::poll`], and of every child that replaces it.
     pub fn set_wake(&mut self, wake: Wake) {
-        self.process.set_wake(Arc::clone(&wake));
+        if let Some(process) = &mut self.process {
+            process.set_wake(Arc::clone(&wake));
+        }
         self.wake = Some(wake);
     }
 
     pub fn pid(&self) -> Option<u32> {
-        self.process.pid()
+        self.process.as_ref()?.pid()
     }
 
     /// Whether the managed child is still running. Monitor failure reports
     /// not running: ingestion must not attribute rows to an unobservable
     /// process.
     pub fn is_running(&self) -> bool {
-        self.process.try_is_running().unwrap_or(false)
+        let process = self.process.as_ref();
+        process.is_some_and(|process| process.try_is_running().unwrap_or(false))
     }
 
     /// Whether the child is known to have ended. A monitor failure leaves
     /// its state unknown, which is not an end: replacing it could kill a
     /// child that still runs.
     pub fn has_ended(&self) -> bool {
-        self.process.try_is_running().is_ok_and(|running| !running)
+        self.process
+            .as_ref()
+            .is_none_or(|process| process.try_is_running().is_ok_and(|running| !running))
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) -> Result<(), ErrorCode> {
-        self.process.resize(rows, cols).map_err(io_error)?;
+        self.resize_pty_only(rows, cols)?;
         self.vt.resize(rows, cols);
         Ok(())
     }
@@ -283,7 +310,9 @@ impl NativeSession {
     /// at the transient size and again at the real size, and the VT follows
     /// from that output.
     pub fn resize_pty_only(&mut self, rows: u16, cols: u16) -> Result<(), ErrorCode> {
-        self.process.resize(rows, cols).map_err(io_error)
+        self.process.as_mut().map_or(Ok(()), |process| {
+            process.resize(rows, cols).map_err(io_error)
+        })
     }
 
     pub fn alternate_screen(&self) -> bool {
@@ -291,11 +320,15 @@ impl NativeSession {
     }
 
     pub fn write(&mut self, bytes: &[u8]) -> Result<(), ErrorCode> {
-        self.process.write(bytes).map_err(|_| ErrorCode::Limit)
+        self.process.as_mut().map_or(Ok(()), |process| {
+            process.write(bytes).map_err(|_| ErrorCode::Limit)
+        })
     }
 
     pub fn terminate(&mut self) -> bool {
-        self.process.terminate().is_ok()
+        self.process
+            .as_mut()
+            .is_none_or(|process| process.terminate().is_ok())
     }
 
     /// Replace the exited child by a new one in the same terminal, keeping
@@ -316,8 +349,9 @@ impl NativeSession {
         if let Some(wake) = &self.wake {
             next.set_wake(Arc::clone(wake));
         }
-        std::mem::swap(&mut self.process, &mut next);
-        let mut old = next;
+        let Some(mut old) = self.process.replace(next) else {
+            return Ok(Vec::new());
+        };
         // The exit can be reported before the reader forwarded the child's
         // last bytes; a process it left behind may keep writing, so the
         // deadline ends the drain.
@@ -346,7 +380,7 @@ impl NativeSession {
     }
 
     pub fn poll(&mut self) -> Option<PtyEvent> {
-        self.process.poll()
+        self.process.as_mut()?.poll()
     }
 
     pub fn resnapshot(&self) -> Vec<u8> {
@@ -877,6 +911,7 @@ fn is_data(operation: &Operation) -> bool {
             | Operation::ClaudeEvent { .. }
             | Operation::ClaudeListing { .. }
             | Operation::BrowserLink { .. }
+            | Operation::ChatLink { .. }
     )
 }
 
@@ -900,8 +935,9 @@ struct Attachment {
     /// Those of images, sent only when no other reply is held back. They are of
     /// one read of each kind at a time.
     pending_images: std::collections::VecDeque<WireEnvelope>,
-    /// A piece of the browsers' channel that the data lane had no room for.
-    pending_browser: Option<WireEnvelope>,
+    /// A piece of the chat's or the browsers' channel that the data lane had no
+    /// room for.
+    pending_piece: Option<WireEnvelope>,
 }
 
 /// Most bytes of terminal output in the data lane at once. On a slow connection
@@ -932,6 +968,7 @@ fn is_streamed(operation: &Operation) -> bool {
             | Operation::BranchListResult { .. }
             | Operation::HistoryResult { .. }
             | Operation::BrowserLink { .. }
+            | Operation::ChatLink { .. }
     )
 }
 
@@ -1023,6 +1060,7 @@ pub fn generation_exempt(operation: &Operation) -> bool {
             | Operation::TerminalResize { .. }
             | Operation::StartShell { .. }
             | Operation::BrowserLink { .. }
+            | Operation::ChatLink { .. }
             | Operation::SessionState
             | Operation::Focus { .. }
             | Operation::GrokState
@@ -1096,6 +1134,14 @@ pub struct Supervisor {
     codex_sent_revision: u64,
     /// The tab's browsers. Absent when they could not be offered.
     browser: Option<BrowserHost>,
+    /// The chat with the tab's agent. A shell has none.
+    chat: Option<Arc<ChatHost>>,
+    /// Ends it, once the tab does.
+    chat_end: Option<thread::JoinHandle<()>>,
+    /// The agent of the tab, which the terminal's program is.
+    target: LaunchTarget,
+    /// What the end of the terminal's program told, while that is awaited.
+    ending: Option<Receiver<Option<ValueId>>>,
     lease: Lease,
     attachment: Option<Attachment>,
     attached_once: bool,
@@ -1249,6 +1295,10 @@ pub type AcceptFailure = Arc<Mutex<Option<io::ErrorKind>>>;
 /// not answer makes it wait.
 const STOP_GRACE: Duration = Duration::from_secs(5);
 
+/// How long the chat's agent has to end by itself and by request, before its
+/// processes are killed.
+const CHAT_END: Duration = Duration::from_secs(3);
+
 /// Delay between the transient and the real window size of a redraw nudge.
 /// Back-to-back resizes can be coalesced into one signal whose size matches
 /// the old one, which applications treat as "nothing changed".
@@ -1291,7 +1341,8 @@ impl Supervisor {
             resume,
             rows,
             cols,
-            ..
+            target,
+            chat,
         } = &first.operation
         else {
             return Err(ErrorCode::InvalidRequest);
@@ -1380,19 +1431,23 @@ impl Supervisor {
         } else {
             None
         };
-        let child_bytes = serde_json::to_vec(&launch).map_err(io_error)?;
-        publish_private(&runtime, "child.json", &child_bytes)?;
-        let child_path = runtime.join("child.json");
-        let options = PtyOptions::new(&launch.cwd)
-            .with_shell(companion)
-            .with_args([OsString::from("--child"), child_path.into_os_string()])
-            .with_size(PtySize {
-                rows: *rows,
-                cols: *cols,
-            })
-            .with_channel_capacity(PTY_QUEUE_CHUNKS);
         let bell = Arc::new(Bell::default());
-        let mut session = NativeSession::spawn(&made_platform::host_platform(), options)?;
+        let mut session = if *chat {
+            NativeSession::empty(*rows, *cols)
+        } else {
+            let child_bytes = serde_json::to_vec(&launch).map_err(io_error)?;
+            publish_private(&runtime, "child.json", &child_bytes)?;
+            let child_path = runtime.join("child.json");
+            let options = PtyOptions::new(&launch.cwd)
+                .with_shell(companion)
+                .with_args([OsString::from("--child"), child_path.into_os_string()])
+                .with_size(PtySize {
+                    rows: *rows,
+                    cols: *cols,
+                })
+                .with_channel_capacity(PTY_QUEUE_CHUNKS);
+            NativeSession::spawn(&made_platform::host_platform(), options)?
+        };
         session.vt.core.set_resume_token(resume_token);
         session.set_wake(bell.waker());
         let filesystem = filesystem.with_wake(bell.waker());
@@ -1527,6 +1582,10 @@ impl Supervisor {
             codex_subscribed: false,
             codex_sent_revision: 0,
             browser: None,
+            chat: None,
+            chat_end: None,
+            target: *target,
+            ending: None,
             lease: Lease::new(Instant::now()),
             attachment: None,
             attached_once: false,
@@ -1773,7 +1832,7 @@ impl Supervisor {
             pending_control: Vec::new(),
             pending_stream: std::collections::VecDeque::new(),
             pending_images: std::collections::VecDeque::new(),
-            pending_browser: None,
+            pending_piece: None,
         });
         Ok(())
     }
@@ -1791,6 +1850,9 @@ impl Supervisor {
         if let Some(browser) = &self.browser {
             browser.detach();
         }
+        if let Some(chat) = &self.chat {
+            chat.detach();
+        }
         if let Some(attachment) = self.attachment.take() {
             let _ = attachment.stream.shutdown(Shutdown::Both);
             drop(attachment);
@@ -1800,6 +1862,147 @@ impl Supervisor {
     pub fn with_browser(mut self, browser: Option<BrowserHost>) -> Self {
         self.browser = browser;
         self
+    }
+
+    /// Offer the chat with `agent`, whose program on this server is `program`.
+    #[must_use]
+    pub fn with_chat(mut self, agent: ChatAgent, program: PathBuf, home: Option<PathBuf>) -> Self {
+        // What reports of the program in the terminal is not of the chat's.
+        let mut environment = self.launch_env.clone();
+        environment.retain(|(key, _)| {
+            key != claude::CLAUDE_SPOOL_ENV && key != codex::SPOOL_ENV && key != RESUME_TOKEN_ENV
+        });
+        let chat = ChatHost::new(
+            agent,
+            Start {
+                program,
+                environment,
+                home,
+            },
+        );
+        chat.set_wake(self.bell.waker());
+        self.chat = Some(Arc::new(chat));
+        self
+    }
+
+    /// End the chat's agent beside everything else that ends.
+    fn end_chat(&mut self) {
+        if let Some(chat) = self.chat.take() {
+            self.chat_end = thread::Builder::new()
+                .name("made-chat-end".to_owned())
+                .spawn(move || chat.end(CHAT_END))
+                .ok();
+        }
+    }
+
+    /// Do what Made wants of the terminal's program, and tell when it is done.
+    fn step_chat(&mut self) {
+        let Some(chat) = self.chat.clone() else {
+            return;
+        };
+        if let Some(ending) = &self.ending {
+            match ending.try_recv() {
+                Err(TryRecvError::Empty) => return,
+                ended => {
+                    self.ending = None;
+                    chat.note_changed(Ok(ended.ok().flatten()));
+                }
+            }
+        }
+        let Some(change) = chat.take_change() else {
+            return;
+        };
+        let ChildChange::End {
+            folder,
+            conversation,
+        } = change
+        else {
+            let start = chat.terminal_start(&change).ok_or(ErrorCode::Unavailable);
+            let started = start.and_then(|start| self.start_program(start));
+            return chat.note_changed(started.map(|()| None).map_err(|_| ()));
+        };
+        let Some(mut program) = self.session.take_program() else {
+            return chat.note_changed(Ok(None));
+        };
+        self.bind_program(None);
+        let (sender, ending) = mpsc::channel();
+        self.ending = Some(ending);
+        let bell = Arc::clone(&self.bell);
+        // A thread that cannot start drops the program, which ends it.
+        let _ = thread::Builder::new()
+            .name("made-terminal-end".to_owned())
+            .spawn(move || {
+                let id = conversation.as_ref().map(|id| id.as_str());
+                let mode = id.and_then(|id| chat.permission_at_end(&folder, id));
+                let _ = program.terminate();
+                drop(program);
+                let _ = sender.send(mode.map(|mode| mode()));
+                bell.ring();
+            });
+    }
+
+    /// Start the tab's agent in its terminal again, on an empty screen.
+    fn start_program(&mut self, start: TerminalStart) -> Result<(), ErrorCode> {
+        if !self.session.has_ended() || self.shell_target {
+            return Err(ErrorCode::InvalidRequest);
+        }
+        let mut env = self.launch_env.clone();
+        let resume_token = (self.target == LaunchTarget::Codex)
+            .then(ResumeToken::generate)
+            .flatten();
+        env.retain(|(key, _)| key != RESUME_TOKEN_ENV);
+        if let Some(token) = &resume_token {
+            set_var(&mut env, RESUME_TOKEN_ENV, token.as_env_value());
+        }
+        let launch = ChildLaunch {
+            program: start.program,
+            args: start.arguments,
+            cwd: start.folder.clone(),
+            env,
+        };
+        let child_bytes = serde_json::to_vec(&launch).map_err(io_error)?;
+        publish_private(&self.runtime, "child-agent.json", &child_bytes)?;
+        let child_path = self.runtime.join("child-agent.json").into_os_string();
+        let options = PtyOptions::new(&start.folder)
+            .with_shell(&self.companion)
+            .with_args(
+                [OsString::from("--child"), child_path]
+                    .into_iter()
+                    .chain(start.told),
+            )
+            .with_size(PtySize {
+                rows: self.pty_size.0,
+                cols: self.pty_size.1,
+            })
+            .with_channel_capacity(PTY_QUEUE_CHUNKS);
+        self.session
+            .restart(&made_platform::host_platform(), options)?;
+        // Nothing of the program before it stays.
+        let mut fresh = LEAVE_PROGRAM_MODES.to_vec();
+        fresh.extend(b"\x1bc");
+        self.session.observe(&fresh);
+        if let Some(attachment) = &mut self.attachment {
+            attachment.pending_relay = None;
+        }
+        self.relay_tail = VecDeque::from([fresh]);
+        self.exit_reported = false;
+        self.redraw = None;
+        self.bind_program(self.session.pid());
+        self.session.vt.core.set_resume_token(resume_token);
+        Ok(())
+    }
+
+    /// What reports of the terminal is of the tab's agent as `program`, or of
+    /// nothing.
+    fn bind_program(&mut self, program: Option<u32>) {
+        let runs = |target| program.is_some() && self.target == target;
+        self.grok.rebind(program, runs(LaunchTarget::Grok));
+        self.claude.rebind(program, runs(LaunchTarget::Claude));
+        self.antigravity.rebind(program);
+        if let Some(tracker) = &mut self.codex {
+            tracker.set_direct(self.target == LaunchTarget::Codex && program.is_some());
+            tracker.set_root(program);
+        }
     }
 
     pub fn run(mut self) -> Result<(), ErrorCode> {
@@ -1888,6 +2091,7 @@ impl Supervisor {
                         thread::sleep(Duration::from_millis(20));
                         self.detach_frontend();
                         // Not with a write that goes on after the close.
+                        self.end_chat();
                         drop(self.browser.take());
                         if !self.write_running() {
                             break Ok(());
@@ -1903,9 +2107,16 @@ impl Supervisor {
         };
         self.detach_frontend();
         self.stop_work();
+        self.end_chat();
         // Ended before the terminal's program, whose commands it answers.
         drop(self.browser.take());
         let _ = self.session.terminate();
+        if let Some(ending) = self.ending.take() {
+            let _ = ending.recv_timeout(STOP_GRACE);
+        }
+        if let Some(ended) = self.chat_end.take() {
+            let _ = ended.join();
+        }
         self.await_work();
         if let Some(integration) = &self.integration {
             let _ = integration.verify_config();
@@ -2104,6 +2315,7 @@ impl Supervisor {
                     codex: true,
                     start_shell: true,
                     browser: self.browser.is_some(),
+                    chat: self.chat.as_ref().map_or(0, |_| chat_link::VERSION),
                     watch_dirs: true,
                     editing: true,
                     media: true,
@@ -2437,6 +2649,19 @@ impl Supervisor {
                     link
                 });
                 // Nonsense in it ends the channel, not the tab.
+                let _ = link.accept(*credit, data.as_bytes());
+                return Ok(Vec::new());
+            }
+            ChatLink { credit, data } => {
+                let Some(chat) = &self.chat else {
+                    return Ok(Vec::new());
+                };
+                let link = chat.link().unwrap_or_else(|| {
+                    let bell = Arc::clone(&self.bell);
+                    let link = chat_link::HostLink::new(move || bell.ring());
+                    chat.attach(link.clone());
+                    link
+                });
                 let _ = link.accept(*credit, data.as_bytes());
                 return Ok(Vec::new());
             }
@@ -2866,6 +3091,7 @@ impl Supervisor {
     /// a source stopped at its bound with more left.
     fn poll_events(&mut self) -> bool {
         self.discards.expire(Instant::now());
+        self.step_chat();
         self.step_redraw_nudge();
         self.poll_url_requests();
         let previous_cwd = self.shell_cwd.clone();
@@ -3137,9 +3363,11 @@ impl Supervisor {
         .min();
         // The child ended and its exit is not reported yet: it is reported
         // once its last output is in, which nothing rings for.
-        let settling =
-            (self.attachment.is_some() && !self.exit_reported && self.session.has_ended())
-                .then(|| now + EXIT_SETTLE_POLL);
+        let settling = (self.attachment.is_some()
+            && !self.exit_reported
+            && !self.session.is_empty()
+            && self.session.has_ended())
+        .then(|| now + EXIT_SETTLE_POLL);
         // Also when the write ended since the loop looked: nothing rings then,
         // and the next pass ends the supervisor.
         let draining = self.closed.then(|| now + DRAIN_POLL);
@@ -3158,11 +3386,14 @@ impl Supervisor {
         .min()
     }
 
-    /// Pass on what the browsers have for Made, behind every other reply.
-    fn flush_browser(&mut self) {
-        let Some(link) = self.browser.as_ref().and_then(BrowserHost::link) else {
+    /// Pass on what the chat and the browsers have for Made, behind every other
+    /// reply.
+    fn flush_channels(&mut self) {
+        let chat = self.chat.as_ref().and_then(|chat| chat.link());
+        let browser = self.browser.as_ref().and_then(BrowserHost::link);
+        if chat.is_none() && browser.is_none() {
             return;
-        };
+        }
         while let Some(attachment) = &mut self.attachment {
             let held = &attachment.pending_stream;
             if !held.is_empty()
@@ -3171,9 +3402,15 @@ impl Supervisor {
             {
                 return;
             }
-            let frame = attachment.pending_browser.take().or_else(|| {
-                let (credit, data) = link.next_piece()?;
-                let piece = Operation::BrowserLink { credit, data };
+            let frame = attachment.pending_piece.take().or_else(|| {
+                let of_chat = chat.as_ref().and_then(|link| link.next_piece());
+                let piece = match of_chat {
+                    Some((credit, data)) => Operation::ChatLink { credit, data },
+                    None => {
+                        let (credit, data) = browser.as_ref()?.next_piece()?;
+                        Operation::BrowserLink { credit, data }
+                    }
+                };
                 Some(WireEnvelope::new(
                     attachment.identity.clone(),
                     attachment.request,
@@ -3188,7 +3425,7 @@ impl Supervisor {
                 // Terminal output fills the lane. A piece that is lost would
                 // break the channel.
                 Err(TrySendError::Full(frame)) => {
-                    attachment.pending_browser = Some(frame);
+                    attachment.pending_piece = Some(frame);
                     return;
                 }
                 Err(TrySendError::Disconnected(_)) => {
@@ -3201,7 +3438,7 @@ impl Supervisor {
 
     fn flush_attachment(&mut self) {
         self.flush_stream();
-        self.flush_browser();
+        self.flush_channels();
         let Some(attachment) = self.attachment.as_mut() else {
             return;
         };

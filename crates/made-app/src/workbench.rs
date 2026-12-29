@@ -15875,6 +15875,7 @@ mod tests {
                             target: LaunchTarget::Shell,
                             rows: 24,
                             cols: 80,
+                            chat: false,
                         },
                         None,
                     )
@@ -28304,6 +28305,7 @@ mod tests {
                     target: launch,
                     rows: 24,
                     cols: 80,
+                    chat: false,
                 },
             );
             let mut supervisor = made_remote::supervisor::Supervisor::create(
@@ -28896,6 +28898,7 @@ mod tests {
                     target: LaunchTarget::Shell,
                     rows: 24,
                     cols: 80,
+                    chat: false,
                 },
             );
             let supervisor = Supervisor::create(

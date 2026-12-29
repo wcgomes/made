@@ -117,6 +117,7 @@ impl Fixture {
                 target: launch.target,
                 rows: 24,
                 cols: 80,
+                chat: false,
             },
         );
         let mut supervisor = Supervisor::create(

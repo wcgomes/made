@@ -14,17 +14,18 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use made_chat::{
-    Action, Activity, ChatError, Connection, Conversation, Event, ItemId, Open, Reason,
+    Action, Activity, ChatError, Connection, Conversation, Event, ItemId, Open, Reason, ValueId,
 };
 
 use crate::chat_agents::ChatAgent;
 use crate::chat_files::FolderFiles;
 use crate::chat_link::{
-    Answer, Arriving, HostLink, Packed, Place, Question, Spec, ToHost, ToPanel,
+    Answer, Arriving, ChildChange, HostLink, Packed, Place, Question, Spec, ToHost, ToPanel,
 };
 use crate::filesystem::{native, remote};
 use crate::folder_trust::Coverage;
 use crate::protocol::RemotePath;
+use made_terminal::Wake;
 
 /// Bytes of events that wait for Made. The largest one does not count: a
 /// history can be larger, and would come again after another opening.
@@ -56,6 +57,26 @@ struct Inner {
     state: Mutex<State>,
     changed: Condvar,
     files: Mutex<Option<FolderFiles>>,
+    changes: Mutex<Changes>,
+}
+
+/// What Made wants of the terminal, for the supervisor's own thread.
+#[derive(Default)]
+struct Changes {
+    wake: Option<Wake>,
+    /// The last one, which Made may ask for again.
+    last: u64,
+    wanted: Option<ChildChange>,
+    answer: Option<Answer>,
+}
+
+/// What the supervisor starts in the terminal.
+pub struct TerminalStart {
+    pub program: PathBuf,
+    pub arguments: Vec<OsString>,
+    /// More of them, with what the user wrote: not for a file.
+    pub told: Vec<OsString>,
+    pub folder: PathBuf,
 }
 
 #[derive(Default)]
@@ -142,6 +163,7 @@ impl ChatHost {
             state: Mutex::default(),
             changed: Condvar::new(),
             files: Mutex::default(),
+            changes: Mutex::default(),
         });
         let sends = Arc::clone(&inner);
         spawn("made-chat-events", move || sends.send_events());
@@ -170,6 +192,69 @@ impl ChatHost {
             link.close();
         }
         self.inner.changed.notify_all();
+    }
+
+    /// Call `wake` when [`Self::take_change`] has something.
+    pub fn set_wake(&self, wake: Wake) {
+        self.inner.changes().wake = Some(wake);
+    }
+
+    /// What is to be done with the terminal's program. It is done once, and
+    /// told with [`Self::note_changed`].
+    pub fn take_change(&self) -> Option<ChildChange> {
+        self.inner.changes().wanted.take()
+    }
+
+    pub fn note_changed(&self, outcome: Result<Option<ValueId>, ()>) {
+        let answer = Answer::Changed(outcome);
+        let mut changes = self.inner.changes();
+        changes.answer = Some(answer.clone());
+        let id = changes.last;
+        drop(changes);
+        self.inner.state().say(&ToPanel::Answer { id, answer });
+    }
+
+    /// How the terminal's program starts for `change`. `None` for one that
+    /// ends it, and for what cannot be done.
+    pub fn terminal_start(&self, change: &ChildChange) -> Option<TerminalStart> {
+        let ChildChange::Start {
+            folder,
+            conversation,
+            options,
+            prompt,
+        } = change
+        else {
+            return None;
+        };
+        let agent = &self.inner.agent;
+        let id = conversation.as_ref().map(|id| id.as_str());
+        let (folder, _) = self.inner.folder(folder);
+        Some(TerminalStart {
+            program: self.inner.start.program.clone(),
+            arguments: agent.arguments(id, options)?,
+            told: match prompt {
+                Some(prompt) => agent.prompt_arguments(prompt)?,
+                None => Vec::new(),
+            },
+            folder: folder?,
+        })
+    }
+
+    /// What tells, after the terminal's program has ended, in which permission
+    /// mode that was. It reads files, before and then.
+    pub fn permission_at_end(
+        &self,
+        folder: &RemotePath,
+        conversation: &str,
+    ) -> Option<impl FnOnce() -> ValueId + Send + 'static> {
+        let recorded = self.inner.agent.recorded?;
+        let (folder, _) = self.inner.folder(folder);
+        let (folder, id) = (folder?, conversation.to_owned());
+        let before = (recorded.length)(&folder, &id);
+        Some(move || {
+            let mode = before.and_then(|length| (recorded.since)(&folder, &id, length));
+            mode.unwrap_or_else(|| recorded.strictest.to_owned()).into()
+        })
     }
 
     /// End the agent's processes, by force after `limit`. Returns when they
@@ -289,6 +374,41 @@ impl State {
 }
 
 impl Inner {
+    fn changes(&self) -> MutexGuard<'_, Changes> {
+        self.changes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Made wants something of the terminal, or asks again for the last.
+    fn change(&self, id: u64, change: ChildChange) {
+        let mut changes = self.changes();
+        if id > changes.last {
+            changes.last = id;
+            changes.answer = None;
+            changes.wanted = Some(change);
+            if let Some(wake) = &changes.wake {
+                wake();
+            }
+            return;
+        }
+        let answer = changes.answer.clone().filter(|_| id == changes.last);
+        drop(changes);
+        if let Some(answer) = answer {
+            self.state().say(&ToPanel::Answer { id, answer });
+        }
+    }
+
+    /// Where `asked` is, or the user's home when it is gone, which is then
+    /// told too.
+    fn folder(&self, asked: &RemotePath) -> (Option<PathBuf>, Option<RemotePath>) {
+        let asked = native(asked).ok();
+        if asked.as_deref().is_some_and(Path::is_dir) {
+            return (asked, None);
+        }
+        let home = self.start.home.clone();
+        let gone = home.as_deref().and_then(|home| remote(home).ok());
+        (home, gone)
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -561,6 +681,10 @@ impl Inner {
     }
 
     fn ask(self: &Arc<Self>, link: &HostLink, id: u64, question: Question) {
+        let question = match question {
+            Question::Change(change) => return self.change(id, change),
+            question => question,
+        };
         let mut state = self.state();
         state = self
             .changed
@@ -582,6 +706,8 @@ impl Inner {
 
     fn answer(&self, question: Question) -> Answer {
         match question {
+            // It was not asked here.
+            Question::Change(_) => Answer::Changed(Err(())),
             Question::Place {
                 folder,
                 conversation,
@@ -609,17 +735,8 @@ impl Inner {
     }
 
     fn place(&self, asked: &RemotePath, conversation: Option<&str>) -> Place {
-        let home = self.start.home.as_deref();
-        let asked = native(asked).ok();
-        let gone = asked
-            .as_deref()
-            .is_none_or(|folder| !folder.is_dir())
-            .then(|| remote(home?).ok())
-            .flatten();
-        let folder = match &gone {
-            Some(_) => home,
-            None => asked.as_deref(),
-        };
+        let (folder, gone) = self.folder(asked);
+        let (folder, home) = (folder.as_deref(), self.start.home.as_deref());
         let coverage = folder
             .and_then(|folder| Coverage::of(folder, home))
             // Two such paths could look the same on the other side.

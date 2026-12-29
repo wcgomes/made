@@ -183,6 +183,7 @@ fn open(host: &Host, target: LaunchTarget) -> Operation {
         }),
         rows: 24,
         cols: 80,
+        chat: false,
     }
 }
 

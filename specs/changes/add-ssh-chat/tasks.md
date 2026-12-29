@@ -9,10 +9,10 @@ Readiness: `analyze` must pass before implementation; review runs `verify` again
 - Local tabs behave as before; the thread of the window never waits for the server.
 
 ## 1. Wire and host
-- [ ] 1.1 `serde` in made-chat, with a round trip test of every variant (path: crates/made-chat/src) (executor: builder, tier: standard)
-- [ ] 1.2 Link, protocol, capability (path: crates/made-remote/src/{chat_link,protocol,client}.rs) (executor: builder, tier: standard)
-- [ ] 1.3 Host with numbering, resumption, limits, end within 5 s (path: crates/made-remote/src/{chat_host,supervisor,main}.rs) (executor: builder, tier: standard)
-- [ ] 1.4 Replace the child, open without an agent (path: crates/made-remote/src/supervisor.rs) (executor: builder, tier: standard)
+- [x] 1.1 `serde` in made-chat, with a round trip test of every variant (path: crates/made-chat/src) (executor: builder, tier: standard)
+- [x] 1.2 Link, protocol, capability (path: crates/made-remote/src/{chat_link,protocol,client}.rs) (executor: builder, tier: standard)
+- [x] 1.3 Host with numbering, resumption, limits, end within 5 s (path: crates/made-remote/src/{chat_host,supervisor,main}.rs) (executor: builder, tier: standard)
+- [x] 1.4 Replace the child, open without an agent (path: crates/made-remote/src/supervisor.rs) (executor: builder, tier: standard)
 
 ## Checkpoint
 - [ ] Connection lost during an answer, Permission asked while disconnected, Closing: host tests with the scripted agent

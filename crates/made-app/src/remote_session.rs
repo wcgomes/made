@@ -249,6 +249,7 @@ pub fn first_operation(
             target,
             rows,
             cols,
+            chat: false,
         },
         SessionOpen::Reattach => Operation::Attach { rows, cols },
     }
