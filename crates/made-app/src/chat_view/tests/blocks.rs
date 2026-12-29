@@ -484,14 +484,20 @@ fn earlier_calls_that_join_a_block_leave_the_text_in_its_place() {
         items.push(if opened {
             ran("e2", ItemState::Done)
         } else {
-            shot("e2", "e2.png")
+            let mut wide = shot("e2", "e2.png");
+            if let ItemKind::Tool(tool) = &mut wide.kind {
+                let name = tool.images[0].name.take();
+                tool.images[0] = picture(480, 120);
+                tool.images[0].name = name;
+            }
+            wide
         });
         bench.say(Event::Older {
             parent: None,
             items,
             more: false,
         });
-        for _ in 0..4 {
+        for _ in 0..40 {
             bench.frame(Vec::new());
             assert_eq!(bench.at("Below it").top(), place, "opened: {opened}");
         }

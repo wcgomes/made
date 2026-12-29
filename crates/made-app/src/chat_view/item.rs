@@ -2206,10 +2206,13 @@ fn place_images(images: &[Image], width: f32, size: Size, cx: &mut Cx<'_>) -> (P
             Look::Waiting if small => most,
             Look::Waiting => IMAGE_WAITING.min(most),
         };
-        let named = matches!(look, Look::Shown(..)) || (small && look == Look::Waiting);
-        if named && !sent && image_name(image).is_some() {
-            size.y += CAPTION;
-        }
+        let comes = matches!(look, Look::Shown(..)) || (small && look == Look::Waiting);
+        let caption = if comes && !sent && image_name(image).is_some() {
+            CAPTION
+        } else {
+            0.0
+        };
+        size.y += caption;
         if at.x > 0.0 && at.x + size.x > width + 0.5 {
             end_row(&mut placed, first, at.x - gap);
             first = placed.len();
@@ -2218,7 +2221,13 @@ fn place_images(images: &[Image], width: f32, size: Size, cx: &mut Cx<'_>) -> (P
         }
         placed.push((look, Rect::from_min_size(at, size)));
         at.x += size.x + gap;
-        row = row.max(size.y);
+        // A row of small images is as tall for every shape.
+        let tall = if small && comes {
+            most.y + caption
+        } else {
+            size.y
+        };
+        row = row.max(tall);
     }
     end_row(&mut placed, first, at.x - gap);
     (placed, at.y + row)
