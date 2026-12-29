@@ -56,7 +56,7 @@ Made uses the implemented **Calm Editor** visual system: quiet dark chrome, one 
 | `SCROLL_THUMB` | `#626C7D` | Floating scrollbar thumb. |
 | `SCROLL_THUMB_HOVER` | `#7A8494` | Thumb on bar hover or drag. |
 
-Tints are opaque precomposited colors, not alpha fills. The persistent alpha surfaces are the window clear, Explorer card/header, primary-screen terminal card, and idle workspace tabs. Hover and selected workspace tabs are opaque fills. The header itself paints no band. Inactive workspace tabs use `TEXT_SECONDARY` at 0.72 opacity; inactive header icons use `TEXT_TERTIARY` at 0.80 opacity; hover and selection restore full opacity.
+Tints are opaque precomposited colors, not alpha fills. The persistent alpha surfaces are the window clear, Explorer card/header, primary-screen terminal card, the card of a chat, and idle workspace tabs. Hover and selected workspace tabs are opaque fills. The header itself paints no band. Inactive workspace tabs use `TEXT_SECONDARY` at 0.72 opacity; inactive header icons use `TEXT_TERTIARY` at 0.80 opacity; hover and selection restore full opacity.
 
 ## Glass and native backdrop
 
@@ -74,6 +74,8 @@ Tints are opaque precomposited colors, not alpha fills. The persistent alpha sur
 | Explorer header, native applied | 32/255 (`BG_HEADER_GLASS_NATIVE`) |
 | Terminal card, primary screen | 160/255 (`BG_TERMINAL_GLASS`) |
 | Terminal card, alternate screen | 255 (`BG_TERMINAL`) |
+| Card of a chat, no native backdrop | 188/255 (`BG_CHAT_GLASS`) |
+| Card of a chat, native applied | 120/255 (`BG_CHAT_GLASS_NATIVE`) |
 | Open workspace card | Explorer card pair (188 fallback, 24 native); inner fields, rows, pills and buttons opaque |
 | Preview, diagnostics, tooltip, toast | 255 |
 
@@ -82,6 +84,8 @@ The Explorer card/header fills are conditional: `BG_CARD_GLASS` 188/255 and `BG_
 macOS arm64 1280×800 native Explorer tint was visually approved by the user on 2026-10-28. With `MADE_NATIVE_BACKDROP=off`, the Explorer card/header rendered as 17,22,28 / 18,23,29 with primary text 196,201,210 and tertiary header text 128,134,147; primary/tertiary contrast measured 10.93:1 and 4.93:1, so it passed and the fallback was not darkened. Native Explorer tint contrast remains uncertified.
 
 The primary-screen terminal card paints `BG_TERMINAL_GLASS` (160/255) as its sole glass layer. Workspace tabs do not use Explorer glass. Fills follow the [UI spec](../../specs/changes/archive/20261029-made-ui-ux-v1/spec.md). Selected-tab stroke follows the same spec. The workspace header paints no band fill, border, shadow, or highlight and floats directly over the clear/native backdrop. `BG_CLEAR` then renders as a solid `#0A0B0E` backdrop while the rest of the UI is unchanged. The no-native clear alpha is 215/255, while the native-effect clear stays 135/255; Xvfb without a compositor cannot visually validate blending over a light desktop, so the tokens are asserted by tests.
+
+The card of a chat is darker than the Explorer by the user's choice, in the neutral tone of the terminal: green and blue tones muddied the colors behind the window, and below about 40% the hint in the message field falls under 4.5:1 over a light desktop (computed over an assumed material, not measured).
 
 Never stack the same translucent glass fill twice. On the primary screen the terminal card owns the only glass layer in the terminal surface: the body adds no second translucent fill, and there is no session strip. A card+body double composite raises effective alpha from 160/255 to ~219/255 and creates a visible seam; overlays must be opaque or absent. In alternate-screen TUI mode (`ALT_SCREEN`, used by OpenCode/vim/less) the terminal card, body, and chrome switch to opaque `BG_TERMINAL` 255/255.
 

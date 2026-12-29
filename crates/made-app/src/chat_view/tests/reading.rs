@@ -1032,6 +1032,35 @@ fn a_task_stops_from_its_row_after_a_question() {
 }
 
 #[test]
+fn a_screen_reader_opens_a_task_and_confirms_its_stop() {
+    let mut bench = Bench::with(vec![user("u", "Go")]);
+    for index in 0..9 {
+        bench.say(server(&format!("s{index}"), &format!("watch {index}")));
+    }
+    bench.settle_text();
+    let click = |bench: &mut Bench, name: &str| {
+        let control = bench.control(name).unwrap_or_else(|| panic!("no {name}"));
+        let request = accesskit::ActionRequest {
+            action: accesskit::Action::Click,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: control.id,
+            data: None,
+        };
+        bench.frame(vec![egui::Event::AccessKitActionRequest(request)]);
+        bench.settle_text();
+    };
+    // The keyboard was used last.
+    bench.key(Key::Tab);
+    click(&mut bench, "9 commands");
+    click(&mut bench, "Stop watch 3");
+    assert!(bench.has("Stop it?"));
+    click(&mut bench, "Confirm stop");
+    assert!(bench.taken().contains(&Action::StopTask("s3".into())));
+    click(&mut bench, "Command: watch 5");
+    assert!(bench.has("ready on 5173"));
+}
+
+#[test]
 fn the_keyboard_opens_the_tasks_of_a_pill_and_leads_back() {
     let mut bench = Bench::with(vec![user("u", "Go")]);
     for (id, line) in [("s1", "npm run dev"), ("s2", "cargo watch")] {
@@ -1417,6 +1446,23 @@ fn code_in_a_message_of_the_user_is_shown_as_code() {
     assert!(bench.has("Run cargo test:") && bench.has("ls -la") && bench.has("Then stop"));
     assert!(!bench.has("`"));
     assert!(bench.at("ls -la").top() > bench.at("Run cargo test:").bottom());
+    let mut bench = bench;
+    bench.press("Copy code");
+    assert_eq!(bench.copied.as_deref(), Some("ls -la"));
+}
+
+#[test]
+fn what_runs_in_the_background_is_not_what_the_agent_does_now() {
+    let mut bench = Bench::with(vec![user("u", "Hello")]);
+    bench.say(Event::Activity(Activity::Working));
+    let mut task = Task::new("s", TaskKind::Command("npm run dev".into()), "");
+    task.background = true;
+    bench.say(Event::Task(task));
+    let mut tool = command("npm run dev");
+    tool.task = Some("s".into());
+    bench.say(Event::Item(call("c", tool, ItemState::Running)));
+    bench.frames(50);
+    assert!(bench.has("Working…") && !bench.has("Running npm run dev"));
 }
 
 #[test]

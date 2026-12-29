@@ -157,7 +157,7 @@ fn around(known: &Known) -> f32 {
     2.0 * SIDES + 15.0 + GAP + dot
 }
 
-/// How wide the control is in its row, if there is one.
+/// How wide the control is in its row, with the gap before it, if there is one.
 pub(super) fn width(ui: &Ui, cx: &Cx<'_>) -> f32 {
     let known = cx.conversation.servers();
     known
@@ -166,7 +166,7 @@ pub(super) fn width(ui: &Ui, cx: &Cx<'_>) -> f32 {
             let ready = known.ready().to_string();
             let color = theme::TEXT_SECONDARY;
             let words = ui.painter().layout_no_wrap(ready, kit::font(13.0), color);
-            around(known) + words.size().x
+            around(known) + words.size().x + ui.spacing().item_spacing.x
         })
 }
 

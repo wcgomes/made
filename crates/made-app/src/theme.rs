@@ -3797,6 +3797,34 @@ mod tests {
     /// The card fill and its border share one rect and radius, and the header
     /// layer on top never passes the border's curve at the top corners.
     #[test]
+    fn the_faster_of_two_motions_sets_the_frames_in_any_order() {
+        let [fast, slow] = [50, 66].map(std::time::Duration::from_millis);
+        for order in [[fast, slow], [slow, fast]] {
+            let ctx = egui::Context::default();
+            let frame = |moves: &[std::time::Duration]| {
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    for apart in moves {
+                        keep_moving(ui.ctx(), *apart);
+                    }
+                });
+                out.textures_delta.clear();
+            };
+            for _ in 0..3 {
+                frame(&order);
+                assert_eq!(shared_frames(&ctx), Some(fast));
+            }
+            // The slower one alone has its own pace again.
+            frame(&[slow]);
+            frame(&[slow]);
+            assert_eq!(shared_frames(&ctx), Some(slow));
+            for _ in 0..3 {
+                frame(&[]);
+            }
+            assert_eq!(shared_frames(&ctx), None);
+        }
+    }
+
+    #[test]
     fn explorer_glass_layers_stay_inside_the_border() {
         fn rects(shape: &egui::Shape, out: &mut Vec<egui::epaint::RectShape>) {
             match shape {

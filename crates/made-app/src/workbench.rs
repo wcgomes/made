@@ -11528,6 +11528,47 @@ mod tests {
         out
     }
 
+    #[test]
+    fn a_chat_stands_on_glass() {
+        if crate::isolated_home::isolated("workbench::tests::a_chat_stands_on_glass") {
+            return;
+        }
+        let (temp, mut bench, _writes) = browser_workbench();
+        bench.terminal_target = TerminalTarget::Tui(crate::integrations::CLAUDE_CODE);
+        let _agent = bench.pretend_chat(temp.path(), Some("one"), None);
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut has = |backdrop: bool, fill: egui::Color32| {
+            let mut found = false;
+            for _ in 0..3 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1000.0, 600.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut updates = crate::updates::UpdatePanel::default();
+                let mut out = ctx.run_ui(raw, |ui| {
+                    bench.ui(ui, &mut false, &mut updates, backdrop);
+                });
+                out.textures_delta.clear();
+                let large = |shape: &egui::Shape| {
+                    let egui::Shape::Rect(rect) = shape else {
+                        return false;
+                    };
+                    rect.fill == fill && rect.rect.height() > 300.0
+                };
+                found = out.shapes.iter().any(|clipped| large(&clipped.shape));
+            }
+            found
+        };
+        let [plain, native] = [false, true].map(crate::theme::chat_surface);
+        assert!(has(false, plain) && !has(false, native));
+        assert!(has(true, native) && !has(true, plain));
+        assert!(!has(true, crate::theme::BG_TERMINAL));
+    }
+
     /// Where the text shape whose job contains `needle` is painted.
     fn text_rect(output: &egui::FullOutput, needle: &str) -> Option<(egui::Rect, bool)> {
         fn visit(shape: &egui::Shape, needle: &str) -> Option<(egui::Rect, bool)> {

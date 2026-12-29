@@ -470,6 +470,19 @@ fn the_context_in_use_is_as_codex_counts_it() {
                 }),
             })
     });
+    // What it wrote to the cache is a part of the new input.
+    let mut written = usage(45_000, json!(258_400));
+    written["tokenUsage"]["last"]["cacheWriteInputTokens"] = 1_500.into();
+    chat.say("thread/tokenUsage/updated", written);
+    chat.until(|chat| {
+        let told = [
+            ("Cached input", 40_000),
+            ("Newly cached input", 1_500),
+            ("New input", 3_000),
+            ("Answer", 500),
+        ];
+        chat.context().is_some_and(|it| it.parts == parts(&told))
+    });
     chat.say("thread/tokenUsage/updated", usage(46_000, Value::Null));
     chat.until(|chat| chat.context().is_none());
 }

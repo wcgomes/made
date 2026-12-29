@@ -178,6 +178,14 @@ pub(super) fn doing(conversation: &Conversation, folder: &Path) -> String {
         if before || item.state != ItemState::Running {
             continue;
         }
+        if let ItemKind::Tool(tool) = &item.kind {
+            // What runs in the background has a place of its own, and the
+            // answer goes on.
+            let task = tool.task.as_ref().and_then(|id| conversation.task(id));
+            if task.is_some_and(|task| task.background) {
+                continue;
+            }
+        }
         match &item.kind {
             ItemKind::Notice(notice) => compacts |= notice.kind == NoticeKind::Compaction,
             ItemKind::Tool(tool) if matches!(tool.what, ToolUse::Delegate(_)) => {
@@ -530,6 +538,16 @@ pub(super) fn cost(millionths: u64) -> String {
         100..10_000 => format!("${dollars:.4}"),
         _ => format!("${dollars:.2}"),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn small_costs_keep_their_digits() {
+    let told = [1, 99, 100, 4_200, 10_000, 1_250_000, 429_770_000].map(cost);
+    let least = "less than $0.0001";
+    let more = ["$0.0001", "$0.0042", "$0.01", "$1.25", "$429.77"];
+    assert_eq!(told[..2], [least, least]);
+    assert_eq!(told[2..], more);
 }
 
 /// One line for something that the agent did not take.

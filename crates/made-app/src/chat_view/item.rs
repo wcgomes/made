@@ -1805,6 +1805,9 @@ impl Part {
                     ui.painter().rect_filled(bubble, radius, BUBBLE);
                 }
                 paint_block(ui, block, bubble.min + BUBBLE_PAD, id, cx);
+                if is_code {
+                    paint_copy(ui, block, bubble, id.with("copy"), "Code", cx);
+                }
             }
             Content::Tail(block) => {
                 let radius = CornerRadius::same(10);

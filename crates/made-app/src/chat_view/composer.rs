@@ -888,6 +888,7 @@ impl Composer {
             self.insert_text(next);
             self.insert(ui, field, folder);
         }
+        drop_tabs(ui);
     }
 
     /// The code around the cursor.
@@ -936,9 +937,10 @@ impl Composer {
                     return;
                 }
             } else {
-                // It completes, and has nothing to: no tab goes into the text.
+                // It completes, and has nothing to.
                 key(Key::Tab);
             }
+            drop_tabs(ui);
         }
         // Enter that ends a composition is the input method's.
         if composed {
@@ -1568,6 +1570,15 @@ fn mentions(text: &str, named: &[Named]) -> Vec<Mention> {
     mentions
 }
 
+/// The field holds the key while it completes something, also with others that
+/// mean nothing here: no tab goes into the text.
+fn drop_tabs(ui: &mut Ui) {
+    ui.input_mut(|input| {
+        let is_tab = |event: &egui::Event| matches!(event, egui::Event::Key { key: Key::Tab, .. });
+        input.events.retain(|event| !is_tab(event));
+    });
+}
+
 /// How far the ground of lines of code reaches beside the text.
 const BESIDE: f32 = 8.0;
 
@@ -1646,39 +1657,73 @@ const AFTER_FILE: f32 = 7.0;
 
 /// The grounds of the code in the text.
 fn paint_code(ui: &Ui, text: &str, output: &egui::text_edit::TextEditOutput) -> Vec<Shape> {
+    let codes = code::find(text);
     let mut grounds = Vec::new();
-    let galley = &output.galley;
+    if codes.is_empty() {
+        return grounds;
+    }
     let moved = output.galley_pos.to_vec2();
-    let place = |at: usize| {
-        let cursor = CCursor::new(text[..at].chars().count());
-        galley.pos_from_cursor(cursor).translate(moved)
-    };
+    let clip = ui.clip_rect();
     let line = Stroke::new(1.0, kit::LINE);
-    for code in code::find(text) {
-        let (from, to) = (place(code.whole.start), place(code.whole.end));
-        if code.block {
+    // Everything is in order, so one way through the text is enough.
+    let (mut gone, mut count) = (0, 0);
+    let mut letters = |at: usize| {
+        count += text[gone..at].chars().count();
+        gone = at;
+        count
+    };
+    let mut rows = Vec::with_capacity(output.galley.rows.len());
+    let mut first = 0;
+    for row in &output.galley.rows {
+        rows.push((first, row));
+        first += row.glyphs.len() + usize::from(row.ends_with_newline);
+    }
+    let mut from = 0;
+    for code in codes {
+        // The line that begins a block may have words before its backticks.
+        let block = code.block.is_some();
+        let alone = text[..code.whole.start].ends_with('\n') || code.whole.start == 0;
+        let begins = if block && !alone {
+            code.inner.start
+        } else {
+            code.whole.start
+        };
+        let (start, end) = (letters(begins), letters(code.whole.end));
+        from += rows[from..].partition_point(|(first, _)| *first <= start);
+        from = from.saturating_sub(1);
+        let mut to = from + rows[from..].partition_point(|(first, _)| *first <= end);
+        if !block && to > from + 1 && rows[to - 1].0 == end {
+            // It ends where that row begins.
+            to -= 1;
+        }
+        let part = &rows[from..to.max(from + 1)];
+        if block {
+            let place = |row: &(usize, &egui::epaint::text::PlacedRow)| row.1.rect();
+            let (top, bottom) = (place(&part[0]).top(), place(&part[part.len() - 1]).bottom());
             let ground = Rect::from_min_max(
-                egui::pos2(output.galley_pos.x - BESIDE, from.top()),
-                egui::pos2(ui.max_rect().right(), to.bottom()),
+                egui::pos2(output.galley_pos.x - BESIDE, top + moved.y),
+                egui::pos2(ui.max_rect().right(), bottom + moved.y),
             );
-            let radius = CornerRadius::same(8);
-            let kind = StrokeKind::Inside;
-            grounds
-                .push(egui::epaint::RectShape::new(ground, radius, kit::CODE, line, kind).into());
+            if ground.intersects(clip) {
+                let radius = CornerRadius::same(8);
+                let kind = StrokeKind::Inside;
+                let shape = egui::epaint::RectShape::new(ground, radius, kit::CODE, line, kind);
+                grounds.push(shape.into());
+            }
             continue;
         }
-        for row in &galley.rows {
-            let row = row.rect().translate(moved);
-            if row.bottom() < from.top() + 1.0 || row.top() > to.bottom() - 1.0 {
+        for (first, row) in part {
+            let place = row.rect().translate(moved);
+            if !place.intersects(clip) {
                 continue;
             }
-            let first = row.top() < from.top() + 1.0;
-            let last = row.bottom() > to.bottom() - 1.0;
-            let left = if first { from.left() } else { row.left() };
-            let right = if last { to.left() } else { row.right() };
+            let x = |letter: usize| {
+                let glyph = row.glyphs.get(letter.saturating_sub(*first));
+                glyph.map_or(place.right(), |glyph| place.left() + glyph.pos.x)
+            };
             let ground = Rect::from_min_max(
-                egui::pos2(left - 1.0, row.top() + 1.5),
-                egui::pos2(right + 1.0, row.bottom() - 1.5),
+                egui::pos2(x(start) - 1.0, place.top() + 1.5),
+                egui::pos2(x(end) + 1.0, place.bottom() - 1.5),
             );
             grounds.push(Shape::rect_filled(ground, CornerRadius::same(5), kit::CODE));
         }
@@ -1980,11 +2025,13 @@ fn show_context(ui: &mut Ui, rect: Rect, id: Id, context: &ContextUse, cx: &mut 
                 let font = kit::font(12.0);
                 let quiet_color = theme::TEXT_TERTIARY;
                 let value = (font.clone(), quiet_color);
-                let name = (name.as_str(), (font.clone(), theme::TEXT_SECONDARY));
-                let row = show_pair(ui, 20.0, 16.0, name, (&share, value));
+                let pair = (name.as_str(), (font.clone(), theme::TEXT_SECONDARY));
+                let row = show_pair(ui, 20.0, 16.0, pair, (&share, value));
                 // In a column of its own.
-                let right = row.right_center() - egui::vec2(48.0, 0.0);
                 let tokens = words::tokens(*tokens);
+                say(&row, &format!("{name}: {tokens}, {share}"));
+                let row = row.rect;
+                let right = row.right_center() - egui::vec2(48.0, 0.0);
                 kit::text_before(ui, right, &tokens, font, quiet_color);
                 let mark = egui::pos2(row.left() + 4.0, row.center().y);
                 let mark = Rect::from_center_size(mark, egui::Vec2::splat(8.0));
@@ -2004,14 +2051,21 @@ fn show_pair(
     inside: f32,
     (name, (font, color)): (&str, (FontId, Color32)),
     (value, (value_font, value_color)): (&str, (FontId, Color32)),
-) -> Rect {
+) -> egui::Response {
     let size = egui::vec2(ui.available_width(), height);
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    let told = [name, value].join(" ");
+    say(&response, told.trim_end());
     let right = rect.right_center();
     let end = kit::text_before(ui, right, value, value_font, value_color);
     let left = rect.left_center() + egui::vec2(inside, 0.0);
     kit::text(ui, left, name, font, color, end - 8.0 - left.x);
-    rect
+    response
+}
+
+/// Tells words that are painted to who does not see them.
+fn say(response: &egui::Response, words: &str) {
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, words));
 }
 
 /// Apart from each other for the eyes of most, in this order.

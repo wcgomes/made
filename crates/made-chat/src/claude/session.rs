@@ -1093,6 +1093,7 @@ impl Session {
                     for task in tasks {
                         self.emit(Event::Task(task));
                     }
+                    self.ask_cost();
                 }
             }
             "compact_boundary" => {

@@ -148,6 +148,9 @@ fn model(task: &Task) -> Option<String> {
 fn effort(task: &Task) -> Option<String> {
     let effort = task.effort.as_ref().map(|effort| one_line(effort, 30))?;
     // As the menu of the efforts writes it.
+    if effort == "xhigh" {
+        return Some("Extra high".to_owned());
+    }
     let mut letters = effort.chars();
     let first = letters.next()?;
     Some(first.to_uppercase().chain(letters).collect())
@@ -872,11 +875,20 @@ fn slot(end: egui::Pos2, before: f32) -> Rect {
 /// Whether the press comes from a key that is only held down: whoever asked for
 /// the stop with it has not answered yet.
 fn is_held(ctx: &egui::Context) -> bool {
-    let is_new = |event: &egui::Event| {
-        let new = |key: &egui::Key| [egui::Key::Enter, egui::Key::Space].contains(key);
-        matches!(event, egui::Event::Key { key, pressed: true, repeat: false, .. } if new(key))
+    let press = |event: &egui::Event| match event {
+        egui::Event::Key {
+            key: egui::Key::Enter | egui::Key::Space,
+            pressed: true,
+            repeat,
+            ..
+        } => Some(*repeat),
+        _ => None,
     };
-    by_key(ctx) && !ctx.input(|input| input.events.iter().any(is_new))
+    // Without any it comes from the pointer or a screen reader.
+    ctx.input(|input| {
+        let mut presses = input.events.iter().filter_map(press).peekable();
+        presses.peek().is_some() && presses.all(|repeat| repeat)
+    })
 }
 
 /// Whether a press came from the keyboard: that counts as a click too.

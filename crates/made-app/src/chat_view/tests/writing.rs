@@ -543,4 +543,37 @@ fn what_the_agent_suggests_is_written_with_tab_and_never_sent_by_itself() {
     bench.key_with(Key::Tab, Modifiers::SHIFT);
     bench.frames(2);
     assert!(!bench.writes() && bench.view.composer.text().is_empty());
+
+    let mut bench = ready();
+    bench.say(next());
+    bench.frames(2);
+    bench.key_with(Key::Tab, Modifiers::CTRL);
+    assert_eq!(bench.view.composer.text(), "", "no tab is written");
+}
+
+#[test]
+fn enter_before_the_end_of_lines_of_code_begins_a_line() {
+    let mut bench = ready();
+    bench.write("```");
+    bench.key(Key::Enter);
+    bench.write("ls");
+    bench.key(Key::Enter);
+    bench.write("```");
+    // Before the backticks that end them.
+    bench.key(Key::Home);
+    bench.key(Key::Enter);
+    assert!(sent(&bench).is_empty());
+    assert_eq!(bench.view.composer.text(), "```\nls\n\n```");
+}
+
+#[test]
+fn much_code_in_the_field_is_drawn_only_where_it_shows() {
+    let mut bench = ready();
+    bench.view.composer.insert_text(&"`a` b\n".repeat(3_000));
+    bench.frames(3);
+    let began = std::time::Instant::now();
+    bench.frames(10);
+    let each = began.elapsed() / 10;
+    // One way through the text for each piece took seconds.
+    assert!(each < Duration::from_millis(400), "{each:?}");
 }

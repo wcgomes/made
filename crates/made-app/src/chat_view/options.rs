@@ -599,7 +599,11 @@ fn show_levels(ui: &mut Ui, id: Id, option: &AgentOption, opened: bool, cx: &mut
             (false, _) => details.to_owned(),
         };
         if !told.is_empty() {
-            response.on_hover_text(told);
+            if response.has_focus() && theme::focus_visible(ui.ctx()) {
+                response.show_tooltip_text(told);
+            } else {
+                response.on_hover_text(told);
+            }
         }
     }
     by_key

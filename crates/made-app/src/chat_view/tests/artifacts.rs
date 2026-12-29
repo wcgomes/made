@@ -535,6 +535,14 @@ fn the_context_in_use_shows_its_parts_and_what_was_paid() {
     assert!(bench.has("Estimated session cost") && bench.has("$4.30"));
     assert!(bench.has("Last request from cache") && bench.has("99%"));
     assert!(bench.has("296K read  ·  1.2K written  ·  4 new"));
+    let told = |bench: &Bench, words: &str| bench.controls.iter().any(|it| it.name == words);
+    for words in [
+        "Estimated session cost $4.30",
+        "Last request from cache 99%",
+        "Messages: 275K, 28%",
+    ] {
+        assert!(told(&bench, words), "{words}");
+    }
     let summary = bench.at("296K read").bottom();
     for (part, tokens, share) in [
         ("Messages", "275K", "28%"),

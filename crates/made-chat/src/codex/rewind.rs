@@ -408,9 +408,12 @@ impl Session {
 fn parts(last: &Value) -> Vec<ContextPart> {
     let count = |key: &str| last[key].as_u64();
     let rest = |all: &str, part: &str| Some(count(all)?.saturating_sub(count(part).unwrap_or(0)));
+    let written = count("cacheWriteInputTokens").unwrap_or(0);
+    let new = rest("inputTokens", "cachedInputTokens").map(|new| new.saturating_sub(written));
     ContextPart::list([
         ("Cached input", count("cachedInputTokens")),
-        ("New input", rest("inputTokens", "cachedInputTokens")),
+        ("Newly cached input", count("cacheWriteInputTokens")),
+        ("New input", new),
         ("Reasoning", count("reasoningOutputTokens")),
         ("Answer", rest("outputTokens", "reasoningOutputTokens")),
     ])
