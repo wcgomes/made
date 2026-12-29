@@ -77,16 +77,34 @@ struct Bench {
     agent: FakeAgent,
     temp: tempfile::TempDir,
     folder: PathBuf,
-    /// The session: whose it is, where it listens and what runs it.
-    session: Option<(
-        TabCapability,
-        Endpoint,
-        thread::JoinHandle<Result<(), ErrorCode>>,
-    )>,
+    session: Option<Session>,
+}
+
+/// A session on the server.
+struct Session {
+    /// The tab whose it is.
+    tab: TabCapability,
+    /// Where it listens.
+    endpoint: Endpoint,
+    runner: thread::JoinHandle<Result<(), ErrorCode>>,
 }
 
 fn remote_path(path: &Path) -> RemotePath {
     RemotePath::new(path.to_str().unwrap()).unwrap()
+}
+
+/// What the stored conversation on the server names.
+fn found_there(open: &made_chat::Open) -> Option<made_chat::Found> {
+    let id = open.conversation.as_ref()?.as_str();
+    let text = format!("[the page]({}/page.html)", open.folder.display());
+    let answer = ItemKind::Answer(AnswerText {
+        text: text.into(),
+        images: Vec::new(),
+    });
+    (id == "c1").then(|| made_chat::Found {
+        items: [Item::new("i", answer, ItemState::Done)].into(),
+        whole: true,
+    })
 }
 
 /// An agent like Claude Code on the server, whose chat is `agent`.
@@ -103,6 +121,7 @@ fn scripted(agent: &FakeAgent) -> ChatAgent {
             since: |_, _, _| Some("plan".to_owned()),
             strictest: "default",
         }),
+        look: Some(found_there),
         ..ChatAgent::of(LaunchTarget::Claude).unwrap()
     }
 }
@@ -196,12 +215,12 @@ impl Bench {
         if self
             .session
             .as_ref()
-            .is_none_or(|(tab, ..)| *tab != identity.tab)
+            .is_none_or(|session| session.tab != identity.tab)
         {
             self.open_session(identity.clone(), chat);
         }
-        let (_, endpoint, _) = self.session.as_ref().unwrap();
-        let mut stream = TcpStream::connect(endpoint.addr).unwrap();
+        let session = self.session.as_ref().unwrap();
+        let mut stream = TcpStream::connect(session.endpoint.addr).unwrap();
         stream.set_nodelay(true).unwrap();
         stream
             .write_all(&capability_bytes(&identity).unwrap())
@@ -274,7 +293,11 @@ impl Bench {
             assert!(Instant::now() < limit, "the session does not listen");
             thread::sleep(Duration::from_millis(5));
         };
-        self.session = Some((tab, endpoint, runner));
+        self.session = Some(Session {
+            tab,
+            endpoint,
+            runner,
+        });
     }
 
     /// The connection breaks, and the tab notices.
@@ -417,8 +440,8 @@ impl Bench {
         if let Some(closing) = closing {
             let _ = closing.recv_timeout(LIMIT);
         }
-        if let Some((_, _, runner)) = self.session.take() {
-            runner.join().unwrap().unwrap();
+        if let Some(session) = self.session.take() {
+            session.runner.join().unwrap().unwrap();
         }
         since.elapsed()
     }
@@ -711,5 +734,154 @@ fn a_shell_on_a_server_has_no_switch() {
     assert!(bench.tab.mode_switch().is_some());
     bench.tab.terminal_target = TerminalTarget::RemoteShell { authority };
     assert_eq!(bench.tab.mode_switch(), None);
+    bench.close();
+}
+
+/// CV-20, `Conversation on a server`: the files are the server's, and are read
+/// only below the folder that Made shows there.
+#[test]
+fn the_files_of_the_chat_are_those_of_the_server() {
+    if isolated(&format!(
+        "{HERE}::the_files_of_the_chat_are_those_of_the_server"
+    )) {
+        return;
+    }
+    let mut bench = Bench::chatting();
+    let notes = bench.folder.join("notes.md");
+    std::fs::write(&notes, "# One\n\nthree\n").unwrap();
+    let long: Vec<u8> = (0..chat_link::PIECE + 5).map(|at| at as u8).collect();
+    std::fs::write(bench.folder.join("long.png"), &long).unwrap();
+    let outside = bench.temp.path().join("told");
+    std::fs::write(&outside, "secret").unwrap();
+    bench.until("the folder", |tab| {
+        let workspace = &tab.remote.as_ref().unwrap().workspace;
+        workspace.connection() == crate::remote_workspace::ConnectionState::Connected
+    });
+
+    // What the view asks for, on a thread of its own.
+    let files = bench.tab.server_files().unwrap();
+    let folder = bench.folder.clone();
+    let paths = [
+        notes.clone(),
+        folder.join("nothing"),
+        std::fs::canonicalize(&outside).unwrap(),
+        folder.join("../told"),
+    ];
+    let asks = thread::spawn(move || {
+        let looks = files.look(&paths).unwrap();
+        let read = files.read(&folder.join("long.png"));
+        (looks, read, files.read(&paths[2]))
+    });
+    bench.until("the files", |_| asks.is_finished());
+    let (looks, read, refused) = asks.join().unwrap();
+    assert!(matches!(looks[0], FileLook::Here(13, Some(_))));
+    assert_eq!(
+        looks[1..],
+        [FileLook::Gone, FileLook::Refused, FileLook::Refused]
+    );
+    assert!(read.is_some_and(|read| read == long));
+    assert_eq!(refused, None);
+
+    let open = |path: &str, line| ChatIntent::OpenFile {
+        path: path.into(),
+        line,
+    };
+    bench.tab.carry_out(open("notes.md", Some(3)));
+    bench.until("the file", |tab| {
+        let file = tab.remote_file.as_ref();
+        file.is_some_and(|file| file.is_editing())
+    });
+    let file = bench.tab.remote_file.as_ref().unwrap();
+    assert_eq!(file.path(), &remote_path(&notes));
+    assert_eq!(file.doc_mode(), Some(DocMode::Source));
+    assert_eq!(bench.tab.left_surface, LeftSurface::Preview);
+    bench.tab.carry_out(open("../told", None));
+    assert!(bench.tab.notice().unwrap().contains("outside"));
+    let file = bench.tab.remote_file.as_ref().unwrap();
+    assert_eq!(file.path(), &remote_path(&notes));
+
+    // The files after an `@`.
+    bench
+        .tab
+        .carry_out(ChatIntent::FindFiles("notes".to_owned()));
+    bench.until("the search", |tab| {
+        let chat = tab.modes.chat.as_ref().unwrap();
+        chat.found_files() == ("notes", &[PathBuf::from("notes.md")][..])
+    });
+
+    // A file of this computer is no file of the agent's.
+    bench
+        .tab
+        .carry_out(ChatIntent::AttachFiles(vec![notes.clone()]));
+    assert!(bench.tab.notice().unwrap().contains("workshop"));
+
+    // A page is looked for in the folder of the agent.
+    for (page, why) in [
+        ("notes.md", "The browser does not show files of this kind"),
+        ("nothing.html", "The page is missing or cannot be read"),
+        ("../told", "The page is outside the agent's folder"),
+    ] {
+        bench.tab.carry_out(ChatIntent::OpenPage(page.into()));
+        bench.until("the page", |tab| {
+            let chat = tab.modes.chat.as_ref().unwrap();
+            chat.page_failure(Path::new(page)) == Some(why)
+        });
+    }
+    bench.close();
+}
+
+/// CV-20 and CV-17: what the conversation in the terminal made is that of the
+/// server, and finding it opens no chat.
+#[test]
+fn the_terminal_of_a_server_shows_what_its_conversation_made() {
+    if isolated(&format!(
+        "{HERE}::the_terminal_of_a_server_shows_what_its_conversation_made"
+    )) {
+        return;
+    }
+    let mut bench = Bench::new(TabMode::Terminal, Some("c1"));
+    bench.tab.visible = true;
+    bench.until("the page", |tab| {
+        let beside = tab.modes.beside.as_ref();
+        beside.is_some_and(|beside| {
+            let earlier = beside.conversation().earlier();
+            matches!(earlier, made_chat::Earlier::Found { items, .. } if items.len() == 1)
+        })
+    });
+    assert!(bench.agent.opened().is_empty());
+    bench.close();
+}
+
+/// CV-20: the conversation stays when the connection does not come back by
+/// itself, and the user can have it back from there.
+#[test]
+fn a_chat_that_lost_its_server_offers_to_connect_again() {
+    if isolated(&format!(
+        "{HERE}::a_chat_that_lost_its_server_offers_to_connect_again"
+    )) {
+        return;
+    }
+    let mut bench = Bench::chatting();
+    bench.agent.say(answer("a"));
+    bench.agent.say(append("a", "one"));
+    bench.until("the answer", |tab| {
+        !tab.conversation().unwrap().items(None).is_empty()
+    });
+    bench.lose_connection();
+    let remote = bench.tab.remote.as_mut().unwrap();
+    remote.probe = None;
+    remote.phase = RemotePhase::Failed;
+    assert_eq!(bench.tab.content(), Content::Chat { live: true });
+    assert!(!bench.tab.server_card_shows());
+    let card = bench.tab.tab_card().unwrap();
+    assert!(card.title.contains("workshop"), "{:?}", card.title);
+    bench.tab.answer_card(Reply::Reconnect);
+    assert!(bench.tab.tab_card().is_none());
+    bench.until("an attempt", |tab| {
+        tab.remote.as_ref().unwrap().probe.is_some()
+    });
+    bench.connect();
+    bench.until("the connection", Workbench::chat_reaches_agent);
+    assert_eq!(bench.agent.opened().len(), 1);
     bench.close();
 }

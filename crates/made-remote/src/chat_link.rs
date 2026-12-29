@@ -23,6 +23,8 @@ use crate::protocol::RemotePath;
 pub const VERSION: u32 = 1;
 /// Most files of one [`Question::Looks`].
 pub const MAX_LOOKS: usize = 128;
+/// Bytes of one [`Question::Piece`].
+pub const PIECE: usize = 1024 * 1024;
 
 /// Most bytes of one event or action, images included.
 const MAX_CONTENT: usize = 256 * 1024 * 1024;
@@ -119,6 +121,13 @@ pub struct Content {
     images: Vec<usize>,
 }
 
+impl Content {
+    pub(crate) fn size(&self) -> usize {
+        let images = self.images.iter();
+        images.fold(self.text, |sum, size| sum.saturating_add(*size))
+    }
+}
+
 /// What a connection starts from. Which program that is, its variables and its
 /// arguments are the server's own.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +156,21 @@ pub enum Question {
     Looks {
         root: RemotePath,
         paths: Vec<RemotePath>,
+    },
+    /// Up to [`PIECE`] bytes from `offset` of a file below `root`, for an image
+    /// that the conversation shows.
+    Piece {
+        root: RemotePath,
+        path: RemotePath,
+        offset: u64,
+    },
+    /// What names files or has images in the conversation that the terminal
+    /// shows: up to [`PIECE`] bytes from `offset` of it. It is read again for
+    /// the first of them, and starts nothing.
+    Found {
+        folder: RemotePath,
+        conversation: ConversationId,
+        offset: u64,
     },
     /// Not a question alone: change the program in the tab's terminal. It is
     /// answered when that is done, and is done once however often it is asked.
@@ -179,6 +203,9 @@ pub enum Answer {
     Files(Vec<String>),
     /// In the order in which they were asked for.
     Looks(Vec<FileSeen>),
+    /// `None` for what cannot be read.
+    Piece(Option<Piece>),
+    Found(Option<FoundPiece>),
     /// The permission mode in which the program ended, where its agent records
     /// that. An error when it did not start.
     Changed(Result<Option<ValueId>, ()>),
@@ -191,7 +218,40 @@ impl std::fmt::Debug for Answer {
             Self::Place(_) => f.write_str("Place"),
             Self::Files(files) => write!(f, "Files(<{}>)", files.len()),
             Self::Looks(files) => write!(f, "Looks(<{}>)", files.len()),
+            Self::Found(piece) => write!(f, "Found({})", piece.is_some()),
+            Self::Piece(piece) => write!(f, "Piece({})", piece.is_some()),
             Self::Changed(changed) => write!(f, "Changed({})", changed.is_ok()),
+        }
+    }
+}
+
+/// A part of a file.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Piece {
+    /// Of the whole file.
+    pub size: u64,
+    /// It goes after the message, as it is.
+    #[serde(skip)]
+    pub bytes: Vec<u8>,
+}
+
+/// A part of what was found in a conversation.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoundPiece {
+    /// Of all of it: an [`Event::Earlier`].
+    pub content: Content,
+    /// It goes after the message, as it is.
+    #[serde(skip)]
+    pub bytes: Vec<u8>,
+}
+
+impl Answer {
+    /// The bytes that go after the message.
+    pub(crate) fn bytes(&mut self) -> Option<&mut Vec<u8>> {
+        match self {
+            Self::Piece(Some(piece)) => Some(&mut piece.bytes),
+            Self::Found(Some(piece)) => Some(&mut piece.bytes),
+            _ => None,
         }
     }
 }
@@ -275,6 +335,22 @@ impl Packed {
         }
     }
 
+    fn content(&self) -> Content {
+        Content {
+            text: self.text.len(),
+            images: self.images.iter().map(|image| image.len()).collect(),
+        }
+    }
+
+    /// All of it in one piece.
+    pub(crate) fn joined(mut self) -> (Content, Vec<u8>) {
+        let content = self.content();
+        for image in &self.images {
+            self.text.extend_from_slice(image);
+        }
+        (content, self.text)
+    }
+
     pub(crate) fn size(&self) -> usize {
         self.text.len() + self.images.iter().map(|image| image.len()).sum::<usize>()
     }
@@ -291,10 +367,7 @@ impl Packed {
         In: DeserializeOwned,
         Out: Serialize,
     {
-        let content = Content {
-            text: self.text.len(),
-            images: self.images.iter().map(|image| image.len()).collect(),
-        };
+        let content = self.content();
         let pieces = std::iter::once(&self.text[..]).chain(self.images.iter().map(|it| &it[..]));
         // A small one goes with its message.
         if self.size() <= PART {

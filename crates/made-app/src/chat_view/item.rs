@@ -93,6 +93,8 @@ pub(super) struct Cx<'a> {
     pub(super) serial: u64,
     pub(super) now: f64,
     pub(super) active: bool,
+    /// Why nothing reaches the agent now.
+    pub(super) away: Option<&'a str>,
     /// New text may be drawn in this frame.
     pub(super) feed: bool,
     /// Some was, or waits for its turn.
@@ -2212,6 +2214,8 @@ pub(super) fn page_words(kind: PageKind, look: FileLook) -> String {
 }
 
 pub(super) const GONE: &str = "Not there any more";
+/// A file of a server that is not for Made to read.
+pub(super) const REFUSED: &str = "Cannot be shown";
 
 /// The icon of a file that is gone.
 pub(super) fn faint_icon(ui: &mut Ui, center: Pos2, side: f32, name: &str) {
@@ -2230,15 +2234,15 @@ fn paint_page(ui: &mut Ui, path: &Path, kind: PageKind, rect: Rect, id: Id, cx: 
     let name = file_name(path);
     let icon = egui::pos2(rect.left() + 27.0, rect.center().y);
     let look = cx.files.look(path, cx.now);
-    if look == FileLook::Gone {
+    if let Some(missing) = look.missing() {
         paint_dashed(ui, rect);
         faint_icon(ui, icon, 28.0, &name);
         let at = egui::pos2(rect.left() + 54.0, rect.center().y);
         let colors = [theme::TEXT_SECONDARY, theme::WARNING];
         let room = rect.right() - 13.0 - at.x;
-        two_lines_in(ui, at, [&name, GONE], kit::mono(13.5), colors, room);
+        two_lines_in(ui, at, [&name, missing], kit::mono(13.5), colors, room);
         let response = ui.interact(rect, id.with("gone"), Sense::hover());
-        let words = format!("{name}. {GONE}");
+        let words = format!("{name}. {missing}");
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &words));
         return;
     }

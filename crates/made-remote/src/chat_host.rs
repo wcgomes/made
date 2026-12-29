@@ -7,6 +7,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -14,18 +15,20 @@ use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use made_chat::{
-    Action, Activity, ChatError, Connection, Conversation, Event, ItemId, Open, Reason, ValueId,
+    Action, Activity, ChatError, Connection, Conversation, ConversationId, Event, ItemId, Open,
+    Reason, ValueId,
 };
 
 use crate::chat_agents::ChatAgent;
 use crate::chat_files::FolderFiles;
 use crate::chat_link::{
-    Answer, Arriving, ChildChange, FileSeen, HostLink, Packed, Place, Question, Spec, ToHost,
-    ToPanel, MAX_LOOKS,
+    Answer, Arriving, ChildChange, Content, FileSeen, FoundPiece, HostLink, Packed, Piece, Place,
+    Question, Spec, ToHost, ToPanel, MAX_LOOKS, PIECE,
 };
 use crate::filesystem::{native, remote};
 use crate::folder_trust::Coverage;
 use crate::protocol::RemotePath;
+use made_explorer::media::MEDIA_SIZE_LIMIT;
 use made_explorer::paths::{PathError, PathGuard};
 use made_terminal::Wake;
 
@@ -59,7 +62,15 @@ struct Inner {
     state: Mutex<State>,
     changed: Condvar,
     files: Mutex<Option<FolderFiles>>,
+    found: Mutex<Option<FoundAll>>,
     changes: Mutex<Changes>,
+}
+
+/// What was found in a conversation, until Made has all of it.
+struct FoundAll {
+    of: (RemotePath, ConversationId),
+    content: Content,
+    bytes: Vec<u8>,
 }
 
 /// What Made wants of the terminal, for the supervisor's own thread.
@@ -165,6 +176,7 @@ impl ChatHost {
             state: Mutex::default(),
             changed: Condvar::new(),
             files: Mutex::default(),
+            found: Mutex::default(),
             changes: Mutex::default(),
         });
         let sends = Arc::clone(&inner);
@@ -545,20 +557,11 @@ impl Inner {
             .and_then(|folder| {
                 let open = self.agent.watch.as_ref().filter(|_| spec.watch);
                 let open = open.unwrap_or(&self.agent.open);
-                let environment = if self.agent.shared {
-                    Vec::new()
-                } else {
-                    self.start.environment.clone()
-                };
                 open(
                     Open {
-                        program: self.start.program.clone(),
-                        arguments: Vec::new(),
-                        folder,
-                        environment,
-                        conversation: spec.conversation,
                         branch: spec.branch,
                         options: spec.options,
+                        ..self.open_in(folder, spec.conversation.as_ref())
                     },
                     sender,
                     // The thread below waits for the channel itself.
@@ -696,8 +699,9 @@ impl Inner {
         drop(state);
         let (host, link) = (Arc::clone(self), link.clone());
         let started = spawn("made-chat-question", move || {
-            let answer = host.answer(question);
-            link.send(&ToPanel::Answer { id, answer });
+            let mut answer = host.answer(question);
+            let bytes = answer.bytes().map(std::mem::take).unwrap_or_default();
+            link.send_data(&ToPanel::Answer { id, answer }, &[&bytes]);
             host.state().questions -= 1;
             host.changed.notify_all();
         });
@@ -721,6 +725,14 @@ impl Inner {
                 let refused = || vec![FileSeen::Refused; paths.len().min(MAX_LOOKS)];
                 Answer::Looks(Self::looks(&root, &paths).unwrap_or_else(refused))
             }
+            Question::Piece { root, path, offset } => {
+                Answer::Piece(Self::piece(&root, &path, offset))
+            }
+            Question::Found {
+                folder,
+                conversation,
+                offset,
+            } => Answer::Found(self.found(folder, conversation, offset)),
             Question::Files { folder, query } => {
                 let Ok(folder) = native(&folder) else {
                     return Answer::Files(Vec::new());
@@ -737,6 +749,59 @@ impl Inner {
                         .collect(),
                 )
             }
+        }
+    }
+
+    fn found(
+        &self,
+        folder: RemotePath,
+        conversation: ConversationId,
+        offset: u64,
+    ) -> Option<FoundPiece> {
+        let mut found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
+        if offset == 0 {
+            // Another one is not kept beside it.
+            *found = None;
+            let look = self.agent.look?;
+            let open = self.open_in(native(&folder).ok()?.to_path_buf(), Some(&conversation));
+            let made_chat::Found { items, whole } = look(&open)?;
+            let (content, bytes) = Packed::new(Event::Earlier { items, whole }).joined();
+            *found = Some(FoundAll {
+                of: (folder.clone(), conversation.clone()),
+                content,
+                bytes,
+            });
+        }
+        let known = found
+            .as_ref()
+            .filter(|it| it.of == (folder, conversation))?;
+        let rest = known.bytes.get(usize::try_from(offset).ok()?..)?;
+        let bytes = rest[..rest.len().min(PIECE)].to_vec();
+        let piece = FoundPiece {
+            content: known.content.clone(),
+            bytes,
+        };
+        if piece.bytes.len() == rest.len() {
+            *found = None;
+        }
+        Some(piece)
+    }
+
+    /// What the agent starts from in `folder`.
+    fn open_in(&self, folder: PathBuf, conversation: Option<&ConversationId>) -> Open {
+        let environment = if self.agent.shared {
+            Vec::new()
+        } else {
+            self.start.environment.clone()
+        };
+        Open {
+            program: self.start.program.clone(),
+            arguments: Vec::new(),
+            folder,
+            environment,
+            conversation: conversation.cloned(),
+            branch: None,
+            options: Vec::new(),
         }
     }
 
@@ -761,6 +826,20 @@ impl Inner {
             }
         };
         Some(paths.iter().take(MAX_LOOKS).map(look).collect())
+    }
+
+    fn piece(root: &RemotePath, path: &RemotePath, offset: u64) -> Option<Piece> {
+        let guard = PathGuard::new(native(root).ok()?).ok()?;
+        let path = guard.resolve_existing(native(path).ok()?).ok()?;
+        let mut file = made_platform::open_regular_nonblocking(&path).ok()?;
+        let size = file.metadata().ok()?.len();
+        if size > MEDIA_SIZE_LIMIT {
+            return None;
+        }
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        let mut bytes = Vec::new();
+        file.take(PIECE as u64).read_to_end(&mut bytes).ok()?;
+        Some(Piece { size, bytes })
     }
 
     fn place(&self, asked: &RemotePath, conversation: Option<&str>) -> Place {

@@ -12,6 +12,7 @@ use eframe::egui::{self, Rect, Ui};
 use made_chat::{Conversation, ConversationId, Found, Open};
 
 use super::chat::Chat;
+use super::remote_chat::server_path;
 use super::{Content, Workbench};
 use crate::chat_view::{ChatContext, ChatIntent, ChatView};
 use crate::tab_mode::TabMode;
@@ -34,6 +35,11 @@ impl Beside {
         &mut self.chat
     }
 
+    #[cfg(test)]
+    pub(super) fn conversation(&self) -> &Conversation {
+        &self.chat.conversation
+    }
+
     pub(super) fn view(&self) -> &ChatView {
         &self.chat.view
     }
@@ -42,9 +48,7 @@ impl Beside {
 impl Workbench {
     /// Follows the conversation in the terminal.
     pub(super) fn step_beside(&mut self) {
-        let shows = self.mode() == TabMode::Terminal
-            && self.content() == Content::Terminal
-            && !self.is_remote();
+        let shows = self.mode() == TabMode::Terminal && self.content() == Content::Terminal;
         let entry = self.chat_entry().filter(|_| shows);
         let look = entry.and_then(|(tui, program, decl)| Some((tui, program, decl.look?)));
         let Some((tui, program, look)) = look else {
@@ -67,6 +71,8 @@ impl Workbench {
                 worked: works,
             });
         }
+        let server = self.is_remote();
+        let far = self.server_asker().zip(server_path(&folder));
         let (visible, wake) = (self.visible, self.wake.clone());
         let Some(beside) = self.modes.beside.as_mut() else {
             return;
@@ -81,7 +87,8 @@ impl Workbench {
             }
             beside.pending = None;
         }
-        if !beside.due || !visible {
+        // What is on a server is never looked for here.
+        if !beside.due || !visible || (server && far.is_none()) {
             return;
         }
         beside.due = false;
@@ -103,7 +110,11 @@ impl Workbench {
                 if again {
                     std::thread::sleep(STORED);
                 }
-                let _ = sender.send(look(&open));
+                let found = match (&far, &open.conversation) {
+                    (Some((asker, folder)), Some(id)) => asker.find(folder, id),
+                    _ => look(&open),
+                };
+                let _ = sender.send(found);
                 wake.wake();
             });
     }
@@ -149,10 +160,14 @@ impl Workbench {
         let browser = self.browser.is_available();
         let active = self.visible && self.modes.asks_nothing();
         let agent = self.agent_name();
+        let far = self.server_files();
         let Some(beside) = self.modes.beside.as_mut() else {
             return;
         };
         let chat = &mut beside.chat;
+        if let Some(far) = far {
+            chat.view.read_from(far);
+        }
         let mut intents: Vec<ChatIntent> = Vec::new();
         let context = ChatContext {
             agent,

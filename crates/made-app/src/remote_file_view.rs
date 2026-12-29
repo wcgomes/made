@@ -98,6 +98,8 @@ pub struct RemoteFileView {
     images: Option<ServerImages>,
     /// Where to scroll once the document is rendered.
     anchor: Option<String>,
+    /// The line to go to once the text is there.
+    line: Option<usize>,
     /// The preview of the file went while it had unsaved edits: it stays open,
     /// whatever becomes of them, until the preview is back or the user closes
     /// it.
@@ -190,6 +192,7 @@ impl RemoteFileView {
             markup_revision: 0,
             images,
             anchor: None,
+            line: None,
             kept: false,
             unsaved: UnsavedEdits::new(display.clone()),
             path,
@@ -364,6 +367,15 @@ impl RemoteFileView {
     /// Scroll to `anchor` as soon as the document is rendered.
     pub fn scroll_to(&mut self, anchor: Option<String>) {
         self.anchor = anchor;
+    }
+
+    /// Go to `line` of the source, counted from one, as soon as it is there.
+    pub fn go_to_line(&mut self, line: usize) {
+        self.set_doc_mode(DocMode::Source);
+        match self.editing.as_mut() {
+            Some(editing) => editing.editor.go_to_line(line),
+            None => self.line = Some(line),
+        }
     }
 
     /// The request for a relative link written as `raw`, `None` for a link
@@ -567,6 +579,9 @@ impl RemoteFileView {
                             EditorView::new(document, self.display.clone(), plain_lines(text));
                         // The colors are made off the UI thread.
                         editor.note_document_changed();
+                        if let Some(line) = self.line.take() {
+                            editor.go_to_line(line);
+                        }
                         self.editing = Some(Editing { editor, version });
                     }
                 }

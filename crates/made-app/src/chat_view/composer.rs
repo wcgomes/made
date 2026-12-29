@@ -1222,7 +1222,8 @@ impl Composer {
         let mut text = match &found.path {
             Some(path) => {
                 let takes = cx.conversation.capabilities().images.is_some();
-                if takes && is_image(path) {
+                // The agent reads one of its own server by the name.
+                if takes && is_image(path) && cx.files.far.is_none() {
                     // It goes as an image, not as a name.
                     self.text.replace_range(word.at.clone(), "");
                     self.set_cursor(ui, field, word.at.start);
@@ -1255,6 +1256,10 @@ impl Composer {
         // What comes of it shows where the list is.
         if self.list.is_some() {
             self.closed = self.list.take();
+        }
+        // It stays written until it can go. The line above says why.
+        if cx.away.is_some() {
+            return;
         }
         if let Some(to) = &self.to {
             let task = to.task.clone();
@@ -1326,9 +1331,10 @@ impl Composer {
         // A subagent has its own control to stop it, over its steps.
         let apart = self.to.is_some();
         let working = !apart && *cx.conversation.activity() == Activity::Working;
-        let can_send = self.can_send(cx.conversation);
+        let written = self.can_send(cx.conversation);
+        let can_send = written && cx.away.is_none();
         // While there is nothing to send, stopping is all there is to do.
-        let sends = can_send || !working;
+        let sends = written || !working;
         let count = f32::from(u8::from(working) + u8::from(sends));
         let width = ui.available_width();
         let context = cx
@@ -1366,10 +1372,11 @@ impl Composer {
             rect
         };
         if sends {
-            let name = match &self.to {
-                Some(to) => format!("Send to {}", to.name),
-                None if working => "Send when the answer ends".to_owned(),
-                None => "Send".to_owned(),
+            let name = match (&self.to, cx.away) {
+                (_, Some(away)) => away.to_owned(),
+                (Some(to), None) => format!("Send to {}", to.name),
+                (None, None) if working => "Send when the answer ends".to_owned(),
+                (None, None) => "Send".to_owned(),
             };
             let color = self.to.as_ref().map(|to| to.color);
             let look = Square::Send(color);
@@ -1381,7 +1388,11 @@ impl Composer {
         }
         if working {
             let id = field.with("stop");
-            if square_button(ui, place(), id, "Stop the answer", true, Square::Stop, cx) {
+            let (name, enabled) = match cx.away {
+                Some(away) => (away, false),
+                None => ("Stop the answer", true),
+            };
+            if square_button(ui, place(), id, name, enabled, Square::Stop, cx) {
                 cx.intents.push(ChatIntent::Stop);
             }
         }
@@ -1963,6 +1974,7 @@ fn square_button(
         (true, true) if response.hovered() => (theme::ACCENT_HOVER, theme::ACCENT_TEXT),
         (true, true) => (theme::ACCENT, theme::ACCENT_TEXT),
         (true, false) => (kit::SOFT, theme::TEXT_DISABLED),
+        (false, false) => (kit::SOFT, theme::TEXT_DISABLED),
         (false, _) if response.hovered() => (kit::UNLIT, theme::TEXT_PRIMARY),
         (false, _) => (STOP, theme::TEXT_PRIMARY),
     };

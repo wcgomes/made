@@ -40,6 +40,7 @@ use made_chat::{
 };
 
 use composer::{Composer, Given};
+pub use files::{FarFiles, FileLook};
 use files::{Files, Thing};
 use gallery::{Gallery, Wish};
 use images::Images;
@@ -196,7 +197,7 @@ pub struct ChatView {
     /// The place of the panel over something else than the chat.
     panel: Option<Rect>,
     /// The artifact whose place is wanted and not loaded yet.
-    away: Option<(ItemId, Thing)>,
+    behind: Option<(ItemId, Thing)>,
     /// Why a page that the user wanted to open did not.
     pages: HashMap<PathBuf, &'static str>,
     /// The part of the conversation whose text is selected.
@@ -207,6 +208,8 @@ pub struct ChatView {
     dock: f32,
     /// About a link that does not open, until something else is done.
     note: Option<String>,
+    /// Why nothing reaches the agent now.
+    away: Option<String>,
 }
 
 impl Default for ChatView {
@@ -228,20 +231,21 @@ impl Default for ChatView {
             search: Search::default(),
             leaves: false,
             panel: None,
-            away: None,
+            behind: None,
             pages: HashMap::new(),
             owner: None,
             fed: f64::NEG_INFINITY,
             dock: 0.0,
             note: None,
+            away: None,
         }
     }
 }
 
 /// Brings the artifact that is wanted on screen, and loads the messages up to
 /// it before.
-fn go_back_to(away: &mut Option<(ItemId, Thing)>, thread: &mut Thread, cx: &mut Cx<'_>) {
-    let Some((item, thing)) = away.take() else {
+fn go_back_to(behind: &mut Option<(ItemId, Thing)>, thread: &mut Thread, cx: &mut Cx<'_>) {
+    let Some((item, thing)) = behind.take() else {
         return;
     };
     let conversation = cx.conversation;
@@ -255,7 +259,7 @@ fn go_back_to(away: &mut Option<(ItemId, Thing)>, thread: &mut Thread, cx: &mut 
         Older::Yes => cx.intents.push(ChatIntent::LoadOlder { parent: None }),
         Older::Loading => {}
     }
-    *away = Some((item, thing));
+    *behind = Some((item, thing));
 }
 
 /// What the parts of a frame begin with.
@@ -286,6 +290,7 @@ fn frame<'a>(
         serial: 0,
         now,
         active: context.active,
+        away: None,
         feed: false,
         fed: false,
         unfed: false,
@@ -322,6 +327,18 @@ fn motion(ctx: &egui::Context) -> bool {
 }
 
 impl ChatView {
+    /// The files of the conversation are on another computer.
+    pub fn read_from(&mut self, far: Arc<dyn FarFiles>) {
+        self.images.far = Some(Arc::clone(&far));
+        self.files.far = Some(far);
+    }
+
+    /// Why nothing reaches the agent now, if so. The conversation can be read
+    /// and written on meanwhile.
+    pub fn set_away(&mut self, away: Option<String>) {
+        self.away = away;
+    }
+
     /// Draws the chat into the whole of `ui`.
     pub fn show(
         &mut self,
@@ -360,13 +377,14 @@ impl ChatView {
         let parts = (&mut self.images, &mut self.files, &mut self.pages);
         let mut cx = frame(&ctx, conversation, context, parts, &mut intents, now);
         cx.serial = self.serial;
+        cx.away = self.away.as_deref();
         cx.feed = now - self.fed >= TEXT_INTERVAL.as_secs_f64() * 0.9;
         cx.owner = self.owner;
         cx.screen = rect.height();
         cx.corner = rect.top() + CORNER.y;
         cx.corner_width = corner_width;
         let base = Id::unique(("made-chat", self.serial));
-        go_back_to(&mut self.away, &mut self.thread, &mut cx);
+        go_back_to(&mut self.behind, &mut self.thread, &mut cx);
         self.gallery.update(&mut cx);
 
         // What is below has the height that it had. When that changes, the
@@ -570,7 +588,7 @@ impl ChatView {
                 self.go_back(&mut intents);
             }
             self.thread.follow();
-            self.away = None;
+            self.behind = None;
             self.rewind.go_on();
             ui.ctx().request_repaint();
         }
@@ -616,7 +634,7 @@ impl ChatView {
         }
         match self.tasks.last_mut() {
             Some(open) => open.thread().seek(item, Target::Thing(thing), now),
-            None => self.away = Some((item, thing)),
+            None => self.behind = Some((item, thing)),
         }
     }
 
@@ -874,6 +892,11 @@ impl ChatView {
         let open = self.tasks.last().filter(|open| open.writes);
         open.map_or(&self.composer, |open| &open.composer)
             .image_count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn page_failure(&self, page: &Path) -> Option<&'static str> {
+        self.pages.get(page).copied()
     }
 
     /// Says in the place of the page `path` why it did not open.

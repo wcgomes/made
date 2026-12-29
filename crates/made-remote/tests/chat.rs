@@ -4,8 +4,9 @@
 use made_chat::fake::FakeAgent;
 use made_chat::{
     Action, Activity, Answer, AnswerText, Capabilities, ChatError, Choice, Connection,
-    Conversation, Effect, Event, Image, ImageSource, Item, ItemKind, ItemState, Lasts, Opened,
-    Outcome, Permission, Prompt, QueuedState, Reason, Request, RequestKind, Subject, UserMessage,
+    Conversation, Effect, Event, Found, Image, ImageSource, Item, ItemKind, ItemState, Lasts, Open,
+    Opened, Outcome, Permission, Prompt, QueuedState, Reason, Request, RequestKind, Subject,
+    UserMessage,
 };
 use made_remote::browser_link::{carry, Link};
 use made_remote::chat_agents::ChatAgent;
@@ -33,12 +34,62 @@ struct Chat {
     conversation: Conversation,
 }
 
+/// More than fits one piece, and an image.
+fn found_there(open: &Open) -> Option<Found> {
+    let id = open.conversation.as_ref()?.as_str();
+    (id == "c1").then(|| Found {
+        items: earlier(&open.folder).into(),
+        whole: true,
+    })
+}
+
+fn earlier(folder: &std::path::Path) -> Vec<Item> {
+    let image = Image {
+        source: ImageSource::Data {
+            media_type: "image/png".into(),
+            bytes: vec![7; chat_link::PIECE].into(),
+        },
+        name: None,
+    };
+    let answer = AnswerText {
+        text: format!("[page]({}/page.html)", folder.display()).into(),
+        images: vec![image],
+    };
+    let long = AnswerText {
+        text: "x".repeat(chat_link::PIECE).into(),
+        images: Vec::new(),
+    };
+    [answer, long]
+        .into_iter()
+        .enumerate()
+        .map(|(at, text)| Item::new(format!("i{at}"), ItemKind::Answer(text), ItemState::Done))
+        .collect()
+}
+
+/// CV-20, for the artifacts over the terminal: all of what the agent's own
+/// file names arrives, without a connection of the chat.
+#[test]
+fn what_a_conversation_made_is_found_on_the_server() {
+    let agent = FakeAgent::silent();
+    let mut tab = Tab::new(agent.clone());
+    let folder = std::fs::canonicalize(tab.folder.path()).unwrap();
+    tab.connect();
+    let asker = tab.panel.asker();
+    let found = asker.find(&path(&folder), &"c1".into()).unwrap();
+    assert!(found.whole);
+    let kinds = |items: Vec<Item>| -> Vec<_> { items.into_iter().map(|item| item.kind).collect() };
+    assert!(kinds(found.items.into()) == kinds(earlier(&folder)));
+    assert!(asker.find(&path(&folder), &"other".into()).is_none());
+    assert!(agent.opened().is_empty(), "nothing opens for it");
+}
+
 fn agent_of(agent: &FakeAgent) -> ChatAgent {
     let opens = agent.clone();
     ChatAgent {
         program: made_remote::sessions::SessionProgram::Claude,
         open: Arc::new(move |open, events, waker| opens.open(open, events, waker)),
         watch: None,
+        look: Some(found_there),
         shared: false,
         options: &[],
         prompt: &[],
@@ -502,6 +553,36 @@ fn files_are_looked_at_below_a_folder_alone() {
     assert_eq!(seen[1], chat_link::FileSeen::Gone);
     assert_eq!(seen[2], chat_link::FileSeen::Refused);
     assert_eq!(seen[3], chat_link::FileSeen::Refused);
+
+    // The content of one arrives in pieces, for another thread.
+    let image: Vec<u8> = (0..chat_link::PIECE + 5).map(|at| at as u8).collect();
+    std::fs::write(root.join("image.png"), &image).unwrap();
+    let asker = tab.panel.asker();
+    let piece = |file: &std::path::Path, offset: usize| {
+        let question = Question::Piece {
+            root: path(&root),
+            path: path(file),
+            offset: offset as u64,
+        };
+        match asker.ask(question) {
+            Some(chat_link::Answer::Piece(piece)) => piece,
+            _ => panic!("another answer"),
+        }
+    };
+    let first = piece(&root.join("image.png"), 0).unwrap();
+    let last = piece(&root.join("image.png"), chat_link::PIECE).unwrap();
+    assert_eq!(first.size, image.len() as u64);
+    assert!([first.bytes, last.bytes].concat() == image);
+    assert!(piece(&outer.join("secret"), 0).is_none());
+    drop(tab.panel);
+    assert!(asker.ask(looks_at_nothing()).is_none());
+}
+
+fn looks_at_nothing() -> Question {
+    Question::Looks {
+        root: RemotePath::new("/").unwrap(),
+        paths: Vec::new(),
+    }
 }
 
 /// A server that is not one of Made's own cannot say anything twice or leave

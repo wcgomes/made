@@ -6,6 +6,7 @@ use std::net::Ipv4Addr;
 use std::path::Path;
 
 use made_platform::PlatformFamily;
+use made_remote::protocol::RemotePath;
 
 /// The address to open for what the user typed, or `None` when it is not a web
 /// address. Nothing is ever sent to a search engine.
@@ -86,7 +87,7 @@ pub(crate) fn page_kind(path: &Path) -> Option<PageKind> {
 fn file_address(path: &Path) -> Option<String> {
     let bytes = path.as_os_str().as_encoded_bytes();
     let windows = PlatformFamily::current() == PlatformFamily::Windows;
-    let (mut address, rest) = if windows {
+    let (address, rest) = if windows {
         let bytes = bytes.strip_prefix(br"\\?\").unwrap_or(bytes);
         let [drive, b':', rest @ ..] = bytes else {
             return None;
@@ -99,7 +100,17 @@ fn file_address(path: &Path) -> Option<String> {
     } else {
         ("file://".to_owned(), bytes)
     };
-    for byte in rest {
+    Some(with_path(address, rest, windows))
+}
+
+/// The address of `path`, a file of a server that was found there in the folder of its
+/// agent.
+pub(super) fn server_page_address(path: &RemotePath) -> String {
+    with_path("file://".to_owned(), path.as_bytes(), false)
+}
+
+fn with_path(mut address: String, path: &[u8], windows: bool) -> String {
+    for byte in path {
         match byte {
             b'\\' if windows => address.push('/'),
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'/' | b'-' | b'.' | b'_' | b'~' => {
@@ -110,7 +121,7 @@ fn file_address(path: &Path) -> Option<String> {
             }
         }
     }
-    Some(address)
+    address
 }
 
 /// What to open again for a page at `address`, with another Chrome.
@@ -124,6 +135,13 @@ pub(super) fn opened_again(address: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_of_a_server_has_an_address() {
+        let path = RemotePath::new("/home/me/a page\\é.html").unwrap();
+        let address = server_page_address(&path);
+        assert_eq!(address, "file:///home/me/a%20page%5C%C3%A9.html");
+    }
 
     #[test]
     fn only_a_page_inside_the_folder_has_an_address() {

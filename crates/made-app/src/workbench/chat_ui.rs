@@ -189,6 +189,7 @@ fn reply_name(reply: Reply) -> &'static str {
         Reply::TryAgain => "try-again",
         Reply::ShowTerminal => "show-terminal",
         Reply::AnswerThere => "answer-there",
+        Reply::Reconnect => "reconnect",
         Reply::Toggle => "switch",
     }
 }

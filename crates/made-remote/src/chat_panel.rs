@@ -6,15 +6,17 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use made_chat::{
-    Action, Activity, ChatError, Connection, Event, Outlet, Reason, Wake as Why, Waker,
+    Action, Activity, ChatError, Connection, ConversationId, Event, Found, Outlet, Reason,
+    Wake as Why, Waker,
 };
 
 use crate::chat_link::{Answer, Arriving, Packed, PanelLink, Question, Spec, ToHost, ToPanel};
+use crate::protocol::RemotePath;
 
 /// How many events, and how long, before the server is told that they arrived.
 const CONFIRM_AFTER: u64 = 64;
@@ -137,18 +139,12 @@ impl ChatPanel {
     /// Ask the server. The window is woken when the answer is there; it also
     /// comes after a lost connection returned.
     pub fn ask(&self, question: Question) -> Receiver<Answer> {
-        let (sender, answer) = mpsc::channel();
-        let mut state = self.inner.state();
-        state.questions += 1;
-        let id = state.questions;
-        if state.greeted {
-            state.say(&ToHost::Ask {
-                id,
-                question: question.clone(),
-            });
-        }
-        state.asked.insert(id, (question, sender));
-        answer
+        self.inner.ask(question)
+    }
+
+    /// For questions from another thread.
+    pub fn asker(&self) -> Asker {
+        Asker(Arc::downgrade(&self.inner))
     }
 
     /// Whether the last connection ended because more had happened than the
@@ -172,6 +168,51 @@ impl ChatPanel {
             current.end();
         }
         self.inner.changed.notify_all();
+    }
+}
+
+/// Asks the server from another thread, for as long as the tab has the panel.
+#[derive(Clone)]
+pub struct Asker(Weak<Inner>);
+
+impl Asker {
+    /// The answer, once it is there. `None` when the tab has closed or the
+    /// session on the server is gone.
+    pub fn ask(&self, question: Question) -> Option<Answer> {
+        let answer = self.0.upgrade()?.ask(question);
+        answer.recv().ok()
+    }
+
+    /// What names files or has images in the conversation that the terminal
+    /// shows. `None` where that cannot be read.
+    pub fn find(&self, folder: &RemotePath, conversation: &ConversationId) -> Option<Found> {
+        let mut arriving = Arriving::default();
+        let mut offset = 0;
+        let mut all = None;
+        loop {
+            let question = Question::Found {
+                folder: folder.clone(),
+                conversation: conversation.clone(),
+                offset: offset as u64,
+            };
+            let Answer::Found(Some(piece)) = self.ask(question)? else {
+                return None;
+            };
+            let content = all.get_or_insert_with(|| piece.content.clone());
+            offset += piece.bytes.len();
+            if *content != piece.content || offset > content.size() {
+                return None;
+            }
+            if offset == content.size() {
+                return match arriving.finish(content, &piece.bytes)? {
+                    Event::Earlier { items, whole } => Some(Found { items, whole }),
+                    _ => None,
+                };
+            }
+            if piece.bytes.is_empty() || !arriving.add(&piece.bytes) {
+                return None;
+            }
+        }
     }
 }
 
@@ -233,6 +274,21 @@ impl State {
 }
 
 impl Inner {
+    fn ask(&self, question: Question) -> Receiver<Answer> {
+        let (sender, answer) = mpsc::channel();
+        let mut state = self.state();
+        state.questions += 1;
+        let id = state.questions;
+        if state.greeted {
+            state.say(&ToHost::Ask {
+                id,
+                question: question.clone(),
+            });
+        }
+        state.asked.insert(id, (question, sender));
+        answer
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -409,7 +465,10 @@ impl Inner {
                 drop(state);
                 self.changed.notify_all();
             }
-            ToPanel::Answer { id, answer } => {
+            ToPanel::Answer { id, mut answer } => {
+                if let Some(bytes) = answer.bytes() {
+                    *bytes = data.to_vec();
+                }
                 if let Some((_, sender)) = state.asked.remove(&id) {
                     let _ = sender.send(answer);
                 }

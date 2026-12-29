@@ -6,7 +6,7 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
 use made_chat::opencode::Instruction;
-use made_chat::{ChatError, Connection, Event, Open, OptionKind, ValueId, Waker};
+use made_chat::{ChatError, Connection, Event, Found, Open, OptionKind, ValueId, Waker};
 
 use crate::protocol::LaunchTarget;
 use crate::sessions::{resume_arguments, SessionProgram};
@@ -23,6 +23,10 @@ pub struct ChatAgent {
     pub open: OpenChat,
     /// Shows a conversation while the program in the terminal works on it.
     pub watch: Option<OpenChat>,
+    /// See [`Question::Found`].
+    ///
+    /// [`Question::Found`]: crate::chat_link::Question::Found
+    pub look: Option<fn(&Open) -> Option<Found>>,
     /// The agent works in a service that outlives the tab. It gets no
     /// variables of the tab.
     pub shared: bool,
@@ -53,6 +57,7 @@ impl ChatAgent {
             program,
             open,
             watch: None,
+            look: None,
             shared: false,
             options: &[],
             prompt: &[],
@@ -62,6 +67,7 @@ impl ChatAgent {
             LaunchTarget::Shell => return None,
             LaunchTarget::OpenCode => Self {
                 shared: true,
+                look: Some(made_chat::opencode::look),
                 prompt: &["--prompt"],
                 ..agent(SessionProgram::OpenCode, Arc::new(open_opencode))
             },
@@ -75,6 +81,7 @@ impl ChatAgent {
             },
             LaunchTarget::Claude => Self {
                 watch: Some(Arc::new(made_chat::claude::watch)),
+                look: Some(made_chat::claude::look),
                 options: &[
                     (OptionKind::Model, "--model"),
                     (OptionKind::Effort, "--effort"),
@@ -100,6 +107,7 @@ impl ChatAgent {
                 )
             },
             LaunchTarget::Codex => Self {
+                look: Some(made_chat::codex::look),
                 options: &[(OptionKind::Model, "--model")],
                 ..agent(SessionProgram::Codex, Arc::new(made_chat::codex::open))
             },

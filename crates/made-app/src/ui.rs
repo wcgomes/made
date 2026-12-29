@@ -3832,7 +3832,7 @@ pub(crate) fn tab_brand(workbench: &Workbench) -> Option<(IntegrationRef, Presen
             .presentation_of(index)
             .map(|presentation| (list[index], presentation))
     });
-    if workbench.is_remote() {
+    if workbench.is_remote() && !workbench.is_outside_terminal() {
         // BEGIN remote-path (AIA-02)
         return remote_tab_brand(workbench, list, generic);
         // END remote-path
@@ -3950,7 +3950,7 @@ fn tab_programs(workbench: &Workbench) -> Vec<(IntegrationRef, Presentation)> {
     let mut found: Vec<_> = (0..list.len())
         .filter_map(|index| Some((list[index], workbench.presentation_of(index)?)))
         .collect();
-    if workbench.is_remote() {
+    if workbench.is_remote() && !workbench.is_outside_terminal() {
         for (entry, presentation) in remote_tab_programs(workbench) {
             if !found.iter().any(|(known, _)| *known == entry) {
                 found.push((entry, presentation));
@@ -7877,7 +7877,8 @@ impl Workbench {
             .filter(|field| ui.memory(|memory| memory.has_focus(*field)));
         let terminal_error = self.terminal_error.clone();
         let tab_card = self.tab_card();
-        let other_content = self.other_content_ui(&mut body_ui, body_rect);
+        let server_card = self.server_card_shows();
+        let other_content = !server_card && self.other_content_ui(&mut body_ui, body_rect);
         self.take_panel_keys(ui);
         let mut terminal = self.terminal.take();
         // A panel of artifacts may have the place of the controls too.
@@ -7907,13 +7908,7 @@ impl Workbench {
             });
         }
         let mut output = TerminalUiOutput::default();
-        if self.is_remote()
-            && (self.remote_needs_consent()
-                || self.remote_needs_update()
-                || self.remote_needs_host_approval()
-                || self.remote_auth().is_some()
-                || self.remote_can_reconnect())
-        {
+        if server_card {
             remote_open_card(&mut body_ui, layout, self);
         } else if other_content {
             // The conversation, or the terminal that ended, is there already.

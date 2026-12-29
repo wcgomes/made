@@ -21,6 +21,7 @@ use crate::theme;
 mod artifacts;
 mod asked;
 mod costs;
+mod far;
 mod models;
 mod narrow;
 mod pictures;
