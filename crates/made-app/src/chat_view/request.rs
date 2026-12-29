@@ -334,7 +334,8 @@ impl Requests {
         {
             self.current = Some(Current::new(request, cx));
         }
-        self.gate.see(ui, ticket, cx.now, cx.active);
+        let heard = cx.active && cx.away.is_none();
+        self.gate.see(ui, ticket, cx.now, heard);
         let Some(current) = &mut self.current else {
             return;
         };

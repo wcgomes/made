@@ -502,6 +502,36 @@ fn files_are_looked_at_below_a_folder_alone() {
     assert_eq!(seen[1], chat_link::FileSeen::Gone);
     assert_eq!(seen[2], chat_link::FileSeen::Refused);
     assert_eq!(seen[3], chat_link::FileSeen::Refused);
+
+    // The content of one arrives in pieces, for another thread.
+    let image: Vec<u8> = (0..chat_link::PIECE + 5).map(|at| at as u8).collect();
+    std::fs::write(root.join("image.png"), &image).unwrap();
+    let asker = tab.panel.asker();
+    let piece = |file: &std::path::Path, offset: usize| {
+        let question = Question::Piece {
+            root: path(&root),
+            path: path(file),
+            offset: offset as u64,
+        };
+        match asker.ask(question) {
+            Some(chat_link::Answer::Piece(piece)) => piece,
+            _ => panic!("another answer"),
+        }
+    };
+    let first = piece(&root.join("image.png"), 0).unwrap();
+    let last = piece(&root.join("image.png"), chat_link::PIECE).unwrap();
+    assert_eq!(first.size, image.len() as u64);
+    assert!([first.bytes, last.bytes].concat() == image);
+    assert!(piece(&outer.join("secret"), 0).is_none());
+    drop(tab.panel);
+    assert!(asker.ask(looks_at_nothing()).is_none());
+}
+
+fn looks_at_nothing() -> Question {
+    Question::Looks {
+        root: RemotePath::new("/").unwrap(),
+        paths: Vec::new(),
+    }
 }
 
 /// A server that is not one of Made's own cannot say anything twice or leave

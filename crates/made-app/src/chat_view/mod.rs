@@ -41,6 +41,7 @@ use made_chat::{
 
 use composer::{Composer, Given};
 use files::Files;
+pub use files::{FarFiles, FileLook};
 use gallery::{Gallery, Wish};
 use images::Images;
 use item::{Cx, Target};
@@ -194,6 +195,8 @@ pub struct ChatView {
     dock: f32,
     /// About a link that does not open, until something else is done.
     note: Option<String>,
+    /// Why nothing reaches the agent now.
+    away: Option<String>,
 }
 
 impl Default for ChatView {
@@ -218,6 +221,7 @@ impl Default for ChatView {
             fed: f64::NEG_INFINITY,
             dock: 0.0,
             note: None,
+            away: None,
         }
     }
 }
@@ -228,6 +232,18 @@ fn motion(ctx: &egui::Context) -> bool {
 }
 
 impl ChatView {
+    /// The files of the conversation are on another computer.
+    pub fn read_from(&mut self, far: Arc<dyn FarFiles>) {
+        self.images.far = Some(Arc::clone(&far));
+        self.files.far = Some(far);
+    }
+
+    /// Why nothing reaches the agent now, if so. The conversation can be read
+    /// and written on meanwhile.
+    pub fn set_away(&mut self, away: Option<String>) {
+        self.away = away;
+    }
+
     /// Draws the chat into the whole of `ui`.
     pub fn show(
         &mut self,
@@ -265,6 +281,7 @@ impl ChatView {
             serial: self.serial,
             now,
             active: context.active,
+            away: self.away.as_deref(),
             feed: now - self.fed >= TEXT_INTERVAL.as_secs_f64() * 0.9,
             fed: false,
             unfed: false,
@@ -707,6 +724,11 @@ impl ChatView {
     /// How many images the message has.
     pub(crate) fn image_count(&self) -> usize {
         self.composer.image_count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn page_failure(&self, page: &Path) -> Option<&'static str> {
+        self.pages.get(page).copied()
     }
 
     /// Says in the place of the page `path` why it did not open.

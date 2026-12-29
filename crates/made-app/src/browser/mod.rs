@@ -23,6 +23,7 @@ use made_platform::browser_endpoint::Tool;
 use made_platform::browser_folder::Folder;
 use made_platform::{AppPaths, PlatformFamily};
 use made_remote::browser_link::{BrowserInfo, Door, PanelLink};
+use made_remote::protocol::RemotePath;
 use serde_json::{json, Value};
 use tungstenite::protocol::Role;
 use tungstenite::{Message, WebSocket};
@@ -44,7 +45,7 @@ mod view;
 mod viewport;
 
 pub use address::normalize_address;
-use address::{opened_again, page_address};
+use address::{opened_again, page_address, server_page_address};
 pub(crate) use address::{page_kind, PageKind};
 #[cfg(test)]
 pub(crate) use feedback::tests::two_elements;
@@ -688,8 +689,16 @@ impl PaneBrowser {
     /// Open the page or other file `path` of `folder` beside the agent, which nothing
     /// but the user's own choice in the conversation does. `Err` tells why not.
     pub(crate) fn open_page(&mut self, path: &Path, folder: &Path) -> Result<(), &'static str> {
+        self.open_address(page_address(path, folder)?)
+    }
+
+    /// The same for a page of the tab's server, which was found there.
+    pub(crate) fn open_server_page(&mut self, path: &RemotePath) -> Result<(), &'static str> {
+        self.open_address(server_page_address(path))
+    }
+
+    fn open_address(&mut self, address: String) -> Result<(), &'static str> {
         const NONE: &str = "There is no browser for the page";
-        let address = page_address(path, folder)?;
         let (pool, tab) = self.joined.as_ref().ok_or(NONE)?;
         let browser = pool.obtain(*tab).map_err(|_| NONE)?;
         browser.task(Task::Open(address));

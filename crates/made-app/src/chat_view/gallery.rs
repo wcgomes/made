@@ -19,11 +19,11 @@ use made_chat::{
 };
 
 use super::escape::one_line;
-use super::files::{things_of, FileLook, Thing, Watch};
+use super::files::{things_of, Thing, Watch};
 use super::images::Look;
 use super::item::{
     faint_icon, file_name, image_name, near, page_words, paint_dashed, row_button, two_lines_in,
-    Cx, GONE,
+    Cx, REFUSED,
 };
 use super::kit::{self, icon_button};
 use super::search::show_older;
@@ -589,10 +589,11 @@ fn show_image(ui: &mut Ui, image: &Image, rect: Rect, id: Id, cx: &mut Cx<'_>) -
     let radius = CornerRadius::same(12);
     let name = image_name(image).unwrap_or_else(|| "Image".to_owned());
     let mut look = cx.image(&image.source, true);
-    let gone = match &image.source {
-        ImageSource::File(path) => cx.files.look(path, cx.now) == FileLook::Gone,
-        _ => false,
+    let missing = match &image.source {
+        ImageSource::File(path) => cx.files.look(path, cx.now).missing(),
+        _ => None,
     };
+    let gone = missing.is_some();
     if gone {
         look = Look::Missing;
     }
@@ -635,7 +636,7 @@ fn show_image(ui: &mut Ui, image: &Image, rect: Rect, id: Id, cx: &mut Cx<'_>) -
                 LineIcon::Image,
                 theme::TEXT_DISABLED,
             );
-            let why = if gone { GONE } else { "Cannot be shown" };
+            let why = missing.unwrap_or(REFUSED);
             words(ui, why, theme::WARNING);
         }
         Look::Unasked => {
@@ -766,7 +767,8 @@ fn show_file(
 ) -> bool {
     let name = file_name(path);
     let look = cx.files.look(path, cx.now);
-    let gone = look == FileLook::Gone;
+    let missing = look.missing();
+    let gone = missing.is_some();
     let icon = egui::pos2(rect.left() + 23.0, rect.center().y);
     if gone {
         paint_dashed(ui, rect);
@@ -802,8 +804,8 @@ fn show_file(
     let left = egui::pos2(rect.left() + 46.0, rect.center().y);
     let room = end - 4.0 - left.x;
     let failed = cx.pages.get(path).copied();
-    let (below, colors) = match (gone, failed) {
-        (true, _) => (GONE.to_owned(), [theme::TEXT_SECONDARY, theme::WARNING]),
+    let (below, colors) = match (missing, failed) {
+        (Some(why), _) => (why.to_owned(), [theme::TEXT_SECONDARY, theme::WARNING]),
         (_, Some(why)) => (why.to_owned(), [theme::TEXT_PRIMARY, theme::WARNING]),
         _ => (
             page_words(kind, look),

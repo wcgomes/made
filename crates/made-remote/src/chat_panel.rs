@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -137,18 +137,12 @@ impl ChatPanel {
     /// Ask the server. The window is woken when the answer is there; it also
     /// comes after a lost connection returned.
     pub fn ask(&self, question: Question) -> Receiver<Answer> {
-        let (sender, answer) = mpsc::channel();
-        let mut state = self.inner.state();
-        state.questions += 1;
-        let id = state.questions;
-        if state.greeted {
-            state.say(&ToHost::Ask {
-                id,
-                question: question.clone(),
-            });
-        }
-        state.asked.insert(id, (question, sender));
-        answer
+        self.inner.ask(question)
+    }
+
+    /// For questions from another thread.
+    pub fn asker(&self) -> Asker {
+        Asker(Arc::downgrade(&self.inner))
     }
 
     /// Whether the last connection ended because more had happened than the
@@ -172,6 +166,19 @@ impl ChatPanel {
             current.end();
         }
         self.inner.changed.notify_all();
+    }
+}
+
+/// Asks the server from another thread, for as long as the tab has the panel.
+#[derive(Clone)]
+pub struct Asker(Weak<Inner>);
+
+impl Asker {
+    /// The answer, once it is there. `None` when the tab has closed or the
+    /// session on the server is gone.
+    pub fn ask(&self, question: Question) -> Option<Answer> {
+        let answer = self.0.upgrade()?.ask(question);
+        answer.recv().ok()
     }
 }
 
@@ -233,6 +240,21 @@ impl State {
 }
 
 impl Inner {
+    fn ask(&self, question: Question) -> Receiver<Answer> {
+        let (sender, answer) = mpsc::channel();
+        let mut state = self.state();
+        state.questions += 1;
+        let id = state.questions;
+        if state.greeted {
+            state.say(&ToHost::Ask {
+                id,
+                question: question.clone(),
+            });
+        }
+        state.asked.insert(id, (question, sender));
+        answer
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -409,7 +431,10 @@ impl Inner {
                 drop(state);
                 self.changed.notify_all();
             }
-            ToPanel::Answer { id, answer } => {
+            ToPanel::Answer { id, mut answer } => {
+                if let Answer::Piece(Some(piece)) = &mut answer {
+                    piece.bytes = data.to_vec();
+                }
                 if let Some((_, sender)) = state.asked.remove(&id) {
                     let _ = sender.send(answer);
                 }

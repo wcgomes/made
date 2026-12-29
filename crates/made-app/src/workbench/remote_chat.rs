@@ -4,22 +4,28 @@
 //! what needs one waits for it with the next frames, never the window.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Path, PathBuf, MAIN_SEPARATOR};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use made_chat::{ChatError, ConversationId, OptionKind, Reason, ValueId};
-use made_remote::chat_link::{self, Answer, ChildChange, Place, Question, Spec};
-use made_remote::chat_panel::ChatPanel;
+use made_explorer::media::MEDIA_SIZE_LIMIT;
+use made_remote::chat_link::{
+    self, Answer, ChildChange, FileSeen, Place, Question, Spec, MAX_LOOKS,
+};
+use made_remote::chat_panel::{Asker, ChatPanel};
 use made_remote::protocol::{Capabilities, Operation, RemotePath, TabCapability};
 use made_remote::supervisor::LEAVE_PROGRAM_MODES;
 
 use super::chat::{Ask, Link, Then};
-use super::{RemotePhase, RemoteTab, Workbench};
+use super::{LeftSurface, RemoteOpenAs, RemotePhase, RemoteTab, Workbench};
+use crate::browser::page_kind;
+use crate::chat_view::{FarFiles, FileLook};
 use crate::folder_trust::Coverage;
 use crate::integrations::ChatDecl;
 use crate::remote_session::{SessionOpen, SshFailureClass};
+use crate::rendered_view::DocMode;
 use crate::sanitize::sanitize_display;
 use crate::tab_mode::{Claim, Ended, TabMode};
 use crate::terminal_view::TerminalPane;
@@ -49,6 +55,85 @@ pub(super) struct RemoteChat {
     starting: Option<Receiver<Answer>>,
     /// The size of the terminal while there is none.
     size: Option<(u16, u16)>,
+    files: Option<Arc<ServerFiles>>,
+    /// The files that were asked for, and for what.
+    finding: Option<(String, Receiver<Answer>)>,
+    /// The page that the user wants to open, as the conversation has it.
+    page: Option<(PathBuf, Receiver<Answer>)>,
+}
+
+/// The files of the server that the conversation shows.
+struct ServerFiles {
+    asker: Asker,
+    /// The folder of the explorer. Nothing outside of it is read.
+    root: Mutex<RemotePath>,
+}
+
+impl ServerFiles {
+    fn root(&self) -> MutexGuard<'_, RemotePath> {
+        self.root.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl FarFiles for ServerFiles {
+    fn look(&self, paths: &[PathBuf]) -> Option<Vec<FileLook>> {
+        let root = self.root().clone();
+        let known: Vec<_> = paths.iter().map(|path| server_file(path)).collect();
+        let asked: Vec<_> = known.iter().flatten().cloned().collect();
+        let mut seen = Vec::with_capacity(asked.len());
+        for paths in asked.chunks(MAX_LOOKS) {
+            let question = Question::Looks {
+                root: root.clone(),
+                paths: paths.to_vec(),
+            };
+            match self.asker.ask(question)? {
+                Answer::Looks(looks) if looks.len() == paths.len() => seen.extend(looks),
+                _ => return None,
+            }
+        }
+        let mut seen = seen.into_iter();
+        let looks = known
+            .iter()
+            .map(|path| match path.as_ref().and_then(|_| seen.next()) {
+                Some(FileSeen::Here { size, modified, .. }) => {
+                    let written = modified.map(|at| UNIX_EPOCH + Duration::from_millis(at));
+                    FileLook::Here(size, written)
+                }
+                Some(FileSeen::Gone) => FileLook::Gone,
+                Some(FileSeen::Refused) | None => FileLook::Refused,
+            });
+        Some(looks.collect())
+    }
+
+    fn read(&self, path: &Path) -> Option<Vec<u8>> {
+        let (root, path) = (self.root().clone(), server_file(path)?);
+        let mut whole = Vec::new();
+        let mut first = None;
+        loop {
+            let question = Question::Piece {
+                root: root.clone(),
+                path: path.clone(),
+                offset: whole.len() as u64,
+            };
+            let Answer::Piece(Some(piece)) = self.asker.ask(question)? else {
+                return None;
+            };
+            // It was written meanwhile when it has another size.
+            let size = *first.get_or_insert(piece.size);
+            let ends = piece.bytes.is_empty();
+            whole.extend(piece.bytes);
+            let large = size > MEDIA_SIZE_LIMIT || whole.len() as u64 > size;
+            if size != piece.size || large {
+                return None;
+            }
+            if whole.len() as u64 == size {
+                return Some(whole);
+            }
+            if ends {
+                return None;
+            }
+        }
+    }
 }
 
 struct PlaceAsked {
@@ -65,6 +150,22 @@ pub(super) fn shown_path(path: &RemotePath) -> PathBuf {
 /// And back.
 pub(super) fn server_path(path: &Path) -> Option<RemotePath> {
     RemotePath::new(path.to_str()?).ok()
+}
+
+/// The same for a file as the conversation names it, which may lead through
+/// `..` and, once joined to its folder here, have the separators of this
+/// computer.
+fn server_file(path: &Path) -> Option<RemotePath> {
+    let path = path.to_str()?.replace(MAIN_SEPARATOR, "/");
+    let mut parts = Vec::new();
+    for part in path.strip_prefix('/')?.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => drop(parts.pop()),
+            part => parts.push(part),
+        }
+    }
+    RemotePath::new(format!("/{}", parts.join("/"))).ok()
 }
 
 impl RemoteChat {
@@ -187,6 +288,30 @@ impl Workbench {
         } else {
             format!("Connecting to {server} again. The agent goes on there.")
         })
+    }
+
+    /// Whether a question or failure of the connection has the tab. The chat
+    /// can be read without one.
+    pub(crate) fn server_card_shows(&self) -> bool {
+        let reads = self.is_outside_terminal();
+        self.remote_needs_consent()
+            || self.remote_needs_update()
+            || self.remote_needs_host_approval()
+            || self.remote_auth().is_some()
+            || (self.remote_can_reconnect() && !reads)
+    }
+
+    /// The connection of a tab whose chat never opened has failed.
+    pub(super) fn never_reached_server(&self) -> bool {
+        self.remote.as_ref().is_some_and(|remote| {
+            !remote.attached_once && matches!(remote.phase, RemotePhase::Failed)
+        })
+    }
+
+    /// The chat stays without its connection, which only the user can have
+    /// back now.
+    pub(super) fn waits_for_reconnect(&self) -> bool {
+        self.is_outside_terminal() && self.remote_can_reconnect() && !self.chat_session_is_gone()
     }
 
     pub(super) fn server_name(&self) -> String {
@@ -479,6 +604,137 @@ impl Workbench {
         })
     }
 
+    /// Where the view of the conversation reads its files.
+    pub(super) fn server_files(&mut self) -> Option<Arc<dyn FarFiles>> {
+        let remote = self.remote.as_mut()?;
+        let root = remote.workspace.root();
+        let files = match &remote.chat.files {
+            Some(files) => files,
+            None => {
+                let asker = remote.chat.panel.as_ref()?.asker();
+                let root = Mutex::new(root.clone());
+                remote
+                    .chat
+                    .files
+                    .insert(Arc::new(ServerFiles { asker, root }))
+            }
+        };
+        let mut known = files.root();
+        if *known != *root {
+            known.clone_from(root);
+        }
+        drop(known);
+        Some(Arc::clone(files) as _)
+    }
+
+    /// Show a file of the server that the conversation names.
+    pub(super) fn open_server_file(&mut self, folder: &Path, path: &Path, line: Option<u32>) {
+        if let Some(away) = self.chat_away() {
+            return self.set_notice(away);
+        }
+        let path = server_file(&folder.join(path));
+        let root = self.remote.as_ref().map(|remote| &remote.workspace);
+        let Some(path) = path.filter(|path| root.is_some_and(|root| root.opens(path))) else {
+            return self.set_notice(crate::explorer_view::LINK_OUTSIDE_FOLDER);
+        };
+        let opened = self.open_remote_files(vec![RemoteOpenAs {
+            path: path.clone(),
+            mode: match line {
+                Some(_) => DocMode::Source,
+                None => DocMode::Rendered,
+            },
+            anchor: None,
+        }]);
+        if !opened {
+            return;
+        }
+        // Another one that has unsaved edits stays until the user answers.
+        let file = self.remote_file.as_mut();
+        if let Some((file, line)) = file.filter(|file| file.path() == &path).zip(line) {
+            file.go_to_line(line as usize);
+        }
+        self.set_left_surface(LeftSurface::Preview);
+        self.remote_preview_focus_pending = true;
+        self.wake.wake();
+    }
+
+    /// Ask the server for a page that the user wants to see in the browser. It
+    /// must be a file inside the folder of the agent once links are followed.
+    pub(super) fn look_for_server_page(&mut self, folder: &Path, page: PathBuf) {
+        let away = self.chat_away();
+        let paths = server_path(folder).zip(server_file(&folder.join(&page)));
+        let Some(chat) = self.server_chat() else {
+            return;
+        };
+        let panel = chat.panel.as_ref().filter(|_| away.is_none());
+        let Some(((root, path), panel)) = paths.zip(panel) else {
+            return self.page_failed(page, "The page is missing or cannot be read");
+        };
+        let paths = vec![path];
+        chat.page = Some((page, panel.ask(Question::Looks { root, paths })));
+    }
+
+    fn open_found_page(&mut self) {
+        let Some(chat) = self.server_chat() else {
+            return;
+        };
+        let Some((_, answer)) = &chat.page else {
+            return;
+        };
+        let answer = match answer.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            answer => answer.ok(),
+        };
+        let Some((page, _)) = chat.page.take() else {
+            return;
+        };
+        let seen = match answer {
+            Some(Answer::Looks(seen)) => seen.into_iter().next(),
+            _ => None,
+        };
+        let opened = match seen {
+            Some(FileSeen::Here { path, .. }) if page_kind(&shown_path(&path)).is_some() => {
+                self.browser.open_server_page(&path)
+            }
+            Some(FileSeen::Here { .. }) => Err("The browser does not show files of this kind"),
+            Some(FileSeen::Refused) => Err("The page is outside the agent's folder"),
+            Some(FileSeen::Gone) | None => Err("The page is missing or cannot be read"),
+        };
+        if let Err(why) = opened {
+            self.page_failed(page, why);
+        }
+        self.wake.wake();
+    }
+
+    /// Ask for the files of the server that match what was typed after `@`.
+    pub(super) fn find_server_files(&mut self, folder: &Path, query: String) {
+        let Some(chat) = self.server_chat() else {
+            return;
+        };
+        let panel = chat.panel.as_ref().filter(|panel| panel.is_connected());
+        if let Some((panel, folder)) = panel.zip(server_path(folder)) {
+            let question = Question::Files {
+                folder,
+                query: query.as_str().into(),
+            };
+            chat.finding = Some((query, panel.ask(question)));
+        }
+    }
+
+    /// What it answered, with the question.
+    pub(super) fn found_server_files(&mut self) -> Option<(String, Vec<PathBuf>)> {
+        let chat = self.server_chat()?;
+        let answer = match chat.finding.as_ref()?.1.try_recv() {
+            Err(TryRecvError::Empty) => return None,
+            answer => answer.ok(),
+        };
+        let (query, _) = chat.finding.take()?;
+        match answer? {
+            Answer::Files(files) => Some((query, files.into_iter().map(PathBuf::from).collect())),
+            _ => None,
+        }
+    }
+
     /// Go on with what waited for the server.
     pub(super) fn step_server_chat(&mut self, now: Instant) {
         let Some(chat) = self.server_chat() else {
@@ -512,6 +768,7 @@ impl Workbench {
         self.learn_coverage();
         self.switch_when_known();
         self.leave_missing_chat();
+        self.open_found_page();
     }
 
     /// The tab opened for a chat that the server turned out not to have: open

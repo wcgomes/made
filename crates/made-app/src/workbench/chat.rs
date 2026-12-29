@@ -170,6 +170,8 @@ pub enum Reply {
     ShowTerminal,
     /// The agent asked in its own interface, which is behind the chat.
     AnswerThere,
+    /// The connection to the server.
+    Reconnect,
     /// The switch button.
     Toggle,
 }
@@ -291,6 +293,16 @@ impl Chat {
         folder.current().cloned()
     }
 
+    #[cfg(test)]
+    pub(super) fn found_files(&self) -> (&str, &[PathBuf]) {
+        (&self.files_for, &self.files)
+    }
+
+    #[cfg(test)]
+    pub(super) fn page_failure(&self, page: &Path) -> Option<&'static str> {
+        self.view.page_failure(page)
+    }
+
     fn id(&self) -> Option<String> {
         let id = self.conversation.id().map(|id| id.as_str().to_owned());
         id.or_else(|| self.wanted.clone())
@@ -384,6 +396,7 @@ fn needs_agent_now(intent: &ChatIntent) -> bool {
     matches!(
         intent,
         ChatIntent::Stop
+            | ChatIntent::SendQueued(_)
             | ChatIntent::Answer { .. }
             | ChatIntent::SetOption { .. }
             | ChatIntent::StopTask(_)
@@ -2057,7 +2070,7 @@ impl Workbench {
         // The chat that takes over stays as it is.
         let ending =
             matches!(self.modes.step, Some(Step::Ending { to, .. }) if to != self.modes.mode);
-        if self.chat_entry().is_none() {
+        if self.chat_entry().is_none() || self.never_reached_server() {
             return Content::Terminal;
         }
         if self.modes.still.is_some() {
@@ -2082,6 +2095,17 @@ impl Workbench {
         let label = self.agent_label();
         if let Some(ask) = &self.modes.ask {
             return Some(self.ask_card(ask, label));
+        }
+        if self.waits_for_reconnect() {
+            let server = self.server_name();
+            return Some(TabCard {
+                title: format!("The connection to {server} is lost"),
+                lines: vec![format!(
+                    "{label} goes on there. Messages wait here until Made is connected again."
+                )],
+                actions: vec![(Reply::Reconnect, "Reconnect")],
+                place: CardPlace::Foot,
+            });
         }
         if let Some(reason) = &self.modes.failure {
             let mut actions = vec![
@@ -2225,6 +2249,9 @@ impl Workbench {
         let ask = self.modes.ask.take();
         match reply {
             Reply::Toggle => self.request_switch(),
+            Reply::Reconnect => {
+                self.reconnect_remote();
+            }
             Reply::AnswerThere => {
                 if self.modes.behind && self.modes.step.is_none() {
                     self.show_what_is_behind();
@@ -2570,9 +2597,12 @@ impl Workbench {
     }
 
     fn open_chat_file(&mut self, path: &Path, line: Option<u32>) {
-        let Some(folder) = self.chat_directory() else {
+        let Some(folder) = self.chat_directory().map(Path::to_path_buf) else {
             return;
         };
+        if self.remote.is_some() {
+            return self.open_server_file(&folder, path, line);
+        }
         let path = folder.join(path);
         let Some(explorer) = self.explorer.as_mut() else {
             return self.set_notice("The file view is not available in this tab.");
@@ -2589,6 +2619,9 @@ impl Workbench {
         if let ImageSource::File(path) = &image.source {
             return self.open_chat_file(path.as_path(), None);
         }
+        if self.remote.is_some() {
+            return self.set_notice("An image without a file cannot be shown larger on a server.");
+        }
         let Some(explorer) = self.explorer.as_mut() else {
             return self.set_notice("The file view is not available in this tab.");
         };
@@ -2603,11 +2636,20 @@ impl Workbench {
         };
         // The browser of this conversation, also when it has just begun.
         self.sync_browser();
+        if self.remote.is_some() {
+            return self.look_for_server_page(&folder, path);
+        }
         let opened = self.browser.open_page(&folder.join(&path), &folder);
-        if let (Err(why), Some(chat)) = (opened, self.modes.chat.as_mut()) {
-            chat.view.page_failed(path, why);
+        if let Err(why) = opened {
+            self.page_failed(path, why);
         }
         self.wake.wake();
+    }
+
+    pub(super) fn page_failed(&mut self, path: PathBuf, why: &'static str) {
+        if let Some(chat) = self.modes.chat.as_mut() {
+            chat.view.page_failed(path, why);
+        }
     }
 
     /// Load the image at `address`, which the user asked for, on a thread.
@@ -2674,6 +2716,9 @@ impl Workbench {
         let Some(folder) = self.chat_directory().map(Path::to_path_buf) else {
             return;
         };
+        if self.remote.is_some() {
+            return self.find_server_files(&folder, query);
+        }
         let wake = self.wake.clone();
         let Some(chat) = self.modes.chat.as_mut() else {
             return;
@@ -2692,12 +2737,17 @@ impl Workbench {
 
     /// Take what the file search has ready, and the images that arrived.
     fn take_chat_files(&mut self) {
+        let found = self.found_server_files();
         let Some(chat) = self.modes.chat.as_mut() else {
             return;
         };
         if let Some(found) = chat.finder.as_ref().and_then(Finder::take) {
             chat.files = found.files;
             chat.files_for = found.query;
+        }
+        if let Some((query, files)) = found {
+            chat.files = files;
+            chat.files_for = query;
         }
         let mut notice = None;
         let view = &mut chat.view;
@@ -2727,6 +2777,8 @@ impl Workbench {
     /// anything else by its name.
     fn attach_to_chat(&mut self, paths: Vec<PathBuf>) {
         let wake = self.wake.clone();
+        let server = self.remote.as_ref().map(|_| self.server_name());
+        let mut unread = false;
         let Some(chat) = self.modes.chat.as_mut() else {
             return;
         };
@@ -2739,9 +2791,19 @@ impl Workbench {
             });
             match kind {
                 Some(kind) => images.push((path, kind)),
+                // Its agent has no such file.
+                None if server.is_some() => unread = true,
                 None => chat.view.insert_file(path),
             }
         }
+        if let Some(server) = server.filter(|_| unread) {
+            self.set_notice(format!(
+                "The agent works on {server} and cannot read files of this computer."
+            ));
+        }
+        let Some(chat) = self.modes.chat.as_mut() else {
+            return;
+        };
         let Some(limits) = limits.filter(|_| !images.is_empty()) else {
             return;
         };
@@ -2851,9 +2913,15 @@ impl Workbench {
             _ => "Image #",
         };
         let branch = self.branch_of(&folder.to_string_lossy());
+        let away = self.chat_away();
+        let far = self.server_files();
         let Some(chat) = self.modes.chat.as_mut() else {
             return;
         };
+        if let Some(far) = far {
+            chat.view.read_from(far);
+        }
+        chat.view.set_away(away);
         let intents = chat.view.show(
             ui,
             &chat.conversation,
@@ -2886,7 +2954,11 @@ impl Workbench {
 
     pub(super) fn show_artifacts(&mut self, ui: &egui::Ui, rect: egui::Rect, id: egui::Id) {
         let active = self.visible && self.modes.ask.is_none();
+        let far = self.server_files();
         if let Some(chat) = self.modes.chat.as_mut() {
+            if let Some(far) = far {
+                chat.view.read_from(far);
+            }
             chat.view.show_artifacts(ui, rect, id, active);
         }
     }

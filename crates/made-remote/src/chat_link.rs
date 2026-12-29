@@ -23,6 +23,8 @@ use crate::protocol::RemotePath;
 pub const VERSION: u32 = 1;
 /// Most files of one [`Question::Looks`].
 pub const MAX_LOOKS: usize = 128;
+/// Bytes of one [`Question::Piece`].
+pub const PIECE: usize = 1024 * 1024;
 
 /// Most bytes of one event or action, images included.
 const MAX_CONTENT: usize = 256 * 1024 * 1024;
@@ -148,6 +150,13 @@ pub enum Question {
         root: RemotePath,
         paths: Vec<RemotePath>,
     },
+    /// Up to [`PIECE`] bytes from `offset` of a file below `root`, for an image
+    /// that the conversation shows.
+    Piece {
+        root: RemotePath,
+        path: RemotePath,
+        offset: u64,
+    },
     /// Not a question alone: change the program in the tab's terminal. It is
     /// answered when that is done, and is done once however often it is asked.
     Change(ChildChange),
@@ -179,6 +188,8 @@ pub enum Answer {
     Files(Vec<String>),
     /// In the order in which they were asked for.
     Looks(Vec<FileSeen>),
+    /// `None` for what cannot be read.
+    Piece(Option<Piece>),
     /// The permission mode in which the program ended, where its agent records
     /// that. An error when it did not start.
     Changed(Result<Option<ValueId>, ()>),
@@ -191,9 +202,20 @@ impl std::fmt::Debug for Answer {
             Self::Place(_) => f.write_str("Place"),
             Self::Files(files) => write!(f, "Files(<{}>)", files.len()),
             Self::Looks(files) => write!(f, "Looks(<{}>)", files.len()),
+            Self::Piece(piece) => write!(f, "Piece({})", piece.is_some()),
             Self::Changed(changed) => write!(f, "Changed({})", changed.is_ok()),
         }
     }
+}
+
+/// A part of a file.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Piece {
+    /// Of the whole file.
+    pub size: u64,
+    /// It goes after the message, as it is.
+    #[serde(skip)]
+    pub bytes: Vec<u8>,
 }
 
 /// What the server tells of a file.

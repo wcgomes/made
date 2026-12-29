@@ -7,13 +7,14 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use eframe::egui;
 use made_chat::{FileChangeKind, Image, ImageSource, Item, ItemId, ItemKind, ItemState};
 use made_explorer::media::{classify, MediaKind};
 
-use super::item::{leads_to, target};
+use super::item::{leads_to, target, GONE, REFUSED};
 use crate::browser::{page_kind, PageKind};
 use crate::rendered_images::{data_address_bytes, Named};
 use crate::rendered_view::document::Document;
@@ -153,14 +154,25 @@ impl Watch {
 
 /// What is known of a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum FileLook {
+pub enum FileLook {
     Waiting,
     Gone,
+    /// Made may not read it.
+    Refused,
     /// Its size, and when it was written.
     Here(u64, Option<SystemTime>),
 }
 
 impl FileLook {
+    /// What is said in the place of a file that cannot be had.
+    pub(super) fn missing(self) -> Option<&'static str> {
+        match self {
+            Self::Gone => Some(GONE),
+            Self::Refused => Some(REFUSED),
+            Self::Waiting | Self::Here(..) => None,
+        }
+    }
+
     /// Looks at the disk, so never on the thread of the window.
     pub(super) fn of(path: &Path) -> Self {
         match std::fs::metadata(path) {
@@ -170,9 +182,20 @@ impl FileLook {
     }
 }
 
+/// The files of a conversation on another computer. Its functions wait for the
+/// answer, on threads for that, and return `None` when none comes.
+pub trait FarFiles: Send + Sync {
+    /// In the order of `paths`.
+    fn look(&self, paths: &[PathBuf]) -> Option<Vec<FileLook>>;
+    /// The content of an image.
+    fn read(&self, path: &Path) -> Option<Vec<u8>>;
+}
+
 /// The files that were looked for.
 #[derive(Default)]
 pub(super) struct Files {
+    /// Where they are, when that is not here.
+    pub(super) far: Option<Arc<dyn FarFiles>>,
     known: HashMap<PathBuf, (FileLook, f64)>,
     wanted: Vec<(PathBuf, FileLook)>,
     running: Option<Receiver<Vec<(PathBuf, FileLook)>>>,
@@ -212,10 +235,12 @@ impl Files {
                 }
                 Err(TryRecvError::Disconnected) => self.running = None,
                 Err(TryRecvError::Empty) => {
-                    if self
-                        .wanted
-                        .iter()
-                        .any(|(_, look)| *look == FileLook::Waiting)
+                    // An answer from far away wakes the window by itself.
+                    if self.far.is_none()
+                        && self
+                            .wanted
+                            .iter()
+                            .any(|(_, look)| *look == FileLook::Waiting)
                     {
                         ctx.request_repaint_after(Duration::from_millis(100));
                     }
@@ -228,16 +253,17 @@ impl Files {
         let wanted = std::mem::take(&mut self.wanted);
         let (sender, found) = mpsc::channel();
         let wake = crate::wake::ambient();
+        let far = self.far.clone();
         let started = std::thread::Builder::new()
             .name("made-chat-files".to_owned())
             .spawn(move || {
-                let mut changed = false;
-                let looks = wanted.into_iter().map(|(path, before)| {
-                    let look = FileLook::of(&path);
-                    changed |= look != before;
-                    (path, look)
-                });
-                let looks: Vec<_> = looks.collect();
+                let (paths, before): (Vec<_>, Vec<_>) = wanted.into_iter().unzip();
+                let looks = match far {
+                    Some(far) => far.look(&paths).unwrap_or_else(|| before.clone()),
+                    None => paths.iter().map(|path| FileLook::of(path)).collect(),
+                };
+                let changed = looks != before;
+                let looks: Vec<_> = paths.into_iter().zip(looks).collect();
                 // The chat may be gone already.
                 let _ = sender.send(looks);
                 // An idle window stays idle when nothing is new.

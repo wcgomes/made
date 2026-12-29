@@ -7,6 +7,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -20,12 +21,13 @@ use made_chat::{
 use crate::chat_agents::ChatAgent;
 use crate::chat_files::FolderFiles;
 use crate::chat_link::{
-    Answer, Arriving, ChildChange, FileSeen, HostLink, Packed, Place, Question, Spec, ToHost,
-    ToPanel, MAX_LOOKS,
+    Answer, Arriving, ChildChange, FileSeen, HostLink, Packed, Piece, Place, Question, Spec,
+    ToHost, ToPanel, MAX_LOOKS, PIECE,
 };
 use crate::filesystem::{native, remote};
 use crate::folder_trust::Coverage;
 use crate::protocol::RemotePath;
+use made_explorer::media::MEDIA_SIZE_LIMIT;
 use made_explorer::paths::{PathError, PathGuard};
 use made_terminal::Wake;
 
@@ -696,8 +698,12 @@ impl Inner {
         drop(state);
         let (host, link) = (Arc::clone(self), link.clone());
         let started = spawn("made-chat-question", move || {
-            let answer = host.answer(question);
-            link.send(&ToPanel::Answer { id, answer });
+            let mut answer = host.answer(question);
+            let bytes = match &mut answer {
+                Answer::Piece(Some(piece)) => std::mem::take(&mut piece.bytes),
+                _ => Vec::new(),
+            };
+            link.send_data(&ToPanel::Answer { id, answer }, &[&bytes]);
             host.state().questions -= 1;
             host.changed.notify_all();
         });
@@ -720,6 +726,9 @@ impl Inner {
             Question::Looks { root, paths } => {
                 let refused = || vec![FileSeen::Refused; paths.len().min(MAX_LOOKS)];
                 Answer::Looks(Self::looks(&root, &paths).unwrap_or_else(refused))
+            }
+            Question::Piece { root, path, offset } => {
+                Answer::Piece(Self::piece(&root, &path, offset))
             }
             Question::Files { folder, query } => {
                 let Ok(folder) = native(&folder) else {
@@ -761,6 +770,20 @@ impl Inner {
             }
         };
         Some(paths.iter().take(MAX_LOOKS).map(look).collect())
+    }
+
+    fn piece(root: &RemotePath, path: &RemotePath, offset: u64) -> Option<Piece> {
+        let guard = PathGuard::new(native(root).ok()?).ok()?;
+        let path = guard.resolve_existing(native(path).ok()?).ok()?;
+        let mut file = made_platform::open_regular_nonblocking(&path).ok()?;
+        let size = file.metadata().ok()?.len();
+        if size > MEDIA_SIZE_LIMIT {
+            return None;
+        }
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        let mut bytes = Vec::new();
+        file.take(PIECE as u64).read_to_end(&mut bytes).ok()?;
+        Some(Piece { size, bytes })
     }
 
     fn place(&self, asked: &RemotePath, conversation: Option<&str>) -> Place {
