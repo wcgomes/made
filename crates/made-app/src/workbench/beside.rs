@@ -88,7 +88,8 @@ impl Workbench {
                 due: true,
                 worked: works,
                 unread: false,
-                runs: false,
+                // As the chat knew it, until it is looked at.
+                runs: std::mem::take(&mut self.modes.ran_behind),
             });
         }
         let server = self.is_remote();

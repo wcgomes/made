@@ -82,6 +82,8 @@ pub(crate) struct Modes {
     pub(super) still: Option<TerminalPane>,
     /// The artifacts of the conversation in the terminal.
     pub(super) beside: Option<super::beside::Beside>,
+    /// The interface that came back on screen ran something in the background.
+    pub(super) ran_behind: bool,
     step: Option<Step>,
     pub(super) ask: Option<Ask>,
     /// Why the terminal did not open after a switch.
@@ -452,6 +454,7 @@ impl Modes {
             chat: None,
             still: None,
             beside: None,
+            ran_behind: false,
             step: None,
             ask: None,
             failure: None,
@@ -1644,6 +1647,8 @@ impl Workbench {
 
     /// Show the interface again that worked behind the chat.
     fn show_what_is_behind(&mut self) {
+        let ran = self.background_tasks().next().is_some();
+        self.modes.ran_behind = ran;
         self.keep_name();
         self.close_connection();
         let mut note = None;

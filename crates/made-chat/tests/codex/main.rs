@@ -69,8 +69,15 @@ fn an_answer_that_was_stopped_before_is_known_as_stopped() {
         ("completed", Outcome::None),
     ] {
         let (mut chat, page) = Chat::resuming(|_| {});
+        let next = chat.conversation.enqueue(made_chat::Prompt {
+            text: "Next".into(),
+            ..Default::default()
+        });
         chat.answer(&page, json!({ "data": [said(status)] }));
         chat.idle(last);
+        let queued = chat.conversation.queue().iter().map(|one| one.id());
+        assert_eq!(queued.collect::<Vec<_>>(), [next]);
+        assert!(chat.conversation.next_prompt().is_some(), "it is sent");
     }
 }
 

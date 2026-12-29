@@ -933,7 +933,9 @@ impl Conversation {
                 let items = self
                     .items
                     .close(None, completed, |task| is_running(tasks, task));
-                let held = !completed && self.hold_queue();
+                // What was stopped before the conversation opened holds nothing.
+                let opens = matches!(self.activity, Activity::Connecting | Activity::Loading);
+                let held = !completed && !opens && self.hold_queue();
                 Change {
                     items,
                     queue: held,

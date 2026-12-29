@@ -61,6 +61,8 @@ static REPORTED: Mutex<Option<String>> = Mutex::new(None);
 static RECORDED: Mutex<Option<String>> = Mutex::new(None);
 /// The interface runs something in the background.
 static RUNS_BESIDE: AtomicBool = AtomicBool::new(false);
+/// How long it takes to look at the conversation of the terminal.
+static LOOK_TAKES: AtomicU64 = AtomicU64::new(0);
 /// The connection joined a service that was there.
 static JOINS: AtomicBool = AtomicBool::new(false);
 /// What the conversation of the terminal links to.
@@ -102,6 +104,7 @@ fn open(open: Open, events: Sender<Event>, waker: Waker) -> Result<Box<dyn Conne
 
 fn look(open: &Open) -> Option<made_chat::Found> {
     assert!(open.conversation.is_some() && open.folder.is_dir());
+    std::thread::sleep(Duration::from_millis(LOOK_TAKES.load(Ordering::SeqCst)));
     let answer = |name: &&str| {
         let text = made_chat::AnswerText {
             text: format!("[it]({name})").into(),
@@ -2899,6 +2902,17 @@ fn an_idle_interface_with_background_work_is_not_ended() {
     pump(&mut it, 1_800);
     assert!(it.tab(id).terminal().is_some(), "it goes on");
     assert!(it.tab(id).works());
+
+    // To the terminal and back before anything was looked at.
+    LOOK_TAKES.store(3_000, Ordering::SeqCst);
+    it.toggle(id);
+    it.app.settle();
+    assert_eq!(it.tab(id).mode(), TabMode::Terminal);
+    it.toggle(id);
+    it.app.render();
+    along(&it);
+    it.app.settle();
+    assert!(it.tab(id).terminal().is_some(), "it still goes on");
 }
 
 #[test]
