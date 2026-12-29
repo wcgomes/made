@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use app_harness::isolated;
 use made_app::chat_view::ChatIntent;
 use made_app::integrations::PRODUCT;
+use made_app::remote_session::SshPromptClass;
 use made_app::ssh_servers::{ServerMetadata, ServerRegistry, ServerStorage, StorageError};
 use made_app::tab_mode::{TabMode, TabModes};
 use made_app::tui::TerminalTarget;
@@ -28,7 +29,7 @@ use made_app::Workbench;
 use made_chat::{Activity, Earlier, ItemKind, Prompt};
 use made_remote::protocol::RemotePath;
 
-const LIMIT: Duration = Duration::from_secs(120);
+const LIMIT: Duration = Duration::from_secs(60);
 
 struct Memory;
 
@@ -69,7 +70,7 @@ impl Tab {
             TerminalTarget::RemoteOpenCode { authority },
             RemoteStart {
                 resume: None,
-                modes: TabModes::always(TabMode::Chat).on(Some(authority)),
+                modes: TabModes::always(TabMode::Chat),
                 mode: TabMode::Chat,
             },
             Instant::now(),
@@ -84,7 +85,13 @@ impl Tab {
         let started = Instant::now();
         loop {
             self.tab.tick(&self.ctx);
-            if self.tab.remote_needs_host_approval() {
+            let new = matches!(
+                self.tab.remote_auth(),
+                Some(SshPromptClass::UnknownHost { .. })
+            );
+            if new {
+                self.tab.submit_remote_auth(true);
+            } else if self.tab.remote_needs_host_approval() {
                 self.tab.approve_unknown_host();
             } else if self.tab.remote_needs_consent() {
                 self.tab.grant_remote_consent();
@@ -101,7 +108,7 @@ impl Tab {
                 self.tab.conversation(),
                 self.tab.tab_card().map(|card| (card.title, card.lines)),
                 self.tab.mode(),
-                self.tab.remote_detail(),
+                (self.tab.remote_detail(), self.tab.remote_auth()),
             );
             std::thread::sleep(Duration::from_millis(16));
         }
@@ -162,8 +169,13 @@ const COUNT: &str =
 
 #[test]
 #[ignore = "needs a server"]
-fn a_conversation_on_a_server() {
-    if isolated("a_conversation_on_a_server") {
+fn opencode_on_a_server() {
+    isolated("opencode_from_a_private_home");
+}
+
+#[test]
+fn opencode_from_a_private_home() {
+    if std::env::var_os("MADE_TEST_SERVER").is_none() || isolated("opencode_from_a_private_home") {
         return;
     }
     let mut it = Tab::open();
