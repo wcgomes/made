@@ -22,7 +22,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::tools::{asked_effort, called, finish, flag, image, list, string, Ending};
-use crate::look::{Finds, MOST_READ};
+use crate::look::{Finds, Found, MOST_READ};
 use crate::process::start;
 use crate::text::moment;
 use crate::wire::MAX_MESSAGE;
@@ -177,6 +177,20 @@ impl Files {
         Some(pages)
     }
 
+    /// The files and images in the conversation up to the entry `until`.
+    pub(super) fn found(&self, until: Option<&str>) -> Option<Found> {
+        let mut finds = Finds::default();
+        let mut pages = self.conversation(until)?;
+        let end = pages.lines.end;
+        loop {
+            let page = pages.next(self, None);
+            let within = finds.take(page.items);
+            if !page.more || !within || end - pages.lines.end > MOST_READ {
+                return Some(finds.found(within && !page.more));
+            }
+        }
+    }
+
     /// Looks for files and images in the conversation up to the entry `until`,
     /// on a thread of its own: it may be very long.
     pub(super) fn look_back(&self, until: Option<String>, outlet: Outlet) {
@@ -184,22 +198,13 @@ impl Files {
         let started = start("made-chat", {
             let outlet = outlet.clone();
             move || {
-                let mut finds = Finds::default();
-                let Some(mut pages) = files.conversation(until.as_deref()) else {
-                    return finds.tell(&outlet, false);
-                };
-                let end = pages.lines.end;
-                loop {
-                    let page = pages.next(&files, None);
-                    let within = finds.take(page.items);
-                    if !page.more || !within || end - pages.lines.end > MOST_READ {
-                        return finds.tell(&outlet, within && !page.more);
-                    }
-                }
+                let found = files.found(until.as_deref());
+                let found = found.unwrap_or_else(|| Finds::default().found(false));
+                outlet.send(found.event());
             }
         });
         if started.is_err() {
-            Finds::default().tell(&outlet, false);
+            outlet.send(Finds::default().event(false));
         }
     }
 

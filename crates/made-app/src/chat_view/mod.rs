@@ -186,6 +186,8 @@ pub struct ChatView {
     files: Files,
     gallery: Gallery,
     search: Search,
+    /// The place of the panel over something else than the chat.
+    panel: Option<Rect>,
     /// The artifact whose place is wanted and not loaded yet.
     away: Option<(ItemId, Thing)>,
     /// Why a page that the user wanted to open did not.
@@ -217,6 +219,7 @@ impl Default for ChatView {
             files: Files::default(),
             gallery: Gallery::default(),
             search: Search::default(),
+            panel: None,
             away: None,
             pages: HashMap::new(),
             owner: None,
@@ -245,6 +248,55 @@ fn go_back_to(away: &mut Option<(ItemId, Thing)>, thread: &mut Thread, cx: &mut 
         Older::Loading => {}
     }
     *away = Some((item, thing));
+}
+
+/// What the parts of a frame begin with.
+fn frame<'a>(
+    ctx: &'a egui::Context,
+    conversation: &'a Conversation,
+    context: &'a ChatContext<'_>,
+    (images, files, pages): (
+        &'a mut Images,
+        &'a mut Files,
+        &'a mut HashMap<PathBuf, &'static str>,
+    ),
+    intents: &'a mut Vec<ChatIntent>,
+    now: f64,
+) -> Cx<'a> {
+    Cx {
+        ctx,
+        conversation,
+        busy: theme::ACCENT,
+        folder: context.folder,
+        browser: context.browser,
+        mark: context.mark,
+        images,
+        files,
+        pages,
+        intents,
+        serial: 0,
+        now,
+        active: context.active,
+        feed: false,
+        fed: false,
+        unfed: false,
+        stops: Vec::new(),
+        boxes: Vec::new(),
+        owner: None,
+        screen: 0.0,
+        corner: 0.0,
+        corner_width: 0.0,
+        covered: None,
+        places: true,
+        seek: None,
+        sought: None,
+        follow: None,
+        wants: None,
+        note: None,
+        selecting: None,
+        reveal: None,
+        when: None,
+    }
 }
 
 /// Whether anything may move. Made turns motion off with the system.
@@ -276,39 +328,14 @@ impl ChatView {
         let ctx = ui.ctx().clone();
         let corner_width = self.gallery.control_width(ui);
         let corner_width = CORNER.x + corner_width.map_or(0.0, |width| width + 2.0);
-        let mut cx = Cx {
-            ctx: &ctx,
-            conversation,
-            busy: theme::ACCENT,
-            folder: context.folder,
-            browser: context.browser,
-            mark: context.mark,
-            images: &mut self.images,
-            files: &mut self.files,
-            pages: &mut self.pages,
-            intents: &mut intents,
-            serial: self.serial,
-            now,
-            active: context.active,
-            feed: now - self.fed >= TEXT_INTERVAL.as_secs_f64() * 0.9,
-            fed: false,
-            unfed: false,
-            stops: Vec::new(),
-            boxes: Vec::new(),
-            owner: self.owner,
-            screen: rect.height(),
-            corner: rect.top() + CORNER.y,
-            corner_width,
-            covered: None,
-            seek: None,
-            sought: None,
-            follow: None,
-            wants: None,
-            note: None,
-            selecting: None,
-            reveal: None,
-            when: None,
-        };
+        let parts = (&mut self.images, &mut self.files, &mut self.pages);
+        let mut cx = frame(&ctx, conversation, context, parts, &mut intents, now);
+        cx.serial = self.serial;
+        cx.feed = now - self.fed >= TEXT_INTERVAL.as_secs_f64() * 0.9;
+        cx.owner = self.owner;
+        cx.screen = rect.height();
+        cx.corner = rect.top() + CORNER.y;
+        cx.corner_width = corner_width;
         let base = Id::unique(("made-chat", self.serial));
         let field = field_id(self.serial);
         go_back_to(&mut self.away, &mut self.thread, &mut cx);
@@ -559,6 +586,49 @@ impl ChatView {
     /// The panel has the place of the chat and of the controls over it.
     pub(crate) fn is_filled(&self) -> bool {
         self.gallery.fills && self.gallery.is_open()
+    }
+
+    /// Draws only the panel of the artifacts over `rect`, for a conversation
+    /// that something else shows. Returns whether it closed.
+    pub(crate) fn show_panel(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        conversation: &Conversation,
+        context: &ChatContext<'_>,
+        intents: &mut Vec<ChatIntent>,
+    ) -> bool {
+        let ctx = ui.ctx().clone();
+        let now = ui.input(|input| input.time);
+        let parts = (&mut self.images, &mut self.files, &mut self.pages);
+        let mut cx = frame(&ctx, conversation, context, parts, intents, now);
+        cx.serial = self.serial;
+        cx.screen = rect.height();
+        cx.corner = rect.top() + CORNER.y;
+        cx.places = false;
+        self.gallery.update(&mut cx);
+        self.panel = self.gallery.place(rect, rect.bottom(), false, &cx);
+        let Some(panel) = self.panel else {
+            return false;
+        };
+        let base = Id::unique(("made-chat", self.serial));
+        let wish = self.gallery.show(ui, panel, base, &mut cx);
+        cx.files.step(&ctx, now);
+        if wish.is_none() {
+            return false;
+        }
+        self.close_panel();
+        true
+    }
+
+    /// Where the panel was drawn over something else.
+    pub(crate) fn panel(&self) -> Option<Rect> {
+        self.panel
+    }
+
+    pub(crate) fn close_panel(&mut self) {
+        self.gallery.close();
+        self.panel = None;
     }
 
     /// Draws the control of the artifacts into `rect`.

@@ -7,8 +7,9 @@ use serde_json::{json, Value};
 
 use super::content::{self, agent_name, error_text, failure, list, notice, replies, string, REPLY};
 use super::requests;
+use super::server::Server;
 use super::session::{question_id, Ours, Phase, Session};
-use crate::look::Finds;
+use crate::look::{Finds, Found};
 use crate::{
     Event, Item, ItemKind, ItemState, NoticeKind, Task, TaskId, TaskKind, TaskState, Text, ToolUse,
 };
@@ -298,6 +299,42 @@ impl Session {
             }),
         }
     }
+}
+
+/// Looks through a conversation that is not open here.
+pub(super) fn found(server: &mut Server, thread: &str) -> Option<Found> {
+    let place = content::Place {
+        task: None,
+        thread: None,
+    };
+    let mut finds = Finds::default();
+    let mut cursor = Value::Null;
+    for page in 0..LOOK_BACK {
+        let params = json!({
+            "threadId": thread,
+            "limit": PAGE,
+            "sortDirection": "desc",
+            "itemsView": "full",
+            "cursor": cursor,
+        });
+        let answer = match server.ask_more("thread/turns/list", params) {
+            Ok(Some(answer)) => answer,
+            // It does not have the conversation.
+            _ if page == 0 => return None,
+            _ => break,
+        };
+        let turns = list(&answer, "data").iter().rev();
+        let items = turns.flat_map(|turn| list(turn, "items"));
+        let items = items.filter_map(|value| content::item(value, &place));
+        if !finds.take(items.collect()) {
+            break;
+        }
+        cursor = answer["nextCursor"].clone();
+        if cursor.is_null() {
+            return Some(finds.found(true));
+        }
+    }
+    Some(finds.found(false))
 }
 
 /// Whether the message is the answer to a question of the same page, which

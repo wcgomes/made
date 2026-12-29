@@ -697,12 +697,12 @@ impl TerminalPane {
         std::mem::take(&mut self.input_submitted)
     }
 
-    /// When user input containing a line break was last written.
     /// When the program last took any input of the user.
     pub(crate) fn input_at(&self) -> Option<Instant> {
         self.input_at
     }
 
+    /// When user input containing a line break was last written.
     pub fn input_submitted_at(&self) -> Option<Instant> {
         self.input_submitted_at
     }

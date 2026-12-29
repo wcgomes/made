@@ -686,7 +686,11 @@ fn show_image(ui: &mut Ui, image: &Image, rect: Rect, id: Id, cx: &mut Cx<'_>) -
         Look::Shown(..) => Some((LineIcon::Expand, "Enlarge")),
     };
     let side = egui::Vec2::splat(34.0);
-    let shift = if opens.is_some() { 21.0 } else { 0.0 };
+    let shift = if opens.is_some() && cx.places {
+        21.0
+    } else {
+        0.0
+    };
     let first = Rect::from_center_size(place.center() - egui::vec2(shift, 0.0), side);
     let second = Rect::from_center_size(place.center() + egui::vec2(shift, 0.0), side);
     let ground = ui.interact(
@@ -700,8 +704,12 @@ fn show_image(ui: &mut Ui, image: &Image, rect: Rect, id: Id, cx: &mut Cx<'_>) -
         (icon, does, response, pressed)
     });
     let show = format!("Show {name} in chat");
-    let (go, goes) = row_button(ui, second, id.with("place"), &show, cx);
-    let held = go.has_focus() || open.as_ref().is_some_and(|open| open.2.has_focus());
+    let go = cx
+        .places
+        .then(|| row_button(ui, second, id.with("place"), &show, cx));
+    let goes = go.as_ref().is_some_and(|(_, pressed)| *pressed);
+    let held = go.as_ref().is_some_and(|(go, _)| go.has_focus())
+        || open.as_ref().is_some_and(|open| open.2.has_focus());
     let lit = held || ui.rect_contains_pointer(place);
     let line = if lit {
         Stroke::new(2.0, theme::ACCENT)
@@ -751,10 +759,12 @@ fn show_image(ui: &mut Ui, image: &Image, rect: Rect, id: Id, cx: &mut Cx<'_>) -
         response.on_hover_text(does);
         opened = pressed || (ground.clicked() && !goes);
     }
-    if lit {
-        button(ui, second, LineIcon::Place, &go);
+    if let Some((go, _)) = go {
+        if lit {
+            button(ui, second, LineIcon::Place, &go);
+        }
+        go.on_hover_text("Show in chat");
     }
-    go.on_hover_text("Show in chat");
     if opened {
         cx.intents.push(match &image.source {
             ImageSource::Remote(address) if look == Look::Unasked => {
@@ -804,8 +814,16 @@ fn show_file(
     }
     let side = egui::Vec2::splat(32.0);
     let last = Rect::from_center_size(egui::pos2(rect.right() - 24.0, rect.center().y), side);
-    let place = last.translate(egui::vec2(-40.0, 0.0));
-    let mut end = last.left();
+    let place = if cx.places {
+        last.translate(egui::vec2(-40.0, 0.0))
+    } else {
+        last
+    };
+    let mut end = if cx.places {
+        last.left()
+    } else {
+        rect.right() - 8.0
+    };
     if !gone && cx.browser {
         end = place.left();
         let open = format!("Open {name} beside the chat");
@@ -824,7 +842,7 @@ fn show_file(
         }
     }
     let show = format!("Show {name} in chat");
-    let go = icon_button(ui, last, id.with("place"), LineIcon::Place, &show, cx);
+    let go = cx.places && icon_button(ui, last, id.with("place"), LineIcon::Place, &show, cx);
     let left = egui::pos2(rect.left() + 46.0, rect.center().y);
     let room = end - 4.0 - left.x;
     let failed = cx.pages.get(path).copied();

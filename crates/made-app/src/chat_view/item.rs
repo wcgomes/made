@@ -109,6 +109,8 @@ pub(super) struct Cx<'a> {
     pub(super) corner_width: f32,
     /// What lies over the conversation.
     pub(super) covered: Option<Rect>,
+    /// The artifacts have a place on screen to go to.
+    pub(super) places: bool,
     /// When the item that is painted was sent or finished, while it is
     /// pointed at.
     pub(super) when: Option<String>,

@@ -2,7 +2,7 @@
 //! state, and doing so again after the connection was lost.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -16,7 +16,7 @@ use super::rewind::{own, Rewinding};
 use super::service::Finder;
 use super::settings::{InUse, Offer};
 use super::{stream, Instruction, Pending};
-use crate::look::Finds;
+use crate::look::{Finds, Found};
 use crate::process::start;
 use crate::watch::Watch;
 use crate::{
@@ -686,27 +686,13 @@ impl Worker {
     pub(super) fn look_back(&mut self) {
         let session = self.session.clone().unwrap_or_default();
         let cursor = self.talks.get(&session).and_then(|talk| talk.older.clone());
-        let (Some(client), Some(mut cursor)) = (self.client.clone(), cursor) else {
+        let (Some(client), Some(cursor)) = (self.client.clone(), cursor) else {
             return self.emit(Finds::default().event(false));
         };
         let (folder, outlet) = (self.folder.clone(), self.outlet.clone());
         let started = start("made-chat", move || {
-            let mut finds = Finds::default();
-            for _ in 0..LOOK_BACK {
-                let Ok(page) = page_of(&client, &session, Some(&cursor)) else {
-                    break;
-                };
-                let items = page.messages.iter();
-                let items = items.flat_map(|message| content::items(message, &folder));
-                if !finds.take(items.collect()) {
-                    break;
-                }
-                match page.older {
-                    Some(older) => cursor = older,
-                    None => return finds.tell(&outlet, true),
-                }
-            }
-            finds.tell(&outlet, false);
+            let found = found_from(&client, &session, Some(cursor), None, &folder);
+            outlet.send(found.event());
         });
         if started.is_err() {
             self.emit(Finds::default().event(false));
@@ -1258,4 +1244,36 @@ fn page_of(client: &Client, session: &str, cursor: Option<&str>) -> Step<Page> {
         messages.reverse();
         return Ok(Page { messages, older });
     }
+}
+
+/// The files and images in the messages before `cursor`, or in all of them.
+/// What comes from the message `reverted` on was taken back.
+pub(super) fn found_from(
+    client: &Client,
+    session: &str,
+    mut cursor: Option<String>,
+    mut reverted: Option<&str>,
+    folder: &Path,
+) -> Found {
+    let mut finds = Finds::default();
+    for _ in 0..LOOK_BACK {
+        let Ok(mut page) = page_of(client, session, cursor.as_deref()) else {
+            break;
+        };
+        if let Some(first) = reverted {
+            let at = page.messages.iter().position(|one| one["id"] == first);
+            page.messages.truncate(at.unwrap_or(0));
+            reverted = reverted.filter(|_| at.is_none());
+        }
+        let items = page.messages.iter();
+        let items = items.flat_map(|message| content::items(message, folder));
+        if !finds.take(items.collect()) {
+            break;
+        }
+        cursor = page.older;
+        if cursor.is_none() {
+            return finds.found(true);
+        }
+    }
+    finds.found(false)
 }

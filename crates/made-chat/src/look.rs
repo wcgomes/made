@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 
-use crate::{Diff, Event, Image, ImageSource, Item, ItemKind, Outlet, Output, ToolUse};
+use crate::{Diff, Event, Image, ImageSource, Item, ItemKind, Output, ToolUse};
 
 /// How much of a stored conversation is read for it,
 pub(crate) const MOST_READ: u64 = 512 * 1024 * 1024;
@@ -13,6 +13,21 @@ const MOST_IMAGES: usize = 64 * 1024 * 1024;
 /// Whether a text may name an image or a file, before it is parsed for that.
 pub fn may_name_file(text: &str) -> bool {
     text.contains("](") || text.contains("![") || text.contains("]:") || text.contains('<')
+}
+
+/// What names files or has images in a conversation that is not open here.
+pub struct Found {
+    /// Oldest first, without the rest of what they say.
+    pub items: VecDeque<Item>,
+    /// Nothing before them was left out.
+    pub whole: bool,
+}
+
+impl Found {
+    pub(crate) fn event(self) -> Event {
+        let Self { items, whole } = self;
+        Event::Earlier { items, whole }
+    }
 }
 
 /// What was found so far, going back from the end.
@@ -40,13 +55,13 @@ impl Finds {
         true
     }
 
-    /// Reports them. `whole` says that nothing was left out.
-    pub(crate) fn tell(self, outlet: &Outlet, whole: bool) {
-        outlet.send(self.event(whole));
+    /// `whole` says that nothing was left out.
+    pub(crate) fn event(self, whole: bool) -> Event {
+        self.found(whole).event()
     }
 
-    pub(crate) fn event(self, whole: bool) -> Event {
-        Event::Earlier {
+    pub(crate) fn found(self, whole: bool) -> Found {
+        Found {
             items: self.items,
             whole,
         }

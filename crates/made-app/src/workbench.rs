@@ -6,6 +6,7 @@
 //! performs synchronous config/PTY setup (including shell policy preflight);
 //! callers must not mistake that remaining launch cost for background work.
 
+mod beside;
 mod chat;
 mod chat_ui;
 mod files;

@@ -52,6 +52,7 @@ impl Integration for Grok {
         Some(ChatDecl {
             open: made_chat::grok::open,
             watch: None,
+            look: None,
             prompt: &[],
             process: ChatProcess::OfTab,
             options: &[

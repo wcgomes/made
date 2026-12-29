@@ -52,6 +52,7 @@ impl Integration for OpenCode {
         Some(ChatDecl {
             open: open_chat,
             watch: None,
+            look: Some(made_chat::opencode::look),
             prompt: &["--prompt"],
             process: ChatProcess::Shared,
             options: &[],

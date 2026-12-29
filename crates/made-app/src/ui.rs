@@ -7878,9 +7878,10 @@ impl Workbench {
         let terminal_error = self.terminal_error.clone();
         let tab_card = self.tab_card();
         let other_content = self.other_content_ui(&mut body_ui, body_rect);
+        self.take_panel_keys(ui);
         let mut terminal = self.terminal.take();
-        // A panel of the chat may have the place of the controls too.
-        let covered = other_content && self.chat_is_filled();
+        // A panel of artifacts may have the place of the controls too.
+        let covered = self.chat_is_filled();
         let browser_button = self.browser_button_rect(card_rect).filter(|_| !covered);
         let desktop_button = self
             .desktop_button_rect(card_rect, browser_button)
@@ -7893,7 +7894,15 @@ impl Workbench {
             terminal.set_pointer_exclusion(if covered {
                 Some(body_rect)
             } else {
-                let controls = [browser_button, desktop_button, mode_switch];
+                let artifacts = self.artifacts_rect(ui, card_rect);
+                let panel = self.panel_over_terminal();
+                let controls = [
+                    browser_button,
+                    desktop_button,
+                    mode_switch,
+                    artifacts,
+                    panel,
+                ];
                 controls.into_iter().flatten().reduce(egui::Rect::union)
             });
         }
@@ -7942,6 +7951,9 @@ impl Workbench {
         self.terminal = terminal;
 
         self.switch_motion_ui(ui, body_rect, layout.card_radius);
+        if !other_content {
+            self.panel_over_terminal_ui(ui, body_rect);
+        }
         if !covered {
             self.artifacts_button_ui(ui, card_rect);
         }

@@ -7,7 +7,7 @@ use std::time::SystemTime;
 use crate::items::Items;
 use crate::{
     Action, Activity, AgentOption, Answer, Branch, Capabilities, Change, ChatError, Command,
-    Connection, ContextUse, ConversationId, Cost, Event, FilePath, FileRule, Function, Item,
+    Connection, ContextUse, ConversationId, Cost, Event, FilePath, FileRule, Found, Function, Item,
     ItemId, ListChange, ListWhat, OptionKind, Outcome, OwnCommand, Part, PointId, Points, Preview,
     Prompt, PromptId, Queued, QueuedState, Reason, Request, RequestId, Rewound, Scope, ServerId,
     Servers, Task, TaskId, TaskState, Text, Ticket, Typed, ValueId,
@@ -159,6 +159,14 @@ impl Conversation {
             rewound: None,
             branched: None,
             earlier: Earlier::Unasked,
+        }
+    }
+
+    /// One that is open elsewhere, with nothing but its files and images.
+    pub fn found(Found { items, whole }: Found) -> Self {
+        Self {
+            earlier: Earlier::Found { items, whole },
+            ..Self::new()
         }
     }
 

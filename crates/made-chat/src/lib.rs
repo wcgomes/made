@@ -69,7 +69,7 @@ pub use item::{
     Unknown, UserMessage,
 };
 pub use items::MAX_IMAGES;
-pub use look::may_name_file;
+pub use look::{may_name_file, Found};
 pub use options::{
     AgentOption, Command, CommandKind, Maker, ModelFacts, OptionKind, OptionValue, Price, Provider,
 };
