@@ -7,6 +7,7 @@
 //! - `options`: model, effort, permission mode, commands and skills
 //! - `servers`: the MCP servers
 //! - `transcript`: what was said before, from the stored conversation
+//! - `watch`: reads along while the program's own interface still works
 //!
 //! The program runs with the user's own settings, hooks, skills and sign-in,
 //! none of which Made reads or changes. The arguments below only choose the
@@ -19,6 +20,7 @@ mod servers;
 mod session;
 mod tools;
 mod transcript;
+mod watch;
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -26,6 +28,8 @@ use std::process::Command;
 use std::sync::mpsc::Sender;
 
 use crate::{ChatError, Connection, Event, Open, OptionKind, Outlet, Reason, Text, Waker};
+
+pub use watch::watch;
 
 /// The oldest version whose messages the connection was made for.
 pub const NEEDED: &str = "2.1.358";

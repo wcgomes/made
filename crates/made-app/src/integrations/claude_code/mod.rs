@@ -54,6 +54,8 @@ impl Integration for ClaudeCode {
     fn chat(&self) -> Option<ChatDecl> {
         Some(ChatDecl {
             open: made_chat::claude::open,
+            watch: Some(made_chat::claude::watch),
+            prompt: &[],
             process: ChatProcess::OfTab,
             options: &[
                 (OptionKind::Model, "--model"),

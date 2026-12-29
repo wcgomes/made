@@ -19,6 +19,7 @@
 //! only through that subprocess: Made itself opens nothing under `~/.claude`.
 
 use std::collections::hash_map::RandomState;
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -724,6 +725,9 @@ pub struct ClaudeTab {
     sessions: Vec<Session>,
     next_recency: u64,
     protocol: Option<ClaudeActivity>,
+    protocol_failed: bool,
+    /// Ids of the sessions whose turn ended with an error.
+    failed: HashSet<String>,
     status_seen: bool,
     /// Ids of sessions that ended, newest last. Records still in flight after
     /// a session's end are ignored.
@@ -755,6 +759,8 @@ impl ClaudeTab {
             sessions: Vec::new(),
             next_recency: 0,
             protocol: None,
+            protocol_failed: false,
+            failed: HashSet::new(),
             status_seen: false,
             closed: Vec::new(),
             attached: None,
@@ -920,6 +926,11 @@ impl ClaudeTab {
         }
         if let Some(status) = record.status {
             session.hook = status.into();
+            if status == HookStatus::Error {
+                self.failed.insert(session.id.clone());
+            } else {
+                self.failed.remove(&session.id);
+            }
         }
         if !record.title.is_empty() {
             session.title = record.title;
@@ -1101,6 +1112,7 @@ impl ClaudeTab {
             } => {
                 self.status_seen = true;
                 self.protocol = Some(state.into());
+                self.protocol_failed = state == ProtocolState::Error;
             }
             ProtocolEvent::Status { .. } => {}
             // A bare clear is only meaningful while a status is live, and ends
@@ -1280,6 +1292,15 @@ impl ClaudeTab {
                 }
             })
             .collect()
+    }
+
+    /// Whether the turn of the most recent session ended with an error.
+    pub(crate) fn stopped_by_error(&self) -> bool {
+        if self.protocol.is_some() {
+            return self.protocol_failed;
+        }
+        let latest = self.latest().map(|index| &self.sessions[index].id);
+        latest.is_some_and(|id| self.failed.contains(id))
     }
 
     /// Which of [`Self::dots`] is the lineage of the most recent session.

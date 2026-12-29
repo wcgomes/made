@@ -179,9 +179,6 @@ impl Workbench {
 
 fn reply_name(reply: Reply) -> &'static str {
     match reply {
-        Reply::StopAndSwitch => "stop-and-switch",
-        Reply::SwitchWhenDone => "switch-when-done",
-        Reply::Switch => "agree",
         Reply::Stay => "stay",
         Reply::Trust => "trust",
         Reply::NotNow => "not-now",
@@ -189,9 +186,7 @@ fn reply_name(reply: Reply) -> &'static str {
         Reply::UseChat => "use-chat",
         Reply::TryAgain => "try-again",
         Reply::ShowTerminal => "show-terminal",
-        Reply::CancelWaiting => "cancel-waiting",
-        Reply::CloseTab => "close-tab",
-        Reply::KeepOpen => "keep-open",
+        Reply::AnswerThere => "answer-there",
         Reply::Toggle => "switch",
     }
 }

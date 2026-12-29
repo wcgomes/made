@@ -50,6 +50,8 @@ impl Integration for Antigravity {
     fn chat(&self) -> Option<ChatDecl> {
         Some(ChatDecl {
             open: made_chat::antigravity::open,
+            watch: None,
+            prompt: &["--prompt-interactive"],
             process: ChatProcess::OfTab,
             options: &[
                 (OptionKind::Model, "--model"),

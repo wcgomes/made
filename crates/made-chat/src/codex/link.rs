@@ -236,6 +236,10 @@ impl Connection for Chosen {
             .map_err(|_| Reason::Ended.into())
     }
 
+    fn outlives_tab(&self) -> bool {
+        matches!(*lock(&self.stage), Stage::Shared(_))
+    }
+
     fn close(self: Box<Self>, limit: Duration) {
         match self.end() {
             Stage::Own(own) => own.close(limit),

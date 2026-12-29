@@ -51,6 +51,8 @@ impl Integration for OpenCode {
     fn chat(&self) -> Option<ChatDecl> {
         Some(ChatDecl {
             open: open_chat,
+            watch: None,
+            prompt: &["--prompt"],
             process: ChatProcess::Shared,
             options: &[],
             permission: PermissionScope::Conversation,

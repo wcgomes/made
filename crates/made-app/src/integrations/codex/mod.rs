@@ -60,6 +60,8 @@ impl Integration for Codex {
     fn chat(&self) -> Option<ChatDecl> {
         Some(ChatDecl {
             open: made_chat::codex::open,
+            watch: None,
+            prompt: &[],
             process: ChatProcess::OfTab,
             options: &[(OptionKind::Model, "--model")],
             permission: PermissionScope::Process,

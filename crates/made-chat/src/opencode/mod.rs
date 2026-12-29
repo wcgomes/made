@@ -135,6 +135,10 @@ impl Connection for OpenCode {
             .map_err(|_| Reason::Ended.into())
     }
 
+    fn outlives_tab(&self) -> bool {
+        true
+    }
+
     fn close(self: Box<Self>, limit: Duration) {
         self.leave();
         let end = self.end.lock().unwrap_or_else(|error| error.into_inner());

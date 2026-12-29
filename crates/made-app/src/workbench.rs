@@ -2267,6 +2267,10 @@ impl Workbench {
     /// when that one is no longer usable. The per-terminal integration state
     /// and the TUI's own directory follow go with the TUI.
     fn replace_cleanly_exited_tui(&mut self) {
+        // The chat takes its place.
+        if self.modes.is_behind() {
+            return;
+        }
         let TerminalTarget::Tui(tui) = self.terminal_target else {
             return;
         };
@@ -2472,7 +2476,7 @@ impl Workbench {
     }
 
     /// The same, from what the terminal and its channels report.
-    fn reported_presentation(&self, index: usize) -> Option<Presentation> {
+    pub(crate) fn reported_presentation(&self, index: usize) -> Option<Presentation> {
         let state = self.tab_states.get(index)?;
         let terminal = self.terminal.as_ref();
         state.presentation(&PresentationCtx {
@@ -8693,7 +8697,7 @@ impl Workbench {
 
         self.poll_shell_root_revalidation(now);
         self.sync_shell_root_watch();
-        if !self.is_outside_terminal() {
+        if !self.is_outside_terminal() || self.modes.is_behind() {
             self.poll_integrations(now);
         }
         if self.tick_modes(ctx, now) {
@@ -13071,7 +13075,18 @@ mod tests {
         assert_eq!(workbench.chat_view().draft().0, "go on");
 
         // A question of the tab covers the control like the others.
-        workbench.note_chat_input(Vec::new(), Some(crate::workbench::Reply::Toggle));
+        let elsewhere = tempfile::tempdir().unwrap();
+        agent.say(made_chat::Event::Directory(
+            elsewhere.path().to_path_buf().into(),
+        ));
+        agent.say(made_chat::Event::Activity(made_chat::Activity::Idle(
+            made_chat::Outcome::Completed,
+        )));
+        let prompt = made_chat::Prompt {
+            text: "go on".into(),
+            ..Default::default()
+        };
+        workbench.note_chat_input(vec![crate::chat_view::ChatIntent::Send(prompt)], None);
         frame(&mut workbench, Vec::new());
         assert!(workbench.tab_asks());
         assert_eq!(name(&click(&mut workbench, control)), "Agent Desktop (on)");

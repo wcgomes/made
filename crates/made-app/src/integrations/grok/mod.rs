@@ -51,6 +51,8 @@ impl Integration for Grok {
     fn chat(&self) -> Option<ChatDecl> {
         Some(ChatDecl {
             open: made_chat::grok::open,
+            watch: None,
+            prompt: &[],
             process: ChatProcess::OfTab,
             options: &[
                 (OptionKind::Model, "--model"),

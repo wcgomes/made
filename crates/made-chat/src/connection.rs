@@ -32,6 +32,12 @@ pub trait Connection: Send {
         None
     }
 
+    /// Whether the agent runs where it goes on working after the connection is
+    /// closed, such as a server that it shares between its windows.
+    fn outlives_tab(&self) -> bool {
+        false
+    }
+
     /// Ends the connection in the agent's own way, and after `limit` by force,
     /// with the processes that it and the agent started. It returns when they
     /// have ended, so it is called on a worker thread. A pending request is

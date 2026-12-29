@@ -2695,3 +2695,68 @@ fn rules_that_the_program_leaves_out_are_told_once() {
     let told = |item: &&Item| matches!(&item.kind, ItemKind::Notice(notice) if notice.text.as_str().contains("allow rules"));
     assert_eq!(chat.conversation.items(None).iter().filter(told).count(), 1);
 }
+
+/// The interface works on the conversation: it is read along, and nothing is
+/// started or sent.
+#[test]
+fn a_conversation_of_the_running_interface_is_read_along() {
+    let mut store = Store::new();
+    store.user("u1", "Old");
+    store.add(
+        "a1",
+        answer("a1", called("t1", "Bash", json!({ "command": "old" }))),
+    );
+    store.user("u2", "Now");
+    store.add(
+        "a2",
+        answer("a2", called("t2", "Bash", json!({ "command": "sleep 9" }))),
+    );
+    store.write();
+    let (events, seen) = std::sync::mpsc::channel();
+    let open = made_chat::Open {
+        program: "/nowhere/claude".into(),
+        arguments: Vec::new(),
+        folder: store.home.path().to_path_buf(),
+        environment: vec![(
+            "CLAUDE_CONFIG_DIR".into(),
+            store.home.path().join("claude").into(),
+        )],
+        conversation: Some(RESUMED.into()),
+        branch: None,
+        options: Vec::new(),
+    };
+    let connection = made_chat::claude::watch(open, events, std::sync::Arc::new(|_| {})).unwrap();
+    let mut conversation = made_chat::Conversation::new();
+    let until = |conversation: &mut made_chat::Conversation,
+                 done: &dyn Fn(&made_chat::Conversation) -> bool| {
+        while !done(conversation) {
+            let event = seen.recv_timeout(std::time::Duration::from_secs(10));
+            conversation.apply(event.expect("it is reported"));
+        }
+    };
+    let states = |conversation: &made_chat::Conversation| -> Vec<ItemState> {
+        let tools = conversation.items(None).iter();
+        tools
+            .filter(|item| matches!(item.kind, ItemKind::Tool(_)))
+            .map(|item| item.state)
+            .collect()
+    };
+    until(&mut conversation, &|it| it.is_working());
+    assert_eq!(
+        states(&conversation),
+        [ItemState::Interrupted, ItemState::Running]
+    );
+    let refused = connection.send(made_chat::Action::Stop);
+    assert!(refused.is_err(), "it only reads");
+
+    store.add("r2", result("t2", "slept", json!({ "stdout": "slept" })));
+    store.text("a3", "Finished");
+    store.write();
+    until(&mut conversation, &|it| it.items(None).len() == 5);
+    assert_eq!(
+        states(&conversation),
+        [ItemState::Interrupted, ItemState::Done]
+    );
+    assert!(conversation.is_working(), "the owner tells the end");
+    connection.close(std::time::Duration::from_secs(2));
+}

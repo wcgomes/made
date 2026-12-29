@@ -10,7 +10,8 @@ An agent tab shows its conversation as a chat or in the agent's own terminal int
 ## Decisions
 
 - **Made is no harness.** The agent runs unmodified with its own sign-in, and the chat offers only functions that this agent has, under the agent's names. Nothing is made uniform, except Escape twice (take back), which the user wanted in all five.
-- **One mode at a time.** Two clients of one conversation cost memory and can write to it at once; the switch may take a moment instead.
+- **One writer at a time.** Two clients of one conversation cost memory and can write to it at once; the switch may take a moment instead. A working Claude Code interface may stay behind the chat, which then only reads its transcript.
+- **A switch never asks.** The user rejected every question at the switch, also about interrupted work: Made has to carry the work over. Only closing a tab with a working agent asks, in a popover.
 - **No single protocol.** ACP would need adapters for Claude Code and Codex that Made would have to ship, and a private server for OpenCode.
 - **MCP switches belong to the agent.** Made calls its function or command and never writes its configuration. How long it holds differs: Claude Code per project, OpenCode until its service restarts, Grok and Antigravity for all conversations. Codex has no such function. Antigravity applies it only to a conversation opened later and tells only on or off.
 - **Suggestions come from the agent only.** Claude Code is the one that hands its suggested next message to other programs. Codex and OpenCode have none, Grok shows it only in its own interface, and Antigravity's prompts belong to its plugins.
@@ -18,6 +19,8 @@ An agent tab shows its conversation as a chat or in the agent's own terminal int
 
 ## Not visible in the code
 
+- What a running answer survives, measured with the real programs (2026-12): OpenCode and a Codex on its shared server go on without any client. Claude Code, Grok and Antigravity lose it with their process, Antigravity even when `agy acp` keeps its server. Grok survives only with `--leader`.
+- Claude Code's own background mode is no way to switch: `/bg` in the interface starts the current command again, is refused in stream-json, and `-p --resume` is refused while such a session runs.
 - Claude Code replays no messages on `--resume`, which is why the chat reads that transcript. It tells of rules it ignored only on its error output, and never of a changed MCP server, so the list is asked for again after answers and changes.
 - Ask Claude Code for suggestions with `promptSuggestions` in `initialize`: older versions ignore the field, but end at the argument `--prompt-suggestions`. There is none for the first answer, in plan mode, or near the plan's limit.
 - What an agent tells of its last request differs: Codex counts cached tokens within its input, Claude Code and OpenCode beside it. Grok and Antigravity have fields for it whose meaning is not verified, so the chat leaves them out.
