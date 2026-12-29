@@ -38,6 +38,8 @@ struct Chat {
     cost: Option<Value>,
     /// The last question about the servers.
     servers: Option<Value>,
+    /// The requests for a name.
+    naming: Vec<Value>,
 }
 
 fn open_with(home: &Path, change: impl FnOnce(&mut Open)) -> (Open, TcpListener) {
@@ -88,6 +90,7 @@ impl Chat {
             context: None,
             cost: None,
             servers: None,
+            naming: Vec::new(),
         };
         chat.start = chat.hear();
         chat
@@ -195,6 +198,7 @@ impl Chat {
                 Some("get_context_usage") => self.context = Some(message),
                 Some("get_session_cost") => self.cost = Some(message),
                 Some("mcp_status") => self.servers = Some(message),
+                Some("generate_session_title") => self.naming.push(message),
                 _ => return message,
             }
         }
@@ -2092,6 +2096,73 @@ fn custom_commands_are_commands_and_skills_are_skills() {
 }
 
 #[test]
+fn a_conversation_without_a_name_gets_one_from_its_first_message() {
+    let mut chat = Chat::new();
+    // Too little for a name: the next message is asked about.
+    for (text, title) in [("Hm", json!(null)), ("Fix the parser", json!("Parser fix"))] {
+        let sent = chat.ask(text);
+        chat.begin();
+        while chat.naming.is_empty() {
+            let message = chat.hear_all();
+            if message["request"]["subtype"] == "generate_session_title" {
+                chat.naming.push(message);
+            }
+        }
+        let asked = chat.naming.remove(0);
+        assert_eq!(asked["request"]["description"], text);
+        assert_eq!(asked["request"]["persist"], true);
+        chat.respond(&asked, json!({ "title": title }));
+        chat.fate(&sent, "completed");
+        chat.finish(json!({}));
+        chat.idle(Outcome::Completed);
+    }
+    assert_eq!(chat.conversation.title().unwrap().as_str(), "Parser fix");
+    assert_eq!(chat.conversation.first_prompt().unwrap().as_str(), "Hm");
+    // One that has a name is left alone.
+    let sent = chat.ask("Go on");
+    chat.begin();
+    chat.fate(&sent, "completed");
+    chat.finish(json!({}));
+    chat.idle(Outcome::Completed);
+    let sent = chat.ask("And on");
+    assert!(chat.naming.is_empty());
+    chat.begin();
+    chat.fate(&sent, "completed");
+    chat.finish(json!({}));
+    chat.idle(Outcome::Completed);
+    // Another conversation has none, also when an earlier answer comes late.
+    let reset = |chat: &mut Chat, id: &str| {
+        chat.system("conversation_reset", json!({ "new_conversation_id": id }));
+        chat.until(|chat| chat.id() == Some(&id.into()) && chat.title().is_none());
+    };
+    let asked = |chat: &mut Chat| {
+        while chat.naming.is_empty() {
+            let message = chat.hear_all();
+            if message["request"]["subtype"] == "generate_session_title" {
+                chat.naming.push(message);
+            }
+        }
+        chat.naming.remove(0)
+    };
+    reset(&mut chat, "another");
+    let sent = chat.ask("Write a poem");
+    chat.begin();
+    let late = asked(&mut chat);
+    chat.fate(&sent, "completed");
+    chat.finish(json!({}));
+    chat.idle(Outcome::Completed);
+    reset(&mut chat, "third");
+    chat.respond(&late, json!({ "title": "Poem" }));
+    chat.ask("Draw a map");
+    chat.begin();
+    let now = asked(&mut chat);
+    assert_eq!(now["request"]["description"], "Draw a map");
+    assert_eq!(chat.conversation.title(), None);
+    chat.respond(&now, json!({ "title": "Map" }));
+    chat.until(|chat| chat.title() == Some(&"Map".into()));
+}
+
+#[test]
 fn title_folder_commands_and_a_new_beginning_are_reported() {
     let mut chat = Chat::new();
     chat.ask("Work");
@@ -2391,7 +2462,16 @@ fn older_items_come_page_by_page() {
     let mut chat = store.open();
     assert_eq!(chat.texts().len(), 40);
     assert_eq!(chat.texts()[0], "user: Question 40");
+    // Its name and its beginning may be in what is not loaded.
+    assert_eq!(chat.conversation.first_prompt(), None);
+    chat.ask("Go on");
+    chat.begin();
+    assert!(chat.naming.is_empty());
     chat.load_all();
+    assert_eq!(
+        chat.conversation.first_prompt().unwrap().as_str(),
+        "Question 0"
+    );
     let expected: Vec<_> = (0..60)
         .flat_map(|turn| {
             [
@@ -2399,6 +2479,7 @@ fn older_items_come_page_by_page() {
                 format!("answer: Answer {turn}"),
             ]
         })
+        .chain(["user: Go on".to_owned()])
         .collect();
     assert_eq!(chat.texts(), expected);
 }

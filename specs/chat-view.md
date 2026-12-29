@@ -113,7 +113,7 @@ The conversation's content MUST be on screen while the other side opens, with a 
 
 The chat MUST show the conversation in order: the user's messages with their images and files, the agent's answers as rendered Markdown with highlighted code, its thinking where the agent gives it, its tool calls, plans, and notices such as errors, limits and compaction. An answer MUST appear as the agent produces it. A conversation opened with earlier messages MUST show them, newest first in time to load, and older ones on scrolling.
 
-A tool call MUST be one line that says in plain words what is done and to what, with its state (running, done, failed, refused), and MUST open to its input and output. Output that is open MUST have the colors that the program gave its text and its ground, in the palette of the terminal; while it is closed, none of them show and its whole output is not read for them. A change to a file MUST open as a highlighted diff. A failed call MUST show its error without opening. Consecutive finished calls MAY be grouped. A file or folder that the chat names in a call, a request, a list or an attachment MUST have the icon it has in the explorer. A list of steps MUST show how many are done and which one is under way, also above the message field while the list itself is out of view. While the agent works, one line above the message field MUST say in plain words what it does now, as far as the agent tells, and otherwise that it works. A kind of content that Made does not know MUST appear as a plain named line, never be dropped silently or stop the conversation.
+A tool call MUST be one line that says in plain words what is done and to what, with its state (running, done, failed, refused), and MUST open to its input and output. Output that is open MUST have the colors that the program gave its text and its ground, in the palette of the terminal; while it is closed, none of them show and its whole output is not read for them. A change to a file MUST open as a highlighted diff. A failed call that stands alone MUST show its error without opening. A file or folder that the chat names in a call, a request, a list or an attachment MUST have the icon it has in the explorer. A list of steps MUST show how many are done and which one is under way, also above the message field while the list itself is out of view. While the agent works, one line above the message field MUST say in plain words what it does now, as far as the agent tells, and otherwise that it works. A kind of content that Made does not know MUST appear as a plain named line, never be dropped silently or stop the conversation.
 
 The view MUST follow the end while it is there, MUST stay where the user scrolled otherwise, and MUST then offer a way back that says when there is something new. Text MUST be selectable and copyable, code blocks MUST have a copy control, file paths of the workspace MUST open in Made's preview, and web links MUST use the question of `URL Open Confirmation Card`.
 
@@ -122,6 +122,8 @@ In an answer, headings and inline code MUST each have a color of their own, apar
 A finished answer MUST have a control that copies all of it as the agent wrote it. The user MUST be able to search the text of the conversation with the platform's find shortcut, go through the matches, and see how many there are; when older messages are not loaded, the search MUST say so and offer to load them.
 
 The states no messages yet, loading, connecting, and connection lost MUST be distinct. When the agent ends unexpectedly, the conversation MUST stay readable with the reason and a way to reconnect, and an unfinished answer MUST be marked as interrupted.
+
+Two or more consecutive calls and thoughts MUST form a block under one line, for every agent alike. The line MUST count what was done by kind, each with its icon, with the lines that edits added and removed, and MUST tell how many failed, were refused or were interrupted, also where there is no room for all of it. What did not succeed MUST NOT count as read or edited. While the agent works on the block, its three newest calls MUST show below the line, one line each, and a thought only while it is what happens. When the agent writes again, asks a question, shows a plan or stops, the block MUST close to its line. The user MUST be able to open and close it at any time; an open block MUST show all its items in order, with their errors, and MUST stay open. A call that the user opened below a closed block MUST stay until the user closes it. Subagents MUST stand outside of blocks. The images and files for the browser that the calls of a closed block made MUST show below it, each file once and images small, the newest four with a control for the others; in an open block each MUST show at its call. The line of a block MUST NOT move while calls take turns below it, nor when it is opened.
 
 An item that is running MUST show the icon of what it does, in the accent color, pulsing slowly; with reduced motion it MUST be steady. The surface of the chat MUST be as dark as that of the terminal's primary screen, or darker.
 
@@ -144,6 +146,11 @@ An item that is running MUST show the icon of what it does, in the accent color,
 - Given an answer in progress
 - When the agent's process ends
 - Then the text received stays, marked as interrupted, and the user can reconnect to the same conversation
+
+#### Scenario: Block of calls
+- Given an agent that ran several commands, one of which failed, and wrote a page
+- When it writes its next text
+- Then one line counts the commands, the file and the failure, the page shows below it, and opening the line shows every call with the error and the page at its call
 
 #### Scenario: Unknown content
 - Given a newer agent that sends a kind of item Made does not know
@@ -695,6 +702,20 @@ A switch in an SSH tab MUST keep the tab's connection, and MUST follow CV-03. Cl
 - Given an SSH chat whose agent process does not react
 - When the user stops and closes it while connected
 - Then that process and its children have ended on the server within 5 seconds, and other tabs of the server go on
+
+### Requirement: Name of a chat without a title
+
+A chat whose agent gave the conversation no title MUST be named by the beginning of the user's first message once all before it is known, for every agent, new or stored, until the agent tells a title. Where an agent names conversations only in its own interface but offers a function for it, as Claude Code does, Made MUST ask for a name once, from the first message that is no command, and let the agent keep it; a title that the conversation has, or that the user gives meanwhile, MUST NOT be replaced, and a conversation of which earlier messages are not loaded yet MUST NOT be named. A new conversation that begins in the same chat MUST NOT keep the name of the one before.
+
+#### Scenario: First message of a new chat
+- Given a new chat with any agent
+- When the user sends the first message and the agent tells no title
+- Then the tab shows the beginning of that message instead of the agent's name
+
+#### Scenario: Claude Code makes the name
+- Given a Claude Code chat without a title
+- When the user sends a message
+- Then the tab takes the short name that Claude Code makes from it, and the conversation has that name in Claude Code too
 
 ### Requirement: Codex chat title fallback
 

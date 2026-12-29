@@ -1132,11 +1132,17 @@ impl Workbench {
             _ => SessionActivity::Idle,
         };
         let title = chat.and_then(|chat| chat.conversation.title());
+        // As the agents' own lists name a conversation without a title.
+        let prompt = || {
+            let text = chat?.conversation.first_prompt()?.trim();
+            Some(text.chars().take(200).collect())
+        };
         Some(Presentation {
             dots: vec![activity],
             title: title
                 .map(|title| title.as_str().to_owned())
-                .or_else(|| self.kept_title()),
+                .or_else(|| self.kept_title())
+                .or_else(prompt),
         })
     }
 
@@ -1163,6 +1169,8 @@ impl Workbench {
             let index = self.integrations.iter().position(|entry| *entry == tui)?;
             self.presentation_of(index)?.title
         });
+        // Without a name of its own a session is told by that of its agent.
+        let title = title.filter(|title| title != tui.descriptor().label);
         self.modes.kept_name = Some(KeptName {
             title,
             session: self.open_session(program),
@@ -3204,15 +3212,8 @@ impl Workbench {
             .as_ref()
             .filter(|_| live)
             .map(|chat| chat.folder.clone())
-            .or_else(|| {
-                self.modes
-                    .beside
-                    .as_ref()
-                    .map(|beside| beside.folder())
-            });
-        let far = folder
-            .as_deref()
-            .and_then(|folder| self.chat_files(folder));
+            .or_else(|| self.modes.beside.as_ref().map(|beside| beside.folder()));
+        let far = folder.as_deref().and_then(|folder| self.chat_files(folder));
         let beside = self.modes.beside.as_mut().map(|beside| beside.chat());
         let chat = self.modes.chat.as_deref_mut().filter(|_| live).or(beside);
         if let Some(chat) = chat {

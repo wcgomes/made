@@ -37,6 +37,8 @@ const IMAGES: ImageLimits = ImageLimits {
     media_types: &["image/png", "image/jpeg", "image/gif", "image/webp"],
 };
 
+/// Characters of a message that a name is made from.
+const NAMED_BY: usize = 2000;
 /// How often the output of a background command is asked for while it is open.
 const OUTPUT_EVERY: Duration = Duration::from_secs(1);
 
@@ -76,6 +78,7 @@ pub(super) fn run(start: Start, outlet: Outlet, process: Process, inbox: Receive
         phase: Phase::Opening(Vec::new()),
         files: None,
         pages: None,
+        whole: true,
         asked: None,
         made: Made::default(),
         last: None,
@@ -106,6 +109,7 @@ pub(super) fn run(start: Start, outlet: Outlet, process: Process, inbox: Receive
         outcome: Outcome::None,
         told: false,
         turn: 0,
+        name: Name::None,
         rewinding: None,
         unproven: None,
         context: None,
@@ -177,6 +181,7 @@ enum Ours {
     },
     Context,
     Cost,
+    Title,
     Servers,
     /// To turn a server on or off, or to connect it again.
     Server(ServerId),
@@ -184,6 +189,14 @@ enum Ours {
     Stop,
     /// The effect shows elsewhere.
     Other,
+}
+
+/// Whether the conversation has a name.
+#[derive(Clone, Copy, PartialEq)]
+enum Name {
+    None,
+    Asked,
+    Known,
 }
 
 /// A text of the answer that is still arriving.
@@ -228,6 +241,8 @@ struct Session {
     cut: Option<String>,
     files: Option<Files>,
     pages: Option<Pages>,
+    /// All that is stored of it was read.
+    whole: bool,
     /// When the program asked the model for what it writes now.
     asked: Option<Instant>,
     /// What writes it, and the last item of that.
@@ -279,6 +294,7 @@ struct Session {
     told: bool,
     turn: u64,
 
+    name: Name,
     rewinding: Option<Rewinding>,
     unproven: Option<Unproven>,
     context: Option<ContextUse>,
@@ -648,6 +664,16 @@ impl Session {
             Ours::Files { tries } => self.files_told(tries, error, &body),
             Ours::Context => self.context_told(error, &body),
             Ours::Cost => self.cost_told(&body),
+            Ours::Title => {
+                let title = string(&body, "title").filter(|title| !title.trim().is_empty());
+                match title {
+                    // The user may have named it meanwhile.
+                    Some(title) if self.name != Name::Known => self.named(title.into()),
+                    // The message said too little for one: the next may do.
+                    None if error.is_none() && self.name == Name::Asked => self.name = Name::None,
+                    _ => {}
+                }
+            }
             Ours::Servers => {
                 let list = servers::read(&body).filter(|_| error.is_none());
                 for event in self.servers.listed(list) {
@@ -1103,7 +1129,7 @@ impl Session {
             }
             "session_title_changed" => {
                 if let Some(title) = string(message, "title").filter(|title| !title.is_empty()) {
-                    self.emit(Event::Title(title.into()));
+                    self.named(title.into());
                 }
             }
             "commands_changed" => {
@@ -1116,6 +1142,16 @@ impl Session {
                     self.branch = None;
                     self.cut = None;
                     self.pages = None;
+                    self.whole = true;
+                    // The name went with the conversation, also one that is on
+                    // its way.
+                    self.name = Name::None;
+                    for ours in self.ours.values_mut() {
+                        if matches!(ours, Ours::Title) {
+                            *ours = Ours::Other;
+                        }
+                    }
+                    self.emit(Event::Title(Text::default()));
                     self.subagents.clear();
                     self.stored.clear();
                     self.emit(Event::History {
@@ -1646,9 +1682,37 @@ impl Session {
             let sent = self.sending.remove(at);
             // From here on the stored conversation goes on from there itself.
             self.cut = None;
+            self.ask_name(&sent.item);
             self.put(sent.item);
             self.emit(Event::PromptAccepted(sent.prompt));
         }
+    }
+
+    fn named(&mut self, title: Text) {
+        self.name = Name::Known;
+        self.emit(Event::Title(title));
+    }
+
+    /// The program names a conversation by itself only in its own interface.
+    /// Without one, it is asked to make a name from the message, and keeps it.
+    fn ask_name(&mut self, item: &Item) {
+        let ItemKind::User(user) = &item.kind else {
+            return;
+        };
+        let text = user.text.trim();
+        // What is not read yet may hold the name that the user gave.
+        let may_have = self.name != Name::None || !self.whole;
+        if may_have || user.command.is_some() || text.is_empty() {
+            return;
+        }
+        self.name = Name::Asked;
+        let about: String = text.chars().take(NAMED_BY).collect();
+        let request = json!({
+            "subtype": "generate_session_title",
+            "description": about,
+            "persist": true,
+        });
+        self.ask(request, Ours::Title);
     }
 
     /// The program gave the message up unless it is in an answer, so the user
@@ -1845,8 +1909,13 @@ impl Session {
             more: page.more,
         });
         self.stored_tasks(page.tasks);
-        if let Some(title) = self.pages.as_mut().and_then(Pages::title) {
-            self.emit(Event::Title(title));
+        self.stored_name();
+    }
+
+    fn stored_name(&mut self) {
+        let title = self.pages.as_mut().and_then(Pages::title);
+        if let Some(title) = title.filter(|_| self.name != Name::Known) {
+            self.named(title);
         }
     }
 
@@ -1869,6 +1938,9 @@ impl Session {
                 made.model = model.map(|model| self.settings.model_name(model.as_str()));
             }
         }
+        if parent.is_none() {
+            self.whole = !page.more;
+        }
         page
     }
 
@@ -1886,11 +1958,15 @@ impl Session {
     fn older(&mut self, parent: Option<TaskId>) {
         let page = self.page(parent.as_ref());
         self.stored_tasks(page.tasks);
+        let is_main = parent.is_none();
         self.emit(Event::Older {
             parent,
             items: page.items,
             more: page.more,
         });
+        if is_main {
+            self.stored_name();
+        }
     }
 
     fn follow(&mut self, task: TaskId, open: bool) {

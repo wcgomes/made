@@ -71,6 +71,7 @@ pub enum Event {
     Opened(Opened),
     /// The conversation has, or changed to, this identifier.
     Identity(ConversationId),
+    /// Its name. Empty when it has none any more.
     Title(Text),
     /// The folder in which the agent works now.
     Directory(FilePath),

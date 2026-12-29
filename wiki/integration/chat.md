@@ -18,6 +18,7 @@ An agent tab shows its conversation as a chat or in the agent's own terminal int
 - **No single protocol.** ACP would need adapters for Claude Code and Codex that Made would have to ship, and a private server for OpenCode.
 - **MCP switches belong to the agent.** Made calls its function or command and never writes its configuration. How long it holds differs: Claude Code per project, OpenCode until its service restarts, Grok and Antigravity for all conversations. Codex has no such function. Antigravity applies it only to a conversation opened later and tells only on or off.
 - **Suggestions come from the agent only.** Claude Code is the one that hands its suggested next message to other programs. Codex and OpenCode have none, Grok shows it only in its own interface, and Antigravity's prompts belong to its plugins.
+- **Calls fold into one line.** The user found a line per call too verbose (2026-12-29) and chose, among mockups, counts with icon and word over plain text or chips. Failures fold too, told in red in the line, and thoughts stay counted. What the agent made shows below a closed block, because it was seen in the conversation before. Subagents stay outside. Made builds the blocks from the items, so no agent has to tell where one begins.
 - **Accepted costs.** Arriving lines glide at up to 60 frames per second, so the chat uses more CPU than the terminal; the user preferred it. Release builds use thin LTO and one codegen unit for less work per frame, at the price of a longer build.
 
 ## Not visible in the code
@@ -28,6 +29,7 @@ An agent tab shows its conversation as a chat or in the agent's own terminal int
 - Claude Code notes each running interface in `sessions/*.json` of its data folder (`sessionId`, `startedAt` in milliseconds). Made takes a background command as running when it began after that and has no end in the transcript, because an ended interface leaves none there.
 - Claude Code replays no messages on `--resume`, which is why the chat reads that transcript. It tells of rules it ignored only on its error output, and never of a changed MCP server, so the list is asked for again after answers and changes.
 - Ask Claude Code for suggestions with `promptSuggestions` in `initialize`: older versions ignore the field, but end at the argument `--prompt-suggestions`. There is none for the first answer, in plan mode, or near the plan's limit.
+- Claude Code names a conversation by itself only in its own interface, never in stream-json. The control request `generate_session_title` makes the name, and with `persist` stores it as the interface does (2026-12).
 - What an agent tells of its last request differs: Codex counts cached tokens within its input, Claude Code and OpenCode beside it. Grok and Antigravity have fields for it whose meaning is not verified, so the chat leaves them out.
 - OpenCode's experimental path (`/api/experimental/mcp/{server}/connect`) switches servers; `/api/mcp/{server}/…` answers 404. A command's message may lack the words that were typed.
 - Grok refuses to switch a server of a folder that it does not trust, and shows it as off.

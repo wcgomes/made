@@ -8,9 +8,9 @@ use crate::items::Items;
 use crate::{
     Action, Activity, AgentOption, Answer, Branch, Capabilities, Change, ChatError, Command,
     Connection, ContextUse, ConversationId, Cost, Event, FilePath, FileRule, Found, Function, Item,
-    ItemId, ListChange, ListWhat, OptionKind, Outcome, OwnCommand, Part, PointId, Points, Preview,
-    Prompt, PromptId, Queued, QueuedState, Reason, Request, RequestId, Rewound, Scope, ServerId,
-    Servers, Task, TaskId, TaskState, Text, Ticket, Typed, ValueId,
+    ItemId, ItemKind, ListChange, ListWhat, OptionKind, Outcome, OwnCommand, Part, PointId, Points,
+    Preview, Prompt, PromptId, Queued, QueuedState, Reason, Request, RequestId, Rewound, Scope,
+    ServerId, Servers, Task, TaskId, TaskState, Text, Ticket, Typed, ValueId,
 };
 
 /// Everything known about one conversation, kept by the tab as long as it
@@ -25,6 +25,8 @@ pub struct Conversation {
     /// Lists of which older items exist or are on their way. `None` is the
     /// main one.
     older: Vec<(Option<TaskId>, Older)>,
+    /// The connection ended before all older items of the main list came.
+    lacks_start: bool,
     activity: Activity,
     id: Option<ConversationId>,
     title: Option<Text>,
@@ -135,6 +137,7 @@ impl Conversation {
         Self {
             items: Items::default(),
             older: Vec::new(),
+            lacks_start: false,
             activity: Activity::Connecting,
             id: None,
             title: None,
@@ -223,6 +226,18 @@ impl Conversation {
 
     pub fn title(&self) -> Option<&Text> {
         self.title.as_ref()
+    }
+
+    /// The first message of the user, once all before it is known. It names a
+    /// conversation that the agent gave no title.
+    pub fn first_prompt(&self) -> Option<&Text> {
+        if self.lacks_start || self.older(None) != Older::No {
+            return None;
+        }
+        self.items(None).iter().find_map(|item| match &item.kind {
+            ItemKind::User(user) if !user.text.trim().is_empty() => Some(&user.text),
+            _ => None,
+        })
     }
 
     /// The folder in which the agent works, when it told.
@@ -751,7 +766,10 @@ impl Conversation {
                 change.about = true;
             }
             Event::Identity(id) => change.about = replace(&mut self.id, Some(id)),
-            Event::Title(title) => change.about = replace(&mut self.title, Some(title)),
+            Event::Title(title) => {
+                let title = Some(title).filter(|title| !title.trim().is_empty());
+                change.about = replace(&mut self.title, title);
+            }
             Event::Directory(directory) => {
                 change.about = replace(&mut self.directory, Some(directory));
             }
@@ -981,6 +999,7 @@ impl Conversation {
         }
         // Nobody tells any more how they are.
         let servers = self.servers.take().is_some();
+        self.lacks_start |= self.older(None) != Older::No;
         for (_, older) in &mut self.older {
             // The next connection says again whether there is more.
             *older = Older::No;
@@ -1157,6 +1176,7 @@ impl Conversation {
     }
 
     fn set_older(&mut self, parent: Option<TaskId>, older: Older) {
+        self.lacks_start &= parent.is_some();
         match self.older.iter_mut().find(|(list, _)| *list == parent) {
             Some((_, known)) => *known = older,
             None => self.older.push((parent, older)),

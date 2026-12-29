@@ -6497,8 +6497,7 @@ impl Workbench {
         // after its client was released, or after those frames ended the
         // attempt, is not the failure of whatever runs now. A classified
         // failure still wins when the same end released the client.
-        let classified =
-            failure.kind() != made_platform::ssh::SshFailureKind::Io;
+        let classified = failure.kind() != made_platform::ssh::SshFailureKind::Io;
         if self
             .remote
             .as_ref()
@@ -11734,6 +11733,43 @@ mod tests {
         assert!(has(false, plain) && !has(false, native));
         assert!(has(true, native) && !has(true, plain));
         assert!(!has(true, crate::theme::BG_TERMINAL));
+    }
+
+    /// The agents tell a title late or never. Until then the tab has the words
+    /// that the conversation began with.
+    #[test]
+    fn a_chat_without_a_title_is_named_by_its_first_message() {
+        use crate::integrations::{ANTIGRAVITY, CLAUDE_CODE, CODEX, GROK, OPENCODE};
+        if crate::isolated_home::isolated(
+            "workbench::tests::a_chat_without_a_title_is_named_by_its_first_message",
+        ) {
+            return;
+        }
+        let (temp, mut bench, _writes) = browser_workbench();
+        let ctx = egui::Context::default();
+        for agent in [CLAUDE_CODE, CODEX, OPENCODE, GROK, ANTIGRAVITY] {
+            bench.terminal_target = TerminalTarget::Tui(agent);
+            let own = agent.descriptor().label;
+            let says = bench.pretend_chat(temp.path(), None, None);
+            assert_eq!(crate::ui::workspace_tab_label(&bench), own);
+            for (id, words) in [("u1", "Fix the parser"), ("u2", "And the lexer")] {
+                says.say(made_chat::Event::Item(made_chat::Item::new(
+                    id,
+                    made_chat::ItemKind::User(made_chat::UserMessage {
+                        text: words.into(),
+                        ..Default::default()
+                    }),
+                    made_chat::ItemState::Done,
+                )));
+            }
+            bench.tick(&ctx);
+            let label = crate::ui::workspace_tab_label(&bench);
+            assert_eq!(label, "Fix the parser", "{own}");
+            says.say(made_chat::Event::Title("Parser fix".into()));
+            bench.tick(&ctx);
+            let label = crate::ui::workspace_tab_label(&bench);
+            assert_eq!(label, "Parser fix", "{own}");
+        }
     }
 
     /// Where the text shape whose job contains `needle` is painted.
