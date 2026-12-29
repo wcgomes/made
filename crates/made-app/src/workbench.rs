@@ -8335,15 +8335,18 @@ impl Workbench {
         // last frame (an exit, more output) is not announced again.
         if !holding(self) {
             let hidden = !self.visible;
+            let outside = self.is_outside_terminal();
             if let Some(terminal) = self.terminal.as_mut() {
                 terminal.set_hidden(hidden);
                 let _ = terminal.pump(self.diag.log_mut());
             } else if let Some(client) = self
                 .remote
                 .as_ref()
+                .filter(|remote| outside && matches!(remote.phase, RemotePhase::Ready))
                 .and_then(|remote| remote.client.as_ref())
             {
-                // What an ended program still said is for no terminal.
+                // What an ended program still said is for no terminal. Before
+                // the tab is attached it is the snapshot, which is waited for.
                 let mut transport = client.terminal_transport();
                 while transport.poll_output().is_some() {}
             }

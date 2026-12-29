@@ -14,12 +14,19 @@ const AWAY: &str = "Connecting to workshop again. The agent goes on there.";
 #[derive(Default)]
 struct Server {
     /// The images that were read.
-    read: Mutex<Vec<PathBuf>>,
+    read: Mutex<Vec<String>>,
+}
+
+/// A path of the server, which this computer may have joined in its own way.
+fn there(path: &Path) -> String {
+    path.to_str()
+        .unwrap()
+        .replace(std::path::MAIN_SEPARATOR, "/")
 }
 
 impl FarFiles for Server {
     fn look(&self, paths: &[PathBuf]) -> Option<Vec<FileLook>> {
-        let look = |path: &PathBuf| match path.to_str()? {
+        let look = |path: &PathBuf| match there(path).as_str() {
             "/work/project/plot.png" | "/work/project/report.html" => Some(FileLook::Here(7, None)),
             "/etc/page.html" => Some(FileLook::Refused),
             _ => Some(FileLook::Gone),
@@ -28,7 +35,7 @@ impl FarFiles for Server {
     }
 
     fn read(&self, path: &Path) -> Option<Vec<u8>> {
-        self.read.lock().unwrap().push(path.to_path_buf());
+        self.read.lock().unwrap().push(there(path));
         match super::picture(60, 40).source {
             ImageSource::Data { bytes, .. } => Some(bytes.to_vec()),
             _ => None,
@@ -60,10 +67,7 @@ fn files_and_images_are_looked_for_on_the_server() {
     let text = "Here it is: ![plot](plot.png)";
     bench.say(Event::Item(answer("a", text, ItemState::Done)));
     bench.settle();
-    assert_eq!(
-        *server.read.lock().unwrap(),
-        [Path::new("/work/project/plot.png")]
-    );
+    assert_eq!(*server.read.lock().unwrap(), ["/work/project/plot.png"]);
     assert!(bench.control("Open image").is_some() && !bench.has("cannot be shown"));
 }
 

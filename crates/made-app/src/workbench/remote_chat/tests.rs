@@ -981,9 +981,7 @@ fn the_files_of_the_chat_are_those_of_the_server() {
 /// server, and finding it opens no chat.
 #[test]
 fn the_terminal_of_a_server_shows_what_its_conversation_made() {
-    if isolated(&format!(
-        "{HERE}::the_terminal_of_a_server_shows_what_its_conversation_made"
-    )) {
+    if runs_elsewhere("the_terminal_of_a_server_shows_what_its_conversation_made") {
         return;
     }
     let mut bench = Bench::new(TabMode::Terminal, Some("c1"));

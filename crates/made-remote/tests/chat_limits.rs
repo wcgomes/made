@@ -1,5 +1,7 @@
 //! What the chat of an SSH tab does at its edges: an agent that takes long to
 //! open, more than can be kept, and a server that sends without an end.
+//! The server is never a Windows computer.
+#![cfg(unix)]
 
 use made_chat::fake::FakeAgent;
 use made_chat::{

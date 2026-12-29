@@ -1,5 +1,7 @@
 //! The chat of an SSH tab across a connection that comes and goes: the panel
 //! on the desktop, the host on the server and a scripted agent.
+//! The server is never a Windows computer.
+#![cfg(unix)]
 
 use made_chat::fake::FakeAgent;
 use made_chat::{
