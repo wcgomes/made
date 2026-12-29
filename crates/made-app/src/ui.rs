@@ -9966,8 +9966,17 @@ fn remote_open_card(ui: &mut Ui, layout: &Layout, workbench: &mut Workbench) {
                     }
                 });
             }
-            if workbench.remote_can_reconnect() && ui.button("Reconnect").clicked() {
-                let _ = workbench.reconnect_remote();
+            if disconnected {
+                ui.horizontal(|ui| {
+                    if ui.button("Reconnect").clicked() {
+                        let _ = workbench.reconnect_remote();
+                    }
+                    if workbench.remote_can_start_new_session()
+                        && ui.button("Start new session").clicked()
+                    {
+                        let _ = workbench.start_new_remote_session();
+                    }
+                });
             }
             let _ = layout;
         });

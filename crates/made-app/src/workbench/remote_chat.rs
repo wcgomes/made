@@ -410,6 +410,12 @@ impl Workbench {
 
     /// The user wants the connection back.
     pub(super) fn reconnect_chat(&mut self) {
+        // A lost SSH transport comes first: resetting the chat channel alone
+        // would not bring the session back.
+        if self.remote_can_reconnect() {
+            self.reconnect_remote();
+            return;
+        }
         match self.remote.as_mut().filter(|remote| remote.chat.gave_up()) {
             // Only its channel is missing.
             Some(remote) => {

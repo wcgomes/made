@@ -478,6 +478,10 @@ struct RemoteTab {
     host_fingerprint: Option<String>,
     approved_fingerprint: Option<String>,
     host_retry: Option<OpenRetry>,
+    /// The last reattach found this tab's remote session gone or expired. A
+    /// fresh session needs an explicit user action; a manual Reconnect still
+    /// asks for the same one.
+    session_gone: bool,
     snapshot_gate: crate::remote_session::SnapshotGate,
     companion_spawn_requested: bool,
     client: Option<made_remote::client::RemoteClient>,
@@ -851,6 +855,7 @@ impl RemoteTab {
             host_fingerprint: None,
             approved_fingerprint: None,
             host_retry: None,
+            session_gone: false,
             snapshot_gate: crate::remote_session::SnapshotGate::default(),
             companion_spawn_requested: false,
             client: None,
@@ -1640,6 +1645,7 @@ impl Workbench {
             host_fingerprint: None,
             approved_fingerprint: None,
             host_retry: None,
+            session_gone: false,
             snapshot_gate: crate::remote_session::SnapshotGate::default(),
             companion_spawn_requested: false,
             client: None,
@@ -4255,6 +4261,28 @@ impl Workbench {
         self.start_reconnect()
     }
 
+    /// The last reattach found the tab's session gone or expired. Reconnect
+    /// keeps asking for it; starting a replacement is the user's own action.
+    pub fn remote_can_start_new_session(&self) -> bool {
+        self.remote.as_ref().is_some_and(|remote| {
+            remote.attached_once
+                && remote.session_gone
+                && matches!(remote.phase, RemotePhase::Failed)
+        })
+    }
+
+    /// Open a fresh remote session for a tab whose own session is gone.
+    pub fn start_new_remote_session(&mut self) -> bool {
+        if !self.remote_can_start_new_session() {
+            return false;
+        }
+        self.begin_new_session();
+        self.remote.as_ref().is_some_and(|remote| {
+            matches!(remote.phase, RemotePhase::Connecting)
+                && remote.session_open == crate::remote_session::SessionOpen::New
+        })
+    }
+
     /// One reconnect attempt: a fresh probe revalidates the host's trust, and
     /// the attach that follows is a reattach of the same remote session, never
     /// a new child. Reconnect starts it on the user's word, the silent
@@ -6467,11 +6495,15 @@ impl Workbench {
         }
         // A failure belongs to the client that observed it. One that arrives
         // after its client was released, or after those frames ended the
-        // attempt, is not the failure of whatever runs now.
+        // attempt, is not the failure of whatever runs now. A classified
+        // failure still wins when the same end released the client.
+        let classified =
+            failure.kind() != made_platform::ssh::SshFailureKind::Io;
         if self
             .remote
             .as_ref()
             .is_none_or(|remote| remote.client.is_none())
+            && !classified
         {
             if let Some(remote) = self.remote.as_ref() {
                 remote.failures.take_tail();
@@ -6718,6 +6750,10 @@ impl Workbench {
         let silent = remote.silent_loss();
         remote.secret.failed(Some(error.class));
         remote.prompt = None;
+        remote.lost = None;
+        if error.class == crate::remote_session::SshFailureClass::SessionUnavailable {
+            remote.session_gone = remote.attached_once;
+        }
         crate::credential_cache::wipe_in_place(&mut remote.prompt_draft);
         // A pre-attach failure cannot supply a tree. Project a bounded
         // unavailable Explorer state instead of leaving it loading forever.
@@ -7621,6 +7657,7 @@ impl Workbench {
             remote.failures = crate::ssh_servers::SshFailureSlot::default();
             remote.attach_request = None;
             remote.capabilities_request = None;
+            remote.id_map.clear();
             // BEGIN remote-path (AIA-02)
             remote.claude_supported = None;
             remote.claude_state_request = None;
@@ -7754,6 +7791,7 @@ impl Workbench {
         let epoch = remote.client.as_ref().map(|client| client.identity().epoch);
         // The companion attempt authenticated.
         remote.secret.authenticated();
+        remote.session_gone = false;
         let attached = match open {
             crate::remote_session::SessionOpen::New if !remote.attached_once => remote
                 .workspace
@@ -7773,13 +7811,10 @@ impl Workbench {
                 .project_unavailable(made_remote::protocol::ErrorCode::Unavailable);
             return;
         }
-        let silent = remote
-            .reconnect
-            .as_ref()
-            .is_some_and(|reconnect| reconnect.state == ReconnectState::Attempting);
         remote.attached_once = true;
         remote.phase = RemotePhase::Ready;
         remote.shell_start = ShellStart::Idle;
+        remote.session_gone = false;
         // BEGIN remote-path (AIA-02)
         // The companion's own OpenCode capability for this attach feeds the
         // diagnostics row. Attach never depends on the reply.
@@ -7800,15 +7835,23 @@ impl Workbench {
             return;
         };
         let target = self.terminal_target;
-        // A silent reattach keeps the pane of the lost attachment, its input
-        // closed, so the last screen stays until the resnapshot replaces it.
-        let kept = if silent { self.terminal.take() } else { None };
+        // A reattach keeps the pane of the lost attachment so the last screen
+        // stays until the resnapshot replaces it; a new session gets a fresh
+        // pane.
+        let keep_terminal = open == crate::remote_session::SessionOpen::Reattach
+            && (!self.is_outside_terminal() || self.modes.is_behind());
+        let kept = if keep_terminal {
+            self.terminal.take()
+        } else {
+            None
+        };
         // The chat has no terminal, except the one that works behind it.
         if !self.is_outside_terminal() || self.modes.is_behind() {
             let mut pane = kept.unwrap_or_else(|| {
                 let (rows, cols) = remote_open_size(open, self.terminal.as_ref());
                 TerminalPane::open_remote(target, rows, cols)
             });
+            pane.pause_input();
             pane.attach_remote_transport(Box::new(client.terminal_transport()));
             self.terminal = Some(pane);
         }
@@ -25361,6 +25404,86 @@ mod tests {
                     bench.workbench.remote_detail(),
                     Some(SshFailureClass::SessionUnavailable.detail())
                 );
+            }
+
+            /// A gone session stops the silent phase at once and offers the
+            /// explicit fresh-session action without Reconnect replacing it.
+            #[test]
+            fn a_gone_session_offers_a_new_session_only_by_explicit_action() {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::a_gone_session_offers_a_new_session_only_by_explicit_action") {
+                    return;
+                }
+                let (mut bench, _attach) = attached_bench("shell");
+                let t0 = Instant::now();
+                lose(&mut bench);
+                bench.workbench.poll_reconnect(t0);
+                assert_eq!(attempts(&bench), 1);
+                bench.workbench.apply_attempt_error(
+                    AttemptError {
+                        class: SshFailureClass::SessionUnavailable,
+                        detail: SshFailureClass::SessionUnavailable.detail().to_owned(),
+                        fingerprint: None,
+                    },
+                    OpenRetry::Companion,
+                );
+                bench.workbench.poll_reconnect(secs(t0, 0.1));
+                assert!(card(&bench));
+                assert_eq!(attempts(&bench), 1, "no retry after the session is gone");
+                assert_eq!(
+                    bench.workbench.remote_detail(),
+                    Some(SshFailureClass::SessionUnavailable.detail())
+                );
+                assert!(bench.workbench.remote_can_start_new_session());
+                let ctx = egui::Context::default();
+                crate::theme::install(&ctx);
+                let text = ui_text(&workbench_frame(
+                    &ctx,
+                    &mut bench.workbench,
+                    900.0,
+                    Vec::new(),
+                ));
+                assert!(text.contains("Reconnect"), "{text}");
+                assert!(text.contains("Start new session"), "{text}");
+                let before = bench
+                    .workbench
+                    .remote
+                    .as_ref()
+                    .unwrap()
+                    .workspace
+                    .identity()
+                    .clone();
+                assert!(bench.workbench.start_new_remote_session());
+                let remote = bench.workbench.remote.as_ref().unwrap();
+                assert_eq!(remote.session_open, crate::remote_session::SessionOpen::New);
+                assert_ne!(remote.workspace.identity().tab, before.tab);
+                assert_eq!(attempts(&bench), 2);
+                assert!(!bench.workbench.remote_can_start_new_session());
+                // A transient failure of the explicit replacement keeps the
+                // action available instead of losing the user's request.
+                bench.workbench.apply_attempt_error(
+                    AttemptError {
+                        class: SshFailureClass::Timeout,
+                        detail: SshFailureClass::Timeout.detail().to_owned(),
+                        fingerprint: None,
+                    },
+                    OpenRetry::Probe,
+                );
+                assert!(bench.workbench.remote_can_start_new_session());
+                assert!(bench.workbench.start_new_remote_session());
+                assert_eq!(attempts(&bench), 3);
+            }
+
+            /// The lost remote process is never replaced by Reconnect.
+            #[test]
+            fn the_declared_new_session_is_explicit_and_only_from_a_gone_failure() {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::the_declared_new_session_is_explicit_and_only_from_a_gone_failure") {
+                    return;
+                }
+                let (mut bench, _attach) = attached_bench("shell");
+                bench.workbench.fail_remote_transport();
+                assert!(!bench.workbench.remote_can_start_new_session());
+                assert!(!bench.workbench.start_new_remote_session());
+                assert!(bench.workbench.remote.as_ref().unwrap().attached_once);
             }
 
             /// Spec SSH-07 `The budget refills only after 30 s attached`: a loss
