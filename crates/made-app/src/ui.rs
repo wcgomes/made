@@ -10307,10 +10307,16 @@ mod tests {
         assert!(first.0.is_none());
         let second = frame(Vec::new());
         assert!(second.0.is_none());
-        assert!(ctx.memory(|memory| memory.has_focus(allow)), "Allow has focus");
+        assert!(
+            ctx.memory(|memory| memory.has_focus(allow)),
+            "Allow has focus"
+        );
         let shown = texts(&second.1).join(" ");
         assert!(shown.contains("pic.png") && shown.contains("/srv/outside"));
-        assert!(shown.contains("workshop"), "a server folder names the server");
+        assert!(
+            shown.contains("workshop"),
+            "a server folder names the server"
+        );
 
         let press = |at: egui::Pos2, pressed| egui::Event::PointerButton {
             pos: at,

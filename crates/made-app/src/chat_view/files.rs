@@ -235,10 +235,8 @@ impl FarFiles for LocalFiles {
                 let target = canonical.as_deref().unwrap_or(path.as_path());
                 match std::fs::metadata(target) {
                     Ok(known) if known.is_file() => {
-                        let media = matches!(
-                            classify(target),
-                            Some(MediaKind::Image(_) | MediaKind::Svg)
-                        );
+                        let media =
+                            matches!(classify(target), Some(MediaKind::Image(_) | MediaKind::Svg));
                         if media
                             && !canonical
                                 .as_deref()

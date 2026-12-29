@@ -125,7 +125,9 @@ fn a_stoppable_subagent_without_messages_stops_at_the_composer_corner() {
     bench.settle();
     assert!(bench.control("Send").is_none());
     assert!(bench.control("Add images or files").is_none());
-    let control = bench.control("Stop researcher").expect("stop at the corner");
+    let control = bench
+        .control("Stop researcher")
+        .expect("stop at the corner");
     assert!(control.rect.center().y > bench.size.y / 2.0);
     assert!(control.rect.right() > bench.size.x / 2.0);
     bench.press("Stop researcher");
@@ -210,7 +212,10 @@ fn showing_more_of_a_task_does_not_slide_its_steps() {
     let before = step(&bench);
     bench.press("Show more of the task");
     let shown = step(&bench);
-    assert!(shown > before + 100.0, "the step is pushed down: {before} {shown}");
+    assert!(
+        shown > before + 100.0,
+        "the step is pushed down: {before} {shown}"
+    );
     for _ in 0..12 {
         bench.frame(Vec::new());
         assert!(

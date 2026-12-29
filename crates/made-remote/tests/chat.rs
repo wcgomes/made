@@ -611,9 +611,8 @@ fn a_granted_folder_is_read_only_outside_the_root() {
             _ => panic!("another answer"),
         }
     };
-    assert!(
-        piece(Some(path(&allowed)), &allowed.join("pic.png")).is_some_and(|piece| piece.bytes == b"png")
-    );
+    assert!(piece(Some(path(&allowed)), &allowed.join("pic.png"))
+        .is_some_and(|piece| piece.bytes == b"png"));
     assert!(piece(None, &allowed.join("pic.png")).is_none());
     assert!(piece(Some(path(&allowed)), &outer.join("secret")).is_none());
 }

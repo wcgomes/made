@@ -483,7 +483,11 @@ fn child_path(folder: &RemotePath, name: &[u8]) -> Option<RemotePath> {
 
 /// The path a relative link of `document` names lexically, for finding the
 /// allowed read-only folder of its target.
-fn link_candidate(root: &RemotePath, document: &RemotePath, target: &LinkBytes) -> Option<RemotePath> {
+fn link_candidate(
+    root: &RemotePath,
+    document: &RemotePath,
+    target: &LinkBytes,
+) -> Option<RemotePath> {
     let written = target.as_bytes();
     let base = if written.starts_with(b"/") {
         root.clone()
@@ -1436,17 +1440,13 @@ impl RemoteWorkspace {
 
     /// Whether the helper can read outside the root with an explicit grant.
     pub fn outside_read(&self) -> bool {
-        self.features
-            .is_some_and(|features| features.outside_read)
+        self.features.is_some_and(|features| features.outside_read)
     }
 
     /// The folder grant that allows reading `path` read-only outside the
     /// current root, choosing the most specific match.
     pub fn read_grant_for(&self, path: &RemotePath) -> Option<RemotePath> {
-        if !self
-            .features
-            .is_some_and(|features| features.outside_read)
-        {
+        if !self.features.is_some_and(|features| features.outside_read) {
             return None;
         }
         self.read_roots

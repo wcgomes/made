@@ -283,7 +283,11 @@ pub(super) fn show_card(ui: &Ui, rect: Rect, id: Id, task: &Task, cx: &mut Cx<'_
     let right = egui::pos2(mark.x - 16.0, center);
     let begins = kit::text_before(ui, right, &words, kit::font(12.5), quiet);
     let left = rect.left() + 58.0;
-    let room = (if words.is_empty() { begins } else { begins - 16.0 }) - left;
+    let room = (if words.is_empty() {
+        begins
+    } else {
+        begins - 16.0
+    }) - left;
     let mut below = Vec::new();
     match &task.kind {
         TaskKind::Subagent => {
@@ -1708,18 +1712,8 @@ fn show_bar(
         right.x = begins - 12.0;
     } else {
         let size = egui::Vec2::splat(32.0);
-        let rect = Rect::from_min_size(
-            egui::pos2(right.x - size.x, center - size.y / 2.0),
-            size,
-        );
-        let pressed = super::composer::stop_button(
-            ui,
-            rect,
-            base.with("stop"),
-            "Stop",
-            true,
-            cx,
-        );
+        let rect = Rect::from_min_size(egui::pos2(right.x - size.x, center - size.y / 2.0), size);
+        let pressed = super::composer::stop_button(ui, rect, base.with("stop"), "Stop", true, cx);
         if pressed {
             *asked = Some((cx.now, right.x - rect.left()));
             if by_key(ui.ctx()) {

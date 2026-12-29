@@ -282,9 +282,8 @@ impl TabModes {
             .iter()
             .filter(|((other, known), _)| {
                 *other == host
-                    && made_remote::protocol::RemotePath::new(known.clone()).is_ok_and(|known| {
-                        folder == known || folder.is_within(&known)
-                    })
+                    && made_remote::protocol::RemotePath::new(known.clone())
+                        .is_ok_and(|known| folder == known || folder.is_within(&known))
             })
             .max_by_key(|((_, known), _)| known.len())
             .map(|(_, allow)| *allow)

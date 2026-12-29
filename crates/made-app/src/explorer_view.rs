@@ -7238,9 +7238,9 @@ fn preview_code_ui(
     // the gutter drifted from the text while scrolling.
     let scroll = ScrollArea::both().id_salt("made-preview-code");
     let scroll = match line {
-        Some(line) => scroll.vertical_scroll_offset(
-            (line.saturating_sub(1) as f32 * ROW_HEIGHT).max(0.0),
-        ),
+        Some(line) => {
+            scroll.vertical_scroll_offset((line.saturating_sub(1) as f32 * ROW_HEIGHT).max(0.0))
+        }
         None => scroll,
     };
     let output = scroll

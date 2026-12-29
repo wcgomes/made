@@ -961,9 +961,7 @@ fn the_files_of_the_chat_are_those_of_the_server() {
     let second = allowed.join("nested/second.md");
     std::fs::write(&guide, "# Guide\n\nbody\n").unwrap();
     std::fs::write(&second, "second\n").unwrap();
-    bench
-        .tab
-        .carry_out(open(guide.to_str().unwrap(), None));
+    bench.tab.carry_out(open(guide.to_str().unwrap(), None));
     let prompt = bench
         .tab
         .outside_prompt_view()
@@ -972,20 +970,14 @@ fn the_files_of_the_chat_are_those_of_the_server() {
     bench.tab.answer_outside_prompt(true);
     bench.until("the allowed file", |tab| {
         tab.remote_file.as_ref().is_some_and(|file| {
-            file.path() == &remote_path(&guide)
-                && !file.is_editing()
-                && file.read_only_text()
+            file.path() == &remote_path(&guide) && !file.is_editing() && file.read_only_text()
         })
     });
-    bench
-        .tab
-        .carry_out(open(second.to_str().unwrap(), None));
+    bench.tab.carry_out(open(second.to_str().unwrap(), None));
     assert!(bench.tab.outside_prompt_view().is_none());
     bench.until("the subfolder file", |tab| {
         tab.remote_file.as_ref().is_some_and(|file| {
-            file.path() == &remote_path(&second)
-                && !file.is_editing()
-                && file.read_only_text()
+            file.path() == &remote_path(&second) && !file.is_editing() && file.read_only_text()
         })
     });
 

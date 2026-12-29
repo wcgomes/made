@@ -122,10 +122,7 @@ impl FarFiles for ServerFiles {
         let known: Vec<_> = paths.iter().map(|path| server_file(path)).collect();
         let mut groups: Vec<(Option<RemotePath>, Vec<usize>)> = Vec::new();
         for (index, path) in known.iter().enumerate() {
-            let Some(grant) = path
-                .as_ref()
-                .and_then(|path| Self::grant_for(&state, path))
-            else {
+            let Some(grant) = path.as_ref().and_then(|path| Self::grant_for(&state, path)) else {
                 continue;
             };
             match groups.iter_mut().find(|(known, _)| *known == grant) {

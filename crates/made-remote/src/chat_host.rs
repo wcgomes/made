@@ -962,15 +962,9 @@ impl Inner {
                 let id = conversation.as_ref().map(|id| id.as_str());
                 Answer::Place(self.place(&folder, id))
             }
-            Question::Looks {
-                root,
-                grant,
-                paths,
-            } => {
+            Question::Looks { root, grant, paths } => {
                 let refused = || vec![FileSeen::Refused; paths.len().min(MAX_LOOKS)];
-                Answer::Looks(
-                    Self::looks(&root, grant.as_ref(), &paths).unwrap_or_else(refused),
-                )
+                Answer::Looks(Self::looks(&root, grant.as_ref(), &paths).unwrap_or_else(refused))
             }
             Question::Piece {
                 root,

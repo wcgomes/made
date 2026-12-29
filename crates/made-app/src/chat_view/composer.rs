@@ -1978,7 +1978,15 @@ pub(super) fn show_stop_only(
     let left = ui.max_rect().left();
     let at = egui::pos2(left + width - 10.0 - BUTTON, top);
     let rect = Rect::from_min_size(at, egui::Vec2::splat(BUTTON));
-    square_button(ui, rect, field.with("stop"), name, enabled, Square::Stop, cx)
+    square_button(
+        ui,
+        rect,
+        field.with("stop"),
+        name,
+        enabled,
+        Square::Stop,
+        cx,
+    )
 }
 
 /// The stop square used in the bar of a background command.
