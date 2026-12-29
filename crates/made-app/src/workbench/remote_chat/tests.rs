@@ -663,6 +663,42 @@ fn a_lost_connection_leaves_the_conversation_and_its_agent() {
     bench.close();
 }
 
+/// CV-20: the agent goes on, also when the conversation has to be read again.
+#[test]
+fn a_conversation_with_a_gap_is_read_again_when_its_agent_rests() {
+    if runs_elsewhere("a_conversation_with_a_gap_is_read_again_when_its_agent_rests") {
+        return;
+    }
+    let mut bench = Bench::chatting();
+    bench.agent.say(Event::Activity(Activity::Working));
+    bench.until("the work", |tab| activity(tab) == Activity::Working);
+    bench.lose_connection();
+    for index in 0..4 {
+        let kind = ItemKind::Answer(AnswerText {
+            text: "x".repeat(15 << 20).into(),
+            images: Vec::new(),
+        });
+        let item = Item::new(format!("long{index}"), kind, ItemState::Done);
+        bench.agent.say(Event::Item(item));
+    }
+    bench.settle();
+    bench.connect();
+    bench.until("the word about it", |tab| {
+        let mut items = tab.conversation().unwrap().items(None).iter();
+        items.any(|item| matches!(item.kind, ItemKind::Notice(_)))
+    });
+    bench.settle();
+    assert_eq!(activity(&bench.tab), Activity::Working);
+    assert_eq!(bench.agent.opened().len(), 1);
+    bench
+        .agent
+        .say(Event::Activity(Activity::Idle(Outcome::Completed)));
+    bench.agent_opens(2, "c1");
+    bench.settle();
+    assert_eq!(bench.agent.opened().len(), 2, "once is enough");
+    bench.close();
+}
+
 /// CV-20: the session on the server is gone.
 #[test]
 fn a_chat_whose_session_is_gone_opens_again_in_another_one() {

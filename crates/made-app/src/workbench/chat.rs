@@ -906,6 +906,7 @@ impl Workbench {
         let before = chat.id();
         let mut placed = false;
         chat.conversation.tell_time(SystemTime::now());
+        let count = taken.len();
         for event in taken {
             placed |= matches!(event, Event::Directory(_));
             if matches!(event, Event::PromptAccepted(..)) {
@@ -913,6 +914,9 @@ impl Workbench {
                 chat.unmade = false;
             }
             chat.conversation.apply(event);
+        }
+        if let Link::Open { connection, .. } = &chat.link {
+            connection.took(count);
         }
         let named = chat.id() != before;
         self.last_activity = now;

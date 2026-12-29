@@ -9,7 +9,9 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use made_chat::{ChatError, ConversationId, OptionKind, Reason, ValueId};
+use made_chat::{
+    Activity, ChatError, ConversationId, OptionKind, Queued, QueuedState, Reason, ValueId,
+};
 use made_explorer::media::MEDIA_SIZE_LIMIT;
 use made_remote::chat_link::{
     self, Answer, ChildChange, FileSeen, Place, Question, Spec, MAX_LOOKS,
@@ -749,10 +751,11 @@ impl Workbench {
         };
         let connected = chat.is_connected();
         chat.connected = connected.then(|| chat.connected.unwrap_or(now));
-        let behind = chat.panel.as_ref().is_some_and(ChatPanel::take_behind);
+        let behind = chat.panel.as_ref().is_some_and(ChatPanel::is_behind);
         let started = chat.starting.as_ref().map(Receiver::try_recv);
-        if behind {
-            // More happened while Made was away than the server keeps.
+        if behind && self.chat_rests() {
+            // More happened while Made was away than the server keeps. Opening
+            // ends the agent, so it waited for the end of the work.
             self.reopen_chat();
         }
         match started {
@@ -776,6 +779,17 @@ impl Workbench {
         self.switch_when_known();
         self.leave_missing_chat();
         self.open_found_page();
+    }
+
+    /// Whether nothing is lost when the chat's agent ends and opens again.
+    fn chat_rests(&self) -> bool {
+        let waits = |queued: &Queued| *queued.state() == QueuedState::Waiting;
+        !self.works()
+            && self.conversation().is_some_and(|it| {
+                matches!(it.activity(), Activity::Idle(_))
+                    && !it.needs_attention()
+                    && !it.queue().iter().any(waits)
+            })
     }
 
     /// The tab opened for a chat that the server turned out not to have: open
