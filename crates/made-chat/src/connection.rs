@@ -56,6 +56,13 @@ pub enum Action {
         id: PromptId,
         prompt: Prompt,
     },
+    /// A message to a subagent that takes them. It is accepted or refused as
+    /// any other.
+    PromptTask {
+        task: TaskId,
+        id: PromptId,
+        prompt: Prompt,
+    },
     Answer {
         request: RequestId,
         answer: Answer,

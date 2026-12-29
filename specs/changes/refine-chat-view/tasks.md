@@ -33,3 +33,12 @@ Readiness: `analyze` must pass before implementation; review runs `verify` again
 
 ## Checkpoint
 - [ ] verify Artifact at the start of a long conversation, Artifacts beside the terminal, New artifact in the terminal
+
+## 4. Subagents and references
+- [x] 4.1 `Task::takes_messages`, `Action::PromptTask`, `Conversation::{tell, told}`, Codex and OpenCode (path: crates/made-chat/src) (executor: main)
+- [x] 4.2 Message field of a subagent, and none where nobody takes one (path: crates/made-app/src/chat_view/{mod,composer,tasks}.rs, crates/made-app/src/workbench/chat.rs) (executor: main)
+- [x] 4.3 More of a long task, command or result (path: crates/made-app/src/chat_view/tasks.rs) (executor: main)
+- [x] 4.4 References in the history (path: crates/made-app/src/chat_view/{numbered,text_block,item}.rs) (executor: main)
+
+## Checkpoint
+- [ ] verify Subagent that takes messages, Nobody to write to, Message that was not taken, Long task, Reference in the history

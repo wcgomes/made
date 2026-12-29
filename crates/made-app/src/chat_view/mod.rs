@@ -69,6 +69,11 @@ const TIGHT: f32 = 480.0;
 pub enum ChatIntent {
     /// A new message. It waits in the conversation's queue when the agent works.
     Send(Prompt),
+    /// A message to a subagent. It goes at once.
+    SendTask {
+        task: TaskId,
+        prompt: Prompt,
+    },
     /// Sends a waiting message now.
     SendQueued(PromptId),
     /// Takes a waiting message back; the view has put it into the field when
@@ -186,6 +191,8 @@ pub struct ChatView {
     files: Files,
     gallery: Gallery,
     search: Search,
+    /// Something came for the message field of the main agent.
+    leaves: bool,
     /// The place of the panel over something else than the chat.
     panel: Option<Rect>,
     /// The artifact whose place is wanted and not loaded yet.
@@ -219,6 +226,7 @@ impl Default for ChatView {
             files: Files::default(),
             gallery: Gallery::default(),
             search: Search::default(),
+            leaves: false,
             panel: None,
             away: None,
             pages: HashMap::new(),
@@ -269,6 +277,7 @@ fn frame<'a>(
         busy: theme::ACCENT,
         folder: context.folder,
         browser: context.browser,
+        form: context.image_form,
         mark: context.mark,
         images,
         files,
@@ -299,6 +308,14 @@ fn frame<'a>(
     }
 }
 
+/// The message field that is on screen, or would be.
+fn writer<'a>(tasks: &'a mut [OpenTask], main: &'a mut Composer) -> &'a mut Composer {
+    match tasks.last_mut() {
+        Some(open) if open.writes => &mut open.composer,
+        _ => main,
+    }
+}
+
 /// Whether anything may move. Made turns motion off with the system.
 fn motion(ctx: &egui::Context) -> bool {
     ctx.global_style().animation_time > 0.0
@@ -323,11 +340,23 @@ impl ChatView {
         let now = ui.input(|input| input.time);
         self.tasks
             .retain(|open| conversation.task(&open.id).is_some());
+        if std::mem::take(&mut self.leaves) {
+            while !self.tasks.is_empty() {
+                self.go_back(&mut intents);
+            }
+        }
+        let recipient = self.tasks.last_mut().and_then(|open| {
+            let task = conversation.task(&open.id)?;
+            let to = open.recipient(task, conversation);
+            open.writes = to.is_some();
+            to
+        });
         self.take_keys(ui, conversation, context, &mut intents);
         self.take_dropped(ui, context, &mut intents);
         let ctx = ui.ctx().clone();
         let corner_width = self.gallery.control_width(ui);
         let corner_width = CORNER.x + corner_width.map_or(0.0, |width| width + 2.0);
+        let field = self.field_id();
         let parts = (&mut self.images, &mut self.files, &mut self.pages);
         let mut cx = frame(&ctx, conversation, context, parts, &mut intents, now);
         cx.serial = self.serial;
@@ -337,7 +366,6 @@ impl ChatView {
         cx.corner = rect.top() + CORNER.y;
         cx.corner_width = corner_width;
         let base = Id::unique(("made-chat", self.serial));
-        let field = field_id(self.serial);
         go_back_to(&mut self.away, &mut self.thread, &mut cx);
         self.gallery.update(&mut cx);
 
@@ -442,7 +470,13 @@ impl ChatView {
                     }
                     self.rewind.show_told(ui, base, &mut cx);
                     // A chat that never began has nothing to write to.
-                    if ended.is_none() || !items.is_empty() || self.composer.has_draft() {
+                    let begun = ended.is_none() || !items.is_empty() || self.composer.has_draft();
+                    let writer = match self.tasks.last_mut() {
+                        Some(open) => open.writes.then_some(&mut open.composer),
+                        None => begun.then_some(&mut self.composer),
+                    };
+                    if let Some(composer) = writer {
+                        let main = recipient.is_none();
                         let share = if !asked {
                             (rect.height() * 0.35).clamp(44.0, 320.0)
                         } else {
@@ -453,11 +487,12 @@ impl ChatView {
                             files: context.files,
                             files_for: context.files_for,
                             form: context.image_form,
+                            to: recipient,
                         };
-                        self.composer.show(ui, field, share, &given, &mut cx);
-                        if let Some(card) = self.composer.card() {
+                        composer.show(ui, field, share, &given, &mut cx);
+                        if let Some(card) = composer.card().filter(|_| main) {
                             if self.rewind.show(ui, base, card, &mut cx) {
-                                self.composer.focus();
+                                composer.focus();
                             }
                         }
                     }
@@ -489,7 +524,7 @@ impl ChatView {
                 thread.seek(item, target, now);
             }
             if !self.search.is_open() {
-                self.composer.focus();
+                writer(&mut self.tasks, &mut self.composer).focus();
                 ui.ctx().request_repaint();
             }
         }
@@ -520,6 +555,13 @@ impl ChatView {
             self.open_task(task, &mut intents);
             ui.ctx().request_repaint();
         }
+        if let Some(open) = self.tasks.last_mut() {
+            let sent = |intent: &ChatIntent| matches!(intent, ChatIntent::SendTask { .. });
+            if intents.iter().any(sent) {
+                open.thread().follow();
+                ui.ctx().request_repaint();
+            }
+        }
         if intents
             .iter()
             .any(|intent| matches!(intent, ChatIntent::Send(_)))
@@ -548,14 +590,16 @@ impl ChatView {
             task: task.clone(),
             open: true,
         });
-        self.tasks.push(OpenTask::new(task));
+        let mut open = OpenTask::new(task);
+        open.composer.focus();
+        self.tasks.push(open);
     }
 
     /// Does what the user wants from the panel of artifacts.
     fn grant(&mut self, wish: Option<Wish>, now: f64, intents: &mut Vec<ChatIntent>) {
         let Some(wish) = wish else { return };
         self.gallery.close();
-        self.composer.focus();
+        self.writer().focus();
         let Wish::Place(index) = wish else { return };
         let Some(artifact) = self.gallery.at(index) else {
             return;
@@ -638,7 +682,7 @@ impl ChatView {
             self.files.forget_times();
             self.search.close();
             if !self.gallery.is_open() {
-                self.composer.focus();
+                self.writer().focus();
             }
             ui.ctx().request_repaint();
         }
@@ -650,7 +694,19 @@ impl ChatView {
                 task: open.id,
                 open: false,
             });
+            self.writer().focus();
         }
+    }
+
+    fn writer(&mut self) -> &mut Composer {
+        writer(&mut self.tasks, &mut self.composer)
+    }
+
+    /// The message field for what comes from outside. Where none is on screen
+    /// the conversation comes back, so that the user sees what came.
+    fn receiver(&mut self) -> &mut Composer {
+        self.leaves = self.tasks.last().is_some_and(|open| !open.writes);
+        self.writer()
     }
 
     /// Keys that work wherever the keyboard is in the chat.
@@ -678,7 +734,7 @@ impl ChatView {
                 if ui.input_mut(escape) {
                     self.gallery.close();
                     self.search.close();
-                    self.composer.focus();
+                    self.writer().focus();
                     ui.ctx().request_repaint();
                     return;
                 }
@@ -686,13 +742,12 @@ impl ChatView {
         }
         if !context.active
             || egui::Popup::is_any_open(ui.ctx())
-            || self.composer.holds_escape()
+            || self.writer().holds_escape()
             || self.rewind.is_open()
         {
             return;
         }
         let key = |key| ui.input_mut(|input| input.consume_key(Modifiers::NONE, key));
-        let field = field_id(self.serial);
         let pages = if key(Key::PageUp) {
             -1.0
         } else if key(Key::PageDown) {
@@ -707,7 +762,7 @@ impl ChatView {
             };
             thread.scroll(Scroll::Page(pages));
         }
-        if self.composer.is_composing() {
+        if self.writer().is_composing() {
             return;
         }
         if self.requests.is_refusing(conversation) && key(Key::Escape) {
@@ -730,6 +785,7 @@ impl ChatView {
                 .escape(conversation, context.agent, now, intents);
         }
         // Escape took the keyboard from what had it.
+        let field = self.field_id();
         ui.memory_mut(|memory| {
             if memory.focused().is_none() {
                 memory.request_focus(field);
@@ -756,21 +812,25 @@ impl ChatView {
     /// The message field. It asks for a paste with [`ChatIntent::Paste`], so
     /// the window leaves its clipboard keys alone.
     pub fn field_id(&self) -> Id {
-        field_id(self.serial)
+        let field = field_id(self.serial);
+        match self.tasks.last() {
+            Some(open) if open.writes => field.with(open.id.as_str()),
+            _ => field,
+        }
     }
 
     /// Puts text into the message field at the cursor.
     pub fn insert_text(&mut self, text: &str) {
-        self.composer.insert_text(text);
+        self.receiver().insert_text(text);
     }
 
     /// Puts a reference to a file into the message field at the cursor.
     pub fn insert_file(&mut self, path: PathBuf) {
-        self.composer.insert_file(path);
+        self.receiver().insert_file(path);
     }
 
     pub fn attach_image(&mut self, image: Image) {
-        self.composer.attach(image);
+        self.receiver().attach(image);
     }
 
     /// Says what became of taking back or bringing back. A message that left
@@ -800,17 +860,20 @@ impl ChatView {
 
     /// Puts a message that is in no conversation into the field.
     pub fn bring_back(&mut self, message: UserMessage) {
+        self.leaves = true;
         self.composer.bring_back(message);
     }
 
     /// Puts lines of text into the message field at the cursor.
     pub(crate) fn insert_lines(&mut self, text: &str) {
-        self.composer.insert_lines(text);
+        self.receiver().insert_lines(text);
     }
 
     /// How many images the message has.
     pub(crate) fn image_count(&self) -> usize {
-        self.composer.image_count()
+        let open = self.tasks.last().filter(|open| open.writes);
+        open.map_or(&self.composer, |open| &open.composer)
+            .image_count()
     }
 
     /// Says in the place of the page `path` why it did not open.
@@ -831,12 +894,13 @@ impl ChatView {
 
     /// Typed text or attachments that closing the chat would lose.
     pub fn has_draft(&self) -> bool {
-        self.composer.has_draft()
+        let mut open = self.tasks.iter();
+        self.composer.has_draft() || open.any(|open| open.composer.has_draft())
     }
 
     /// Gives the keyboard to the message field in the next frame.
     pub fn focus(&mut self) {
-        self.composer.focus();
+        self.writer().focus();
     }
 }
 

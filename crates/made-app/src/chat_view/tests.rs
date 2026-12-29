@@ -25,6 +25,7 @@ mod models;
 mod narrow;
 mod pictures;
 mod reading;
+mod recipients;
 mod references;
 mod rewinding;
 mod servers;
@@ -298,6 +299,7 @@ impl Bench {
                 self.chat.enqueue(prompt);
                 self.chat.next_prompt()
             }
+            ChatIntent::SendTask { task, prompt } => self.chat.tell(&task, prompt),
             ChatIntent::SendQueued(id) => self.chat.prompt_now(id),
             ChatIntent::RemoveQueued(id) => {
                 self.chat.remove_queued(id);

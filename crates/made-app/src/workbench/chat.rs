@@ -26,8 +26,8 @@ use std::time::{Duration, Instant, SystemTime};
 use eframe::egui;
 use made_chat::{
     Action, Activity, Branch, ChatError, Connection, Conversation, ConversationId, Event, Image,
-    ImageSource, Open, OptionKind, Prompt, PromptId, QueuedState, Reason, TaskKind, TaskState,
-    ValueId, Wake,
+    ImageSource, Open, OptionKind, Prompt, PromptId, QueuedState, Reason, TaskId, TaskKind,
+    TaskState, ValueId, Wake,
 };
 use made_platform::{Clipboard, Platform};
 use made_remote::claude::SessionFolder;
@@ -2350,6 +2350,7 @@ impl Workbench {
         let conversation = &mut chat.conversation;
         let action = match intent {
             ChatIntent::Send(prompt) => return self.send_message(prompt),
+            ChatIntent::SendTask { task, prompt } => return self.tell_task(&task, prompt),
             ChatIntent::SendQueued(id) => return self.send_queued(id),
             ChatIntent::RemoveQueued(id) => {
                 conversation.remove_queued(id);
@@ -2402,6 +2403,26 @@ impl Workbench {
             chat.declined = false;
         }
         self.send_waiting_messages();
+    }
+
+    /// Sends a message to a subagent. One that may not go now stays beside its
+    /// field.
+    fn tell_task(&mut self, task: &TaskId, prompt: Prompt) {
+        let may = self.may_send();
+        let Some(chat) = self.modes.chat.as_mut() else {
+            return;
+        };
+        let Some(action) = chat.conversation.tell(task, prompt) else {
+            return;
+        };
+        if may {
+            return chat.dispatch(action);
+        }
+        if let Action::PromptTask { id, .. } = action {
+            let error = Reason::Refused.into();
+            let refused = Event::PromptRefused { prompt: id, error };
+            chat.conversation.apply(refused);
+        }
     }
 
     fn send_queued(&mut self, id: PromptId) {

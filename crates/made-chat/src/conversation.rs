@@ -42,6 +42,8 @@ pub struct Conversation {
     commands: Vec<Command>,
     servers: Option<Servers>,
     queue: Vec<Queued>,
+    /// Messages to subagents that are not accepted yet.
+    told: Vec<(TaskId, Queued)>,
     prompts: u64,
     context: Option<ContextUse>,
     cost: Option<Cost>,
@@ -147,6 +149,7 @@ impl Conversation {
             commands: Vec::new(),
             servers: None,
             queue: Vec::new(),
+            told: Vec::new(),
             prompts: 0,
             context: None,
             cost: None,
@@ -271,6 +274,12 @@ impl Conversation {
         &self.queue
     }
 
+    /// The messages to a subagent that it does not have yet.
+    pub fn told<'a>(&'a self, task: &'a TaskId) -> impl Iterator<Item = &'a Queued> {
+        let told = self.told.iter().filter(move |(to, _)| to == task);
+        told.map(|(_, queued)| queued)
+    }
+
     /// How much of the model's context is in use, when the agent tells.
     pub fn context(&self) -> Option<&ContextUse> {
         self.context.as_ref()
@@ -344,7 +353,7 @@ impl Conversation {
     /// message, request or option returns to where the user can act on it.
     pub fn dispatch(&mut self, connection: &dyn Connection, action: Action) -> Change {
         let refused: Option<Box<dyn FnOnce(ChatError) -> Event>> = match &action {
-            Action::Prompt { id, .. } => {
+            Action::Prompt { id, .. } | Action::PromptTask { id, .. } => {
                 let prompt = *id;
                 Some(Box::new(move |error| Event::PromptRefused {
                     prompt,
@@ -409,7 +418,7 @@ impl Conversation {
                 None
             }
         };
-        if let Action::Prompt { id, prompt } = &action {
+        if let Action::Prompt { id, prompt } | Action::PromptTask { id, prompt, .. } = &action {
             // The last gate before the model: a command of the agent's own
             // interface is not a message.
             if prompt.command.is_none() && self.typed(&prompt.text) != Typed::Message {
@@ -438,6 +447,27 @@ impl Conversation {
         id
     }
 
+    /// Sends a message to a subagent. It does not wait for the main agent.
+    pub fn tell(&mut self, task: &TaskId, prompt: Prompt) -> Option<Action> {
+        let takes = |known: &Task| known.id == *task && known.takes_messages;
+        if !self.tasks.iter().any(takes) {
+            return None;
+        }
+        self.prompts += 1;
+        let id = PromptId(self.prompts);
+        let queued = Queued {
+            id,
+            prompt: prompt.clone(),
+            state: QueuedState::Sending,
+        };
+        self.told.push((task.clone(), queued));
+        Some(Action::PromptTask {
+            task: task.clone(),
+            id,
+            prompt,
+        })
+    }
+
     /// The next message to send, when the agent is idle and none is on its
     /// way. The owner asks after each message of the user and each change of
     /// `status` or `queue`.
@@ -453,6 +483,20 @@ impl Conversation {
     /// Sends a message now at the user's wish: one that was held or refused,
     /// or a waiting one during an answer where the agent accepts that.
     pub fn prompt_now(&mut self, id: PromptId) -> Option<Action> {
+        let told = self.told.iter_mut();
+        let mut told = told.filter(|(_, queued)| queued.state != QueuedState::Sending);
+        if let Some((task, queued)) = told.find(|(_, queued)| queued.id == id) {
+            let takes = |known: &Task| known.id == *task && known.takes_messages;
+            if !self.tasks.iter().any(takes) {
+                return None;
+            }
+            queued.state = QueuedState::Sending;
+            return Some(Action::PromptTask {
+                task: task.clone(),
+                id,
+                prompt: queued.prompt.clone(),
+            });
+        }
         let steers = self.activity == Activity::Working && self.capabilities.prompt_during_answer;
         (steers || self.is_idle()).then(|| self.begin(id)).flatten()
     }
@@ -468,10 +512,11 @@ impl Conversation {
 
     /// Takes a message out of the queue, unless it is already on its way.
     pub fn remove_queued(&mut self, id: PromptId) -> Option<Prompt> {
-        let index = self
-            .queue
-            .iter()
-            .position(|queued| queued.id == id && queued.state != QueuedState::Sending)?;
+        let gone = |queued: &Queued| queued.id == id && queued.state != QueuedState::Sending;
+        if let Some(at) = self.told.iter().position(|(_, queued)| gone(queued)) {
+            return Some(self.told.remove(at).1.prompt);
+        }
+        let index = self.queue.iter().position(gone)?;
         Some(self.queue.remove(index).prompt)
     }
 
@@ -775,6 +820,9 @@ impl Conversation {
                 change.status = change.requests;
             }
             Event::PromptAccepted(id) => {
+                let told = self.told.len();
+                self.told.retain(|(_, queued)| queued.id != id);
+                change.queue = self.told.len() != told;
                 let before = self.queue.len();
                 self.queue
                     .retain(|queued| queued.id != id || queued.state != QueuedState::Sending);
@@ -787,6 +835,12 @@ impl Conversation {
                 }
             }
             Event::PromptRefused { prompt, error } => {
+                let mut told = self.told.iter_mut();
+                if let Some((_, queued)) = told.find(|(_, queued)| queued.id == prompt) {
+                    queued.state = QueuedState::Refused(error);
+                    change.queue = true;
+                    return change;
+                }
                 let sending = self
                     .queue
                     .iter_mut()
@@ -918,7 +972,8 @@ impl Conversation {
             *older = Older::No;
         }
         let mut queue = false;
-        for queued in &mut self.queue {
+        let told = self.told.iter_mut().map(|(_, queued)| queued);
+        for queued in self.queue.iter_mut().chain(told) {
             if queued.state == QueuedState::Sending {
                 queued.state = QueuedState::Refused(Reason::Ended.into());
                 queue = true;

@@ -1023,6 +1023,8 @@ impl Worker {
             task.ended = task.ended.or(known.ended);
         }
         task.can_stop = task.state == TaskState::Running;
+        // A subagent has a session of its own, which goes on with a message.
+        task.takes_messages = task.kind == TaskKind::Subagent;
         if known.is_none_or(|known| known.task != task) {
             let read = known.map_or(0, |known| known.read);
             self.emit(Event::Task(task.clone()));

@@ -1249,6 +1249,30 @@ fn a_subagent_has_its_own_conversation_and_goes_on_as_another_task() {
     chat.choose("allow");
     assert_eq!(chat.hear()["id"], 8);
 
+    // Codex says of each whether the user may write to it.
+    assert!(!chat.conversation.task(&task).unwrap().takes_messages);
+    chat.act(Action::Follow {
+        task: task.clone(),
+        open: true,
+    });
+    let asked = chat.expect("thread/read");
+    assert_eq!(asked["params"]["threadId"], "agent-1");
+    chat.answer(
+        &asked,
+        json!({ "thread": { "id": "agent-1", "canAcceptDirectInput": true } }),
+    );
+    chat.until(|chat| chat.task(&task).unwrap().takes_messages);
+    let action = chat.conversation.tell(&task, text_prompt("Look there"));
+    chat.act(action.unwrap());
+    let asked = chat.expect("turn/steer");
+    assert_eq!(asked["params"]["threadId"], "agent-1");
+    assert_eq!(asked["params"]["expectedTurnId"], "x1");
+    let before = chat.conversation.items(Some(&task)).len();
+    let main = chat.conversation.items(None).len();
+    chat.answer(&asked, json!({ "turnId": "x1" }));
+    chat.until(|chat| chat.items(Some(&task)).len() == before + 1 && chat.told(&task).count() == 0);
+    assert_eq!(chat.conversation.items(None).len(), main);
+
     let stop = chat.conversation.stop_task(&task).unwrap();
     chat.act(stop);
     let asked = chat.expect("turn/interrupt");

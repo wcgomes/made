@@ -1665,6 +1665,25 @@ fn subagents_are_sessions_of_their_own() {
     user.until("a new step", |user| user.lines_of(Some(&child)).len() == 3);
     assert_eq!(user.lines(), ["tool: delegate Look Running"]);
 
+    // A message goes to its session and stands there once it has it.
+    let prompt = Prompt {
+        text: "Look there".into(),
+        ..Prompt::default()
+    };
+    let action = user.conversation.tell(&child, prompt);
+    user.act(action.unwrap());
+    let sent = server.wait_for("POST", "/api/session/ses_2/prompt");
+    assert_eq!(sent.body["text"], "Look there");
+    let id = sent.body["id"].clone();
+    server.says(
+        "session.inbox.delivered",
+        json!({ "sessionID": "ses_2", "inboxID": id }),
+    );
+    user.until("the message", |user| {
+        user.lines_of(Some(&child)).len() == 4 && user.conversation.told(&child).count() == 0
+    });
+    assert_eq!(user.lines(), ["tool: delegate Look Running"]);
+
     let action = user.conversation.stop_task(&child).unwrap();
     user.act(action);
     server.wait_for("POST", "/api/experimental/job/ses_2/cancel");

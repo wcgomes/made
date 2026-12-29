@@ -177,3 +177,50 @@ fn closing_answers_no_request_and_reports_nothing_more() {
     assert!(agent.taken().is_empty());
     assert!(chat.events.try_recv().is_err());
 }
+
+#[test]
+fn a_message_to_a_subagent_waits_for_nobody() {
+    let refuses = |action: &Action| match action {
+        Action::PromptTask { id, prompt, .. } if prompt.text.as_str() == "bad" => {
+            Ok(vec![Event::PromptRefused {
+                prompt: *id,
+                error: Reason::Refused.into(),
+            }])
+        }
+        Action::PromptTask { id, .. } => Ok(vec![Event::PromptAccepted(*id)]),
+        _ => Ok(Vec::new()),
+    };
+    let mut chat = Chat::new(FakeAgent::new(refuses));
+    let task = TaskId::from("a");
+    let mut known = Task::new("a", TaskKind::Subagent, "Look");
+    chat.say(Event::Task(known.clone()));
+    assert_eq!(chat.conversation.tell(&task, prompt("no")), None);
+    known.takes_messages = true;
+    chat.say(Event::Task(known.clone()));
+    chat.say(Event::Activity(Activity::Working));
+    chat.conversation.enqueue(prompt("later"));
+
+    let action = chat.conversation.tell(&task, prompt("good")).unwrap();
+    assert_eq!(chat.conversation.told(&task).count(), 1);
+    assert_eq!(chat.conversation.told(&"b".into()).count(), 0);
+    chat.send(action);
+    assert_eq!(chat.conversation.told(&task).count(), 0);
+    assert_eq!(states(&chat), [QueuedState::Waiting], "the main one waits");
+
+    let action = chat.conversation.tell(&task, prompt("bad")).unwrap();
+    chat.send(action);
+    let told = |chat: &Chat| chat.conversation.told(&task).next().map(Queued::id);
+    let id = told(&chat).unwrap();
+    assert_eq!(states(&chat), [QueuedState::Waiting], "nothing is held");
+    // It can go once more, while the subagent takes any.
+    let again = chat.conversation.prompt_now(id).unwrap();
+    assert!(matches!(again, Action::PromptTask { .. }));
+    assert_eq!(chat.conversation.remove_queued(id), None, "on its way");
+    chat.send(again);
+    known.takes_messages = false;
+    chat.say(Event::Task(known));
+    assert_eq!(chat.conversation.prompt_now(id), None);
+    let prompt = chat.conversation.remove_queued(id).unwrap();
+    assert_eq!(prompt.text.as_str(), "bad");
+    assert_eq!(told(&chat), None);
+}

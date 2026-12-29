@@ -11,7 +11,7 @@ use super::settings::{COMPACT, REVIEW};
 use crate::watch;
 use crate::{
     Action, Answer, ChatError, Event, Function, Item, ItemKind, ItemState, OptionKind, Prompt,
-    PromptId, Reason, Reply, RequestId, Rewound, Scope, UserMessage, ValueId,
+    PromptId, Reason, Reply, RequestId, Rewound, Scope, TaskId, UserMessage, ValueId,
 };
 
 /// What Codex's own interface sends when the user accepts a plan.
@@ -30,7 +30,12 @@ impl Session {
                 self.emit(watch::refused(server, &Reason::Refused.into()));
             }
             Action::Prompt { id, prompt } => {
-                if let Err(error) = self.prompt(id, prompt) {
+                if let Err(error) = self.prompt(id, prompt, None) {
+                    self.emit(Event::PromptRefused { prompt: id, error });
+                }
+            }
+            Action::PromptTask { task, id, prompt } => {
+                if let Err(error) = self.prompt(id, prompt, Some(&task)) {
                     self.emit(Event::PromptRefused { prompt: id, error });
                 }
             }
@@ -67,10 +72,28 @@ impl Session {
         }
     }
 
-    fn prompt(&mut self, id: PromptId, prompt: Prompt) -> Result<(), ChatError> {
+    /// Sends a message to the main agent, or to the subagent of a task.
+    fn prompt(
+        &mut self,
+        id: PromptId,
+        prompt: Prompt,
+        task: Option<&TaskId>,
+    ) -> Result<(), ChatError> {
         if !matches!(self.phase, Phase::Open) {
             return Err(Reason::NotStarted.into());
         }
+        let thread = match task {
+            None => self.thread.clone(),
+            Some(task) => {
+                let thread = self.thread_of(task);
+                let takes = |thread: &String| {
+                    let agent = self.agents.get(thread);
+                    agent.is_some_and(|agent| agent.takes_messages && agent.turn.is_some())
+                };
+                let thread = thread.filter(takes).filter(|_| prompt.command.is_none());
+                thread.ok_or_else(|| ChatError::from(Reason::Refused))?
+            }
+        };
         let command = prompt.command.as_ref().map(|id| id.as_str().to_owned());
         let name = new_id()?;
         let text = named_paths(&prompt);
@@ -115,7 +138,7 @@ impl Session {
                 mentions: prompt.mentions,
                 images: prompt.images,
             },
-            thread: self.thread.clone(),
+            thread,
             input: input.into(),
             change: None,
         };
@@ -169,7 +192,7 @@ impl Session {
                     return;
                 };
                 let words = string(&error, "message").unwrap_or_default();
-                if steers && words.contains("no active turn") {
+                if steers && sent.thread == self.thread && words.contains("no active turn") {
                     // The answer ended while the message was on its way.
                     return self.deliver(id.to_owned(), sent, false);
                 }
@@ -207,9 +230,14 @@ impl Session {
         };
         self.shown.insert(id.to_owned());
         let user = |message| Item::new(id, ItemKind::User(message), ItemState::Done);
+        let place = self.place(&sent.thread);
         match sent.purpose {
             Purpose::Prompt(prompt) => {
-                self.put(user(sent.message));
+                let item = place.map_or_else(
+                    || user(sent.message.clone()),
+                    |place| place.item(id, ItemKind::User(sent.message.clone()), ItemState::Done),
+                );
+                self.put(item);
                 self.emit(Event::PromptAccepted(prompt));
             }
             Purpose::Reply(request, replies) => {

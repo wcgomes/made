@@ -11,7 +11,7 @@ use eframe::egui::{
 };
 use made_chat::{
     Activity, CommandKind, ContextUse, Conversation, Function, Image, ImageSource, Mention, Prompt,
-    Queued, QueuedState, Typed, UserMessage,
+    Queued, QueuedState, TaskId, Typed, UserMessage,
 };
 
 use super::code::{self, Code};
@@ -143,6 +143,8 @@ pub(super) struct Composer {
     /// The last question for files.
     asked: Option<String>,
     note: Option<String>,
+    /// The subagent that this field is for, as last told.
+    to: Option<Recipient>,
     pub(super) options: Options,
     servers: Servers,
 }
@@ -161,6 +163,18 @@ pub(super) struct Given<'a> {
     pub(super) files: &'a [PathBuf],
     pub(super) files_for: &'a str,
     pub(super) form: &'static str,
+    /// The subagent that gets the message instead of the main agent.
+    pub(super) to: Option<Recipient>,
+}
+
+/// A subagent that the user writes to.
+#[derive(Clone)]
+pub(super) struct Recipient {
+    pub(super) task: TaskId,
+    pub(super) name: String,
+    pub(super) color: Color32,
+    /// It takes a message now. One that was written before may still be here.
+    pub(super) takes: bool,
 }
 
 impl Composer {
@@ -208,6 +222,14 @@ impl Composer {
         self.composing
     }
 
+    fn hint_to(&self) -> String {
+        match &self.to {
+            Some(to) if to.takes => format!("Message {}", to.name),
+            Some(to) => format!("{} takes no more messages", to.name),
+            None => String::new(),
+        }
+    }
+
     /// The text as the agent gets it.
     fn written(&self) -> String {
         self.images.written(&self.text, self.form)
@@ -235,23 +257,29 @@ impl Composer {
         cx: &mut Cx<'_>,
     ) {
         self.form = given.form;
+        self.to.clone_from(&given.to);
         for message in std::mem::take(&mut self.returned) {
             self.put_back(ui, field, &message, cx.conversation);
         }
         self.insert(ui, field, cx.folder);
         self.check_images(ui, field, cx.conversation);
         let focused = ui.memory(|memory| memory.has_focus(field));
-        let line = if focused {
-            theme::ACCENT.gamma_multiply(0.5)
-        } else {
-            kit::LINE
+        let line = match &self.to {
+            Some(to) => to.color.gamma_multiply(if focused { 0.85 } else { 0.45 }),
+            None if focused => theme::ACCENT.gamma_multiply(0.5),
+            None => kit::LINE,
         };
         let ground = ui.painter().add(Shape::Noop);
         let strip = ui.painter().add(Shape::Noop);
         let top = ui.cursor().min;
         let width = ui.available_width();
         ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
-        for queued in cx.conversation.queue() {
+        let conversation = cx.conversation;
+        let queue: Vec<&Queued> = match &given.to {
+            Some(to) => conversation.told(&to.task).collect(),
+            None => conversation.queue().iter().collect(),
+        };
+        for queued in &queue {
             let id = field.with(("queued", queued.id().number()));
             self.show_queued(ui, id, queued, cx);
         }
@@ -279,11 +307,13 @@ impl Composer {
         let card = Rect::from_min_max(top, egui::pos2(top.x + width, ui.cursor().top()));
         ui.painter().set(ground, kit::card(card, line));
         self.card = Some(card);
-        if !cx.conversation.queue().is_empty() {
+        if !queue.is_empty() {
             let part = kit::card_part(card, waiting, false);
             ui.painter().set(strip, part);
         }
-        self.options.show_refusals(ui, cx);
+        if self.to.is_none() {
+            self.options.show_refusals(ui, cx);
+        }
         self.show_list(ui, card, field, given, cx);
         if let Some(words) = &self.note {
             ui.add_space(6.0);
@@ -324,11 +354,10 @@ impl Composer {
         if *queued.state() != QueuedState::Sending {
             let now = matches!(queued.state(), QueuedState::Waiting);
             let may = !now || cx.conversation.capabilities().prompt_during_answer;
-            let may = may
-                && matches!(
-                    cx.conversation.activity(),
-                    Activity::Idle(_) | Activity::Working
-                );
+            let may = match &self.to {
+                Some(to) => to.takes,
+                None => may && may_go(cx.conversation),
+            };
             let mut control = |icon, name: &str, part: &str, cx: &mut Cx<'_>| {
                 let place = Rect::from_min_size(
                     egui::pos2(right - 26.0, center - 13.0),
@@ -636,6 +665,7 @@ impl Composer {
         let empty = "The conversation has ended";
         let hint = match cx.conversation.activity() {
             Activity::Ended(_) => empty.to_owned(),
+            _ if self.to.is_some() => self.hint_to(),
             Activity::Working => "Write the next message".to_owned(),
             _ => format!("Message {}", given.agent),
         };
@@ -656,6 +686,7 @@ impl Composer {
         let shown = self.images.of(&self.text).count();
         let was = (shown > 0).then(|| self.text.clone());
         let (named, images, form) = (&self.named, &self.images, self.form);
+        let accent = self.to.as_ref().map_or(theme::ACCENT, |to| to.color);
         let row = 23.0;
         let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, width: f32| {
             let mut plain = TextFormat::simple(font.clone(), theme::TEXT_PRIMARY);
@@ -670,7 +701,7 @@ impl Composer {
             .auto_shrink([false, true])
             .max_height(most)
             .show(ui, |ui| {
-                ui.visuals_mut().text_cursor.stroke = Stroke::new(2.0, theme::ACCENT);
+                ui.visuals_mut().text_cursor.stroke = Stroke::new(2.0, accent);
                 // The ground of lines of code reaches beside the text.
                 let clip = ui.clip_rect().expand2(egui::vec2(BESIDE, 0.0));
                 let wide = ui.painter().with_clip_rect(clip);
@@ -869,7 +900,8 @@ impl Composer {
     /// What the agent thinks that the user may want to write into the empty
     /// field.
     fn suggested(&self, conversation: &Conversation) -> Option<String> {
-        let free = self.text.is_empty()
+        let free = self.to.is_none()
+            && self.text.is_empty()
             && matches!(conversation.activity(), Activity::Idle(_))
             && !conversation.is_working()
             && conversation.queue().is_empty()
@@ -1057,7 +1089,9 @@ impl Composer {
                 space + before[space..].chars().next().map_or(1, char::len_utf8)
             });
             let word = &before[start..];
-            let kind = if start == 0 && word.starts_with('/') {
+            // Commands are for the main agent.
+            let commands = self.to.is_none();
+            let kind = if commands && start == 0 && word.starts_with('/') {
                 Kind::Command
             } else if word.starts_with('@') {
                 Kind::File
@@ -1210,7 +1244,8 @@ impl Composer {
     /// Whether there is something to send, and the agent may take it.
     fn can_send(&self, conversation: &Conversation) -> bool {
         let any = !self.text.trim().is_empty();
-        any && !matches!(conversation.activity(), Activity::Ended(_))
+        let takes = self.to.as_ref().is_none_or(|to| to.takes);
+        any && takes && !matches!(conversation.activity(), Activity::Ended(_))
     }
 
     fn send(&mut self, cx: &mut Cx<'_>) {
@@ -1220,6 +1255,13 @@ impl Composer {
         // What comes of it shows where the list is.
         if self.list.is_some() {
             self.closed = self.list.take();
+        }
+        if let Some(to) = &self.to {
+            let task = to.task.clone();
+            let prompt = self.prompt(cx.conversation);
+            self.clear();
+            cx.intents.push(ChatIntent::SendTask { task, prompt });
+            return;
         }
         match cx.conversation.typed(&self.written()) {
             Typed::Own {
@@ -1261,7 +1303,7 @@ impl Composer {
         let written = self.written();
         let mut text = written.as_str();
         let mut command = None;
-        if let Some(rest) = text.strip_prefix('/') {
+        if let (Some(rest), None) = (text.strip_prefix('/'), &self.to) {
             let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
             let known = conversation.commands().iter();
             let mut known =
@@ -1281,7 +1323,9 @@ impl Composer {
     }
 
     fn show_controls(&mut self, ui: &mut Ui, field: Id, agent: &str, cx: &mut Cx<'_>) {
-        let working = *cx.conversation.activity() == Activity::Working;
+        // A subagent has its own control to stop it, over its steps.
+        let apart = self.to.is_some();
+        let working = !apart && *cx.conversation.activity() == Activity::Working;
         let can_send = self.can_send(cx.conversation);
         // While there is nothing to send, stopping is all there is to do.
         let sends = can_send || !working;
@@ -1290,7 +1334,7 @@ impl Composer {
         let context = cx
             .conversation
             .context()
-            .filter(|context| context.total > 0);
+            .filter(|context| context.total > 0 && !apart);
         let room = if context.is_some() { BUTTON } else { 0.0 };
         let right = count * (BUTTON + 6.0) + room;
         let top = ui.cursor().top();
@@ -1308,9 +1352,11 @@ impl Composer {
             self.inserts.push(Insert::Text(self.opening(&left, field)));
             self.closed = None;
         }
-        let after = servers::width(&left, cx);
-        self.options.show(&mut left, field, after, cx);
-        self.servers.show(&mut left, field, agent, cx);
+        if !apart {
+            let after = servers::width(&left, cx);
+            self.options.show(&mut left, field, after, cx);
+            self.servers.show(&mut left, field, agent, cx);
+        }
         let height = (left.min_rect().height() + 2.0).max(BUTTON);
         ui.allocate_space(egui::vec2(width, height));
         let mut at = egui::pos2(start + width - BUTTON, top + height - BUTTON);
@@ -1320,20 +1366,22 @@ impl Composer {
             rect
         };
         if sends {
-            let name = if working {
-                "Send when the answer ends"
-            } else {
-                "Send"
+            let name = match &self.to {
+                Some(to) => format!("Send to {}", to.name),
+                None if working => "Send when the answer ends".to_owned(),
+                None => "Send".to_owned(),
             };
+            let color = self.to.as_ref().map(|to| to.color);
+            let look = Square::Send(color);
             let rect = place();
-            if square_button(ui, rect, field.with("send"), name, can_send, true, cx) {
+            if square_button(ui, rect, field.with("send"), &name, can_send, look, cx) {
                 self.send(cx);
                 self.wants_focus = true;
             }
         }
         if working {
             let id = field.with("stop");
-            if square_button(ui, place(), id, "Stop the answer", true, false, cx) {
+            if square_button(ui, place(), id, "Stop the answer", true, Square::Stop, cx) {
                 cx.intents.push(ChatIntent::Stop);
             }
         }
@@ -1804,6 +1852,14 @@ fn with_command(command: Option<String>, text: &str) -> String {
     }
 }
 
+/// Whether the agent is there to take a message that waits.
+fn may_go(conversation: &Conversation) -> bool {
+    matches!(
+        conversation.activity(),
+        Activity::Idle(_) | Activity::Working
+    )
+}
+
 /// Whether the agent can take messages back or copy the conversation now.
 pub(super) fn may_change(conversation: &Conversation) -> bool {
     matches!(conversation.activity(), Activity::Idle(_))
@@ -1875,9 +1931,13 @@ fn square_button(
     id: Id,
     name: &str,
     enabled: bool,
-    send: bool,
+    look: Square,
     cx: &mut Cx<'_>,
 ) -> bool {
+    let (send, own) = match look {
+        Square::Send(own) => (true, own),
+        Square::Stop => (false, None),
+    };
     let sense = if enabled {
         Sense::click()
     } else {
@@ -1886,6 +1946,17 @@ fn square_button(
     let response = ui.interact(rect, id, sense).on_hover_text(name);
     let radius = CornerRadius::same(10);
     let (fill, color) = match (send, enabled) {
+        (true, true) if own.is_some() => {
+            let own = own.unwrap_or(theme::ACCENT);
+            let share = if response.is_pointer_button_down_on() {
+                0.75
+            } else if response.hovered() {
+                0.88
+            } else {
+                1.0
+            };
+            (own.gamma_multiply(share), theme::ACCENT_TEXT)
+        }
         (true, true) if response.is_pointer_button_down_on() => {
             (theme::ACCENT_PRESSED, theme::ACCENT_TEXT)
         }
@@ -1912,6 +1983,13 @@ fn square_button(
         theme::paint_focus_ring(ui, rect, radius, kit::CARD);
     }
     response.clicked() || kit::pressed(ui, &response, cx)
+}
+
+/// What a square button does: it sends, in the color of who gets it, or stops.
+#[derive(Clone, Copy)]
+enum Square {
+    Send(Option<Color32>),
+    Stop,
 }
 
 const STOP: Color32 = Color32::from_rgb(0x2F, 0x36, 0x42);

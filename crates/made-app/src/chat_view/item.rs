@@ -28,6 +28,7 @@ use super::escape::{one_line, path, plain, readable, reveal, Shown};
 use super::files::{files_of, images_of, FileLook, Files, Thing};
 use super::images::{Images, Look};
 use super::kit::{self, Button, Kind, Notice};
+use super::numbered;
 use super::text_block::{Style, TextBlock};
 use super::words::{self, Phrase};
 use super::{ChatIntent, TEXT_INTERVAL};
@@ -81,6 +82,8 @@ pub(super) struct Cx<'a> {
     pub(super) conversation: &'a Conversation,
     pub(super) folder: &'a Path,
     pub(super) browser: bool,
+    /// What the agent calls an image, before its number.
+    pub(super) form: &'static str,
     pub(super) mark: Option<crate::integrations::Mark>,
     pub(super) images: &'a mut Images,
     pub(super) files: &'a mut Files,
@@ -605,6 +608,9 @@ impl Body {
                             let style = Style::reading(theme::TEXT_PRIMARY);
                             let mut block = TextBlock::of(style, &words);
                             block.set_code(code);
+                            if !user.images.is_empty() {
+                                block.set_labels(numbered::labels(&words, cx.form));
+                            }
                             Content::Bubble(block)
                         }
                         Piece::Lines(lines) => {

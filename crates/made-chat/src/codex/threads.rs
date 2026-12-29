@@ -29,6 +29,8 @@ pub(super) struct Agent {
     pub last: Option<Text>,
     /// Its messages arrive. Otherwise it is read when it is opened.
     pub is_live: bool,
+    /// Codex takes messages of the user for it, as it said when it was opened.
+    pub takes_messages: bool,
 }
 
 /// A command that went on after the answer that started it.
@@ -361,7 +363,7 @@ fn is_reply(value: &Value, place: &content::Place, items: &mut [Item]) -> bool {
 
 /// Subagents.
 impl Session {
-    fn thread_of(&self, task: &TaskId) -> Option<String> {
+    pub(super) fn thread_of(&self, task: &TaskId) -> Option<String> {
         self.agents
             .iter()
             .find(|(_, agent)| agent.task.id == *task)
@@ -378,12 +380,16 @@ impl Session {
             turn: None,
             last: None,
             is_live,
+            takes_messages: false,
         }
     }
 
     pub(super) fn tell_agent(&mut self, thread: &str) {
         if let Some(agent) = self.agents.get_mut(thread) {
-            agent.task.can_stop = agent.turn.is_some() && agent.task.state == TaskState::Running;
+            let works = agent.turn.is_some() && agent.task.state == TaskState::Running;
+            agent.task.can_stop = works;
+            // One that has ended would go on as another task.
+            agent.task.takes_messages = works && agent.takes_messages;
             let mut task = agent.task.clone();
             let model = task.model.take();
             task.model = model.map(|model| self.settings.model_name(model.as_str()));
@@ -559,6 +565,12 @@ impl Session {
     pub(super) fn agent_read(&mut self, thread: &str, answer: &Value) {
         let read = answer.get("thread").unwrap_or(&Value::Null);
         let status = read.get("status").and_then(|status| string(status, "type"));
+        let takes = read.get("canAcceptDirectInput") == Some(&Value::Bool(true));
+        if let Some(agent) = self.agents.get_mut(thread) {
+            if std::mem::replace(&mut agent.takes_messages, takes) != takes {
+                self.tell_agent(thread);
+            }
+        }
         self.agent_told(thread, Facts::of_thread(read));
         if status == Some("active") && self.may_work(thread) {
             let params = json!({ "threadId": thread, "excludeTurns": true });
@@ -584,6 +596,10 @@ impl Session {
             return;
         };
         let is_live = self.agents.get(&thread).is_some_and(|agent| agent.is_live);
+        if is_live {
+            // Whether it takes messages.
+            self.ask_agent(&thread);
+        }
         if !is_live && !self.pages.contains_key(&thread) {
             self.pages.insert(thread.clone(), Pages { cursor: None });
             self.ask_page(&thread, false);

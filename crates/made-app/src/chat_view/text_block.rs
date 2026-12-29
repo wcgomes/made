@@ -12,6 +12,7 @@ use eframe::egui::{
 };
 
 use super::escape::Shown;
+use super::numbered::{self, LABEL_ROOM};
 use crate::diff_view::{marker_color, text_color, CellKind};
 use crate::rendered_view::document::folded;
 use crate::theme;
@@ -109,6 +110,8 @@ pub(super) struct TextBlock {
     colors: Colors,
     /// Parts that are code, in order and apart.
     code: Vec<Range<usize>>,
+    /// Words that stand for an image, in order and apart.
+    labels: Vec<Range<usize>>,
     lines: Vec<Line>,
     rows: Vec<Row>,
     /// Lines that `rows` has.
@@ -128,6 +131,12 @@ pub(super) struct BlockOutput {
     pub(super) pressed: bool,
 }
 
+fn label_at(labels: &[Range<usize>], at: usize) -> Option<Range<usize>> {
+    let next = labels.partition_point(|label| label.end <= at);
+    let label = labels.get(next).filter(|label| label.start <= at);
+    label.cloned()
+}
+
 impl TextBlock {
     pub(super) fn new(style: Style) -> Self {
         Self {
@@ -136,6 +145,7 @@ impl TextBlock {
             marks: Vec::new(),
             colors: Vec::new(),
             code: Vec::new(),
+            labels: Vec::new(),
             lines: Vec::new(),
             rows: Vec::new(),
             broken: 0,
@@ -222,6 +232,17 @@ impl TextBlock {
         self.code = code;
     }
 
+    /// Shows parts of the text as the images that they stand for. It is not
+    /// laid out yet.
+    pub(super) fn set_labels(&mut self, mut labels: Vec<Range<usize>>) {
+        let apart = |label: &Range<usize>| {
+            let mut code = self.code.iter();
+            !code.any(|part| part.start < label.end && label.start < part.end)
+        };
+        labels.retain(apart);
+        self.labels = labels;
+    }
+
     fn code_font(&self) -> FontId {
         FontId::monospace((self.style.font.size * 0.87).round())
     }
@@ -303,6 +324,7 @@ impl TextBlock {
             // Room for what rounding adds.
             let room = (width - self.gutter() - 2.0).max(self.style.font.size * 2.0);
             let code_font = self.code_font();
+            let label_font = numbered::font();
             let style = &self.style;
             ui.fonts_mut(|fonts| {
                 let ascii = *self.ascii.get_or_insert_with(|| {
@@ -327,7 +349,15 @@ impl TextBlock {
                         }
                         let part = self.code.get(code);
                         let is_code = part.is_some_and(|part| part.start <= first + at);
+                        let label = label_at(&self.labels, first + at);
+                        let edge = |of: fn(&Range<usize>) -> usize| {
+                            label.as_ref().is_some_and(|label| of(label) == first + at)
+                        };
                         let wide = match ascii.get(character as usize) {
+                            // The brackets are the room around the words.
+                            _ if edge(|label| label.start) => LABEL_ROOM[0],
+                            _ if edge(|label| label.end - 1) => LABEL_ROOM[1],
+                            _ if label.is_some() => fonts.glyph_width(&label_font, character),
                             _ if is_code => fonts.glyph_width(&code_font, character),
                             Some(width) => *width,
                             None => fonts.glyph_width(&style.font, character),
@@ -347,7 +377,7 @@ impl TextBlock {
                             space = None;
                         }
                         used += wide;
-                        if style.words && matches!(character, ' ' | '\t') {
+                        if style.words && matches!(character, ' ' | '\t') && label.is_none() {
                             space = Some((at + character.len_utf8(), used));
                         }
                     }
@@ -364,7 +394,7 @@ impl TextBlock {
         self.height()
     }
 
-    fn row_job(&self, range: &Range<usize>, color: Color32) -> LayoutJob {
+    fn row_job(&self, ui: &Ui, range: &Range<usize>, color: Color32) -> LayoutJob {
         let mut job = LayoutJob::default();
         job.wrap.max_width = f32::INFINITY;
         job.keep_trailing_whitespace = true;
@@ -388,8 +418,18 @@ impl TextBlock {
             {
                 tone += 1;
             }
+            if let Some(label) = label_at(&self.labels, at) {
+                let end = label.end.min(range.end);
+                self.add_label(ui, &mut job, &label, at..end);
+                at = end;
+                continue;
+            }
             let mut format = TextFormat::simple(self.style.font.clone(), color);
             let mut end = range.end;
+            let next = self.labels.partition_point(|label| label.end <= at);
+            if let Some(label) = self.labels.get(next) {
+                end = end.min(label.start);
+            }
             if let Some((part, own)) = self.colors.get(tone) {
                 if part.start <= at {
                     format.color = *own;
@@ -421,6 +461,29 @@ impl TextBlock {
         job
     }
 
+    /// Adds the part of a label that is in one row. Its brackets take the room
+    /// around the words and do not show.
+    fn add_label(&self, ui: &Ui, job: &mut LayoutJob, label: &Range<usize>, part: Range<usize>) {
+        let font = numbered::font();
+        let [before, after] = LABEL_ROOM;
+        for (at, letter) in self.text[part.clone()].char_indices() {
+            let at = part.start + at;
+            let room = match at {
+                _ if at == label.start => Some(before),
+                _ if at + 1 == label.end => Some(after),
+                _ => None,
+            };
+            let mut format = TextFormat::simple(font.clone(), theme::INFO);
+            let mut leading = 0.0;
+            if let Some(room) = room {
+                format.color = Color32::TRANSPARENT;
+                let own = ui.fonts_mut(|fonts| fonts.glyph_width(&font, letter));
+                leading = room - own;
+            }
+            job.append(letter.encode_utf8(&mut [0; 4]), leading, format);
+        }
+    }
+
     /// Paints what is inside the clip rectangle of `ui`, with the first line at
     /// `origin`.
     pub(super) fn paint(&mut self, ui: &mut Ui, origin: Pos2, id: Id) -> BlockOutput {
@@ -450,9 +513,9 @@ impl TextBlock {
         if let (Some(at), false) = (pointer, self.rows.is_empty()) {
             if pressed || response.dragged_by(egui::PointerButton::Primary) {
                 let row = &self.rows[row_at(at.y)];
-                let galley = ui
-                    .painter()
-                    .layout_job(self.row_job(&row.range, self.style.color));
+                let galley =
+                    ui.painter()
+                        .layout_job(self.row_job(ui, &row.range, self.style.color));
                 let cursor = galley.cursor_from_pos(egui::vec2(at.x - left, 1.0));
                 let text = &self.text[row.range.clone()];
                 let at_byte = text
@@ -518,7 +581,7 @@ impl TextBlock {
                     self.paint_gutter(&painter, rect, line, gutter);
                 }
             }
-            let galley = painter.layout_job(self.row_job(&row.range, color));
+            let galley = painter.layout_job(self.row_job(ui, &row.range, color));
             let count = |end: usize| self.text[row.range.start..end].chars().count();
             let x = |end: usize| {
                 let cursor = egui::text::CCursor::new(count(end));
@@ -536,6 +599,25 @@ impl TextBlock {
                     egui::pos2(to + 2.0, top + row_height - 2.0),
                 );
                 painter.rect_filled(ground, CornerRadius::same(4), CODE);
+            }
+            let labels = self
+                .labels
+                .partition_point(|label| label.end <= row.range.start);
+            let labels = self.labels[labels..].iter();
+            let whole = |label: &&Range<usize>| label.start >= row.range.start;
+            for label in labels.take_while(|label| label.end <= row.range.end) {
+                if !whole(&label) {
+                    continue;
+                }
+                // Where its first bracket begins is not where its room does.
+                let words = left + x(label.start + 1);
+                let last = left + x(label.end - 1);
+                let own = ui.fonts_mut(|fonts| fonts.glyph_width(&numbered::font(), ']'));
+                let place = Rect::from_min_max(
+                    egui::pos2(words - LABEL_ROOM[0], top),
+                    egui::pos2(last + own, top + row_height),
+                );
+                numbered::paint_label(&painter, place);
             }
             if let Some(range) = &selection {
                 let (from, to) = (

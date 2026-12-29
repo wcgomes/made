@@ -1432,6 +1432,11 @@ impl Session {
                     self.emit(Event::PromptRefused { prompt: id, error });
                 }
             }
+            // No agent of this protocol has a way to a subagent.
+            Action::PromptTask { id, .. } => self.emit(Event::PromptRefused {
+                prompt: id,
+                error: Reason::Refused.into(),
+            }),
             Action::Answer { request, answer } => self.answered(request, &answer),
             Action::Stop => self.stop(),
             Action::SetOption { option, value } => self.set_option(option, &value),

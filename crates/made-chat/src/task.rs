@@ -36,6 +36,9 @@ pub struct Task {
     pub ended: Option<SystemTime>,
     /// The agent lets a client stop it. Without this no stop control shows.
     pub can_stop: bool,
+    /// The agent lets the user write to this subagent itself. Without this it
+    /// has no message field.
+    pub takes_messages: bool,
 }
 
 impl Task {
@@ -56,6 +59,7 @@ impl Task {
             started: None,
             ended: None,
             can_stop: false,
+            takes_messages: false,
         }
     }
 }

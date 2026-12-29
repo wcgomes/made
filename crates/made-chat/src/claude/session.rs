@@ -1538,6 +1538,11 @@ impl Session {
                     self.emit(Event::PromptRefused { prompt: id, error });
                 }
             }
+            // Claude Code has a function for this, and only for its own application.
+            Action::PromptTask { id, .. } => self.emit(Event::PromptRefused {
+                prompt: id,
+                error: Reason::Refused.into(),
+            }),
             Action::Answer { request, answer } => self.answered(request, &answer),
             Action::Stop => {
                 if self.working {

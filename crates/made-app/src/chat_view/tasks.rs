@@ -5,8 +5,9 @@ use std::collections::HashSet;
 use std::time::{Duration, SystemTime};
 
 use eframe::egui::{self, Color32, CornerRadius, Id, Rangef, Rect, Response, Sense, Stroke, Ui};
-use made_chat::{ItemKind, ItemState, Task, TaskId, TaskKind, TaskState};
+use made_chat::{Conversation, ItemKind, ItemState, Task, TaskId, TaskKind, TaskState};
 
+use super::composer::{Composer, Recipient};
 use super::escape::{one_line, reveal};
 use super::item::{
     fill_output, last_line, lines_height, paint_lines, paint_state, row_button, scroll_by_keyboard,
@@ -59,6 +60,10 @@ const RESULT_HEAD: f32 = 34.0;
 const BOX: f32 = 66.0;
 /// Least height of the output of a command.
 const OUTPUT: f32 = 60.0;
+/// The line below a long text that shows more of it.
+const FOOT: f32 = 28.0;
+/// How much of the view a text takes at most when the user wants more of it.
+const WIDE: f32 = 0.6;
 
 fn state(state: TaskState) -> ItemState {
     match state {
@@ -105,7 +110,7 @@ fn told_short(ui: &Ui, task: &Task) -> String {
 }
 
 /// The color of a task: a subagent has that of its name.
-fn color(task: &Task) -> Color32 {
+pub(super) fn color(task: &Task) -> Color32 {
     match task.kind {
         TaskKind::Subagent => kit::color_of(&words::task_title(task)),
         TaskKind::Command(_) => theme::TEXT_SECONDARY,
@@ -1233,6 +1238,13 @@ pub(super) struct OpenTask {
     /// Since when the user is asked before it stops, and how wide the button
     /// was.
     asked: Option<(f64, f32)>,
+    /// The user wants more of the prompt or command, and of the result.
+    more: bool,
+    more_result: bool,
+    /// What the user writes to this subagent.
+    pub(super) composer: Composer,
+    /// It has a message field.
+    pub(super) writes: bool,
 }
 
 impl OpenTask {
@@ -1249,7 +1261,24 @@ impl OpenTask {
             output: TextBlock::new(Style::code()),
             output_len: 0,
             asked: None,
+            more: false,
+            more_result: false,
+            composer: Composer::default(),
+            writes: false,
         }
+    }
+
+    /// Who gets what the user writes here; `None` where nobody does. What was
+    /// written stays in sight when the subagent takes no more.
+    pub(super) fn recipient(&self, task: &Task, conversation: &Conversation) -> Option<Recipient> {
+        let written = self.composer.has_draft() || conversation.told(&task.id).next().is_some();
+        let writes = task.takes_messages || written;
+        writes.then(|| Recipient {
+            task: task.id.clone(),
+            name: words::task_title(task),
+            color: color(task),
+            takes: task.takes_messages,
+        })
     }
 
     pub(super) fn thread(&mut self) -> &mut Thread {
@@ -1350,20 +1379,38 @@ impl OpenTask {
         let most = (tall * 0.2).clamp(BOX, 120.0);
         let whole = prompt.lay_out(ui, width);
         if whole <= most {
-            (whole + 6.0, false)
-        } else {
-            (lines_height(ui, prompt, width, most) + 8.0, true)
+            return (whole + 6.0, false);
         }
+        let most = if self.more {
+            most.max(tall * WIDE)
+        } else {
+            most
+        };
+        (lines_height(ui, prompt, width, most) + FOOT + 8.0, true)
     }
 
-    fn command_height(&mut self, ui: &Ui, width: f32, tall: f32) -> f32 {
+    /// The same for a command.
+    fn command_height(&mut self, ui: &Ui, width: f32, tall: f32) -> (f32, bool) {
+        let Some(command) = &mut self.command else {
+            return (0.0, false);
+        };
         let most = (tall * 0.3).clamp(BOX, 200.0);
-        let command = self.command.as_mut();
-        command.map_or(0.0, |command| lines_height(ui, command, width, most) + 8.0)
+        let least = lines_height(ui, command, width, most);
+        let whole = lines_height(ui, command, width, f32::MAX);
+        if whole <= least {
+            return (whole + 8.0, false);
+        }
+        let most = if self.more {
+            most.max(tall * WIDE)
+        } else {
+            most
+        };
+        (lines_height(ui, command, width, most) + FOOT + 8.0, true)
     }
 
     fn result_height(&self, tall: f32) -> f32 {
-        self.result_height.clamp(24.0, (tall * 0.4).max(60.0))
+        let share = if self.more_result { WIDE } else { 0.4 };
+        self.result_height.clamp(24.0, (tall * share).max(60.0))
     }
 
     /// The height that the parts of a view `tall` need to stand apart.
@@ -1375,7 +1422,7 @@ impl OpenTask {
                     STEPS + RESULT_HEAD + self.result_height(tall) + 8.0
                 }
                 TaskKind::Subagent => STEPS,
-                TaskKind::Command(_) => self.command_height(ui, width, tall) + OUTPUT + 12.0,
+                TaskKind::Command(_) => self.command_height(ui, width, tall).0 + OUTPUT + 12.0,
             }
     }
 
@@ -1403,7 +1450,10 @@ impl OpenTask {
             // Words of the conversation have no ground; many of them scroll.
             if boxed {
                 let place = Rect::from_min_size(at, egui::vec2(width, height - 8.0));
-                paint_lines(ui, prompt, place, base.with("prompt"), "Task", false, cx);
+                let id = base.with("prompt");
+                if paint_long(ui, prompt, place, id, "Task", self.more, cx) {
+                    self.more = !self.more;
+                }
             } else {
                 super::item::paint_block(ui, prompt, at, base.with("prompt"), cx);
             }
@@ -1449,12 +1499,16 @@ impl OpenTask {
                 cx.busy = theme::ACCENT;
             }
             TaskKind::Command(_) => {
-                let height = self.command_height(ui, width, tall);
+                let (height, long) = self.command_height(ui, width, tall);
                 if let Some(command) = &mut self.command {
                     let size = egui::vec2(width, height - 8.0);
                     let place = Rect::from_min_size(egui::pos2(left, top), size);
                     let id = base.with("command");
-                    paint_lines(ui, command, place, id, "Command", false, cx);
+                    if !long {
+                        paint_lines(ui, command, place, id, "Command", false, cx);
+                    } else if paint_long(ui, command, place, id, "Command", self.more, cx) {
+                        self.more = !self.more;
+                    }
                     top += height;
                 }
                 let most = (rect.bottom() - 12.0 - top).max(OUTPUT);
@@ -1499,6 +1553,13 @@ impl OpenTask {
         let color = theme::TEXT_TERTIARY;
         let at = egui::pos2(column.left(), title);
         ui.painter().text(at, align, "Result", font, color);
+        if self.result_height > (tall * 0.4).max(60.0) {
+            let right = egui::pos2(column.right(), title + 8.0);
+            let id = base.with("more-result");
+            if show_more(ui, right, id, "Result", self.more_result, cx) {
+                self.more_result = !self.more_result;
+            }
+        }
         let line = egui::Stroke::new(1.0, kit::DIVIDER);
         ui.painter().hline(column.x_range(), title - 8.0, line);
         let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(place));
@@ -1523,6 +1584,69 @@ impl OpenTask {
         }
         place.top() - RESULT_HEAD
     }
+}
+
+/// A long text in a box with a line below it that shows more or less of it.
+/// Returns whether that was pressed.
+fn paint_long(
+    ui: &mut Ui,
+    block: &mut TextBlock,
+    rect: Rect,
+    id: Id,
+    name: &str,
+    more: bool,
+    cx: &mut Cx<'_>,
+) -> bool {
+    ui.painter().rect_filled(rect, 10.0, kit::CODE);
+    let lines = rect.with_max_y(rect.bottom() - FOOT);
+    paint_lines(ui, block, lines, id, name, false, cx);
+    let line = Stroke::new(1.0, kit::DIVIDER);
+    let across = rect.x_range().shrink(1.0);
+    ui.painter().hline(across, lines.bottom(), line);
+    let right = egui::pos2(rect.right() - 8.0, rect.bottom() - FOOT / 2.0);
+    show_more(ui, right, id.with("more"), name, more, cx)
+}
+
+/// The control that shows more or less of a text, with its end at `right`.
+fn show_more(ui: &Ui, right: egui::Pos2, id: Id, name: &str, more: bool, cx: &mut Cx<'_>) -> bool {
+    let (words, icon) = if more {
+        ("Show less", LineIcon::ChevronDown)
+    } else {
+        ("Show more", LineIcon::ChevronRight)
+    };
+    let galley = |color| {
+        let words = words.to_owned();
+        ui.painter().layout_no_wrap(words, kit::font(12.5), color)
+    };
+    let width = galley(theme::TEXT_SECONDARY).size().x + 32.0;
+    let rect = Rect::from_min_max(
+        egui::pos2(right.x - width, right.y - 11.0),
+        egui::pos2(right.x, right.y + 11.0),
+    );
+    let spoken = format!("{words} of the {}", name.to_lowercase());
+    let (response, pressed) = row_button(ui, rect, id, &spoken, cx);
+    let lit = response.hovered() || response.has_focus();
+    let color = if lit {
+        theme::TEXT_PRIMARY
+    } else {
+        theme::TEXT_SECONDARY
+    };
+    let radius = egui::CornerRadius::same(7);
+    if lit {
+        ui.painter().rect_filled(rect, radius, kit::SOFT);
+    }
+    let mark = egui::pos2(rect.left() + 13.0, right.y);
+    paint_line_icon(ui.painter(), mark, 12.0, icon, color);
+    let galley = galley(color);
+    let at = egui::pos2(rect.left() + 24.0, right.y - galley.size().y / 2.0);
+    ui.painter().galley(at, galley, color);
+    if response.has_focus() {
+        theme::paint_inside_focus_ring(ui.painter(), rect, radius);
+    }
+    if pressed {
+        ui.ctx().request_repaint();
+    }
+    pressed
 }
 
 /// The name of the task with the way back and, where it can, the way to stop
