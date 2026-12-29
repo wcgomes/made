@@ -130,6 +130,8 @@ A local release build has no `remote/` stage, so SSH browsing and launches fail 
 - The client does not version-check the companion beyond `APP_VERSION`, so an artifact from a different commit of the same version is accepted; use one from the commit under test.
 - Avoid `cargo clean`: it deletes the staged companion and helpers.
 
+The chat over SSH has a test against a real server with OpenCode, [`remote_chat_real.rs`](../../crates/made-app/tests/remote_chat_real.rs); its head says how to run it. A Linux container with `sshd` serves as that server: OpenCode has models that need no sign-in, so no credential goes into it. Build the companion inside with `stage-companion.sh` ([scripts](../../.github/scripts/stage-companion.sh)), which skips the glibc 2.31 rule of releases.
+
 ## Offscreen visual checks
 
 On macOS an agent session usually lacks screen-capture permission. Render a frame offscreen instead: run the egui frame, apply the output `textures_delta` to a CPU texture store, call `ctx.tessellate`, and rasterize the meshes on the CPU to a PNG. Without a native backdrop the fallback glass renders opaque, so such captures prove layout and tokens, not vibrancy; native-backdrop visuals still need a real window.

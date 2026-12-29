@@ -1,10 +1,12 @@
 //! What a connection reports.
 
+use std::collections::VecDeque;
+
 use crate::items::images_mut;
 use crate::{
     AgentOption, Branch, ChatError, Command, ConversationId, FilePath, Image, Item, ItemId,
-    ItemState, OptionKind, OwnFunctions, PointId, Points, Preview, PromptId, Request, RequestId,
-    Rewound, ServerId, Servers, Task, TaskId, Text,
+    ItemState, Made, OptionKind, OwnFunctions, PointId, Points, Preview, PromptId, Request,
+    RequestId, Rewound, ServerId, Servers, Task, TaskId, Text,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -87,6 +89,14 @@ pub enum Event {
         items: Vec<Item>,
         more: bool,
     },
+    /// The answer to `Action::LookBack`: the items of the main conversation that
+    /// may name a file or have an image, without the rest of them. Oldest
+    /// first; loaded ones may be among them.
+    Earlier {
+        items: VecDeque<Item>,
+        /// Nothing before them was left out.
+        whole: bool,
+    },
     /// Adds an item at the end of its list, or updates the one with its
     /// identifier in its place. An empty text leaves what was received.
     Item(Item),
@@ -98,6 +108,11 @@ pub enum Event {
     ItemState {
         id: ItemId,
         state: ItemState,
+    },
+    /// Tells more of an item of the main conversation.
+    Made {
+        id: ItemId,
+        made: Made,
     },
     Task(Task),
     /// More output of a background command.
@@ -168,6 +183,10 @@ impl Event {
                 .iter_mut()
                 .flat_map(|item| images_mut(&mut item.kind))
                 .collect(),
+            Self::Earlier { items, .. } => items
+                .iter_mut()
+                .flat_map(|item| images_mut(&mut item.kind))
+                .collect(),
             Self::Item(item) => images_mut(&mut item.kind).iter_mut().collect(),
             Self::Rewound(Rewound {
                 message: Some(message),
@@ -187,6 +206,7 @@ impl Event {
             self,
             Self::History { .. }
                 | Self::Older { .. }
+                | Self::Earlier { .. }
                 | Self::Item(_)
                 | Self::Append { .. }
                 | Self::ItemState { .. }

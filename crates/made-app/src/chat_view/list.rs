@@ -128,23 +128,29 @@ struct Placed {
 }
 
 /// When an item was sent or finished, and for the last answer to a message
-/// how long the agent took. Also the seconds until these words change.
+/// how long the agent took and with what. Also the seconds until these words change.
 fn when(items: &VecDeque<Item>, index: usize, works: bool) -> Option<(String, u64)> {
     let item = &items[index];
     let at = item.at?;
     let is_user = |item: &Item| matches!(item.kind, ItemKind::User(_));
-    let took = || {
-        let asked = items.range(..index).rev().find(|item| is_user(item))?.at?;
+    let answered = || {
+        let from = items.range(..index).rposition(is_user)?;
         let after = |item: &&Item| matches!(item.kind, ItemKind::User(_) | ItemKind::Answer(_));
         let is_last = match items.range(index + 1..).find(after) {
             Some(next) => is_user(next),
             // More may come.
             None => !works,
         };
-        at.duration_since(asked).ok().filter(|_| is_last)
+        is_last.then_some(from)
     };
-    let took = if is_user(item) { None } else { took() };
-    Some(words::when(at, SystemTime::now(), took))
+    let from = if is_user(item) { None } else { answered() };
+    let took = from.and_then(|from| at.duration_since(items[from].at?).ok());
+    let (mut words, left) = words::when(at, SystemTime::now(), took);
+    if let Some(from) = from {
+        let parts = items.range(from + 1..).take_while(|item| !is_user(item));
+        words += &words::made(parts.filter_map(|item| item.made.as_ref()));
+    }
+    Some((words, left))
 }
 
 /// Something that comes on screen at the wish of the user.

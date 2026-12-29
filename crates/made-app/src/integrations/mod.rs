@@ -245,6 +245,10 @@ pub struct ChatDecl {
     /// Shows a conversation while the program's own interface works on it,
     /// where what it stores is enough for that. It starts no process.
     pub watch: Option<OpenChat>,
+    /// Finds the files and images of a conversation that the program's own
+    /// interface may have open. It takes its time, changes nothing and starts
+    /// nothing; `None` where that conversation cannot be read.
+    pub look: Option<fn(&made_chat::Open) -> Option<made_chat::Found>>,
     /// What goes before a first message on the program's command line, which
     /// is its last argument.
     pub prompt: &'static [&'static str],

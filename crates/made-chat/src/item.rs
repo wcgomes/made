@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -19,8 +19,22 @@ pub struct Item {
     /// When the user sent it, or when it was finished. `None` while it runs
     /// and where nobody knows.
     pub at: Option<SystemTime>,
+    /// How the request that ended with this item was answered.
+    pub made: Option<Made>,
     #[serde(skip)]
     pub(crate) revision: u64,
+}
+
+/// What gave one part of an answer, as far as the agent tells: an answer that
+/// uses tools takes several requests to a model.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Made {
+    /// The name of the model.
+    pub model: Option<Text>,
+    pub effort: Option<Text>,
+    /// The tokens that the model wrote, and the time from the request to the
+    /// last of them, without that of the tools.
+    pub written: Option<(u64, Duration)>,
 }
 
 impl Item {
@@ -32,6 +46,7 @@ impl Item {
             kind,
             state,
             at: None,
+            made: None,
             revision: 0,
         }
     }

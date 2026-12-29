@@ -58,6 +58,13 @@ pub enum Action {
         id: PromptId,
         prompt: Prompt,
     },
+    /// A message to a subagent that takes them. It is accepted or refused as
+    /// any other.
+    PromptTask {
+        task: TaskId,
+        id: PromptId,
+        prompt: Prompt,
+    },
     Answer {
         request: RequestId,
         answer: Answer,
@@ -78,6 +85,9 @@ pub enum Action {
         on: bool,
     },
     ReconnectServer(ServerId),
+    /// Looks through what is before the loaded items for files and images. It
+    /// loads nothing, and the answer is `Event::Earlier`.
+    LookBack,
     /// Asks for the items before the oldest one of a list.
     LoadOlder {
         parent: Option<TaskId>,
@@ -115,7 +125,9 @@ impl Action {
     /// The images that go with a message, like [`Event::images_mut`].
     pub fn images_mut(&mut self) -> Vec<&mut Image> {
         match self {
-            Self::Prompt { prompt, .. } => prompt.images.iter_mut().collect(),
+            Self::Prompt { prompt, .. } | Self::PromptTask { prompt, .. } => {
+                prompt.images.iter_mut().collect()
+            }
             _ => Vec::new(),
         }
     }

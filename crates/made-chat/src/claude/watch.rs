@@ -65,7 +65,7 @@ struct Watcher {
 impl Connection for Watcher {
     fn send(&self, action: Action) -> Result<(), ChatError> {
         match action {
-            Action::LoadOlder { .. } | Action::Follow { .. } => {
+            Action::LoadOlder { .. } | Action::LookBack | Action::Follow { .. } => {
                 self.actions.send(action).map_err(|_| Reason::Ended.into())
             }
             _ => Err(Reason::Refused.into()),
@@ -147,6 +147,7 @@ impl Watching {
 
     fn act(&mut self, action: Action) {
         match action {
+            Action::LookBack => self.files.look_back(None, self.outlet.clone()),
             Action::LoadOlder { parent: None } => {
                 let page = self.older.as_mut().map(|it| it.next(&self.files, None));
                 let (items, tasks, more) =

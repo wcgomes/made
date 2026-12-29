@@ -59,6 +59,8 @@ static CLOSE_TAKES: AtomicU64 = AtomicU64::new(0);
 static REPORTED: Mutex<Option<String>> = Mutex::new(None);
 /// The permission mode in which the interface ended.
 static RECORDED: Mutex<Option<String>> = Mutex::new(None);
+/// What the conversation of the terminal links to.
+static FOUND: Mutex<Vec<&str>> = Mutex::new(Vec::new());
 static DOT: Mutex<Option<SessionActivity>> = Mutex::new(None);
 /// The dot stands for an error, not a question.
 static BY_ERROR: AtomicBool = AtomicBool::new(false);
@@ -88,6 +90,22 @@ fn open(open: Open, events: Sender<Event>, waker: Waker) -> Result<Box<dyn Conne
     let inner = agent.open(open, events, waker)?;
     LIVE.fetch_add(1, Ordering::SeqCst);
     Ok(Box::new(Counted(Some(inner))))
+}
+
+fn look(open: &Open) -> Option<made_chat::Found> {
+    assert!(open.conversation.is_some() && open.folder.is_dir());
+    let answer = |name: &&str| {
+        let text = made_chat::AnswerText {
+            text: format!("[it]({name})").into(),
+            images: Vec::new(),
+        };
+        let kind = made_chat::ItemKind::Answer(text);
+        made_chat::Item::new(*name, kind, made_chat::ItemState::Done)
+    };
+    Some(made_chat::Found {
+        items: FOUND.lock().unwrap().iter().map(answer).collect(),
+        whole: true,
+    })
 }
 
 static DESCRIPTOR: Descriptor = Descriptor {
@@ -203,6 +221,7 @@ impl Integration for Scripted {
         Some(ChatDecl {
             open,
             watch: self.recorded.map(|_| open as _),
+            look: Some(look),
             prompt: &["--prompt"],
             process: self.process,
             options: if self.permission == PermissionScope::Process {
@@ -2348,6 +2367,81 @@ fn the_artifacts_stand_left_of_the_switch_and_a_full_panel_takes_the_corner() {
         let texts = drawn(&it.app.settle());
         assert!(!texts.iter().any(|text| text == "Pages and files"));
         assert!(it.app.ctx.read_response(switch).is_some());
+    }
+}
+
+/// *Artifacts beside the terminal*, *New artifact in the terminal*.
+#[test]
+fn the_terminal_has_the_artifacts_of_its_conversation() {
+    if isolated("the_terminal_has_the_artifacts_of_its_conversation") {
+        return;
+    }
+    for (width, height) in [(1280.0, 800.0), (720.0, 480.0)] {
+        let mut it = Fixture::sized(TabModes::always(TabMode::Terminal), width, height);
+        let folder = it.folder("project");
+        fs::write(folder.join("report.pdf"), "x").unwrap();
+        fs::write(folder.join("other.pdf"), "x").unwrap();
+        *FOUND.lock().unwrap() = Vec::new();
+        *DOT.lock().unwrap() = None;
+        report(None);
+        let id = it.terminal(&OWN, &folder);
+        it.submit(id);
+        let pane = it.tab(id).pane_id().to_owned();
+        let artifacts = tab_mode_action_id(&pane, "artifacts");
+        report(Some("conversation-1"));
+        it.app.settle();
+        assert!(it.app.ctx.read_response(artifacts).is_none());
+
+        // After each answer it looks again.
+        let answer = |it: &mut Fixture, found: Vec<&'static str>| {
+            *DOT.lock().unwrap() = Some(SessionActivity::Busy);
+            it.app.settle();
+            *FOUND.lock().unwrap() = found;
+            *DOT.lock().unwrap() = Some(SessionActivity::Idle);
+            let count = FOUND.lock().unwrap().len().to_string();
+            let started = Instant::now();
+            loop {
+                let shown = drawn(&it.app.render());
+                if it.app.ctx.read_response(artifacts).is_some() && shown.contains(&count) {
+                    break;
+                }
+                assert!(started.elapsed() < Duration::from_secs(10), "{shown:?}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        answer(&mut it, vec!["report.pdf"]);
+        answer(&mut it, vec!["report.pdf", "other.pdf"]);
+        assert!(it.shows_terminal(id));
+
+        it.app.ctx.memory_mut(|it| it.request_focus(artifacts));
+        it.app.render();
+        it.app.render_events(vec![key(egui::Key::Enter)]);
+        let texts = drawn(&it.app.settle());
+        assert!(
+            texts.iter().any(|text| text == "Pages and files"),
+            "{texts:?}"
+        );
+        assert!(texts.iter().any(|text| text == "report.pdf"), "{texts:?}");
+        it.app.render_events(vec![key(egui::Key::Escape)]);
+        let texts = drawn(&it.app.settle());
+        assert!(!texts.iter().any(|text| text == "Pages and files"));
+        // The terminal echoes the keys that the program gets.
+        std::thread::sleep(Duration::from_millis(100));
+        it.app.settle();
+        let screen = it.tab(id).terminal().unwrap().painted_text();
+        assert!(screen.contains("ready"), "{screen}");
+        assert!(!screen.contains("^["), "the program got no key: {screen}");
+        let terminal = it.tab(id).terminal().and_then(|it| it.focus_id());
+        assert!(terminal.is_some());
+        assert_eq!(it.app.ctx.memory(egui::Memory::focused), terminal);
+
+        // The chat has its own.
+        report(Some("conversation-1"));
+        it.toggle(id);
+        it.answer(id, Reply::Trust);
+        it.wait_opened(1);
+        it.app.settle();
+        assert!(it.app.ctx.read_response(artifacts).is_none());
     }
 }
 

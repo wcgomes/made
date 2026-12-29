@@ -318,6 +318,43 @@ fn how_long_it_took_shows_at_the_last_answer_only() {
 }
 
 #[test]
+fn the_line_tells_how_an_answer_was_made() {
+    let made = |effort: Option<&str>, written| made_chat::Made {
+        model: Some("Opus 5.6".into()),
+        effort: effort.map(Into::into),
+        written,
+    };
+    let mut tool = call(
+        "c",
+        Tool::new(ToolUse::Other("look".into())),
+        ItemState::Done,
+    );
+    tool.at = ago(100);
+    tool.made = Some(made(Some("medium"), Some((300, Duration::from_secs(4)))));
+    let mut last = answer("a1", "That is it.", ItemState::Done).at(ago(90));
+    last.made = Some(made(Some("medium"), Some((100, Duration::from_secs(1)))));
+    let mut bench = Bench::with(vec![user("u", "Look").at(ago(200)), tool, last]);
+    let point = |bench: &mut Bench| {
+        let at = bench.at("That is it.").center();
+        bench.frame(vec![egui::Event::PointerMoved(at)]);
+        bench.frames(2);
+    };
+    point(&mut bench);
+    bench.at("took 1 min · Opus 5.6 · Medium · 80 tokens/s");
+
+    let mut last = answer("a1", "That is it.", ItemState::Done).at(ago(90));
+    last.made = Some(made(None, None));
+    let mut bench = Bench::with(vec![user("u", "Look").at(ago(200)), last]);
+    point(&mut bench);
+    let line = bench
+        .texts
+        .iter()
+        .find(|text| text.text.contains("took"))
+        .unwrap();
+    assert!(line.text.ends_with(" · Opus 5.6"), "{}", line.text);
+}
+
+#[test]
 fn a_time_covers_no_text() {
     let long = "The cache holds the items that were used last and drops the oldest. ".repeat(8);
     let mut bench = Bench::with(vec![

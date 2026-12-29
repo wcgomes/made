@@ -61,7 +61,7 @@ In the purpose, an agent tab is a tab that Made opened with an agent as its prog
 
 ### Requirement: Remote security and private state (SSH-08)
 
-Adds: In chat mode (CV-20) the companion also runs the agent's own program with the arguments of its chat interface, connects to the agent's own service on the server's loopback or private socket with that service's credential, and reads the stored conversation that the tab shows. It does so only for the conversation and folder of the tab and after the user trusted the folder. It writes nothing of the agent's files itself.
+Adds: In chat mode (CV-20) the companion also runs the agent's own program with the arguments of its chat interface, connects to the agent's own service on the server's loopback or private socket with that service's credential, and reads the stored conversation that the tab shows. It does so only for the conversation and folder of the tab and after the user trusted the folder. In terminal mode it only reads that conversation, for the artifacts of CV-17, and starts nothing for it. It writes nothing of the agent's files itself.
 
 ### Requirement: Remote isolation and disconnection (SSH-07)
 

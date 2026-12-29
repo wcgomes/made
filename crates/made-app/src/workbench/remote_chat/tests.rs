@@ -99,6 +99,20 @@ fn remote_path(path: &Path) -> RemotePath {
     RemotePath::new(path.to_str().unwrap()).unwrap()
 }
 
+/// What the stored conversation on the server names.
+fn found_there(open: &made_chat::Open) -> Option<made_chat::Found> {
+    let id = open.conversation.as_ref()?.as_str();
+    let text = format!("[the page]({}/page.html)", open.folder.display());
+    let answer = ItemKind::Answer(AnswerText {
+        text: text.into(),
+        images: Vec::new(),
+    });
+    (id == "c1").then(|| made_chat::Found {
+        items: [Item::new("i", answer, ItemState::Done)].into(),
+        whole: true,
+    })
+}
+
 /// An agent like Claude Code on the server, whose chat is `agent`.
 fn scripted(agent: &FakeAgent) -> ChatAgent {
     let (opens, watches) = (agent.clone(), agent.clone());
@@ -113,6 +127,7 @@ fn scripted(agent: &FakeAgent) -> ChatAgent {
             since: |_, _, _| Some("plan".to_owned()),
             strictest: "default",
         }),
+        look: Some(found_there),
         ..ChatAgent::of(LaunchTarget::Claude).unwrap()
     }
 }
@@ -808,6 +823,28 @@ fn the_files_of_the_chat_are_those_of_the_server() {
             chat.page_failure(Path::new(page)) == Some(why)
         });
     }
+    bench.close();
+}
+
+/// CV-20 and CV-17: what the conversation in the terminal made is that of the
+/// server, and finding it opens no chat.
+#[test]
+fn the_terminal_of_a_server_shows_what_its_conversation_made() {
+    if isolated(&format!(
+        "{HERE}::the_terminal_of_a_server_shows_what_its_conversation_made"
+    )) {
+        return;
+    }
+    let mut bench = Bench::new(TabMode::Terminal, Some("c1"));
+    bench.tab.visible = true;
+    bench.until("the page", |tab| {
+        let beside = tab.modes.beside.as_ref();
+        beside.is_some_and(|beside| {
+            let earlier = beside.conversation().earlier();
+            matches!(earlier, made_chat::Earlier::Found { items, .. } if items.len() == 1)
+        })
+    });
+    assert!(bench.agent.opened().is_empty());
     bench.close();
 }
 

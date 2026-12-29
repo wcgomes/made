@@ -55,6 +55,7 @@ impl Integration for ClaudeCode {
         Some(ChatDecl {
             open: made_chat::claude::open,
             watch: Some(made_chat::claude::watch),
+            look: Some(made_chat::claude::look),
             prompt: &[],
             process: ChatProcess::OfTab,
             options: &[

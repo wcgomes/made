@@ -46,6 +46,14 @@ fn mentions() -> Vec<Mention> {
     }]
 }
 
+fn made() -> Made {
+    Made {
+        model: Some("m".into()),
+        effort: Some("high".into()),
+        written: Some((1200, Duration::from_millis(8500))),
+    }
+}
+
 fn message() -> UserMessage {
     UserMessage {
         text: "see @ação.rs \u{202e}\0".into(),
@@ -401,6 +409,7 @@ fn tasks() -> Vec<Task> {
         task.started = when();
         task.ended = when();
         task.can_stop = true;
+        task.takes_messages = true;
         task
     });
     let subagent = Task::new("s", TaskKind::Subagent, "looks");
@@ -564,6 +573,14 @@ fn events() -> Vec<Event> {
         }),
         Event::Branched(Ok(branch())),
         Event::Branched(Err(error())),
+        Event::Earlier {
+            items: items().into(),
+            whole: true,
+        },
+        Event::Made {
+            id: "i".into(),
+            made: made(),
+        },
     ];
     events.extend(
         errors()
@@ -601,7 +618,13 @@ fn actions() -> Vec<Action> {
         answer,
     };
     vec![
+        Action::PromptTask {
+            task: "t".into(),
+            id,
+            prompt: prompt.clone(),
+        },
         Action::Prompt { id, prompt },
+        Action::LookBack,
         answer(Answer::Choice {
             choice: "c".into(),
             reason: Some("why".into()),
@@ -680,6 +703,8 @@ fn event_number(event: &Event) -> usize {
         Event::Restorable(_) => 28,
         Event::Rewound(_) => 29,
         Event::Branched(_) => 30,
+        Event::Earlier { .. } => 31,
+        Event::Made { .. } => 32,
     }
 }
 
@@ -700,6 +725,8 @@ fn action_number(action: &Action) -> usize {
         Action::TakeBack { .. } => 12,
         Action::Restore => 13,
         Action::Branch { .. } => 14,
+        Action::PromptTask { .. } => 15,
+        Action::LookBack => 16,
     }
 }
 
@@ -715,14 +742,15 @@ fn assert_all(numbers: impl Iterator<Item = usize>, count: usize) {
 
 #[test]
 fn every_event_arrives_as_it_was_sent() {
-    assert_all(events().iter().map(event_number), 31);
+    assert_all(events().iter().map(event_number), 33);
     for event in events() {
         let arrived = there_and_back(&event);
         // The lengths of everything, and with items and requests all of it.
         assert_eq!(format!("{arrived:?}"), format!("{event:?}"));
         match (&event, &arrived) {
             (Event::Item(sent), Event::Item(item)) => {
-                assert!(sent.kind == item.kind && sent.at == item.at && sent.state == item.state);
+                assert!(sent.kind == item.kind && sent.at == item.at);
+                assert!(sent.state == item.state && sent.made == item.made);
             }
             (Event::Request(sent), Event::Request(request)) => {
                 assert!(sent.kind == request.kind && sent.optional == request.optional);
@@ -741,7 +769,7 @@ fn every_event_arrives_as_it_was_sent() {
 
 #[test]
 fn every_action_arrives_as_it_was_sent() {
-    assert_all(actions().iter().map(action_number), 15);
+    assert_all(actions().iter().map(action_number), 17);
     for action in actions() {
         assert_eq!(there_and_back(&action), action);
     }
@@ -771,9 +799,20 @@ fn images_can_be_taken_out_and_put_back() {
     };
     // Ten tools, a message and an answer with four each.
     assert_eq!(count(&mut history), 48);
+    let mut earlier = Event::Earlier {
+        items: items().into(),
+        whole: true,
+    };
+    assert_eq!(count(&mut earlier), 48);
     assert_eq!(count(&mut Event::Branched(Ok(branch()))), 4);
     assert_eq!(count(&mut Event::Compacting(true)), 0);
     let (id, prompt) = prompt();
+    let mut to_task = Action::PromptTask {
+        task: "t".into(),
+        id,
+        prompt: prompt.clone(),
+    };
+    assert_eq!(to_task.images_mut().len(), 4);
     assert_eq!(Action::Prompt { id, prompt }.images_mut().len(), 4);
 }
 

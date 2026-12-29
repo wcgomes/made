@@ -18,12 +18,13 @@ use super::options::{self, Settings};
 use super::requests::{self, Asked, Form};
 use super::{is_supported, list, string, text_block, Agent, Change, Extra, Role, Started};
 use crate::items::Items;
+use crate::look::Finds;
 use crate::process::{Input, Process};
 use crate::watch::{refused, Watch};
 use crate::wire::Message;
 use crate::{
     Action, Activity, Answer, AnswerText, Capabilities, ChatError, Command, ContextUse, Effect,
-    Event, FilePath, Function, ImageLimits, ImageSource, Item, ItemId, ItemKind, ItemState,
+    Event, FilePath, Function, ImageLimits, ImageSource, Item, ItemId, ItemKind, ItemState, Made,
     Mention, Notice, NoticeKind, Opened, OptionKind, Outcome, Outlet, Output, OwnFunctions, Plan,
     PlanStep, PointId, Prompt, PromptId, QuestionRecord, Reason, Request, RequestId, RequestKind,
     Rewound, Scope, ServerId, StepState, Task, TaskId, TaskKind, TaskState, Text, Thinking,
@@ -78,6 +79,7 @@ pub(super) fn run(
         commands: None,
         sent: 0,
         named: 0,
+        answer: None,
         ours: HashMap::new(),
         requests: Vec::new(),
         calls: HashMap::new(),
@@ -230,6 +232,8 @@ struct Session {
     commands: Option<Vec<Command>>,
 
     sent: u64,
+    /// The last text of this answer.
+    answer: Option<ItemId>,
     /// Counts the identifiers of items without one of the agent.
     named: u64,
     ours: HashMap<u64, Ours>,
@@ -300,6 +304,9 @@ impl Session {
     fn put(&mut self, id: impl Into<ItemId>, parent: &Parent, kind: ItemKind, state: ItemState) {
         let mut item = Item::new(id, kind, state);
         item.parent = parent.clone();
+        if parent.is_none() && self.replay.is_none() && matches!(item.kind, ItemKind::Answer(_)) {
+            self.answer = Some(item.id.clone());
+        }
         self.emit(Event::Item(item));
     }
 
@@ -1095,6 +1102,14 @@ impl Session {
             let state = ItemState::Interrupted;
             self.emit(Event::ItemState { id, state });
         }
+        if let Some(id) = self.answer.take() {
+            let model = self.settings.current(OptionKind::Model);
+            let made = Made {
+                model: model.map(|model| self.settings.model_name(model)),
+                ..Made::default()
+            };
+            self.emit(Event::Made { id, made });
+        }
         self.working = false;
         self.emit(Event::Activity(Activity::Idle(outcome)));
     }
@@ -1417,6 +1432,11 @@ impl Session {
                     self.emit(Event::PromptRefused { prompt: id, error });
                 }
             }
+            // No agent of this protocol has a way to a subagent.
+            Action::PromptTask { id, .. } => self.emit(Event::PromptRefused {
+                prompt: id,
+                error: Reason::Refused.into(),
+            }),
             Action::Answer { request, answer } => self.answered(request, &answer),
             Action::Stop => self.stop(),
             Action::SetOption { option, value } => self.set_option(option, &value),
@@ -1431,6 +1451,8 @@ impl Session {
                 }
             }
             // The history always comes whole.
+            // All of it is loaded when it opens.
+            Action::LookBack => self.emit(Finds::default().event(true)),
             Action::LoadOlder { parent } => self.emit(Event::Older {
                 parent,
                 items: Vec::new(),

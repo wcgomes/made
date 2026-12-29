@@ -4,6 +4,8 @@
 //! cursor, a selection, deleting and undoing take it whole. What the agent
 //! gets, and what is copied, has the words that the agent itself uses.
 
+use std::ops::Range;
+
 use eframe::egui::text::LayoutJob;
 use eframe::egui::{
     self, Color32, CornerRadius, FontId, Pos2, Rect, Shape, Stroke, StrokeKind, TextFormat, Ui,
@@ -48,6 +50,34 @@ pub(super) type Places = Vec<(char, Rect)>;
 /// What the agent calls the image `number`, given the words before it.
 pub(super) fn label(form: &str, number: usize) -> String {
     format!("[{form}{number}]")
+}
+
+/// Where `text` has the agent's words for an image, in bytes.
+pub(super) fn labels(text: &str, form: &str) -> Vec<Range<usize>> {
+    let begins = format!("[{form}");
+    if form.is_empty() {
+        return Vec::new();
+    }
+    let found = text.match_indices(&begins).filter_map(|(at, _)| {
+        let number = &text[at + begins.len()..];
+        let digits = number.bytes().take_while(u8::is_ascii_digit).count();
+        let ends = (1..=6).contains(&digits) && number[digits..].starts_with(']');
+        ends.then(|| at..at + begins.len() + digits + 1)
+    });
+    found.collect()
+}
+
+/// The room that the words of a label have before and after them, its
+/// brackets included, as in the message field.
+pub(super) const LABEL_ROOM: [f32; 2] = [APART + PAD + ICON + ICON_GAP, PAD + APART];
+
+/// Draws the ground and the mark of a label, whose whole room is `place`.
+pub(super) fn paint_label(painter: &egui::Painter, place: Rect) {
+    let place = place.shrink2(egui::vec2(APART, 0.5));
+    let ground = theme::INFO.gamma_multiply(0.13);
+    painter.rect_filled(place, CornerRadius::same(6), ground);
+    let at = egui::pos2(place.left() + PAD + ICON / 2.0, place.center().y);
+    paint_line_icon(painter, at, ICON, LineIcon::Image, theme::INFO);
 }
 
 impl Attachments {
@@ -245,7 +275,7 @@ fn words(form: &str, number: usize) -> String {
     format!("{form}{number}")
 }
 
-fn font() -> FontId {
+pub(super) fn font() -> FontId {
     kit::font(14.0)
 }
 
@@ -319,6 +349,14 @@ mod tests {
             " and [Image 1], not [Image #7]"
         );
         assert_eq!(attached.of(&text).count(), 1);
+    }
+
+    #[test]
+    fn labels_are_found_as_the_agent_writes_them() {
+        let text = "[Image #12], [Image #] [Image 3] and [Image #4";
+        assert_eq!(labels(text, "Image #"), vec![0..11]);
+        assert_eq!(labels(text, "Image "), vec![23..32]);
+        assert!(labels(text, "").is_empty());
     }
 
     #[test]

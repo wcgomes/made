@@ -2310,3 +2310,25 @@ fn no_content_reaches_debug_or_an_error() {
         }
     }
 }
+
+#[test]
+fn an_answer_tells_its_model_and_nothing_that_is_not_told() {
+    let mut chat = Chat::new(Grok);
+    let asked = chat.ask("hello");
+    chat.update(
+        "agent_message_chunk",
+        json!({ "content": { "type": "text", "text": "Hi" } }),
+    );
+    chat.finish(&asked, "end_turn");
+    chat.until(|chat| chat.items(None).iter().any(|item| item.made.is_some()));
+    let made = chat
+        .conversation
+        .items(None)
+        .back()
+        .unwrap()
+        .made
+        .clone()
+        .unwrap();
+    assert!(made.model.is_some());
+    assert_eq!((made.effort, made.written), (None, None));
+}

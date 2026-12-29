@@ -124,7 +124,7 @@ impl Workbench {
 
     /// A panel of the chat has the place of all of it.
     pub(crate) fn chat_is_filled(&self) -> bool {
-        self.live_chat().is_some_and(|view| view.is_filled())
+        self.artifacts_view().is_some_and(|view| view.is_filled())
     }
 
     /// The message field of the chat on screen.
@@ -132,22 +132,24 @@ impl Workbench {
         self.live_chat().map(|view| view.field_id())
     }
 
-    /// The control of the artifacts, left of the switch.
-    pub(crate) fn artifacts_button_ui(&mut self, ui: &Ui, card: Rect) {
+    /// The place of the control of the artifacts, left of the switch.
+    pub(crate) fn artifacts_rect(&self, ui: &Ui, card: Rect) -> Option<Rect> {
         let globe = self.browser_button_rect(card);
-        let controls = self
+        let beside = self
             .mode_switch_rect(card)
             .or(self.desktop_button_rect(card, globe))
-            .or(globe);
-        let id = tab_mode_action_id(self.pane_id(), "artifacts");
-        let Some(width) = self.live_chat().and_then(|view| view.artifacts_width(ui)) else {
-            return;
-        };
-        let Some(beside) = controls else { return };
+            .or(globe)?;
+        let width = self.artifacts_view()?.artifacts_width(ui)?;
         let size = egui::vec2(width, beside.height());
         let at = egui::pos2(beside.left() - 2.0 - width, beside.top());
-        if at.x > card.left() {
-            self.show_artifacts(ui, Rect::from_min_size(at, size), id);
+        (at.x > card.left()).then(|| Rect::from_min_size(at, size))
+    }
+
+    /// The control of the artifacts, of the chat or of the terminal.
+    pub(crate) fn artifacts_button_ui(&mut self, ui: &Ui, card: Rect) {
+        let id = tab_mode_action_id(self.pane_id(), "artifacts");
+        if let Some(rect) = self.artifacts_rect(ui, card) {
+            self.show_artifacts(ui, rect, id);
         }
     }
 

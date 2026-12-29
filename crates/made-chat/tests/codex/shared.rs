@@ -232,3 +232,29 @@ fn without_an_answer_a_process_of_its_own_is_used() {
         _ => panic!("not the end"),
     }
 }
+
+#[test]
+fn a_look_from_outside_reads_and_changes_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let mut open = open_in(home.path(), 1);
+    open.program = "/nowhere/codex".into();
+    open.conversation = Some(THREAD.into());
+    assert!(codex::look(&open).is_none(), "no server runs");
+
+    let listener = listen(home.path());
+    let looking = std::thread::spawn(move || codex::look(&open));
+    let mut peer = accept(&listener);
+    let asked = peer.hear().unwrap();
+    assert_eq!(asked["method"], "initialize");
+    peer.say(&json!({ "id": asked["id"], "result": {} }));
+    assert_eq!(peer.hear().unwrap()["method"], "initialized");
+    let asked = peer.hear().unwrap();
+    assert_eq!(asked["method"], "thread/turns/list");
+    assert_eq!(asked["params"]["threadId"], THREAD);
+    let said = json!({ "type": "agentMessage", "id": "a", "text": "[page](page.html)" });
+    let turn = json!({ "id": "t", "status": "completed", "items": [said] });
+    peer.say(&json!({ "id": asked["id"], "result": { "data": [turn], "nextCursor": null } }));
+    let found = looking.join().unwrap().unwrap();
+    assert_eq!((found.items.len(), found.whole), (1, true));
+    assert!(peer.hear().is_none(), "it asked for more");
+}

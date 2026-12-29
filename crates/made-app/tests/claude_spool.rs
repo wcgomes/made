@@ -5,6 +5,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use made_app::integrations::claude_code::follow::{
     SpoolInstance, SpoolReader, MAX_RECORD_BYTES, SPOOL_BOUND,
@@ -244,12 +245,17 @@ fn truncation_waits_for_the_hook_lock() {
         "the reader must not truncate under the hook's lock"
     );
     drop(hook);
-    assert!(reader.poll().is_empty());
-    assert_eq!(
-        fs::metadata(&spool).unwrap().len(),
-        0,
-        "truncated on a later poll"
-    );
+    // A process that another test starts holds the lock too until it runs its
+    // program.
+    let limit = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(reader.poll().is_empty());
+        if fs::metadata(&spool).unwrap().len() == 0 {
+            break;
+        }
+        assert!(Instant::now() < limit, "truncated on a later poll");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     append(&spool, &line("fresh"));
     assert_eq!(reader.poll().len(), 1);
 }

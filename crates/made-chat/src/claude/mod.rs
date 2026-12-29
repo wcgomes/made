@@ -27,7 +27,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc::Sender;
 
-use crate::{ChatError, Connection, Event, Open, OptionKind, Outlet, Reason, Text, Waker};
+use crate::{ChatError, Connection, Event, Found, Open, OptionKind, Outlet, Reason, Text, Waker};
 
 pub use watch::watch;
 
@@ -178,6 +178,15 @@ fn is_supported(version: &str) -> bool {
         Some([parts.next()??, parts.next()??, parts.next()??])
     };
     numbers(version) >= numbers(NEEDED)
+}
+
+/// The files and images in the conversation `open` names, which another process
+/// may work on. `None` where nothing of it is stored.
+pub fn look(open: &Open) -> Option<Found> {
+    let id = open.conversation.as_ref()?.as_str();
+    let data = transcript::data_directory(&open.environment)?;
+    let id = Some(id).filter(|id| transcript::is_plain(id))?;
+    transcript::Files::find(&data, &open.folder, id)?.found(None)
 }
 
 #[cfg(test)]

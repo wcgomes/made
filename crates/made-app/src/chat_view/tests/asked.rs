@@ -403,6 +403,21 @@ fn what_was_asked_and_chosen_stays_in_the_conversation() {
     let RequestKind::Questions(asked) = questions().kind else {
         unreachable!()
     };
+    // Until then only the card has it.
+    let open = made_chat::QuestionRecord {
+        questions: asked.questions.clone(),
+        ..Default::default()
+    };
+    let open = Item::new("q", ItemKind::Question(open), ItemState::Running);
+    let mut waits = Bench::with(vec![answer("a", "Before it.", ItemState::Done), open]);
+    assert!(waits.has("Before it") && !waits.has("Which store should hold"));
+    waits.say(Event::Activity(Activity::Working));
+    waits.say(Event::Request(questions()));
+    waits.wait(1.0);
+    let shown = waits.texts.iter();
+    let shown = shown.filter(|it| it.text.contains("Which store should hold"));
+    assert_eq!(shown.count(), 1);
+
     let record = made_chat::QuestionRecord {
         questions: asked.questions,
         replies: vec![made_chat::Reply {

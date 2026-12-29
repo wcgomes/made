@@ -2,20 +2,20 @@
 //! work on, stop it, or leave the tab open. It hangs from the tab it is about.
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Key, Modifiers, Order, Pos2, Rect, Sense, Shape,
-    Stroke, StrokeKind, Ui, Vec2,
+    self, Align2, CornerRadius, FontId, Key, Modifiers, Order, Pos2, Rect, Sense, Shape, Stroke,
+    StrokeKind, Ui, Vec2,
 };
 
 use crate::app::{AppModel, CloseAnswer};
 use crate::theme;
 
-const WIDTH: f32 = 320.0;
-const PADDING: f32 = 8.0;
-const ROW: f32 = 54.0;
-const CANCEL: f32 = 32.0;
-const RADIUS: u8 = 12;
-const ARROW: f32 = 7.0;
-const GAP: f32 = 4.0;
+const WIDTH: f32 = 216.0;
+const PADDING: f32 = 5.0;
+const HEAD: f32 = 24.0;
+const ROW: f32 = 26.0;
+const RADIUS: u8 = 9;
+const ARROW: f32 = 5.0;
+const GAP: f32 = 3.0;
 const FADE_SECONDS: f32 = 0.12;
 const MARGIN: f32 = 8.0;
 
@@ -89,15 +89,7 @@ pub(crate) fn show(model: &mut AppModel, ctx: &egui::Context, tab: Option<Rect>)
 }
 
 fn card(ui: &mut Ui, width: f32, points_at: f32, title: &str, keep: &str) -> Option<CloseAnswer> {
-    let inner = width - 2.0 * PADDING;
-    let heading = ui.painter().layout(
-        title.to_owned(),
-        FontId::proportional(13.0),
-        theme::TEXT_PRIMARY,
-        inner - 16.0,
-    );
-    let head = heading.size().y + 18.0;
-    let height = head + 2.0 * ROW + CANCEL + 3.0 * GAP + 2.0 * PADDING;
+    let height = HEAD + 3.0 * ROW + 2.0 * PADDING;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
     let radius = CornerRadius::same(RADIUS);
     let border = Stroke::new(1.0, theme::BORDER_CONTROL.gamma_multiply(0.6));
@@ -112,57 +104,83 @@ fn card(ui: &mut Ui, width: f32, points_at: f32, title: &str, keep: &str) -> Opt
         Pos2::new(tip, rect.top() - ARROW),
         Pos2::new(tip + ARROW, foot),
     ];
-    let clip = painter.with_clip_rect(rect.expand(24.0));
-    clip.add(Shape::convex_polygon(
+    painter.add(Shape::convex_polygon(
         points.clone(),
         theme::BG_ELEVATED,
         Stroke::NONE,
     ));
-    clip.add(Shape::line(points, border));
+    painter.add(Shape::line(points, border));
 
     let content = rect.shrink(PADDING);
-    painter.galley(
-        content.min + Vec2::new(8.0, 7.0),
-        heading,
-        theme::TEXT_PRIMARY,
+    let room = content.width() - 16.0;
+    let title = theme::ellipsized_job(
+        title,
+        FontId::proportional(11.0),
+        theme::TEXT_TERTIARY,
+        room,
     );
-    let row = |index: f32| {
-        let top = content.top() + head + index * (ROW + GAP);
-        Rect::from_min_size(Pos2::new(content.left(), top), Vec2::new(inner, ROW))
-    };
-    let cancel_at = Rect::from_min_size(
-        Pos2::new(content.left(), content.bottom() - CANCEL),
-        Vec2::new(inner, CANCEL),
+    let title = painter.layout_job(title);
+    let at = Pos2::new(
+        content.left() + 8.0,
+        content.top() + (HEAD - title.size().y) / 2.0,
     );
+    painter.galley(at, title, theme::TEXT_TERTIARY);
+
+    let answers = [
+        (
+            "keep",
+            "Keep running in background",
+            Some(keep),
+            CloseAnswer::KeepRunning,
+        ),
+        ("stop", "Stop and close", None, CloseAnswer::Stop),
+        ("cancel", "Cancel", None, CloseAnswer::Cancel),
+    ];
     let ids = ["keep", "stop", "cancel"].map(close_question_id);
+    // The choice shows without a ring until the keyboard moves it.
+    let moved = ui.data(|data| data.get_temp(close_question_id("moved")).unwrap_or(false));
     let mut answer = None;
-    if option(
-        ui,
-        ids[0],
-        row(0.0),
-        ("Keep running in background", keep),
-        theme::ACCENT,
-        play,
-    ) {
-        answer = Some(CloseAnswer::KeepRunning);
+    for (index, (name, words, about, choice)) in answers.into_iter().enumerate() {
+        let top = content.top() + HEAD + index as f32 * ROW;
+        let rect = Rect::from_min_size(
+            Pos2::new(content.left(), top),
+            Vec2::new(content.width(), ROW),
+        );
+        let mut response = ui.interact(rect, close_question_id(name), Sense::click());
+        let label = about.map_or_else(|| words.to_owned(), |about| format!("{words}. {about}"));
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+        if let Some(about) = about {
+            response = response.on_hover_text(about);
+        }
+        let radius = CornerRadius::same(6);
+        let lit = response.hovered() || response.has_focus();
+        if response.is_pointer_button_down_on() {
+            painter.rect_filled(rect, radius, theme::BG_SELECTED);
+        } else if lit {
+            painter.rect_filled(rect, radius, theme::BG_HOVER);
+        }
+        if response.has_focus() && moved {
+            theme::paint_inside_focus_ring(&painter, rect, radius);
+        }
+        let color = if lit && choice == CloseAnswer::Stop {
+            theme::ERROR
+        } else if lit {
+            theme::TEXT_PRIMARY
+        } else {
+            theme::TEXT_SECONDARY
+        };
+        painter.text(
+            Pos2::new(rect.left() + 8.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            words,
+            FontId::proportional(12.0),
+            color,
+        );
+        if response.clicked() {
+            answer = Some(choice);
+        }
     }
-    let stop = ("Stop and close", "The answer and what it runs end now.");
-    if option(ui, ids[1], row(1.0), stop, theme::ERROR, square) {
-        answer = Some(CloseAnswer::Stop);
-    }
-    let response = ui.interact(cancel_at, ids[2], Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Cancel"));
-    back(ui, &response, cancel_at);
-    painter.text(
-        cancel_at.center(),
-        Align2::CENTER_CENTER,
-        "Cancel",
-        FontId::proportional(12.0),
-        theme::TEXT_SECONDARY,
-    );
-    if response.clicked() {
-        answer = Some(CloseAnswer::Cancel);
-    }
+    // After the rows: they have to be known before the focus goes to one.
     move_focus(ui, &ids);
     answer
 }
@@ -193,71 +211,9 @@ fn move_focus(ui: &Ui, ids: &[egui::Id; 3]) {
             },
         );
     });
-}
-
-fn back(ui: &Ui, response: &egui::Response, rect: Rect) {
-    let radius = CornerRadius::same(8);
-    if response.is_pointer_button_down_on() {
-        ui.painter().rect_filled(rect, radius, theme::BG_SELECTED);
-    } else if response.hovered() {
-        ui.painter().rect_filled(rect, radius, theme::BG_HOVER);
-    }
-    if response.has_focus() {
-        let stroke = Stroke::new(1.5, theme::FOCUS);
-        ui.painter()
-            .rect_stroke(rect, radius, stroke, StrokeKind::Inside);
-    }
-}
-
-fn option(
-    ui: &Ui,
-    id: egui::Id,
-    rect: Rect,
-    (name, about): (&str, &str),
-    color: Color32,
-    glyph: fn(&egui::Painter, Pos2, Color32),
-) -> bool {
-    let response = ui.interact(rect, id, Sense::click());
-    let label = format!("{name}. {about}");
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
-    back(ui, &response, rect);
-    let center = Pos2::new(rect.left() + 26.0, rect.center().y);
-    let painter = ui.painter();
-    painter.rect_filled(
-        Rect::from_center_size(center, Vec2::splat(30.0)),
-        CornerRadius::same(8),
-        color.gamma_multiply(0.14),
-    );
-    glyph(painter, center, color);
-    let left = rect.left() + 52.0;
-    let name = painter.layout_no_wrap(
-        name.to_owned(),
-        FontId::proportional(12.5),
-        theme::TEXT_PRIMARY,
-    );
-    let about = painter.layout(
-        about.to_owned(),
-        FontId::proportional(11.0),
-        theme::TEXT_TERTIARY,
-        rect.right() - 8.0 - left,
-    );
-    let top = rect.center().y - (name.size().y + 2.0 + about.size().y) / 2.0;
-    let below = top + name.size().y + 2.0;
-    painter.galley(Pos2::new(left, top), name, theme::TEXT_PRIMARY);
-    painter.galley(Pos2::new(left, below), about, theme::TEXT_TERTIARY);
-    response.clicked()
-}
-
-fn play(painter: &egui::Painter, at: Pos2, color: Color32) {
-    let points = vec![
-        at + Vec2::new(-3.5, -5.5),
-        at + Vec2::new(5.5, 0.0),
-        at + Vec2::new(-3.5, 5.5),
-    ];
-    painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
-}
-
-fn square(painter: &egui::Painter, at: Pos2, color: Color32) {
-    let rect = Rect::from_center_size(at, Vec2::splat(10.0));
-    painter.rect_filled(rect, CornerRadius::same(2), color);
+    let key = close_question_id("moved");
+    ui.data_mut(|data| {
+        let moved = data.get_temp_mut_or_default::<bool>(key);
+        *moved = at.is_some() && (*moved || step > 0);
+    });
 }

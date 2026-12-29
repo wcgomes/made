@@ -11,7 +11,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use eframe::egui;
-use made_chat::{FileChangeKind, Image, ImageSource, Item, ItemId, ItemKind, ItemState};
+use made_chat::{
+    may_name_file, FileChangeKind, Image, ImageSource, Item, ItemId, ItemKind, ItemState,
+};
 use made_explorer::media::{classify, MediaKind};
 
 use super::item::{leads_to, target, GONE, REFUSED};
@@ -71,11 +73,6 @@ pub(super) fn files_of(document: &Document, folder: &Path) -> Vec<(PathBuf, Page
     files
 }
 
-/// Whether a text may name an image or a file, before it is parsed for that.
-fn may_name(text: &str) -> bool {
-    text.contains("](") || text.contains("![") || text.contains("]:") || text.contains('<')
-}
-
 /// What the agent made or showed with `item`. Images of the user and other
 /// files that changed are none of it.
 pub(super) fn things_of(item: &Item, folder: &Path) -> Vec<Thing> {
@@ -91,7 +88,7 @@ pub(super) fn things_of(item: &Item, folder: &Path) -> Vec<Thing> {
     match &item.kind {
         ItemKind::Answer(answer) => {
             answer.images.iter().cloned().for_each(&mut add);
-            if item.state != ItemState::Running && may_name(&answer.text) {
+            if item.state != ItemState::Running && may_name_file(&answer.text) {
                 let document = Document::read(&answer.text);
                 images_of(&document, folder).into_iter().for_each(&mut add);
                 let files = files_of(&document, folder).into_iter();

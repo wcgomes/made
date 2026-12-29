@@ -410,6 +410,52 @@ fn the_effort_is_chosen_in_the_menu_of_the_model() {
     assert_eq!(bench.focused_name(), "Model: Large 5, Effort: Max…");
 }
 
+/// Codex has seven, some with long names.
+#[test]
+fn many_levels_of_effort_stand_in_full_lines() {
+    let names = [
+        "Low",
+        "Medium",
+        "High",
+        "Extra high",
+        "Max",
+        "Ultra",
+        "Persistent",
+    ];
+    let more = ["Through the night", "Until it is done"];
+    for names in [names.to_vec(), [&names[..], &more].concat()] {
+        let Event::Options(mut options) = options() else {
+            unreachable!()
+        };
+        let effort = options.iter_mut().find(|it| it.kind == OptionKind::Effort);
+        let effort = effort.unwrap();
+        let values = names
+            .iter()
+            .map(|name| made_chat::OptionValue::new(*name, *name));
+        effort.values = values.collect();
+        effort.current = Some("Medium".into());
+        let mut bench = ready();
+        bench.say(Event::Options(options));
+        bench.frames(2);
+        bench.press("Model: Large 5, Effort: Medium");
+        bench.settle();
+        let place = |name: &str| bench.control(&format!("Effort: {name}")).unwrap().rect;
+        let mut lines: Vec<(f32, f32)> = Vec::new();
+        for name in &names {
+            let rect = place(name);
+            let mut texts = bench.texts.iter().filter(|it| it.text == *name);
+            assert!(texts.any(|it| rect.contains_rect(it.rect)), "{name} is cut");
+            match lines.last_mut() {
+                Some((top, right)) if (*top - rect.top()).abs() < 1.0 => *right = rect.right(),
+                _ => lines.push((rect.top(), rect.right())),
+            }
+        }
+        assert_eq!(lines.len(), if names.len() == 7 { 1 } else { 2 });
+        let ends = lines.iter().all(|line| (line.1 - lines[0].1).abs() < 1.0);
+        assert!(ends, "a line is not full: {lines:?}");
+    }
+}
+
 #[test]
 fn an_agent_without_models_still_has_its_effort() {
     let mut bench = ready();

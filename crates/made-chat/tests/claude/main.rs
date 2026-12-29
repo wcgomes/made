@@ -2760,3 +2760,127 @@ fn a_conversation_of_the_running_interface_is_read_along() {
     assert!(conversation.is_working(), "the owner tells the end");
     connection.close(std::time::Duration::from_secs(2));
 }
+
+// --- How an answer was made ----------------------------------------------
+
+#[test]
+fn a_stored_answer_tells_what_wrote_it_without_the_time_of_its_tools() {
+    let mut store = Store::new();
+    let at = |second: u32| format!("2026-01-02T03:04:{second:02}.000Z");
+    let part = |message: &str, second: u32, block: Value| {
+        with(
+            answer(message, block),
+            json!({ "timestamp": at(second), "effort": "medium", "message": {
+                "id": message, "model": "unlisted-1", "usage": { "output_tokens": 90 } } }),
+        )
+    };
+    store.user("u1", "Go");
+    store.lines.last_mut().unwrap()["timestamp"] = at(0).into();
+    let text = |text: &str| json!({ "type": "text", "text": text });
+    let mut first = part("m", 2, text("I look"));
+    first["message"]["content"] = json!([text("I look")]);
+    store.add("a1", first);
+    let mut look = part("m", 3, json!({}));
+    look["message"]["content"] = json!([called("t1", "Bash", json!({ "command": "a" }))]);
+    store.add("a2", look);
+    store.add(
+        "r1",
+        with(
+            result("t1", "done", json!({})),
+            json!({ "timestamp": at(40) }),
+        ),
+    );
+    let mut last = part("n", 46, json!({}));
+    last["message"]["content"] = json!([text("Done")]);
+    store.add("a3", last);
+    let chat = store.open();
+    let made: Vec<_> = chat
+        .conversation
+        .items(None)
+        .iter()
+        .map(|item| item.made.clone())
+        .collect();
+    let told = |seconds| {
+        Some(made_chat::Made {
+            model: Some("unlisted-1".into()),
+            effort: Some("medium".into()),
+            written: Some((90, Duration::from_secs(seconds))),
+        })
+    };
+    // Once for each request, at its last item.
+    assert_eq!(made, [None, None, told(3), told(6)]);
+}
+
+#[test]
+fn a_live_answer_tells_what_wrote_it() {
+    let mut chat = Chat::new();
+    chat.ask("Hello");
+    chat.begin();
+    chat.piece(json!({ "type": "message_start",
+        "message": { "id": "m", "model": "unlisted-1" } }));
+    chat.piece(json!({ "type": "content_block_start", "index": 0,
+        "content_block": { "type": "text", "text": "Hi" } }));
+    chat.piece(json!({ "type": "content_block_stop", "index": 0 }));
+    chat.piece(json!({ "type": "message_delta", "usage": { "output_tokens": 7 } }));
+    chat.piece(json!({ "type": "message_stop" }));
+    chat.until(|chat| {
+        chat.item(&"m:0".into())
+            .is_some_and(|item| item.made.is_some())
+    });
+    let made = chat
+        .conversation
+        .item(&"m:0".into())
+        .unwrap()
+        .made
+        .clone()
+        .unwrap();
+    assert_eq!(made.model.as_deref(), Some("unlisted-1"));
+    assert_eq!(made.written.unwrap().0, 7);
+}
+
+#[test]
+fn a_look_back_finds_files_before_the_loaded_items() {
+    let mut store = Store::new();
+    store.user("u", "Make a page");
+    store.text("a", "It is [here](page.html).");
+    for turn in 0..60 {
+        store.user(&format!("u{turn}"), "And?");
+        store.text(&format!("a{turn}"), "Nothing new.");
+    }
+    let mut chat = store.open();
+    assert_eq!(chat.texts().len(), 40);
+    let action = chat.conversation.look_back().unwrap();
+    assert!(chat.conversation.look_back().is_none(), "once");
+    chat.act(action);
+    chat.until(|chat| matches!(chat.earlier(), made_chat::Earlier::Found { .. }));
+    let made_chat::Earlier::Found { items, whole } = chat.conversation.earlier() else {
+        unreachable!()
+    };
+    assert!(*whole);
+    let found: Vec<_> = items.iter().map(described).collect();
+    assert_eq!(found, ["answer: It is [here](page.html)."]);
+    // It loads nothing, and older items still come in their order.
+    assert_eq!(chat.texts().len(), 40);
+    chat.load_all();
+    assert_eq!(chat.texts().len(), 122);
+}
+
+#[test]
+fn a_look_from_outside_needs_no_program() {
+    let mut store = Store::new();
+    store.user("u", "Make a page");
+    store.text("a", "It is [here](page.html).");
+    store.write();
+    let (mut open, listener) = open_with(store.home.path(), |open| {
+        open.conversation = Some(RESUMED.into());
+    });
+    let found = claude::look(&open).unwrap();
+    assert!(found.whole);
+    let items: Vec<_> = found.items.iter().map(described).collect();
+    assert_eq!(items, ["answer: It is [here](page.html)."]);
+
+    open.conversation = Some("not-stored".into());
+    assert!(claude::look(&open).is_none());
+    listener.set_nonblocking(true).unwrap();
+    assert!(listener.accept().is_err(), "it started the program");
+}

@@ -26,8 +26,8 @@ use std::time::{Duration, Instant, SystemTime};
 use eframe::egui;
 use made_chat::{
     Action, Activity, Branch, ChatError, Connection, Conversation, ConversationId, Event, Image,
-    ImageSource, Open, OptionKind, Prompt, PromptId, QueuedState, Reason, TaskKind, TaskState,
-    ValueId, Wake, Waker,
+    ImageSource, Open, OptionKind, Prompt, PromptId, QueuedState, Reason, TaskId, TaskKind,
+    TaskState, ValueId, Wake, Waker,
 };
 use made_platform::{Clipboard, Platform};
 use made_remote::claude::SessionFolder;
@@ -77,6 +77,8 @@ pub(crate) struct Modes {
     pub(super) chat: Option<Box<Chat>>,
     /// The terminal that ended, for as long as the chat has nothing to show.
     pub(super) still: Option<TerminalPane>,
+    /// The artifacts of the conversation in the terminal.
+    pub(super) beside: Option<super::beside::Beside>,
     step: Option<Step>,
     pub(super) ask: Option<Ask>,
     /// Why the terminal did not open after a switch.
@@ -94,6 +96,8 @@ pub(crate) struct Modes {
     kept_name: Option<KeptName>,
     /// What the user did in the frame that is being drawn.
     intents: Vec<ChatIntent>,
+    /// The same for the panel over the terminal.
+    beside_intents: Vec<ChatIntent>,
     replies: Vec<Reply>,
     /// Counts the switches, for the motion of each.
     pub(super) serial: u64,
@@ -220,7 +224,7 @@ pub(crate) enum Content {
 
 #[derive(Default)]
 pub(super) struct Chat {
-    view: ChatView,
+    pub(super) view: ChatView,
     pub(super) conversation: Conversation,
     pub(super) link: Link,
     /// The conversation to open; `None` begins one.
@@ -263,6 +267,14 @@ pub(super) enum Link {
 }
 
 impl Chat {
+    /// Only for what was made in `folder`.
+    pub(super) fn of(folder: PathBuf) -> Self {
+        Self {
+            folder,
+            ..Self::default()
+        }
+    }
+
     /// The folder that the explorer shows; see [`SessionFolder`]. `named` says
     /// that the agent just named one.
     fn settled_folder(&mut self, folders: Option<SessionFolders>, named: bool) -> Option<PathBuf> {
@@ -436,6 +448,7 @@ impl Modes {
             mode,
             chat: None,
             still: None,
+            beside: None,
             step: None,
             ask: None,
             failure: None,
@@ -445,6 +458,7 @@ impl Modes {
             opening: false,
             kept_name: None,
             intents: Vec::new(),
+            beside_intents: Vec::new(),
             replies: Vec::new(),
             serial: 0,
             close_ready: false,
@@ -495,6 +509,14 @@ impl Modes {
     }
 
     /// The tab shows the side that it switched to.
+    pub(super) fn asks_nothing(&self) -> bool {
+        self.ask.is_none()
+    }
+
+    pub(super) fn note_beside(&mut self, intents: Vec<ChatIntent>) {
+        self.beside_intents.extend(intents);
+    }
+
     pub(super) fn is_settled(&self) -> bool {
         self.still.is_none()
             && !matches!(self.step, Some(Step::Ending { .. } | Step::Arriving { .. }))
@@ -670,7 +692,7 @@ impl Workbench {
     }
 
     /// Where the agent runs: the folder of the tab, or of its session.
-    fn chat_folder(&self) -> PathBuf {
+    pub(super) fn chat_folder(&self) -> PathBuf {
         if let Some(folder) = self.server_folder() {
             return folder;
         }
@@ -839,6 +861,8 @@ impl Workbench {
         self.take_chat_files();
         self.step_server_chat(now);
         self.step_modes(ctx, now);
+        self.for_beside(Self::take_chat_files);
+        self.step_beside();
         self.send_waiting_messages();
         self.forget_kept_name();
         self.publish_conversations();
@@ -1256,7 +1280,10 @@ impl Workbench {
         Ok(session.filter(|id| own == Some(id.as_str()) || !nothing(id)))
     }
 
-    fn terminal_conversation(&self, program: SessionProgram) -> Result<Option<String>, String> {
+    pub(super) fn terminal_conversation(
+        &self,
+        program: SessionProgram,
+    ) -> Result<Option<String>, String> {
         let label = self.agent_label();
         if self
             .resume
@@ -2431,9 +2458,13 @@ impl Workbench {
 
     pub(crate) fn carry_out_chat_input(&mut self, ctx: &egui::Context) {
         let intents = std::mem::take(&mut self.modes.intents);
+        let beside = std::mem::take(&mut self.modes.beside_intents);
         let replies = std::mem::take(&mut self.modes.replies);
-        if intents.is_empty() && replies.is_empty() {
+        if intents.is_empty() && beside.is_empty() && replies.is_empty() {
             return;
+        }
+        for intent in beside {
+            self.for_beside(|tab| tab.carry_out(intent));
         }
         for intent in intents {
             self.carry_out(intent);
@@ -2473,6 +2504,7 @@ impl Workbench {
         let conversation = &mut chat.conversation;
         let action = match intent {
             ChatIntent::Send(prompt) => return self.send_message(prompt),
+            ChatIntent::SendTask { task, prompt } => return self.tell_task(&task, prompt),
             ChatIntent::SendQueued(id) => return self.send_queued(id),
             ChatIntent::RemoveQueued(id) => {
                 conversation.remove_queued(id);
@@ -2494,6 +2526,7 @@ impl Workbench {
             ChatIntent::SwitchServer { server, on } => conversation.switch_server(&server, on),
             ChatIntent::ReconnectServer(server) => conversation.reconnect_server(&server),
             ChatIntent::FollowTask { task, open } => Some(Action::Follow { task, open }),
+            ChatIntent::LookBack => conversation.look_back(),
             ChatIntent::LoadOlder { parent } => conversation.load_older(parent.as_ref()),
             ChatIntent::ListPoints => conversation.list_points(),
             ChatIntent::Preview(point) => conversation.preview(&point),
@@ -2524,6 +2557,26 @@ impl Workbench {
             chat.declined = false;
         }
         self.send_waiting_messages();
+    }
+
+    /// Sends a message to a subagent. One that may not go now stays beside its
+    /// field.
+    fn tell_task(&mut self, task: &TaskId, prompt: Prompt) {
+        let may = self.may_send();
+        let Some(chat) = self.modes.chat.as_mut() else {
+            return;
+        };
+        let Some(action) = chat.conversation.tell(task, prompt) else {
+            return;
+        };
+        if may {
+            return chat.dispatch(action);
+        }
+        if let Action::PromptTask { id, .. } = action {
+            let error = Reason::Refused.into();
+            let refused = Event::PromptRefused { prompt: id, error };
+            chat.conversation.apply(refused);
+        }
     }
 
     fn send_queued(&mut self, id: PromptId) {
@@ -2952,10 +3005,22 @@ impl Workbench {
             .map(|chat| &chat.view)
     }
 
+    /// The view that has the artifacts of what the tab shows.
+    pub(super) fn artifacts_view(&self) -> Option<&ChatView> {
+        let beside = || {
+            let shows = self.content() == super::Content::Terminal;
+            self.modes.beside.as_ref().filter(|_| shows)
+        };
+        self.live_chat().or_else(|| Some(beside()?.view()))
+    }
+
     pub(super) fn show_artifacts(&mut self, ui: &egui::Ui, rect: egui::Rect, id: egui::Id) {
         let active = self.visible && self.modes.ask.is_none();
         let far = self.server_files();
-        if let Some(chat) = self.modes.chat.as_mut() {
+        let live = self.live_chat().is_some();
+        let beside = self.modes.beside.as_mut().map(|beside| beside.chat());
+        let chat = self.modes.chat.as_deref_mut().filter(|_| live).or(beside);
+        if let Some(chat) = chat {
             if let Some(far) = far {
                 chat.view.read_from(far);
             }
@@ -2987,6 +3052,7 @@ impl Workbench {
         self.close_connection();
         self.modes.chat = None;
         self.modes.still = None;
+        self.modes.beside = None;
         self.modes.step = None;
         self.modes.ask = None;
         self.modes.shared.publish(&self.pane_id, Vec::new());

@@ -41,6 +41,7 @@ pub mod fake;
 mod fixed;
 mod item;
 mod items;
+mod look;
 pub mod opencode;
 mod options;
 mod output;
@@ -57,7 +58,7 @@ pub mod wire;
 pub use acp::{antigravity, grok};
 pub use change::{Change, ItemChange, ListChange, ListWhat, What};
 pub use connection::{Action, Connection, Open, Outlet, Wake, Waker};
-pub use conversation::{AnswerError, Asked, Conversation, Older};
+pub use conversation::{AnswerError, Asked, Conversation, Earlier, Older};
 pub use error::{ChatError, Reason};
 pub use event::{
     Activity, CacheUse, Capabilities, ContextPart, ContextUse, Cost, Event, ImageLimits, Opened,
@@ -65,10 +66,11 @@ pub use event::{
 };
 pub use item::{
     AnswerText, Diff, FileChange, FileChangeKind, Image, ImageSource, Item, ItemKind, ItemState,
-    Notice, NoticeKind, Plan, PlanStep, QuestionRecord, StepState, Thinking, Tool, ToolUse,
+    Made, Notice, NoticeKind, Plan, PlanStep, QuestionRecord, StepState, Thinking, Tool, ToolUse,
     Unknown, UserMessage,
 };
 pub use items::MAX_IMAGES;
+pub use look::{may_name_file, Found};
 pub use options::{
     AgentOption, Command, CommandKind, Maker, ModelFacts, OptionKind, OptionValue, Price, Provider,
 };

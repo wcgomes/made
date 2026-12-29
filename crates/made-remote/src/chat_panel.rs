@@ -11,10 +11,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use made_chat::{
-    Action, Activity, ChatError, Connection, Event, Outlet, Reason, Wake as Why, Waker,
+    Action, Activity, ChatError, Connection, ConversationId, Event, Found, Outlet, Reason,
+    Wake as Why, Waker,
 };
 
 use crate::chat_link::{Answer, Arriving, Packed, PanelLink, Question, Spec, ToHost, ToPanel};
+use crate::protocol::RemotePath;
 
 /// How many events, and how long, before the server is told that they arrived.
 const CONFIRM_AFTER: u64 = 64;
@@ -179,6 +181,38 @@ impl Asker {
     pub fn ask(&self, question: Question) -> Option<Answer> {
         let answer = self.0.upgrade()?.ask(question);
         answer.recv().ok()
+    }
+
+    /// What names files or has images in the conversation that the terminal
+    /// shows. `None` where that cannot be read.
+    pub fn find(&self, folder: &RemotePath, conversation: &ConversationId) -> Option<Found> {
+        let mut arriving = Arriving::default();
+        let mut offset = 0;
+        let mut all = None;
+        loop {
+            let question = Question::Found {
+                folder: folder.clone(),
+                conversation: conversation.clone(),
+                offset: offset as u64,
+            };
+            let Answer::Found(Some(piece)) = self.ask(question)? else {
+                return None;
+            };
+            let content = all.get_or_insert_with(|| piece.content.clone());
+            offset += piece.bytes.len();
+            if *content != piece.content || offset > content.size() {
+                return None;
+            }
+            if offset == content.size() {
+                return match arriving.finish(content, &piece.bytes)? {
+                    Event::Earlier { items, whole } => Some(Found { items, whole }),
+                    _ => None,
+                };
+            }
+            if piece.bytes.is_empty() || !arriving.add(&piece.bytes) {
+                return None;
+            }
+        }
     }
 }
 
@@ -432,8 +466,8 @@ impl Inner {
                 self.changed.notify_all();
             }
             ToPanel::Answer { id, mut answer } => {
-                if let Answer::Piece(Some(piece)) = &mut answer {
-                    piece.bytes = data.to_vec();
+                if let Some(bytes) = answer.bytes() {
+                    *bytes = data.to_vec();
                 }
                 if let Some((_, sender)) = state.asked.remove(&id) {
                     let _ = sender.send(answer);

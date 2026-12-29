@@ -51,6 +51,7 @@ impl Integration for Antigravity {
         Some(ChatDecl {
             open: made_chat::antigravity::open,
             watch: None,
+            look: None,
             prompt: &["--prompt-interactive"],
             process: ChatProcess::OfTab,
             options: &[

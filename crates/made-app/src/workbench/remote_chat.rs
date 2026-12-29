@@ -604,6 +604,13 @@ impl Workbench {
         })
     }
 
+    /// For questions to the server, while it is known to answer them.
+    pub(super) fn server_asker(&self) -> Option<Asker> {
+        let chat = &self.remote.as_ref()?.chat;
+        let panel = chat.panel.as_ref().filter(|panel| panel.is_connected())?;
+        Some(panel.asker())
+    }
+
     /// Where the view of the conversation reads its files.
     pub(super) fn server_files(&mut self) -> Option<Arc<dyn FarFiles>> {
         let remote = self.remote.as_mut()?;

@@ -25,6 +25,8 @@ const BETTER: Duration = Duration::from_secs(1);
 /// A message or command that the agent has not taken yet.
 pub(super) struct Sent {
     prompt: PromptId,
+    /// The session of the subagent that it is for.
+    to: Option<String>,
     /// The service's identifier of the message. A command's is known once its
     /// message appears.
     message: Option<String>,
@@ -44,11 +46,16 @@ enum How {
 impl Worker {
     pub(super) fn act(&mut self, action: Action) -> Step {
         match action {
-            Action::Prompt { id, prompt } => self.prompt(id, prompt),
+            Action::Prompt { id, prompt } => self.prompt(id, prompt, None),
+            Action::PromptTask { task, id, prompt } => self.prompt(id, prompt, Some(task)),
             Action::Answer { request, answer } => self.answer(request, &answer),
             Action::Stop => self.stop(),
             Action::SetOption { option, value } => self.set_option(option, &value),
             Action::StopTask(task) => self.stop_task(&task),
+            Action::LookBack => {
+                self.look_back();
+                Ok(())
+            }
             Action::LoadOlder { parent } => self.load_older(parent),
             Action::Follow { task, open } => self.follow(task, open),
             Action::ListPoints => self.list_points(),
@@ -85,7 +92,15 @@ impl Worker {
 
     // Messages.
 
-    fn prompt(&mut self, id: PromptId, prompt: Prompt) -> Step {
+    fn prompt(&mut self, id: PromptId, prompt: Prompt, task: Option<TaskId>) -> Step {
+        if let Some(task) = &task {
+            let known = self.tasks.get(task).map(|known| known.task.takes_messages);
+            if known != Some(true) || prompt.command.is_some() {
+                let error = Reason::Refused.into();
+                self.emit(Event::PromptRefused { prompt: id, error });
+                return Ok(());
+            }
+        }
         let mut files = Vec::new();
         for mention in &prompt.mentions {
             let path = mention.path.as_path();
@@ -150,6 +165,7 @@ impl Worker {
         body["id"] = message.as_str().into();
         self.sent.push(Sent {
             prompt: id,
+            to: task.map(|task| task.as_str().to_owned()),
             message: Some(message),
             how: How::Message {
                 body,
@@ -172,7 +188,13 @@ impl Worker {
             if *arrived {
                 continue;
             }
-            match self.post("POST", "/prompt", Some(body)) {
+            let taken = match &sent.to {
+                None => self.post("POST", "/prompt", Some(body)),
+                Some(to) => self.client.as_ref().ok_or(HttpError::Lost).and_then(|it| {
+                    it.request("POST", &Self::session_path(to, "/prompt"), Some(body))
+                }),
+            };
+            match taken {
                 Ok(mut taken) => {
                     self.inbox.insert(id, taken["data"].take());
                     if let Some(sent) = self.sent.get_mut(index) {
@@ -238,6 +260,7 @@ impl Worker {
         }
         self.sent.push(Sent {
             prompt: id,
+            to: None,
             message: None,
             how: How::Command(typed),
         });
@@ -333,6 +356,7 @@ impl Worker {
         let path = format!("/api/experimental/session/{}/skill", escape(&session));
         self.sent.push(Sent {
             prompt: id,
+            to: None,
             message: None,
             how: How::Skill(typed),
         });
@@ -426,6 +450,17 @@ impl Worker {
     /// Takes messages for lost that the service neither has waiting nor had
     /// among those that were read.
     pub(super) fn drop_lost(&mut self) {
+        // What a subagent has waiting was not asked for: it has the message.
+        let (told, sent): (Vec<Sent>, _) =
+            std::mem::take(&mut self.sent)
+                .into_iter()
+                .partition(|sent| {
+                    sent.to.is_some() && matches!(sent.how, How::Message { arrived: true, .. })
+                });
+        self.sent = sent;
+        for sent in told {
+            self.emit(Event::PromptAccepted(sent.prompt));
+        }
         let lost: Vec<PromptId> = self
             .sent
             .iter()
@@ -478,6 +513,7 @@ impl Worker {
         let waiting: Vec<String> = self
             .sent
             .iter()
+            .filter(|sent| sent.to.is_none())
             .filter_map(|sent| sent.message.clone())
             .collect();
         for message in waiting {
