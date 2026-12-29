@@ -2761,6 +2761,78 @@ fn a_conversation_of_the_running_interface_is_read_along() {
     connection.close(std::time::Duration::from_secs(2));
 }
 
+/// A command in the background goes on after the answer that started it, as
+/// long as the same interface runs.
+#[test]
+fn background_work_of_the_running_interface_is_known() {
+    // All entries of `Store` were written at 1767323045 s.
+    let since = |started: u64, ending: &[(&str, &str)], stopped: bool| {
+        let mut store = Store::new();
+        store.user("u1", "Serve");
+        let input = json!({ "command": "serve", "run_in_background": true });
+        store.add("a1", answer("a1", called("t1", "Bash", input)));
+        store.add(
+            "r1",
+            result("t1", "running", json!({ "backgroundTaskId": "b1" })),
+        );
+        store.text("a2", "It serves");
+        store.user("u2", "Thanks");
+        store.text("a3", "Fine");
+        for (uuid, text) in ending {
+            store.user(uuid, *text);
+        }
+        if stopped {
+            let stop = called("t2", "TaskStop", json!({ "task_id": "b1" }));
+            store.add("a4", answer("a4", stop));
+            store.add("r4", result("t2", "stopped", json!({})));
+        }
+        let sessions = store.home.path().join("claude/sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let process = json!({ "sessionId": RESUMED, "startedAt": started * 1000 });
+        std::fs::write(sessions.join("1.json"), process.to_string()).unwrap();
+        store.write();
+        store
+    };
+    let open = |store: &Store| made_chat::Open {
+        program: "/nowhere/claude".into(),
+        arguments: Vec::new(),
+        folder: store.home.path().to_path_buf(),
+        environment: vec![(
+            "CLAUDE_CONFIG_DIR".into(),
+            store.home.path().join("claude").into(),
+        )],
+        conversation: Some(RESUMED.into()),
+        branch: None,
+        options: Vec::new(),
+    };
+    let runs = |store: &Store| made_chat::claude::look(&open(store)).unwrap().runs;
+    let end = "<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n</task-notification>";
+    let mut store = since(1_767_323_000, &[], false);
+    assert!(runs(&store));
+    assert!(!runs(&since(1_767_323_100, &[], false)), "an older one's");
+    assert!(!runs(&since(1_767_323_000, &[("n1", end)], false)));
+    assert!(
+        !runs(&since(1_767_323_000, &[], true)),
+        "the agent ended it"
+    );
+
+    let (events, seen) = std::sync::mpsc::channel();
+    let connection =
+        made_chat::claude::watch(open(&store), events, std::sync::Arc::new(|_| {})).unwrap();
+    let mut conversation = made_chat::Conversation::new();
+    let mut until = |state: TaskState| {
+        while conversation.tasks().first().map(|task| task.state) != Some(state) {
+            let event = seen.recv_timeout(Duration::from_secs(10));
+            conversation.apply(event.expect("it is reported"));
+        }
+    };
+    until(TaskState::Running);
+    store.user("n1", end);
+    store.write();
+    until(TaskState::Done);
+    connection.close(Duration::from_secs(2));
+}
+
 // --- How an answer was made ----------------------------------------------
 
 #[test]

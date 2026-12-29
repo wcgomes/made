@@ -188,6 +188,8 @@ pub struct ChatView {
     strip: Strip,
     /// The tasks that are open, one from within the other.
     tasks: Vec<OpenTask>,
+    /// What was written to subagents whose view is closed.
+    drafts: HashMap<TaskId, Composer>,
     images: Images,
     files: Files,
     gallery: Gallery,
@@ -224,6 +226,7 @@ impl Default for ChatView {
             rewind: Rewind::default(),
             line: status::Line::default(),
             strip: Strip::default(),
+            drafts: HashMap::new(),
             tasks: Vec::new(),
             images: Images::new(serial),
             files: Files::default(),
@@ -355,8 +358,11 @@ impl ChatView {
         // would be motion.
         ui.spacing_mut().scroll.kinetic.rubber_band = false;
         let now = ui.input(|input| input.time);
-        self.tasks
-            .retain(|open| conversation.task(&open.id).is_some());
+        while let Some(at) = (self.tasks.iter()).position(|it| conversation.task(&it.id).is_none())
+        {
+            let open = self.tasks.remove(at);
+            self.keep_draft(open);
+        }
         if std::mem::take(&mut self.leaves) {
             while !self.tasks.is_empty() {
                 self.go_back(&mut intents);
@@ -608,7 +614,9 @@ impl ChatView {
             task: task.clone(),
             open: true,
         });
+        let draft = self.drafts.remove(&task);
         let mut open = OpenTask::new(task);
+        open.composer = draft.unwrap_or_default();
         open.composer.focus();
         self.tasks.push(open);
     }
@@ -709,10 +717,17 @@ impl ChatView {
     fn go_back(&mut self, intents: &mut Vec<ChatIntent>) {
         if let Some(open) = self.tasks.pop() {
             intents.push(ChatIntent::FollowTask {
-                task: open.id,
+                task: open.id.clone(),
                 open: false,
             });
+            self.keep_draft(open);
             self.writer().focus();
+        }
+    }
+
+    fn keep_draft(&mut self, open: OpenTask) {
+        if open.composer.has_draft() {
+            self.drafts.insert(open.id, open.composer);
         }
     }
 
@@ -918,7 +933,9 @@ impl ChatView {
     /// Typed text or attachments that closing the chat would lose.
     pub fn has_draft(&self) -> bool {
         let mut open = self.tasks.iter();
-        self.composer.has_draft() || open.any(|open| open.composer.has_draft())
+        self.composer.has_draft()
+            || !self.drafts.is_empty()
+            || open.any(|open| open.composer.has_draft())
     }
 
     /// Gives the keyboard to the message field in the next frame.

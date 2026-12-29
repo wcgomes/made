@@ -40,6 +40,7 @@ fn found_there(open: &Open) -> Option<Found> {
     (id == "c1").then(|| Found {
         items: earlier(&open.folder).into(),
         whole: true,
+        runs: true,
     })
 }
 
@@ -76,7 +77,7 @@ fn what_a_conversation_made_is_found_on_the_server() {
     tab.connect();
     let asker = tab.panel.asker();
     let found = asker.find(&path(&folder), &"c1".into()).unwrap();
-    assert!(found.whole);
+    assert!(found.whole && found.runs);
     let kinds = |items: Vec<Item>| -> Vec<_> { items.into_iter().map(|item| item.kind).collect() };
     assert!(kinds(found.items.into()) == kinds(earlier(&folder)));
     assert!(asker.find(&path(&folder), &"other".into()).is_none());

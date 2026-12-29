@@ -186,7 +186,11 @@ pub fn look(open: &Open) -> Option<Found> {
     let id = open.conversation.as_ref()?.as_str();
     let data = transcript::data_directory(&open.environment)?;
     let id = Some(id).filter(|id| transcript::is_plain(id))?;
-    transcript::Files::find(&data, &open.folder, id)?.found(None)
+    let files = transcript::Files::find(&data, &open.folder, id)?;
+    let since = files.interface_since(id);
+    let runs = since.is_some_and(|since| !files.background(since).is_empty());
+    let found = files.found(None)?;
+    Some(Found { runs, ..found })
 }
 
 #[cfg(test)]

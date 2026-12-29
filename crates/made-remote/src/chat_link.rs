@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use made_chat::{
-    Action, BranchOf, ConversationId, Event, Image, ImageSource, OptionKind, Text, ValueId,
+    Action, BranchOf, ConversationId, Event, Found, Image, ImageSource, OptionKind, Text, ValueId,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
@@ -238,7 +238,7 @@ pub struct Piece {
 /// A part of what was found in a conversation.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FoundPiece {
-    /// Of all of it: an [`Event::Earlier`].
+    /// Of all of it: a [`Found`].
     pub content: Content,
     /// It goes after the message, as it is.
     #[serde(skip)]
@@ -296,6 +296,12 @@ pub(crate) trait Travels: Serialize + DeserializeOwned {
 }
 
 impl Travels for Event {
+    fn images(&mut self) -> Vec<&mut Image> {
+        self.images_mut()
+    }
+}
+
+impl Travels for Found {
     fn images(&mut self) -> Vec<&mut Image> {
         self.images_mut()
     }

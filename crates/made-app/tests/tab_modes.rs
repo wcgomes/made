@@ -59,6 +59,10 @@ static CLOSE_TAKES: AtomicU64 = AtomicU64::new(0);
 static REPORTED: Mutex<Option<String>> = Mutex::new(None);
 /// The permission mode in which the interface ended.
 static RECORDED: Mutex<Option<String>> = Mutex::new(None);
+/// The interface runs something in the background.
+static RUNS_BESIDE: AtomicBool = AtomicBool::new(false);
+/// The connection joined a service that was there.
+static JOINS: AtomicBool = AtomicBool::new(false);
 /// What the conversation of the terminal links to.
 static FOUND: Mutex<Vec<&str>> = Mutex::new(Vec::new());
 static DOT: Mutex<Option<SessionActivity>> = Mutex::new(None);
@@ -70,6 +74,10 @@ struct Counted(Option<Box<dyn Connection>>);
 impl Connection for Counted {
     fn send(&self, action: Action) -> Result<(), ChatError> {
         self.0.as_ref().unwrap().send(action)
+    }
+
+    fn outlives_tab(&self) -> bool {
+        JOINS.load(Ordering::SeqCst)
     }
 
     fn close(mut self: Box<Self>, limit: Duration) {
@@ -105,6 +113,7 @@ fn look(open: &Open) -> Option<made_chat::Found> {
     Some(made_chat::Found {
         items: FOUND.lock().unwrap().iter().map(answer).collect(),
         whole: true,
+        runs: RUNS_BESIDE.load(Ordering::SeqCst),
     })
 }
 
@@ -2072,13 +2081,13 @@ fn closing_asks_while_the_agent_works_and_does_not_wait_for_its_end() {
     assert_eq!(it.app.model.close_question(), None);
     assert_eq!(it.app.model.tab_slots().len(), 1);
 
-    CLOSE_TAKES.store(700, Ordering::SeqCst);
+    CLOSE_TAKES.store(2500, Ordering::SeqCst);
     assert!(!it.app.model.close_workspace(id));
     it.app.model.answer_close(CloseAnswer::Stop);
     let began = Instant::now();
     it.app.render();
     assert_eq!(it.app.model.workspace_count(), 0);
-    assert!(began.elapsed() < Duration::from_millis(500), "it blocked");
+    assert!(began.elapsed() < Duration::from_secs(2), "it blocked");
     // The window waits for what still ends, and not for long.
     it.app.model.shutdown();
     assert_eq!(LIVE.load(Ordering::SeqCst), 0);
@@ -2833,4 +2842,97 @@ fn a_message_that_was_held_is_told_at_the_switch() {
     it.toggle(id);
     let told = it.tab(id).notice().unwrap_or_default();
     assert!(told.contains("1 message"), "{told}");
+}
+
+#[test]
+fn an_idle_interface_with_background_work_is_not_ended() {
+    if isolated("an_idle_interface_with_background_work_is_not_ended") {
+        return;
+    }
+    RUNS_BESIDE.store(true, Ordering::SeqCst);
+    let mut it = Fixture::new(TabModes::always(TabMode::Terminal));
+    let folder = it.folder("project");
+    let id = it.terminal(&RECORDS, &folder);
+    it.submit(id);
+    report(Some("conversation-1"));
+    dot(SessionActivity::Idle);
+    await_that(&mut it, |it| it.tab(id).conversation_beside().is_some());
+    pump(&mut it, 500);
+    it.toggle(id);
+    it.answer(id, Reply::Trust);
+    it.app.render();
+    along(&it);
+    it.app.settle();
+    assert_eq!(it.tab(id).mode(), TabMode::Chat);
+    let command = TaskKind::Command("npm run dev".into());
+    it.agent
+        .say(Event::Task(Task::new("task-1", command, "server")));
+    pump(&mut it, 1_800);
+    assert!(it.tab(id).terminal().is_some(), "it goes on");
+    assert!(it.tab(id).works());
+}
+
+#[test]
+fn background_work_in_a_service_asks_and_is_stopped_with_the_tab() {
+    if isolated("background_work_in_a_service_asks_and_is_stopped_with_the_tab") {
+        return;
+    }
+    let mut it = Fixture::new(TabModes::always(TabMode::Chat));
+    let folder = it.folder("project");
+    let id = it.chat(&SERVICE, &folder);
+    it.talk(id, "hello", "conversation-1");
+    assert!(!it.tab(id).works());
+    let mut task = Task::new("task-1", TaskKind::Command("npm run dev".into()), "server");
+    task.can_stop = true;
+    it.agent.say(Event::Task(task.clone()));
+    it.app.render();
+    assert!(!it.app.model.close_workspace(id), "it asks");
+    it.app.model.answer_close(CloseAnswer::Stop);
+    it.app.render();
+    let taken = it.agent.taken();
+    assert!(taken.contains(&Action::StopTask("task-1".into())));
+    assert_eq!(it.app.model.workspace_count(), 1);
+    task.state = made_chat::TaskState::Stopped;
+    it.agent.say(Event::Task(task));
+    it.wait(|it| it.app.model.workspace_count() == 0);
+}
+
+#[test]
+fn a_service_that_did_not_work_in_the_terminal_is_told_to_go_on() {
+    if isolated("a_service_that_did_not_work_in_the_terminal_is_told_to_go_on") {
+        return;
+    }
+    JOINS.store(true, Ordering::SeqCst);
+    let mut it = Fixture::new(TabModes::always(TabMode::Terminal));
+    let folder = it.folder("project");
+    let id = it.terminal(&OWN, &folder);
+    it.submit(id);
+    report(Some("conversation-1"));
+    dot(SessionActivity::Busy);
+    it.app.render();
+    it.toggle(id);
+    it.answer(id, Reply::Trust);
+    it.wait_opened(1);
+    it.greet(Some("conversation-1"));
+    it.wait(|it| it.prompts().len() == 1);
+    assert!(first_prompt(&it).starts_with("Continue where"));
+}
+
+#[test]
+fn a_message_too_long_for_an_argument_stays_in_the_chat() {
+    if isolated("a_message_too_long_for_an_argument_stays_in_the_chat") {
+        return;
+    }
+    let mut it = Fixture::new(TabModes::always(TabMode::Chat));
+    let folder = it.folder("project");
+    let id = it.chat(&OWN, &folder);
+    it.begin_answer(id, "hello", "conversation-1");
+    it.send(id, "short one");
+    it.send(id, &"long ".repeat(30_000));
+    it.toggle(id);
+    it.wait(|it| it.shows_terminal(id));
+    let told = it.arguments().join("\n");
+    assert!(told.contains("short one") && !told.contains("long long"));
+    let notice = it.tab(id).notice().unwrap_or_default();
+    assert!(notice.contains("1 message"), "{notice}");
 }

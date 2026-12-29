@@ -26,8 +26,8 @@ use std::time::{Duration, Instant, SystemTime};
 use eframe::egui;
 use made_chat::{
     Action, Activity, Branch, ChatError, Connection, Conversation, ConversationId, Event, Image,
-    ImageSource, Open, OptionKind, Prompt, PromptId, QueuedState, Reason, TaskId, TaskKind,
-    TaskState, ValueId, Wake, Waker,
+    ImageSource, ItemKind, ItemState, Open, OptionKind, Prompt, PromptId, QueuedState, Reason,
+    Task, TaskId, TaskKind, TaskState, ValueId, Wake, Waker,
 };
 use made_platform::{Clipboard, Platform};
 use made_remote::claude::SessionFolder;
@@ -61,6 +61,8 @@ const SILENT_START: Duration = Duration::from_secs(3);
 /// How long an interface behind the chat is at rest before it ends: between
 /// two steps it can seem so.
 const AT_REST: Duration = Duration::from_millis(1_200);
+/// Most bytes that a program is told first: Linux takes 128 KiB in one argument.
+const LONGEST_TOLD: usize = 96 * 1024;
 /// How long a new side may take to report the work that goes on in it.
 const REPORTS: Duration = Duration::from_secs(5);
 /// How long closing waits for a service to stop the answer.
@@ -1385,7 +1387,11 @@ impl Workbench {
         let ended = self.modes.mode == TabMode::Terminal
             && self.modes.step.is_none()
             && self.terminal.as_ref().is_none_or(|it| !it.is_running());
-        let unfinished = self.modes.unfinished.is_some() && !ended;
+        // A program that runs was told, or the user went on without that.
+        let told = self.modes.mode == TabMode::Terminal
+            && self.modes.step.is_none()
+            && !self.modes.opening;
+        let unfinished = self.modes.unfinished.is_some() && !ended && !told;
         self.modes.carries.is_some() || unfinished || waits
     }
 
@@ -1428,12 +1434,19 @@ impl Workbench {
             })
     }
 
-    /// The background work that the end of the chat would end.
-    fn running_tasks(&self) -> Vec<String> {
+    /// What the agent of the chat runs in the background.
+    fn background_tasks(&self) -> impl Iterator<Item = &Task> {
         let chat = self.modes.chat.as_ref();
-        let chat = chat.filter(|_| self.modes.mode == TabMode::Chat && !self.outlives_chat());
+        let chat = chat.filter(|_| self.modes.mode == TabMode::Chat);
         let tasks = chat.map_or(&[][..], |chat| chat.conversation.tasks());
-        let running = tasks.iter().filter(|task| task.state == TaskState::Running);
+        let running = |task: &&Task| task.state == TaskState::Running;
+        tasks.iter().filter(running)
+    }
+
+    /// That of it that the end of the chat would end.
+    fn running_tasks(&self) -> Vec<String> {
+        let ends = !self.outlives_chat();
+        let running = self.background_tasks().filter(|_| ends);
         running
             .map(|task| {
                 let (what, name) = match &task.kind {
@@ -1478,7 +1491,9 @@ impl Workbench {
                 tasks.join(", ")
             );
         }
-        // Messages that waited for the end of the answer go with it.
+        // Messages that waited for the end of the answer go with it, as far as
+        // one argument of a program has room.
+        let mut room = LONGEST_TOLD.saturating_sub(text.len());
         let waiting: Vec<PromptId> = self.modes.chat.as_ref().map_or_else(Vec::new, |chat| {
             let queue = chat.conversation.queue().iter();
             queue
@@ -1489,6 +1504,11 @@ impl Workbench {
                         && prompt.images.is_empty()
                         && prompt.mentions.is_empty()
                         && !prompt.text.as_str().contains('\0')
+                })
+                .take_while(|queued| {
+                    let left = room.checked_sub(queued.prompt().text.len() + 2);
+                    room = left.unwrap_or(0);
+                    left.is_some()
                 })
                 .map(|queued| queued.id())
                 .collect()
@@ -1602,7 +1622,7 @@ impl Workbench {
         } else {
             (recorded.length)(&self.chat_folder(), id).is_some()
         };
-        if !stored || !self.agent_works() {
+        if !stored || !(self.agent_works() || self.terminal_runs_more()) {
             return false;
         }
         self.keep_name();
@@ -2012,9 +2032,19 @@ impl Workbench {
         let Some(text) = self.modes.unfinished.take() else {
             return;
         };
+        let shared = self
+            .chat_entry()
+            .is_some_and(|(_, _, decl)| decl.process == ChatProcess::Shared);
         let outlives = self.outlives_chat();
         if let Some(chat) = self.modes.chat.as_mut() {
-            if !outlives && matches!(chat.conversation.activity(), Activity::Idle(_)) {
+            // A service may be another one than what worked in the terminal,
+            // which ended without an answer then.
+            let last = chat.conversation.items(None).back();
+            let answered = last.is_some_and(|item| {
+                matches!(item.kind, ItemKind::Answer(_)) && item.state == ItemState::Done
+            });
+            let ended = !shared && !(outlives && answered);
+            if ended && matches!(chat.conversation.activity(), Activity::Idle(_)) {
                 chat.conversation.enqueue(Prompt {
                     text: text.into(),
                     ..Prompt::default()
@@ -2032,6 +2062,12 @@ impl Workbench {
         if !self.hears_from_behind(now, REPORTS) {
             self.modes.rests_since = None;
             ctx.request_repaint_after(REPORTS);
+            return;
+        }
+        // What still runs in the background is not known before that.
+        let activity = self.conversation().map(Conversation::activity);
+        if matches!(activity, Some(Activity::Connecting | Activity::Loading)) {
+            self.modes.rests_since = None;
             return;
         }
         let since = *self.modes.rests_since.get_or_insert(now);
@@ -2333,7 +2369,7 @@ impl Workbench {
 
     /// What closing the tab would end, so that the user is asked.
     pub fn works(&self) -> bool {
-        self.agent_works() || !self.running_tasks().is_empty() || self.hands_over()
+        self.agent_works() || self.background_tasks().next().is_some() || self.hands_over()
     }
 
     pub(crate) fn agent_name(&self) -> &'static str {
@@ -2396,12 +2432,20 @@ impl Workbench {
             return self.let_close();
         }
         let again = pressed.is_none_or(|at| now.saturating_duration_since(at) >= STOP_AGAIN);
-        if again && self.modes.step.is_none() && self.agent_works() {
+        if again && self.modes.step.is_none() {
+            let tasks: Vec<_> = self
+                .background_tasks()
+                .map(|task| task.id.clone())
+                .collect();
             match self.modes.mode {
-                TabMode::Terminal => self.press_escape(),
+                TabMode::Terminal if self.agent_works() => self.press_escape(),
+                TabMode::Terminal => {}
                 TabMode::Chat => {
                     if let Some(chat) = self.modes.chat.as_mut() {
-                        if let Some(stop) = chat.conversation.stop() {
+                        let conversation = &mut chat.conversation;
+                        let mut stops: Vec<_> = conversation.stop().into_iter().collect();
+                        stops.extend(tasks.iter().filter_map(|id| conversation.stop_task(id)));
+                        for stop in stops {
                             chat.dispatch(stop);
                         }
                     }

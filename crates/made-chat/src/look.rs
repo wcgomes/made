@@ -3,6 +3,9 @@
 
 use std::collections::VecDeque;
 
+use serde::{Deserialize, Serialize};
+
+use crate::items::images_mut;
 use crate::{Diff, Event, Image, ImageSource, Item, ItemKind, Output, ToolUse};
 
 /// How much of a stored conversation is read for it,
@@ -16,16 +19,26 @@ pub fn may_name_file(text: &str) -> bool {
 }
 
 /// What names files or has images in a conversation that is not open here.
+#[derive(Default, Serialize, Deserialize)]
 pub struct Found {
     /// Oldest first, without the rest of what they say.
     pub items: VecDeque<Item>,
     /// Nothing before them was left out.
     pub whole: bool,
+    /// The interface that shows it also runs something in the background, which
+    /// ends with it.
+    pub runs: bool,
 }
 
 impl Found {
+    /// See [`Event::images_mut`].
+    pub fn images_mut(&mut self) -> Vec<&mut Image> {
+        let items = self.items.iter_mut();
+        items.flat_map(|item| images_mut(&mut item.kind)).collect()
+    }
+
     pub(crate) fn event(self) -> Event {
-        let Self { items, whole } = self;
+        let Self { items, whole, .. } = self;
         Event::Earlier { items, whole }
     }
 }
@@ -64,6 +77,7 @@ impl Finds {
         Found {
             items: self.items,
             whole,
+            runs: false,
         }
     }
 }
