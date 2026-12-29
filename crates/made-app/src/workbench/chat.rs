@@ -1266,8 +1266,7 @@ impl Workbench {
             return;
         }
         let waited = now.saturating_duration_since(since);
-        let failed = self.modes.failure.is_some();
-        if failed || self.agent_works() || waited >= REPORTS {
+        if self.agent_works() || waited >= REPORTS {
             self.modes.carries = None;
         } else {
             ctx.request_repaint_after(REPORTS - waited);
@@ -1923,6 +1922,7 @@ impl Workbench {
             .is_some_and(|terminal| !terminal.is_running() && !terminal.exited_cleanly());
         if failed {
             self.modes.opening = false;
+            self.modes.carries = None;
             self.modes.step = None;
             self.modes.failure = Some(format!(
                 "{} ended right after it started.",
