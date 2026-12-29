@@ -466,6 +466,9 @@ fn an_answer_goes_on_while_the_tab_has_no_connection() {
 /// What makes no sense ends the channel for both sides, and only the channel.
 #[test]
 fn a_channel_that_ended_for_nonsense_can_begin_again() {
+    if isolated("a_channel_that_ended_for_nonsense_can_begin_again") {
+        return;
+    }
     let agent = FakeAgent::silent();
     let mut tab = Tab::new(scripted(&agent), PROGRAM, true);
     let (_connection, events) = tab.open();
