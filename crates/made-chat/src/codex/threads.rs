@@ -7,13 +7,17 @@ use serde_json::{json, Value};
 
 use super::content::{self, agent_name, error_text, failure, list, notice, replies, string, REPLY};
 use super::requests;
+use super::server::Server;
 use super::session::{question_id, Ours, Phase, Session};
+use crate::look::{Finds, Found};
 use crate::{
     Event, Item, ItemKind, ItemState, NoticeKind, Task, TaskId, TaskKind, TaskState, Text, ToolUse,
 };
 
 /// How many answers one page of a stored conversation has.
 const PAGE: u32 = 20;
+/// How many pages are looked through for files and images.
+const LOOK_BACK: u32 = 200;
 const MS: fn(u64) -> Duration = Duration::from_millis;
 
 pub(super) struct Agent {
@@ -25,6 +29,8 @@ pub(super) struct Agent {
     pub last: Option<Text>,
     /// Its messages arrive. Otherwise it is read when it is opened.
     pub is_live: bool,
+    /// Codex takes messages of the user for it, as it said when it was opened.
+    pub takes_messages: bool,
 }
 
 /// A command that went on after the answer that started it.
@@ -120,6 +126,11 @@ impl Session {
         let mut items = Vec::new();
         let mut open = None;
         let mut told = Vec::new();
+        if is_main && !older {
+            let last = list(&answer, "data").first();
+            self.was_stopped =
+                last.is_some_and(|turn| string(turn, "status") == Some("interrupted"));
+        }
         for turn in list(&answer, "data").iter().rev() {
             let runs = !older && string(turn, "status") == Some("inProgress");
             let turn_id = string(turn, "id").unwrap_or_default();
@@ -232,6 +243,55 @@ impl Session {
         }
     }
 
+    /// Looks for files and images before the loaded items, page by page.
+    pub(super) fn look_back(&mut self) {
+        let page = self.pages.get(&self.thread);
+        match page.and_then(|page| page.cursor.clone()) {
+            Some(cursor) => self.ask_look_back(cursor, PAGE, Finds::default(), LOOK_BACK),
+            None => self.emit(Finds::default().event(false)),
+        }
+    }
+
+    pub(super) fn ask_look_back(&mut self, cursor: String, limit: u32, finds: Finds, left: u32) {
+        let params = json!({
+            "threadId": self.thread,
+            "limit": limit.max(1),
+            "sortDirection": "desc",
+            "itemsView": "full",
+            "cursor": cursor,
+        });
+        let what = Ours::LookBack {
+            cursor,
+            limit: limit.max(1),
+            finds,
+            left,
+        };
+        self.ask("thread/turns/list", params, what);
+    }
+
+    pub(super) fn looked_back(
+        &mut self,
+        mut finds: Finds,
+        left: u32,
+        limit: u32,
+        answer: Result<Value, Value>,
+    ) {
+        let place = self.place(&self.thread);
+        let (Ok(answer), Some(place)) = (answer, place) else {
+            return self.emit(finds.event(false));
+        };
+        let turns = list(&answer, "data").iter().rev();
+        let items = turns.flat_map(|turn| list(turn, "items"));
+        let items = items.filter_map(|value| content::item(value, &place));
+        let within = finds.take(items.collect());
+        match string(&answer, "nextCursor") {
+            Some(cursor) if within && left > 0 => {
+                self.ask_look_back(cursor.to_owned(), limit, finds, left - 1);
+            }
+            next => self.emit(finds.event(within && next.is_none())),
+        }
+    }
+
     pub(super) fn older(&mut self, parent: Option<&TaskId>) {
         let thread = match parent {
             None => Some(self.thread.clone()),
@@ -246,6 +306,42 @@ impl Session {
             }),
         }
     }
+}
+
+/// Looks through a conversation that is not open here.
+pub(super) fn found(server: &mut Server, thread: &str) -> Option<Found> {
+    let place = content::Place {
+        task: None,
+        thread: None,
+    };
+    let mut finds = Finds::default();
+    let mut cursor = Value::Null;
+    for page in 0..LOOK_BACK {
+        let params = json!({
+            "threadId": thread,
+            "limit": PAGE,
+            "sortDirection": "desc",
+            "itemsView": "full",
+            "cursor": cursor,
+        });
+        let answer = match server.ask_more("thread/turns/list", params) {
+            Ok(Some(answer)) => answer,
+            // It does not have the conversation.
+            _ if page == 0 => return None,
+            _ => break,
+        };
+        let turns = list(&answer, "data").iter().rev();
+        let items = turns.flat_map(|turn| list(turn, "items"));
+        let items = items.filter_map(|value| content::item(value, &place));
+        if !finds.take(items.collect()) {
+            break;
+        }
+        cursor = answer["nextCursor"].clone();
+        if cursor.is_null() {
+            return Some(finds.found(true));
+        }
+    }
+    Some(finds.found(false))
 }
 
 /// Whether the message is the answer to a question of the same page, which
@@ -272,7 +368,7 @@ fn is_reply(value: &Value, place: &content::Place, items: &mut [Item]) -> bool {
 
 /// Subagents.
 impl Session {
-    fn thread_of(&self, task: &TaskId) -> Option<String> {
+    pub(super) fn thread_of(&self, task: &TaskId) -> Option<String> {
         self.agents
             .iter()
             .find(|(_, agent)| agent.task.id == *task)
@@ -289,12 +385,16 @@ impl Session {
             turn: None,
             last: None,
             is_live,
+            takes_messages: false,
         }
     }
 
     pub(super) fn tell_agent(&mut self, thread: &str) {
         if let Some(agent) = self.agents.get_mut(thread) {
-            agent.task.can_stop = agent.turn.is_some() && agent.task.state == TaskState::Running;
+            let works = agent.turn.is_some() && agent.task.state == TaskState::Running;
+            agent.task.can_stop = works;
+            // One that has ended would go on as another task.
+            agent.task.takes_messages = works && agent.takes_messages;
             let mut task = agent.task.clone();
             let model = task.model.take();
             task.model = model.map(|model| self.settings.model_name(model.as_str()));
@@ -470,6 +570,12 @@ impl Session {
     pub(super) fn agent_read(&mut self, thread: &str, answer: &Value) {
         let read = answer.get("thread").unwrap_or(&Value::Null);
         let status = read.get("status").and_then(|status| string(status, "type"));
+        let takes = read.get("canAcceptDirectInput") == Some(&Value::Bool(true));
+        if let Some(agent) = self.agents.get_mut(thread) {
+            if std::mem::replace(&mut agent.takes_messages, takes) != takes {
+                self.tell_agent(thread);
+            }
+        }
         self.agent_told(thread, Facts::of_thread(read));
         if status == Some("active") && self.may_work(thread) {
             let params = json!({ "threadId": thread, "excludeTurns": true });
@@ -495,6 +601,10 @@ impl Session {
             return;
         };
         let is_live = self.agents.get(&thread).is_some_and(|agent| agent.is_live);
+        if is_live {
+            // Whether it takes messages.
+            self.ask_agent(&thread);
+        }
         if !is_live && !self.pages.contains_key(&thread) {
             self.pages.insert(thread.clone(), Pages { cursor: None });
             self.ask_page(&thread, false);

@@ -7,14 +7,18 @@
 
 use std::time::{Duration, SystemTime};
 
+use serde::{Deserialize, Serialize};
+
+use crate::fixed::Words;
 use crate::{ChatError, Command, ConversationId, FilePath, ItemId, PointId, Text, UserMessage};
 
 /// What the agent itself offers and lets a client use. The default is an
 /// agent that offers nothing.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnFunctions {
     /// They are not part of [`crate::Conversation::commands`]; see
     /// [`crate::Conversation::own_commands`].
+    #[serde(with = "crate::fixed::list")]
     pub commands: &'static [OwnCommand],
     /// Pressing Escape twice opens the list of messages, or tells that they
     /// are taken back in the terminal without a [`Self::take_back`], while the
@@ -30,17 +34,19 @@ pub struct OwnFunctions {
 
 /// A command of the agent's own interface that a connection carries out with
 /// a function of the agent. It is never sent as text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnCommand {
     pub function: Function,
     /// As typed after `/`.
-    pub name: &'static str,
+    #[serde(with = "crate::fixed::words")]
+    pub name: Words,
+    #[serde(with = "crate::fixed::list")]
     pub aliases: &'static [&'static str],
     /// The name that a branch gets may follow.
     pub takes_name: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Function {
     TakeBack,
     Restore,
@@ -49,13 +55,13 @@ pub enum Function {
     Servers,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EscapeTwice {
     /// The most time between the two. `None` when the agent sets no limit.
     pub within: Option<Duration>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TakingBack {
     /// The command lets the user choose the message in a list and confirm.
     /// Otherwise it acts at once on the last message, and again on the one
@@ -71,7 +77,7 @@ pub struct TakingBack {
 }
 
 /// What happens to files when messages are taken back.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FileRule {
     /// They stay as they are.
     Stay,
@@ -81,7 +87,7 @@ pub enum FileRule {
     Always(Restored),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Restored {
     /// What was changed by hand later in such a file is lost for good.
     /// Otherwise it is overwritten too, but restoring brings it back.
@@ -90,10 +96,11 @@ pub struct Restored {
     /// is lost for good when more are taken back or when they are restored.
     pub loses_changes_meanwhile: bool,
     /// Kinds of change that the agent does not cover, or not always.
+    #[serde(with = "crate::fixed::list")]
     pub not_covered: &'static [NotCovered],
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NotCovered {
     /// Files that only a command in the shell changed.
     Commands,
@@ -109,7 +116,7 @@ pub enum NotCovered {
     Ignored,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Branching {
     /// A branch may start before a message, see [`Point::can_branch`].
     /// Otherwise it is always the whole conversation.
@@ -117,7 +124,7 @@ pub struct Branching {
 }
 
 /// What is taken back.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Scope {
     Both,
     Conversation,
@@ -135,7 +142,7 @@ impl Scope {
 }
 
 /// The messages that can be chosen, oldest first.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Points {
     pub points: Vec<Point>,
     /// Older messages exist that are not part of it.
@@ -143,7 +150,7 @@ pub struct Points {
 }
 
 /// A message of the user to go back to, which means to before it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Point {
     pub id: PointId,
     /// Its item, when the agent tells which. The item may not be loaded.
@@ -158,7 +165,7 @@ pub struct Point {
 }
 
 /// What taking back would do, asked without changing anything.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Preview {
     /// The files that would change, where the agent tells. An empty list says
     /// that none would.
@@ -171,7 +178,7 @@ pub struct Preview {
 
 /// What became of taking back or restoring, told part by part: one can fail
 /// after the other was done.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rewound {
     pub function: Function,
     pub conversation: Part,
@@ -187,7 +194,7 @@ pub struct Rewound {
     pub error: Option<ChatError>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Part {
     /// Not asked for. It is as it was.
     NotAsked,
@@ -226,7 +233,7 @@ impl Rewound {
 
 /// A new conversation that begins as a copy. The original is unchanged. The
 /// view opens it in a new tab, with the options of this chat.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Branch {
     pub conversation: ConversationId,
     /// For [`crate::Open::branch`] of the new tab, every time that it opens.
@@ -236,7 +243,7 @@ pub struct Branch {
 }
 
 /// The original of a branch that its agent makes only when it opens.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BranchOf {
     pub conversation: ConversationId,
     /// The last entry that belongs to the branch; all when `None`.

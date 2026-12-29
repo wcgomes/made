@@ -654,6 +654,26 @@ fn scene(name: &str, bench: &mut Bench) {
             });
             bench.frame(vec![egui::Event::PointerMoved(at.center())]);
         }
+        "efforts-many" | "efforts-more" => {
+            let Event::Options(mut options) = options() else {
+                unreachable!()
+            };
+            let effort = options.iter_mut().find(|it| it.kind == OptionKind::Effort);
+            let effort = effort.unwrap();
+            let mut names = vec!["Low", "Medium", "High", "Extra high", "Max", "Ultra"];
+            names.push("Persistent");
+            if name == "efforts-more" {
+                names.extend(["Through the night", "Until it is done"]);
+            }
+            effort.values = names
+                .iter()
+                .map(|name| OptionValue::new(name.to_lowercase(), *name))
+                .collect();
+            effort.current = Some("medium".into());
+            bench.say(Event::Options(options));
+            bench.wait(1.0);
+            bench.press("Model: Large 5, Effort: Medium");
+        }
         "efforts" => {
             let Event::Options(mut options) = options() else {
                 unreachable!()
@@ -683,6 +703,37 @@ fn scene(name: &str, bench: &mut Bench) {
             for event in tasks() {
                 bench.say(event);
             }
+        }
+        "subagent-writes" | "subagent-more" => {
+            bench.say(Event::Activity(Activity::Working));
+            for event in tasks() {
+                bench.say(event);
+            }
+            let mut task = bench.chat.task(&"t1".into()).unwrap().clone();
+            task.name = Some("researcher".into());
+            task.takes_messages = name == "subagent-writes";
+            if name == "subagent-more" {
+                let line = |at| format!("{at}. Say what the caller expects of it.\n");
+                task.prompt = Some((1..14).map(line).collect::<String>().as_str().into());
+            }
+            bench.say(Event::Task(task));
+            bench.settle();
+            bench.press("Subagent: researcher, Find the callers of the parser");
+            if name == "subagent-writes" {
+                bench.settle();
+                bench.write("Look in the tests too");
+            }
+            if name == "subagent-more" {
+                bench.settle();
+                bench.press("Show more of the task");
+            }
+        }
+        "image-sent" => {
+            let mut message = user("u9", "It got worse [Image #1], how did [Image #2] do it?");
+            if let ItemKind::User(message) = &mut message.kind {
+                message.images = vec![picture(320, 200), picture(200, 200)];
+            }
+            bench.say(Event::Item(message));
         }
         "code-sent" => {
             bench.say(Event::Item(user("u8", CODE_MESSAGE)));
@@ -1079,7 +1130,10 @@ fn many_tasks() -> Vec<Task> {
     tasks.collect()
 }
 
-const SCENES: [&str; 82] = [
+const SCENES: [&str; 87] = [
+    "subagent-writes",
+    "subagent-more",
+    "image-sent",
     "code-sent",
     "code-field",
     "code-open",
@@ -1137,6 +1191,8 @@ const SCENES: [&str; 82] = [
     "when-within",
     "when-asked",
     "efforts",
+    "efforts-many",
+    "efforts-more",
     "lists",
     "connecting",
     "signed-out",

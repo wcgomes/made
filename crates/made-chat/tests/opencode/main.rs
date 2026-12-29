@@ -1665,6 +1665,25 @@ fn subagents_are_sessions_of_their_own() {
     user.until("a new step", |user| user.lines_of(Some(&child)).len() == 3);
     assert_eq!(user.lines(), ["tool: delegate Look Running"]);
 
+    // A message goes to its session and stands there once it has it.
+    let prompt = Prompt {
+        text: "Look there".into(),
+        ..Prompt::default()
+    };
+    let action = user.conversation.tell(&child, prompt);
+    user.act(action.unwrap());
+    let sent = server.wait_for("POST", "/api/session/ses_2/prompt");
+    assert_eq!(sent.body["text"], "Look there");
+    let id = sent.body["id"].clone();
+    server.says(
+        "session.inbox.delivered",
+        json!({ "sessionID": "ses_2", "inboxID": id }),
+    );
+    user.until("the message", |user| {
+        user.lines_of(Some(&child)).len() == 4 && user.conversation.told(&child).count() == 0
+    });
+    assert_eq!(user.lines(), ["tool: delegate Look Running"]);
+
     let action = user.conversation.stop_task(&child).unwrap();
     user.act(action);
     server.wait_for("POST", "/api/experimental/job/ses_2/cancel");
@@ -2233,4 +2252,74 @@ fn neither_content_nor_the_password_reaches_debug_or_errors() {
         user.conversation.requests()
     );
     assert!(!text.contains("MARKER"), "{text}");
+}
+
+#[test]
+fn an_answer_tells_what_wrote_it() {
+    let server = Server::new();
+    let made_by = |id: &str| {
+        let mut message = said(id, "yes");
+        message["time"] = json!({ "created": 1_000, "streamed": 3_000, "completed": 9_000 });
+        message["tokens"] = json!({ "output": 30, "reasoning": 10, "input": 5 });
+        message["model"] = json!({ "id": "unlisted", "providerID": "acme", "variant": "low" });
+        message
+    };
+    let told = made_chat::Made {
+        model: Some("acme/unlisted".into()),
+        effort: Some("low".into()),
+        written: Some((40, Duration::from_secs(2))),
+    };
+    server
+        .state()
+        .messages
+        .insert(SESSION.into(), vec![message("m0", "old"), made_by("m1")]);
+    let mut user = fresh(&server);
+    assert_eq!(user.conversation.items(None)[1].made, Some(told.clone()));
+
+    // A live one, once its step is over.
+    user.say("go on");
+    let sent = deliver(&server);
+    server.says("session.step.started", step("m2"));
+    server.says("session.text.started", text("m2", "x", ""));
+    server.says("session.text.ended", text("m2", "text", "yes"));
+    let messages = [message(&sent, "go on"), made_by("m2")];
+    let stored = |state: &mut std::collections::HashMap<String, Vec<Value>>| {
+        state.get_mut(SESSION).unwrap().extend(messages);
+    };
+    stored(&mut server.state().messages);
+    server.says("session.step.ended", step("m2"));
+    user.until("what wrote it", |user| {
+        user.conversation.items(None).back().unwrap().made == Some(told.clone())
+    });
+}
+
+#[test]
+fn a_look_back_finds_files_before_the_loaded_messages() {
+    let server = Server::new();
+    let mut messages = vec![
+        message("m", "Make a page"),
+        said("n", "It is [here](page.html)."),
+    ];
+    messages.extend((0..150).map(|turn| said(&format!("m{turn}"), "Nothing new.")));
+    server.state().messages.insert(SESSION.into(), messages);
+    let mut user = fresh(&server);
+    let loaded = user.lines().len();
+    let action = user.conversation.look_back().unwrap();
+    user.act(action);
+    user.until("what was found", |user| {
+        matches!(
+            user.conversation.earlier(),
+            made_chat::Earlier::Found { .. }
+        )
+    });
+    let made_chat::Earlier::Found { items, whole } = user.conversation.earlier() else {
+        unreachable!()
+    };
+    assert_eq!((items.len(), *whole), (1, true));
+    assert_eq!(user.lines().len(), loaded);
+
+    // From outside, with the service that runs.
+    let (_state, open) = User::opening(&server, Some(SESSION), Vec::new());
+    let found = opencode::look(&open).unwrap();
+    assert_eq!((found.items.len(), found.whole), (1, true));
 }

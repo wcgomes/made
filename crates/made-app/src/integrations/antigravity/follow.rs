@@ -180,6 +180,9 @@ pub(crate) struct AntigravityTab {
     direct: bool,
     child_running: bool,
     protocol: Option<AgyActivity>,
+    protocol_failed: bool,
+    /// The conversations whose turn ended with an error.
+    failed: HashSet<String>,
     protocol_title: Option<String>,
     protocol_observed: bool,
     sessions: HashMap<String, OwnedSession>,
@@ -196,6 +199,8 @@ impl AntigravityTab {
             direct,
             child_running: true,
             protocol: None,
+            protocol_failed: false,
+            failed: HashSet::new(),
             protocol_title: None,
             protocol_observed: false,
             sessions: HashMap::new(),
@@ -223,6 +228,14 @@ impl AntigravityTab {
         }
     }
 
+    /// Whether the turn of the latest conversation ended with an error.
+    pub(crate) fn stopped_by_error(&self) -> bool {
+        if self.protocol.is_some() {
+            return self.protocol_failed;
+        }
+        self.latest_id().is_some_and(|id| self.failed.contains(id))
+    }
+
     pub(crate) fn note_protocol(&mut self, event: ProtocolEvent) {
         match event {
             ProtocolEvent::Probe => {}
@@ -233,6 +246,7 @@ impl AntigravityTab {
             } => {
                 self.protocol_observed = true;
                 self.protocol = Some(state.into());
+                self.protocol_failed = state == ProtocolState::Error;
                 if let Some(title) = title {
                     self.protocol_title = Some(title);
                 }
@@ -271,6 +285,11 @@ impl AntigravityTab {
                 && record.root_conversation_id != record.conversation_id;
             let cwd = (!record.cwd.is_empty()).then(|| PathBuf::from(&record.cwd));
             let activity = hook_activity(&record.status);
+            if record.status == "error" {
+                self.failed.insert(record.conversation_id.clone());
+            } else {
+                self.failed.remove(&record.conversation_id);
+            }
             let root_id = if record.root_conversation_id.is_empty() {
                 record.conversation_id.clone()
             } else {

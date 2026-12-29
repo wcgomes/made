@@ -31,6 +31,8 @@ pub(crate) struct GrokTabState {
     /// Session ids removed by a session-end hook. Inventory must not put the
     /// dot back while Grok's file still lists that row.
     closed: HashSet<String>,
+    /// Session ids whose turn ended with an error.
+    failed: HashSet<String>,
     /// Hook session moved before the inventory could prove it belongs here.
     provisional_id: Option<String>,
     /// Explorer root after that provisional move. A later release restores the
@@ -61,6 +63,7 @@ impl GrokTabState {
             log_offset: u64::MAX,
             sessions: Vec::new(),
             closed: HashSet::new(),
+            failed: HashSet::new(),
             provisional_id: None,
             provisional_cwd: None,
             restore_root: None,
@@ -180,6 +183,11 @@ impl GrokTabState {
             self.closed.remove(&event.session_id);
             if moves_explorer && !event.session_id.is_empty() {
                 self.note_prompted(&event.session_id);
+            }
+            if event.status == "error" {
+                self.failed.insert(event.session_id.clone());
+            } else {
+                self.failed.remove(&event.session_id);
             }
             let activity = match event.status.as_str() {
                 "working" => SessionActivity::Busy,
@@ -385,6 +393,11 @@ impl TabState for GrokTabState {
             .map(|session| session.id.clone())
     }
 
+    fn stopped_by_error(&self) -> bool {
+        let latest = self.reported_session();
+        latest.is_some_and(|id| self.failed.contains(&id))
+    }
+
     fn displayed_conversation(&self) -> Option<String> {
         self.prompted
             .iter()
@@ -426,6 +439,7 @@ impl TabState for GrokTabState {
     /// dots nor a provisional restore carry over to the next terminal.
     fn teardown(&mut self) {
         self.sessions.clear();
+        self.failed.clear();
         self.open.clear();
         self.file_newest_id = None;
         self.prompted.clear();

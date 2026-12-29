@@ -46,7 +46,7 @@ pub const BG_TERMINAL_GLASS: Color32 = Color32::from_rgba_unmultiplied_const(11,
 /// The card of a chat, in the same tone: lighter glass over a native backdrop,
 /// which blurs what is behind the window, and close to opaque without one.
 pub const BG_CHAT_GLASS: Color32 = Color32::from_rgba_unmultiplied_const(11, 13, 16, 188);
-pub const BG_CHAT_GLASS_NATIVE: Color32 = Color32::from_rgba_unmultiplied_const(11, 13, 16, 120);
+pub const BG_CHAT_GLASS_NATIVE: Color32 = BG_TERMINAL_GLASS;
 pub const BG_ELEVATED: Color32 = Color32::from_rgb(27, 31, 38);
 pub const BG_HOVER: Color32 = Color32::from_rgb(29, 33, 41);
 pub const BG_SELECTED: Color32 = Color32::from_rgb(34, 42, 53);
@@ -4137,7 +4137,7 @@ mod tests {
             "terminal glass must preserve the BG_TERMINAL RGB: {terminal_glass:?} vs {terminal:?}"
         );
         assert_eq!(terminal_glass[3], 160);
-        for (native, alpha) in [(false, 188), (true, 120)] {
+        for (native, alpha) in [(false, 188), (true, 160)] {
             let chat = chat_surface(native).to_srgba_unmultiplied();
             let same = chat[..3].iter().zip(&terminal[..3]);
             assert!(same

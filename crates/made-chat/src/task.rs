@@ -2,6 +2,8 @@
 
 use std::time::SystemTime;
 
+use serde::{Deserialize, Serialize};
+
 use crate::{Output, TaskId, Text};
 
 /// Work that the conversation started and that has a life of its own.
@@ -10,7 +12,7 @@ use crate::{Output, TaskId, Text};
 /// [`crate::Event::Task`] for a known task replaces all of it, except that an
 /// empty `output` and a missing `prompt`, `result`, `started`, `name`, `model` or
 /// `effort` leave what was received.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Task {
     pub id: TaskId,
     /// The subagent that started it; `None` for the main agent.
@@ -36,6 +38,9 @@ pub struct Task {
     pub ended: Option<SystemTime>,
     /// The agent lets a client stop it. Without this no stop control shows.
     pub can_stop: bool,
+    /// The agent lets the user write to this subagent itself. Without this it
+    /// has no message field.
+    pub takes_messages: bool,
 }
 
 impl Task {
@@ -56,18 +61,19 @@ impl Task {
             started: None,
             ended: None,
             can_stop: false,
+            takes_messages: false,
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TaskKind {
     Subagent,
     /// A background command, with its text.
     Command(Text),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TaskState {
     Running,
     Done,

@@ -8,11 +8,17 @@
 //! side on a thread of its own, waits for that in [`Step::Ending`], and starts
 //! the other with new state. Meanwhile the content of the old side stays on
 //! screen: the pane without its child in [`Modes::still`], or the conversation.
+//!
+//! A switch never asks. Work goes on through it in the first of these ways that
+//! the agent allows: it runs in a service that both sides reach; its interface
+//! stays behind the chat, which reads along, until it has finished
+//! ([`Modes::behind`]); or the other side is told to go on
+//! ([`Modes::unfinished`]).
 
 use std::ffi::{OsStr, OsString};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
@@ -20,8 +26,8 @@ use std::time::{Duration, Instant, SystemTime};
 use eframe::egui;
 use made_chat::{
     Action, Activity, Branch, ChatError, Connection, Conversation, ConversationId, Event, Image,
-    ImageSource, Open, OptionKind, Prompt, PromptId, QueuedState, Reason, TaskKind, TaskState,
-    ValueId, Wake,
+    ImageSource, ItemKind, ItemState, Open, OptionKind, Prompt, PromptId, QueuedState, Reason,
+    Task, TaskId, TaskKind, TaskState, ValueId, Wake, Waker,
 };
 use made_platform::{Clipboard, Platform};
 use made_remote::claude::SessionFolder;
@@ -33,8 +39,8 @@ use crate::chat_view::{ChatIntent, ChatView};
 use crate::diagnostics::{DiagnosticLog, LogLevel};
 use crate::folder_trust::{Coverage, Reach};
 use crate::integrations::{
-    contributed_environment, ChatDecl, ChatProcess, FollowKind, IntegrationRef, LaunchCtx,
-    PermissionScope, Presentation, SessionFolders, Slots, TabInit,
+    contributed_environment, ChatDecl, ChatProcess, FollowKind, IntegrationList, IntegrationRef,
+    LaunchCtx, PermissionScope, Presentation, SessionFolders, Slots, TabInit,
 };
 use crate::rendered_images::ImageService;
 use crate::sanitize::sanitize_display;
@@ -42,6 +48,7 @@ use crate::session_map::SessionActivity;
 use crate::tab_mode::{Claim, Ended, Key, NewBranch, TabMode, TabModes};
 use crate::terminal_view::TerminalPane;
 use crate::tui::{ResumeSession, TerminalTarget};
+use crate::wake::AppWake;
 
 /// Events of one frame; the rest comes in the next.
 const MAX_EVENTS: usize = 2_000;
@@ -51,18 +58,33 @@ const OPENING: Duration = Duration::from_secs(10);
 /// A terminal that shows nothing for this long takes the place of the chat
 /// anyway.
 const SILENT_START: Duration = Duration::from_secs(3);
+/// How long an interface behind the chat is at rest before it ends: between
+/// two steps it can seem so.
+const AT_REST: Duration = Duration::from_millis(1_200);
+/// Most bytes that a program is told first.
+const LONGEST_TOLD: usize = made_platform::LONGEST_ARGUMENT;
+/// How long a new side may take to report the work that goes on in it.
+const REPORTS: Duration = Duration::from_secs(5);
+/// How long closing waits for a service to stop the answer.
+const STOPPING: Duration = Duration::from_secs(3);
+/// How often the agent's own key for that is pressed.
+const STOP_AGAIN: Duration = Duration::from_millis(400);
 
 /// A mode, and what a switch between both keeps.
 pub(crate) struct Modes {
-    shared: TabModes,
+    pub(super) shared: TabModes,
     mode: TabMode,
     /// The chat side. It stays, without a connection, while the terminal runs,
     /// for the text that the user has typed.
-    chat: Option<Box<Chat>>,
+    pub(super) chat: Option<Box<Chat>>,
     /// The terminal that ended, for as long as the chat has nothing to show.
     pub(super) still: Option<TerminalPane>,
+    /// The artifacts of the conversation in the terminal.
+    pub(super) beside: Option<super::beside::Beside>,
+    /// The interface that came back on screen ran something in the background.
+    pub(super) ran_behind: bool,
     step: Option<Step>,
-    ask: Option<Ask>,
+    pub(super) ask: Option<Ask>,
     /// Why the terminal did not open after a switch.
     failure: Option<String>,
     /// Model, effort and permission mode that the chat had, for the program in
@@ -78,12 +100,34 @@ pub(crate) struct Modes {
     kept_name: Option<KeptName>,
     /// What the user did in the frame that is being drawn.
     intents: Vec<ChatIntent>,
+    /// The same for the panel over the terminal.
+    beside_intents: Vec<ChatIntent>,
     replies: Vec<Reply>,
     /// Counts the switches, for the motion of each.
     pub(super) serial: u64,
     close_ready: bool,
+    /// The interface still works in the terminal, unseen, while the chat reads
+    /// along. The chat takes the conversation over when it is at rest.
+    behind: bool,
+    /// Since when it is.
+    rests_since: Option<Instant>,
+    /// What the other side is told so that it goes on. It stays until that
+    /// side has taken it, also when it does not open.
+    unfinished: Option<String>,
+    /// Work went through a switch, and the new side does not report it yet.
+    /// The time is the last one at which the switch was under way.
+    carries: Option<Instant>,
+    /// The tab closes and its agent works on.
+    keeps_running: bool,
+    /// The tab closes as soon as the agent has stopped.
+    stopping: Option<Stopping>,
     /// A branch that waits for a tab, with the folder that it works in.
     branched: Option<(ResumeSession, PathBuf)>,
+}
+
+struct Stopping {
+    since: Instant,
+    pressed: Option<Instant>,
 }
 
 struct KeptName {
@@ -92,11 +136,10 @@ struct KeptName {
 }
 
 enum Step {
-    /// The user switches when the agent has finished, and agreed to what these
-    /// lines say.
-    WhenIdle { agreed: Vec<String> },
-    /// The side in `mode` ends.
+    /// One side ends.
     Ending {
+        /// The mode that comes after it.
+        to: TabMode,
         /// `None` when nothing had to end.
         ended: Option<Ended>,
         log: Arc<Mutex<DiagnosticLog>>,
@@ -111,16 +154,13 @@ enum Step {
 }
 
 /// A question about the tab.
-enum Ask {
-    Working { lines: Vec<String> },
-    Losses { lines: Vec<String> },
+pub(super) enum Ask {
     Trust { coverage: Coverage, then: Then },
-    Close,
 }
 
 /// What waits for the answer about a folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Then {
+pub(super) enum Then {
     Open,
     Send,
     Switch,
@@ -129,9 +169,6 @@ enum Then {
 /// The answers of the tab's cards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reply {
-    StopAndSwitch,
-    SwitchWhenDone,
-    Switch,
     Stay,
     Trust,
     NotNow,
@@ -139,9 +176,10 @@ pub enum Reply {
     UseChat,
     TryAgain,
     ShowTerminal,
-    CancelWaiting,
-    CloseTab,
-    KeepOpen,
+    /// The agent asked in its own interface, which is behind the chat.
+    AnswerThere,
+    /// The connection to the server.
+    Reconnect,
     /// The switch button.
     Toggle,
 }
@@ -189,20 +227,20 @@ pub(crate) enum Content {
 }
 
 #[derive(Default)]
-struct Chat {
-    view: ChatView,
-    conversation: Conversation,
-    link: Link,
+pub(super) struct Chat {
+    pub(super) view: ChatView,
+    pub(super) conversation: Conversation,
+    pub(super) link: Link,
     /// The conversation to open; `None` begins one.
-    wanted: Option<String>,
+    pub(super) wanted: Option<String>,
     /// The agent has the conversation, so that it can be opened again.
     begun: bool,
     /// It is a branch that its agent makes with the first message.
-    unmade: bool,
+    pub(super) unmade: bool,
     /// Where the program runs.
-    folder: PathBuf,
+    pub(super) folder: PathBuf,
     /// For the next connection.
-    keep: Vec<(OptionKind, ValueId)>,
+    pub(super) keep: Vec<(OptionKind, ValueId)>,
     /// The user did not trust the folder of the messages that wait.
     declined: bool,
     followed: Option<(Option<String>, PathBuf)>,
@@ -220,10 +258,11 @@ struct Chat {
 }
 
 #[derive(Default)]
-enum Link {
+pub(super) enum Link {
     #[default]
     None,
-    /// An earlier process of the conversation is still ending.
+    /// An earlier process of the conversation is still ending, or the server
+    /// has to be asked first.
     Waiting,
     Open {
         connection: Box<dyn Connection>,
@@ -232,6 +271,14 @@ enum Link {
 }
 
 impl Chat {
+    /// Only for what was made in `folder`.
+    pub(super) fn of(folder: PathBuf) -> Self {
+        Self {
+            folder,
+            ..Self::default()
+        }
+    }
+
     /// The folder that the explorer shows; see [`SessionFolder`]. `named` says
     /// that the agent just named one.
     fn settled_folder(&mut self, folders: Option<SessionFolders>, named: bool) -> Option<PathBuf> {
@@ -260,6 +307,16 @@ impl Chat {
             crate::wake::ambient().wake_after(left);
         }
         folder.current().cloned()
+    }
+
+    #[cfg(test)]
+    pub(super) fn found_files(&self) -> (&str, &[PathBuf]) {
+        (&self.files_for, &self.files)
+    }
+
+    #[cfg(test)]
+    pub(super) fn page_failure(&self, page: &Path) -> Option<&'static str> {
+        self.view.page_failure(page)
     }
 
     fn id(&self) -> Option<String> {
@@ -293,15 +350,32 @@ impl Chat {
         }
     }
 
-    /// The messages that were not sent, and those that the agent did not take
-    /// yet.
-    fn waiting_messages(&self) -> (usize, usize) {
+    /// The messages that wait for the agent.
+    fn waiting_messages(&self) -> Vec<PromptId> {
+        let queue = self.conversation.queue().iter();
+        let waiting = queue.filter(|queued| *queued.state() == QueuedState::Waiting);
+        waiting.map(|queued| queued.id()).collect()
+    }
+
+    /// What is told about messages that stay in the chat when the tab leaves
+    /// it.
+    fn unsent_note(&self) -> Option<String> {
         let queue = self.conversation.queue();
         let sending = queue
             .iter()
-            .filter(|queued| matches!(queued.state(), QueuedState::Sending))
+            .filter(|queued| *queued.state() == QueuedState::Sending)
             .count();
-        (queue.len() - sending, sending)
+        let unsent = match queue.len() - sending {
+            0 => None,
+            1 => Some("1 message that was not sent waits in the chat.".to_owned()),
+            count => Some(format!(
+                "{count} messages that were not sent wait in the chat."
+            )),
+        };
+        let unsure =
+            (sending > 0).then(|| "The last message may not have reached the agent.".to_owned());
+        let notes: Vec<String> = unsent.into_iter().chain(unsure).collect();
+        (!notes.is_empty()).then(|| notes.join(" "))
     }
 
     fn has_failed(&self) -> bool {
@@ -313,6 +387,56 @@ impl Chat {
         self.conversation
             .apply(Event::Activity(Activity::Ended(error)));
     }
+}
+
+/// The agent of a tab with `target` and its chat, when it can have one.
+pub(super) fn chat_of(
+    integrations: IntegrationList,
+    target: TerminalTarget,
+) -> Option<(IntegrationRef, SessionProgram, ChatDecl)> {
+    let tui = match target {
+        TerminalTarget::Tui(tui) => tui,
+        // Named by its program: the server has it, not this computer.
+        _ => {
+            let agent = target.agent()?;
+            let mut all = integrations.iter();
+            *all.find(|entry| entry.session_program() == Some(agent))?
+        }
+    };
+    Some((tui, tui.session_program()?, tui.chat()?))
+}
+
+/// Whether the user means what the agent does at this moment, and not what it
+/// is to do next.
+fn needs_agent_now(intent: &ChatIntent) -> bool {
+    matches!(
+        intent,
+        ChatIntent::Stop
+            | ChatIntent::SendQueued(_)
+            | ChatIntent::Answer { .. }
+            | ChatIntent::SetOption { .. }
+            | ChatIntent::StopTask(_)
+            | ChatIntent::SwitchServer { .. }
+            | ChatIntent::ReconnectServer(_)
+            | ChatIntent::TakeBack { .. }
+            | ChatIntent::TakeBackLast
+            | ChatIntent::Restore
+            | ChatIntent::Branch { .. }
+    )
+}
+
+/// What a connection wakes: the window, at the pace of text on screen for what
+/// is only that.
+pub(super) fn waker(wake: &AppWake, shown: &Arc<AtomicBool>) -> Waker {
+    let (wake, shown) = (wake.clone(), Arc::clone(shown));
+    Arc::new(move |why| match why {
+        Wake::Status => wake.wake(),
+        Wake::Content if shown.load(Ordering::Relaxed) => {
+            wake.wake_paced(crate::chat_view::TEXT_INTERVAL)
+        }
+        // A hidden tab takes it with its next frame.
+        Wake::Content => {}
+    })
 }
 
 /// Whether a value can stand after an option on a command line.
@@ -328,6 +452,8 @@ impl Modes {
             mode,
             chat: None,
             still: None,
+            beside: None,
+            ran_behind: false,
             step: None,
             ask: None,
             failure: None,
@@ -337,14 +463,65 @@ impl Modes {
             opening: false,
             kept_name: None,
             intents: Vec::new(),
+            beside_intents: Vec::new(),
             replies: Vec::new(),
             serial: 0,
             close_ready: false,
+            behind: false,
+            rests_since: None,
+            unfinished: None,
+            carries: None,
+            keeps_running: false,
+            stopping: None,
             branched: None,
         }
     }
 
+    pub(super) fn mode(&self) -> TabMode {
+        self.mode
+    }
+
+    /// Model, effort and permission mode for the program in the terminal.
+    pub(super) fn carried(&self) -> impl Iterator<Item = &(OptionKind, ValueId)> {
+        self.carried.iter()
+    }
+
+    /// What the program in the terminal is told to go on with.
+    pub(super) fn unfinished(&self) -> Option<&str> {
+        self.unfinished.as_deref()
+    }
+
+    /// The terminal did not open after a switch.
+    pub(super) fn fail_terminal(&mut self, reason: String) {
+        self.opening = false;
+        self.carries = None;
+        self.step = None;
+        self.failure = Some(reason);
+    }
+
+    /// The tab cannot have the chat that it was to open with. What the user
+    /// chose for other tabs stays.
+    pub(super) fn open_in_terminal(&mut self) {
+        self.mode = TabMode::Terminal;
+        self.chat = None;
+        self.ask = None;
+        self.step = None;
+    }
+
+    /// The interface works behind the chat, and what it reports counts.
+    pub(super) fn is_behind(&self) -> bool {
+        self.behind
+    }
+
     /// The tab shows the side that it switched to.
+    pub(super) fn asks_nothing(&self) -> bool {
+        self.ask.is_none()
+    }
+
+    pub(super) fn note_beside(&mut self, intents: Vec<ChatIntent>) {
+        self.beside_intents.extend(intents);
+    }
+
     pub(super) fn is_settled(&self) -> bool {
         self.still.is_none()
             && !matches!(self.step, Some(Step::Ending { .. } | Step::Arriving { .. }))
@@ -377,7 +554,7 @@ impl Modes {
 
 impl Workbench {
     /// Whether this tab shows its agent in the terminal or in the chat. A
-    /// shell and an SSH tab are always in terminal mode.
+    /// shell is always in terminal mode.
     pub fn mode(&self) -> TabMode {
         self.modes.mode
     }
@@ -388,15 +565,15 @@ impl Workbench {
     }
 
     /// The agent of this tab and its chat, when it can have one.
-    fn chat_entry(&self) -> Option<(IntegrationRef, SessionProgram, ChatDecl)> {
-        let TerminalTarget::Tui(tui) = self.terminal_target else {
-            return None;
-        };
-        Some((tui, tui.session_program()?, tui.chat()?))
+    pub(super) fn chat_entry(&self) -> Option<(IntegrationRef, SessionProgram, ChatDecl)> {
+        chat_of(self.integrations, self.terminal_target)
     }
 
     fn agent_label(&self) -> &'static str {
-        self.terminal_target.program_label()
+        let agent = self.chat_entry();
+        agent.map_or(self.terminal_target.program_label(), |(tui, ..)| {
+            tui.descriptor().label
+        })
     }
 
     /// The terminal does not run, so that nothing it or its channels said
@@ -424,7 +601,7 @@ impl Workbench {
     }
 
     /// The declared options with which the program in the terminal keeps what
-    /// the chat had.
+    /// the chat had, and what it is told to go on with.
     pub(super) fn kept_options(&self) -> Vec<OsString> {
         let Some((_, _, decl)) = self.chat_entry() else {
             return Vec::new();
@@ -436,12 +613,16 @@ impl Workbench {
                 Some([OsString::from(option), value.as_str().into()])
             })
             .flatten()
+            .chain(self.modes.unfinished.iter().flat_map(|text| {
+                let before = decl.prompt.iter().map(OsString::from);
+                before.chain([OsString::from(text)])
+            }))
             .collect()
     }
 
     /// Take part in what the tabs of the window share.
     pub(crate) fn share_modes(&mut self, modes: &TabModes) {
-        self.modes.shared = modes.clone();
+        self.modes.shared = modes.on(self.remote_authority());
     }
 
     // ── Start ───────────────────────────────────────────────────────────────
@@ -480,9 +661,25 @@ impl Workbench {
         self.connect_chat();
     }
 
+    /// The same, and the messages that the user wrote while the chat read along
+    /// are sent when it is open.
+    fn begin_chat_with_waiting(&mut self, id: Option<String>, keep: Vec<(OptionKind, ValueId)>) {
+        let chat = self.modes.chat.as_ref();
+        let waiting = chat.map_or_else(Vec::new, |chat| chat.waiting_messages());
+        self.begin_chat(id, keep);
+        if let Some(chat) = self.modes.chat.as_mut() {
+            for id in waiting {
+                chat.conversation.release(id);
+            }
+        }
+    }
+
     /// Open the conversation again after its connection ended.
-    fn reopen_chat(&mut self) {
+    pub(super) fn reopen_chat(&mut self) {
         self.close_connection();
+        if self.chat_session_is_gone() {
+            self.begin_new_session();
+        }
         let Some((_, _, decl)) = self.chat_entry() else {
             return;
         };
@@ -500,7 +697,10 @@ impl Workbench {
     }
 
     /// Where the agent runs: the folder of the tab, or of its session.
-    fn chat_folder(&self) -> PathBuf {
+    pub(super) fn chat_folder(&self) -> PathBuf {
+        if let Some(folder) = self.server_folder() {
+            return folder;
+        }
         let folder = self
             .plan
             .as_ref()
@@ -523,6 +723,9 @@ impl Workbench {
         let Some((tui, program, decl)) = self.chat_entry() else {
             return;
         };
+        if self.is_remote() {
+            return self.connect_server_chat(decl);
+        }
         let folder = match self.resume_folder() {
             Some(Ok(folder)) => {
                 self.terminal_cwd.clone_from(&folder);
@@ -583,23 +786,15 @@ impl Workbench {
             return self.fail_chat(ChatError::with_detail(Reason::NotStarted, detail));
         };
         let environment = self.chat_environment(tui, decl);
-        let wake = self.wake.clone();
-        let shown = Arc::clone(&self.terminal_shown);
-        let waker = Arc::new(move |why: Wake| match why {
-            Wake::Status => wake.wake(),
-            Wake::Content if shown.load(Ordering::Relaxed) => {
-                wake.wake_paced(crate::chat_view::TEXT_INTERVAL)
-            }
-            // A hidden tab takes it with its next frame.
-            Wake::Content => {}
-        });
+        let waker = waker(&self.wake, &self.terminal_shown);
         let Some(chat) = self.modes.chat.as_mut() else {
             return;
         };
         chat.unmade = unmade;
         chat.folder.clone_from(&folder);
         let (sender, events) = mpsc::channel();
-        let opened = (decl.open)(
+        let watch = decl.watch.filter(|_| self.modes.behind);
+        let opened = watch.unwrap_or(decl.open)(
             Open {
                 program: executable,
                 arguments: Vec::new(),
@@ -624,7 +819,7 @@ impl Workbench {
         }
     }
 
-    fn fail_chat(&mut self, error: ChatError) {
+    pub(super) fn fail_chat(&mut self, error: ChatError) {
         self.note_chat_end(&error);
         if let Some(chat) = self.modes.chat.as_mut() {
             chat.fail(error);
@@ -669,7 +864,10 @@ impl Workbench {
         let active = self.take_chat_events(now);
         self.take_chat_changes();
         self.take_chat_files();
+        self.step_server_chat(now);
         self.step_modes(ctx, now);
+        self.for_beside(Self::take_chat_files);
+        self.step_beside();
         self.send_waiting_messages();
         self.forget_kept_name();
         self.publish_conversations();
@@ -711,6 +909,7 @@ impl Workbench {
         let before = chat.id();
         let mut placed = false;
         chat.conversation.tell_time(SystemTime::now());
+        let count = taken.len();
         for event in taken {
             placed |= matches!(event, Event::Directory(_));
             if matches!(event, Event::PromptAccepted(..)) {
@@ -718,6 +917,9 @@ impl Workbench {
                 chat.unmade = false;
             }
             chat.conversation.apply(event);
+        }
+        if let Link::Open { connection, .. } = &chat.link {
+            connection.took(count);
         }
         let named = chat.id() != before;
         self.last_activity = now;
@@ -914,6 +1116,7 @@ impl Workbench {
         let chat = self.modes.chat.as_ref();
         let chat = chat.filter(|_| self.modes.mode == TabMode::Chat);
         let activity = match chat.map(|chat| &chat.conversation) {
+            Some(_) if self.modes.behind => self.activity_behind().unwrap_or_default(),
             Some(it) if it.needs_attention() => SessionActivity::Attention,
             Some(it) if it.is_working() => SessionActivity::Busy,
             _ => SessionActivity::Idle,
@@ -1002,13 +1205,13 @@ impl Workbench {
             Some(Step::Ending { .. } | Step::Arriving { .. }) => {
                 return state(false, Some("The switch is under way.".to_owned()))
             }
-            Some(Step::WhenIdle { .. }) => {
-                return state(
-                    true,
-                    Some("It switches when the agent finishes.".to_owned()),
-                )
-            }
             None => {}
+        }
+        if self.modes.behind {
+            return state(true, None);
+        }
+        if let Some(reason) = self.no_switch_on_server() {
+            return state(false, Some(reason));
         }
         match self.switched_conversation() {
             Err(reason) => state(false, Some(reason)),
@@ -1021,7 +1224,7 @@ impl Workbench {
 
     /// The conversation that a switch would open, `None` for a new one, or why
     /// there can be no switch.
-    fn switched_conversation(&self) -> Result<Option<String>, String> {
+    pub(super) fn switched_conversation(&self) -> Result<Option<String>, String> {
         let label = self.agent_label();
         let (_, program, _) = self.chat_entry().ok_or_else(String::new)?;
         let id = match self.modes.mode {
@@ -1076,10 +1279,20 @@ impl Workbench {
         };
         // The one that the tab was opened with is never given up.
         let own = self.resume.as_ref().map(|session| session.id.as_str());
-        Ok(session.filter(|id| own == Some(id.as_str()) || !(recorded.nothing)(id)))
+        let nothing = |id: &str| {
+            if self.is_remote() {
+                self.server_has_nothing_of(id)
+            } else {
+                (recorded.nothing)(id)
+            }
+        };
+        Ok(session.filter(|id| own == Some(id.as_str()) || !nothing(id)))
     }
 
-    fn terminal_conversation(&self, program: SessionProgram) -> Result<Option<String>, String> {
+    pub(super) fn terminal_conversation(
+        &self,
+        program: SessionProgram,
+    ) -> Result<Option<String>, String> {
         let label = self.agent_label();
         if self
             .resume
@@ -1126,13 +1339,15 @@ impl Workbench {
     }
 
     /// The agent produces an answer or waits for the user inside one.
-    fn agent_works(&self) -> bool {
+    pub fn agent_works(&self) -> bool {
         match self.modes.mode {
+            TabMode::Chat if self.modes.behind => self.works_behind(),
             TabMode::Chat => self
                 .conversation()
                 .is_some_and(|conversation| conversation.is_working()),
             TabMode::Terminal => {
                 self.terminal.as_ref().is_some_and(TerminalPane::is_running)
+                    && !self.stopped_by_error()
                     && self.chat_entry().is_some_and(|(_, program, _)| {
                         matches!(
                             crate::ui::tab_session_state(self, program).0,
@@ -1143,43 +1358,188 @@ impl Workbench {
         }
     }
 
-    /// What the user has to agree to before a switch.
-    fn switch_costs(&self) -> Vec<String> {
-        let Some((_, program, decl)) = self.chat_entry() else {
-            return Vec::new();
+    /// The interface shows an error with the mark of a question.
+    fn stopped_by_error(&self) -> bool {
+        let tui = self.chat_entry().map(|(tui, ..)| tui);
+        let mut entries = self.integrations.iter();
+        let index = tui.and_then(|tui| entries.position(|entry| *entry == tui));
+        let state = index.and_then(|index| self.tab_states.get(index));
+        state.is_some_and(|state| state.stopped_by_error())
+    }
+
+    /// The interface behind the chat produces an answer or waits for the user
+    /// inside one.
+    fn works_behind(&self) -> bool {
+        matches!(
+            self.activity_behind(),
+            Some(SessionActivity::Busy | SessionActivity::Attention)
+        ) && !self.stopped_by_error()
+    }
+
+    /// A switch is taking work to the other side, or messages that wait for it.
+    fn hands_over(&self) -> bool {
+        let chat = self.modes.chat.as_ref();
+        let chat = chat.filter(|_| self.modes.mode == TabMode::Chat);
+        if self.modes.failure.is_some() || chat.is_some_and(|chat| chat.has_failed()) {
+            return false;
+        }
+        let waits = chat.is_some_and(|chat| {
+            let connects = matches!(
+                chat.conversation.activity(),
+                Activity::Connecting | Activity::Loading
+            );
+            (connects || self.modes.behind) && !chat.waiting_messages().is_empty()
+        });
+        // A terminal that failed and stays on screen does nothing.
+        let ended = self.modes.mode == TabMode::Terminal
+            && self.modes.step.is_none()
+            && self.terminal.as_ref().is_none_or(|it| !it.is_running());
+        // A program that runs was told, or the user went on without that.
+        let told = self.modes.mode == TabMode::Terminal
+            && self.modes.step.is_none()
+            && !self.modes.opening;
+        let unfinished = self.modes.unfinished.is_some() && !ended && !told;
+        self.modes.carries.is_some() || unfinished || waits
+    }
+
+    /// Notice when the new side reports the work, or has none.
+    fn watch_carried(&mut self, ctx: &egui::Context, now: Instant) {
+        let Some(since) = self.modes.carries else {
+            return;
         };
-        let label = self.agent_label();
-        let mut lines = Vec::new();
-        let own = decl.process == ChatProcess::OfTab;
-        match self.modes.mode {
-            TabMode::Chat => {
-                let Some(chat) = self.modes.chat.as_ref() else {
-                    return lines;
+        if self.modes.step.is_some() {
+            self.modes.carries = Some(now);
+            return;
+        }
+        let waited = now.saturating_duration_since(since);
+        if self.agent_works() || waited >= REPORTS {
+            self.modes.carries = None;
+        } else {
+            ctx.request_repaint_after(REPORTS - waited);
+        }
+    }
+
+    /// What the interface behind the chat does.
+    pub(super) fn activity_behind(&self) -> Option<SessionActivity> {
+        let (tui, ..) = self.chat_entry()?;
+        if !self.terminal.as_ref()?.is_running() {
+            return None;
+        }
+        let index = self.integrations.iter().position(|entry| *entry == tui)?;
+        let dots = self.reported_presentation(index)?.dots;
+        let shown = self.tab_states.get(index)?.reported_dot(dots.len());
+        dots.get(shown.unwrap_or(0)).copied()
+    }
+
+    /// Whether the chat's agent works where the end of the chat does not stop
+    /// it.
+    fn outlives_chat(&self) -> bool {
+        let shared = |decl: ChatDecl| decl.process == ChatProcess::Shared;
+        self.chat_entry().is_some_and(|(_, _, decl)| shared(decl))
+            || self.modes.chat.as_ref().is_some_and(|chat| {
+                matches!(&chat.link, Link::Open { connection, .. } if connection.outlives_tab())
+            })
+    }
+
+    /// What the agent of the chat runs in the background.
+    fn background_tasks(&self) -> impl Iterator<Item = &Task> {
+        let chat = self.modes.chat.as_ref();
+        let chat = chat.filter(|_| self.modes.mode == TabMode::Chat);
+        let tasks = chat.map_or(&[][..], |chat| chat.conversation.tasks());
+        let running = |task: &&Task| task.state == TaskState::Running;
+        tasks.iter().filter(running)
+    }
+
+    /// That of it that the end of the chat would end.
+    fn running_tasks(&self) -> Vec<String> {
+        let ends = !self.outlives_chat();
+        let running = self.background_tasks().filter(|_| ends);
+        running
+            .map(|task| {
+                let (what, name) = match &task.kind {
+                    TaskKind::Command(command) => ("command", command),
+                    TaskKind::Subagent => ("subagent", &task.description),
                 };
-                let running = chat.conversation.tasks().iter();
-                for task in running.filter(|task| own && task.state == TaskState::Running) {
-                    let (what, name) = match &task.kind {
-                        TaskKind::Command(command) => ("command", command),
-                        TaskKind::Subagent => ("subagent", &task.description),
-                    };
-                    lines.push(format!(
-                        "The {what} \u{201c}{}\u{201d} ends.",
-                        sanitize_display(name, 80)
-                    ));
-                }
-                let (waiting, sending) = chat.waiting_messages();
-                match sending {
-                    0 => {}
-                    1 => lines.push("1 message may not have reached the agent.".to_owned()),
-                    count => {
-                        lines.push(format!("{count} messages may not have reached the agent."))
+                format!("the {what} \u{201c}{}\u{201d}", sanitize_display(name, 200))
+            })
+            .collect()
+    }
+
+    /// What the other side has to be told to go on with, when the end of this
+    /// one interrupts the agent.
+    fn work_to_go_on_with(&mut self) -> Option<String> {
+        let tasks = self.running_tasks();
+        let interrupted = match self.modes.mode {
+            TabMode::Chat => {
+                !self.outlives_chat()
+                    && !self.modes.behind
+                    && self
+                        .conversation()
+                        .is_some_and(|it| *it.activity() == Activity::Working)
+            }
+            TabMode::Terminal => self.agent_works(),
+        };
+        if !interrupted && tasks.is_empty() {
+            return None;
+        }
+        let mut text = String::new();
+        if interrupted {
+            text += "Continue where you left off. Changing the interface interrupted you, not \
+                     the user. Check what is already done before you repeat a command.";
+        }
+        if !tasks.is_empty() {
+            let ended = if interrupted {
+                " This ended too"
+            } else {
+                "Changing the interface ended this"
+            };
+            text += &format!(
+                "{ended}; start it again if it is still needed: {}.",
+                tasks.join(", ")
+            );
+        }
+        // Messages that waited for the end of the answer go with it, as far as
+        // one argument of a program has room.
+        let mut room = LONGEST_TOLD.saturating_sub(text.len());
+        let waiting: Vec<PromptId> = self.modes.chat.as_ref().map_or_else(Vec::new, |chat| {
+            let queue = chat.conversation.queue().iter();
+            queue
+                .filter(|queued| *queued.state() == QueuedState::Waiting)
+                .filter(|queued| {
+                    let prompt = queued.prompt();
+                    prompt.command.is_none()
+                        && prompt.images.is_empty()
+                        && prompt.mentions.is_empty()
+                        && !prompt.text.as_str().contains('\0')
+                })
+                .take_while(|queued| {
+                    let left = room.checked_sub(queued.prompt().text.len() + 2);
+                    room = left.unwrap_or(0);
+                    left.is_some()
+                })
+                .map(|queued| queued.id())
+                .collect()
+        });
+        if self.modes.mode == TabMode::Chat {
+            if let Some(chat) = self.modes.chat.as_mut() {
+                for id in waiting {
+                    if let Some(prompt) = chat.conversation.remove_queued(id) {
+                        text += "\n\n";
+                        text += prompt.text.as_str();
                     }
                 }
-                match waiting {
-                    0 => {}
-                    1 => lines.push("1 waiting message is not sent.".to_owned()),
-                    count => lines.push(format!("{count} waiting messages are not sent.")),
-                }
+            }
+        }
+        Some(text)
+    }
+
+    /// What a switch cannot keep, which is told without a question.
+    fn switch_note(&self) -> Option<String> {
+        let (_, program, decl) = self.chat_entry()?;
+        let label = self.agent_label();
+        match self.modes.mode {
+            TabMode::Chat => {
+                let chat = self.modes.chat.as_ref()?;
                 let known = decl.permission == PermissionScope::Conversation
                     || (chat
                         .options_in_use()
@@ -1189,36 +1549,25 @@ impl Workbench {
                             .options
                             .iter()
                             .any(|(kind, _)| *kind == OptionKind::Permission));
-                let is_lost = |(kind, _): &(OptionKind, ValueId)| {
-                    *kind == OptionKind::Effort
-                        && decl.options.iter().all(|(known, _)| known != kind)
-                };
-                // A shared service keeps it with the conversation.
-                if own && chat.options_in_use().iter().any(is_lost) {
-                    lines.push(format!("The effort of {label} may be another one there."));
-                }
                 // What never opened had no permission mode to keep.
-                if !known && chat.conversation.version().is_some() {
-                    lines.push(format!(
-                        "The permission mode of {label} cannot be kept. In the terminal it \
-                         begins in the one you configured, which may ask for less than now."
-                    ));
-                }
+                let permission = (!known && chat.conversation.version().is_some()).then(|| {
+                    format!("{label} now asks for permission as you configured it, not as before.")
+                });
+                let notes: Vec<String> = permission.into_iter().chain(chat.unsent_note()).collect();
+                (!notes.is_empty()).then(|| notes.join(" "))
             }
             TabMode::Terminal => {
                 if self.terminal.as_ref().is_none_or(|it| !it.is_running()) {
-                    return lines;
+                    return None;
                 }
-                let Ok(session) = self.conversation_to_open() else {
-                    return lines;
-                };
+                let session = self.conversation_to_open().ok()?;
                 let others = session
                     .as_ref()
                     .map_or(0, |id| crate::ui::other_active_sessions(self, program, id));
-                if own && others > 0 {
-                    lines.push(match others {
-                        1 => "Another session in this terminal ends.".to_owned(),
-                        count => format!("{count} other sessions in this terminal end."),
+                if decl.process == ChatProcess::OfTab && others > 0 {
+                    return Some(match others {
+                        1 => "Another session in this terminal ended.".to_owned(),
+                        count => format!("{count} other sessions in this terminal ended."),
                     });
                 }
                 // The program records the mode with a stored conversation. One
@@ -1227,60 +1576,172 @@ impl Workbench {
                     Some(_) => decl.recorded.is_some(),
                     None => !self.has_input(),
                 };
-                if decl.permission == PermissionScope::Process && !known {
-                    lines.push(format!(
-                        "Made cannot see the permission mode that {label} has in the terminal. \
-                         In the chat it begins in the one you configured, which may ask for \
-                         less than now."
-                    ));
-                }
+                (decl.permission == PermissionScope::Process && !known).then(|| {
+                    format!("{label} now asks for permission as you configured it, not as before.")
+                })
             }
         }
-        lines
     }
 
-    /// Switch the tab to its other mode, after the questions that this needs.
+    /// Switch the tab to its other mode. Only a folder that the user never
+    /// trusted is asked about.
     pub fn request_switch(&mut self) {
         if !self.mode_switch().is_some_and(|switch| switch.enabled) {
             return;
         }
         if self.modes.mode == TabMode::Terminal {
-            match self.modes.shared.untrusted(&self.chat_folder()) {
-                Ok(None) => {}
-                Ok(Some(coverage)) => {
+            if !self.knows_place(true) {
+                return;
+            }
+            match self.untrusted_folder(&self.chat_folder()) {
+                None => return,
+                Some(Ok(None)) => {}
+                Some(Ok(Some(coverage))) => {
                     self.modes.ask = Some(Ask::Trust {
                         coverage,
                         then: Then::Switch,
                     });
                     return;
                 }
-                Err(detail) => return self.set_notice(detail),
+                Some(Err(detail)) => return self.set_notice(detail),
             }
         }
-        let lines = self.switch_costs();
-        self.modes.ask = if self.agent_works() {
-            Some(Ask::Working { lines })
-        } else if lines.is_empty() {
-            return self.switch(true);
-        } else {
-            Some(Ask::Losses { lines })
+        self.switch(true);
+    }
+
+    fn remember_mode(&mut self, mode: TabMode) {
+        if let Err(notice) = self.modes.shared.choose(mode) {
+            self.set_notice(notice);
+        }
+    }
+
+    /// Leave the interface at work and show its conversation in the chat.
+    /// Whether that is possible.
+    fn read_along(&mut self, session: Option<&String>) -> bool {
+        let Some((_, _, decl)) = self.chat_entry() else {
+            return false;
         };
+        let (Some(id), Some(_), Some(recorded)) = (session, decl.watch, decl.recorded) else {
+            return false;
+        };
+        let stored = if self.is_remote() {
+            self.server_stores(id)
+        } else {
+            (recorded.length)(&self.chat_folder(), id).is_some()
+        };
+        if !stored || !(self.agent_works() || self.terminal_runs_more()) {
+            return false;
+        }
+        self.modes.ran_behind = self.terminal_runs_more();
+        self.keep_name();
+        self.modes.failure = None;
+        self.modes.opening = false;
+        self.modes.serial += 1;
+        self.modes.behind = true;
+        self.modes.rests_since = None;
+        self.modes.mode = TabMode::Chat;
+        self.modes.step = Some(Step::Arriving {
+            since: Instant::now(),
+        });
+        self.begin_chat_with_waiting(Some(id.clone()), Vec::new());
+        self.last_activity = Instant::now();
+        self.wake.wake();
+        true
+    }
+
+    /// Show the interface again that worked behind the chat.
+    fn show_what_is_behind(&mut self) {
+        // Before the chat has the conversation it does not know that.
+        let activity = self.conversation().map(Conversation::activity);
+        if !matches!(activity, Some(Activity::Connecting | Activity::Loading)) {
+            let ran = self.background_tasks().next().is_some();
+            self.modes.ran_behind = ran;
+        }
+        self.keep_name();
+        self.close_connection();
+        let mut note = None;
+        if let Some(chat) = self.modes.chat.as_mut() {
+            chat.view.leave();
+            note = chat.unsent_note();
+            // They go when the chat has the conversation.
+            let waiting = chat.waiting_messages();
+            chat.conversation.reopen();
+            for id in waiting {
+                chat.conversation.release(id);
+            }
+        }
+        if let Some(note) = note {
+            self.set_notice(note);
+        }
+        self.modes.behind = false;
+        self.modes.serial += 1;
+        self.modes.mode = TabMode::Terminal;
+        self.modes.step = Some(Step::Arriving {
+            since: Instant::now(),
+        });
+        self.last_activity = Instant::now();
+        self.wake.wake();
+    }
+
+    /// The interface behind the chat is at rest: end it, and let the chat have
+    /// the conversation.
+    fn take_over(&mut self) {
+        let chat = self.modes.chat.as_ref();
+        let session = chat.and_then(|chat| chat.wanted.clone());
+        // What it ran in the background ends with it.
+        self.modes.unfinished = self.work_to_go_on_with();
+        self.close_connection();
+        let log = Arc::new(Mutex::new(DiagnosticLog::new()));
+        let permission = Arc::new(Mutex::new(None));
+        let ended = self.end_terminal(session.clone(), Arc::clone(&log), Arc::clone(&permission));
+        // The conversation is on screen already.
+        self.modes.still = None;
+        self.modes.behind = false;
+        self.modes.rests_since = None;
+        self.modes.carried.clear();
+        self.modes.step = Some(Step::Ending {
+            to: TabMode::Chat,
+            ended,
+            log,
+            session,
+            permission,
+            carry: false,
+        });
     }
 
     /// End this mode and open the other. `chosen` is false when the user only
     /// left a chat that did not open: later tabs open as before.
-    fn switch(&mut self, chosen: bool) {
+    pub(super) fn switch(&mut self, chosen: bool) {
         let to = self.modes.mode.other();
         self.modes.ask = None;
+        if self.modes.behind {
+            if chosen {
+                self.remember_mode(to);
+            }
+            return self.show_what_is_behind();
+        }
+        if to == TabMode::Chat && !self.knows_place(chosen) {
+            return;
+        }
         // It may have changed while a question was open.
         let session = match self.conversation_to_open() {
             Ok(session) => session,
             Err(reason) => return self.set_notice(reason),
         };
         if chosen {
-            if let Err(notice) = self.modes.shared.choose(to) {
-                self.set_notice(notice);
-            }
+            self.remember_mode(to);
+        }
+        if to == TabMode::Chat && self.read_along(session.as_ref()) {
+            return;
+        }
+        if self.works() {
+            self.modes.carries = Some(Instant::now());
+        }
+        // What a side that did not open was not told is still to be told.
+        let unfinished = session.as_ref().and_then(|_| self.work_to_go_on_with());
+        self.modes.unfinished = unfinished.or_else(|| self.modes.unfinished.take());
+        if let Some(note) = self.switch_note() {
+            self.set_notice(note);
         }
         self.keep_name();
         // Nothing was changed in a terminal that took no key.
@@ -1307,6 +1768,7 @@ impl Workbench {
             TabMode::Terminal => self.end_chat(),
         };
         self.modes.step = Some(Step::Ending {
+            to,
             ended,
             log,
             session,
@@ -1325,6 +1787,9 @@ impl Workbench {
         permission: Arc<Mutex<Option<ValueId>>>,
     ) -> Option<Ended> {
         let (_, program, decl) = self.chat_entry()?;
+        if self.is_remote() {
+            return self.end_server_terminal(session, permission);
+        }
         let recorded = decl.recorded.zip(session.clone());
         let folder = self.chat_folder();
         let mut pane = self.terminal.take();
@@ -1361,13 +1826,13 @@ impl Workbench {
 
     /// Replace what the integrations keep of a terminal. The old states still
     /// have their channels open.
-    fn renew_tab_states(&mut self) -> Slots<Box<dyn crate::integrations::TabState>> {
+    pub(super) fn renew_tab_states(&mut self) -> Slots<Box<dyn crate::integrations::TabState>> {
         let fresh = Slots::from_list(self.integrations, |entry| {
             entry.new_tab_state(
                 self.terminal_target,
                 &TabInit {
                     paths: self.paths.as_ref(),
-                    remote: false,
+                    remote: self.remote.is_some(),
                 },
             )
         });
@@ -1381,17 +1846,17 @@ impl Workbench {
         std::mem::replace(&mut self.tab_states, fresh)
     }
 
-    /// End the connection of the chat, and the work that would go on unseen.
+    /// End the connection of the chat. Work in a service of the agent goes on.
     fn end_chat(&mut self) -> Option<Ended> {
-        let (_, _, decl) = self.chat_entry()?;
+        let outlives = self.outlives_chat();
         let chat = self.modes.chat.as_mut()?;
         self.modes.carried = chat.options_in_use();
         chat.keep = self.modes.carried.clone();
         chat.view.leave();
-        if let Some(stop) = chat.conversation.stop() {
-            chat.dispatch(stop);
-        }
-        if decl.process == ChatProcess::OfTab {
+        if !outlives {
+            if let Some(stop) = chat.conversation.stop() {
+                chat.dispatch(stop);
+            }
             let tasks: Vec<_> = chat.conversation.tasks().iter().collect();
             let stops: Vec<_> = tasks
                 .into_iter()
@@ -1410,22 +1875,6 @@ impl Workbench {
 
     fn step_modes(&mut self, ctx: &egui::Context, now: Instant) {
         match &self.modes.step {
-            Some(Step::WhenIdle { agreed }) => {
-                if self.agent_works() || self.modes.ask.is_some() {
-                    return;
-                }
-                let costs = self.switch_costs();
-                let agreed = costs.iter().all(|line| agreed.contains(line));
-                self.modes.step = None;
-                if let Err(reason) = self.switched_conversation() {
-                    return self.set_notice(reason);
-                }
-                if agreed {
-                    self.switch(true);
-                } else {
-                    self.modes.ask = Some(Ask::Losses { lines: costs });
-                }
-            }
             Some(Step::Ending { ended, session, .. }) => {
                 // An earlier process of the conversation may still be ending.
                 let key = self
@@ -1445,8 +1894,24 @@ impl Workbench {
             }
             None => {}
         }
+        if self.modes.behind && self.modes.step.is_none() {
+            self.watch_behind(ctx, now);
+        }
+        if self.modes.step.is_none() {
+            self.go_on_in_chat();
+        }
+        self.watch_carried(ctx, now);
+        self.step_stopping(ctx, now);
         if self.modes.opening {
             self.watch_opening(now);
+        } else if self.modes.mode == TabMode::Terminal
+            && self.modes.step.is_none()
+            && self.modes.unfinished.is_some()
+            && self.terminal.as_ref().is_some_and(TerminalPane::is_running)
+            && (self.agent_works() || self.has_submitted())
+        {
+            // The user started it again and went on with something else.
+            self.modes.unfinished = None;
         }
         let waits = self
             .modes
@@ -1460,6 +1925,7 @@ impl Workbench {
 
     fn start_other_side(&mut self, now: Instant) {
         let Some(Step::Ending {
+            to,
             log,
             session,
             permission,
@@ -1475,8 +1941,8 @@ impl Workbench {
                 self.diag.log_mut().push(entry.clone());
             }
         }
-        self.modes.mode = self.modes.mode.other();
-        match self.modes.mode {
+        self.modes.mode = to;
+        match to {
             TabMode::Chat => {
                 // After a terminal that the user worked in, only what the
                 // program recorded at its end is known.
@@ -1492,7 +1958,7 @@ impl Workbench {
                     keep.extend(ended_in.map(|mode| (OptionKind::Permission, mode)));
                 }
                 self.modes.step = Some(Step::Arriving { since: now });
-                self.begin_chat(session, keep);
+                self.begin_chat_with_waiting(session, keep);
             }
             TabMode::Terminal => self.open_terminal(session, now),
         }
@@ -1501,7 +1967,7 @@ impl Workbench {
 
     /// Start the agent's interface on `session`, or on a new conversation.
     fn open_terminal(&mut self, session: Option<String>, now: Instant) {
-        let Some((_, program, _)) = self.chat_entry() else {
+        let Some((_, program, decl)) = self.chat_entry() else {
             return;
         };
         self.modes.still = None;
@@ -1514,9 +1980,13 @@ impl Workbench {
         self.terminal = None;
         self.terminal_error = None;
         drop(self.renew_tab_states());
-        self.start_integration();
-        self.start_terminal();
-        self.refresh_shell_capability();
+        if self.is_remote() {
+            self.start_server_terminal(decl);
+        } else {
+            self.start_integration();
+            self.start_terminal();
+            self.refresh_shell_capability();
+        }
         match self.terminal_error.clone() {
             Some(detail) => {
                 self.modes.step = None;
@@ -1532,12 +2002,14 @@ impl Workbench {
     /// Whether the new side has something to show.
     fn watch_arrival(&mut self, ctx: &egui::Context, now: Instant, since: Instant) {
         let arrived = match self.modes.mode {
+            // The start itself is on its way to the server.
+            TabMode::Terminal if self.server_program_starts() => false,
             TabMode::Terminal => {
                 let waited = now.saturating_duration_since(since);
-                let shows = self
-                    .terminal
-                    .as_ref()
-                    .is_none_or(|terminal| terminal.output_bytes() > 0 || !terminal.is_running());
+                let shows =
+                    self.terminal.as_ref().is_none_or(|terminal| {
+                        terminal.output_bytes() > 0 || !terminal.is_running()
+                    }) && !self.server_program_is_silent();
                 if !shows && waited < SILENT_START {
                     ctx.request_repaint_after(SILENT_START - waited);
                 }
@@ -1561,12 +2033,99 @@ impl Workbench {
         }
     }
 
+    /// Tell the agent to go on with what the switch interrupted, unless it
+    /// never stopped.
+    fn go_on_in_chat(&mut self) {
+        if self.modes.mode != TabMode::Chat || self.modes.behind {
+            return;
+        }
+        let activity = self.conversation().map(Conversation::activity);
+        if !matches!(activity, Some(Activity::Idle(_) | Activity::Working)) {
+            return;
+        }
+        let Some(text) = self.modes.unfinished.take() else {
+            return;
+        };
+        let shared = self
+            .chat_entry()
+            .is_some_and(|(_, _, decl)| decl.process == ChatProcess::Shared);
+        let outlives = self.outlives_chat();
+        if let Some(chat) = self.modes.chat.as_mut() {
+            // A service may be another one than what worked in the terminal,
+            // which was stopped then, or ended without an answer.
+            let last = chat.conversation.items(None).back();
+            let answered = last.is_some_and(|item| {
+                matches!(item.kind, ItemKind::Answer(_)) && item.state == ItemState::Done
+            });
+            let stopped = matches!(
+                chat.conversation.activity(),
+                Activity::Idle(made_chat::Outcome::Stopped)
+            );
+            let ended = !shared && (!outlives || !answered || stopped);
+            if ended && matches!(chat.conversation.activity(), Activity::Idle(_)) {
+                chat.conversation.enqueue(Prompt {
+                    text: text.into(),
+                    ..Prompt::default()
+                });
+            }
+        }
+    }
+
+    fn watch_behind(&mut self, ctx: &egui::Context, now: Instant) {
+        if self.works_behind() {
+            self.modes.rests_since = None;
+            self.show_behind(Activity::Working);
+            return;
+        }
+        if !self.hears_from_behind(now, REPORTS) {
+            self.modes.rests_since = None;
+            ctx.request_repaint_after(REPORTS);
+            return;
+        }
+        // What still runs in the background is not known before that.
+        let activity = self.conversation().map(Conversation::activity);
+        if matches!(activity, Some(Activity::Connecting | Activity::Loading)) {
+            self.modes.rests_since = None;
+            return;
+        }
+        let since = *self.modes.rests_since.get_or_insert(now);
+        let rested = now.saturating_duration_since(since);
+        if rested < AT_REST {
+            ctx.request_repaint_after(AT_REST - rested);
+            return;
+        }
+        // Its background work lives on in it until the user has a message.
+        let runs = self.terminal.as_ref().is_some_and(TerminalPane::is_running)
+            && !self.running_tasks().is_empty();
+        let chat = self.modes.chat.as_ref();
+        if runs && chat.is_some_and(|chat| chat.waiting_messages().is_empty()) {
+            self.show_behind(Activity::Idle(made_chat::Outcome::Completed));
+        } else {
+            self.take_over();
+        }
+    }
+
+    /// Tell the chat what the interface behind it does.
+    fn show_behind(&mut self, activity: Activity) {
+        let Some(chat) = self.modes.chat.as_mut() else {
+            return;
+        };
+        let shown = chat.conversation.activity();
+        if *shown != activity && matches!(shown, Activity::Working | Activity::Idle(_)) {
+            chat.conversation.apply(Event::Activity(activity));
+        }
+    }
+
     /// A program that ends with an error right after a switch did not open the
     /// conversation.
     fn watch_opening(&mut self, now: Instant) {
         let start = self.modes.launched_at.unwrap_or(now);
-        if now.saturating_duration_since(start) > OPENING || self.has_submitted() {
+        if now.saturating_duration_since(start) > OPENING
+            || self.has_submitted()
+            || self.agent_works()
+        {
             self.modes.opening = false;
+            self.modes.unfinished = None;
             return;
         }
         let failed = self
@@ -1575,6 +2134,7 @@ impl Workbench {
             .is_some_and(|terminal| !terminal.is_running() && !terminal.exited_cleanly());
         if failed {
             self.modes.opening = false;
+            self.modes.carries = None;
             self.modes.step = None;
             self.modes.failure = Some(format!(
                 "{} ended right after it started.",
@@ -1588,8 +2148,10 @@ impl Workbench {
     /// What the tab shows below its cards.
     pub(crate) fn content(&self) -> Content {
         let arriving = matches!(self.modes.step, Some(Step::Arriving { .. }));
-        let ending = matches!(self.modes.step, Some(Step::Ending { .. }));
-        if self.chat_entry().is_none() {
+        // The chat that takes over stays as it is.
+        let ending =
+            matches!(self.modes.step, Some(Step::Ending { to, .. }) if to != self.modes.mode);
+        if self.chat_entry().is_none() || self.never_reached_server() {
             return Content::Terminal;
         }
         if self.modes.still.is_some() {
@@ -1615,6 +2177,17 @@ impl Workbench {
         if let Some(ask) = &self.modes.ask {
             return Some(self.ask_card(ask, label));
         }
+        if self.waits_for_reconnect() {
+            let server = self.server_name();
+            return Some(TabCard {
+                title: format!("The connection to {server} is lost"),
+                lines: vec![format!(
+                    "{label} goes on there. Messages wait here until Made is connected again."
+                )],
+                actions: vec![(Reply::Reconnect, "Reconnect")],
+                place: CardPlace::Foot,
+            });
+        }
         if let Some(reason) = &self.modes.failure {
             let mut actions = vec![
                 (Reply::TryAgain, "Try again"),
@@ -1630,15 +2203,12 @@ impl Workbench {
                 place: CardPlace::Foot,
             });
         }
-        if matches!(self.modes.step, Some(Step::WhenIdle { .. })) {
+        let asks = self.activity_behind() == Some(SessionActivity::Attention);
+        if self.modes.behind && asks && !self.stopped_by_error() {
             return Some(TabCard {
-                title: match self.modes.mode {
-                    TabMode::Chat => "Switches to the terminal when the agent finishes",
-                    TabMode::Terminal => "Switches to the chat when the agent finishes",
-                }
-                .to_owned(),
-                lines: Vec::new(),
-                actions: vec![(Reply::CancelWaiting, "Cancel")],
+                title: format!("{label} waits for your answer"),
+                lines: vec!["It asked in its terminal, where its work goes on.".to_owned()],
+                actions: vec![(Reply::AnswerThere, "Answer in the terminal")],
                 place: CardPlace::Foot,
             });
         }
@@ -1704,29 +2274,9 @@ impl Workbench {
     }
 
     fn ask_card(&self, ask: &Ask, label: &str) -> TabCard {
-        let unsent = (self.modes.mode == TabMode::Terminal)
-            .then(|| "Text that you typed and did not send is lost.".to_owned());
-        let place = |mode| match mode {
-            TabMode::Chat => "terminal",
-            TabMode::Terminal => "chat",
-        };
+        let Ask::Trust { coverage, .. } = ask;
+        let folder = sanitize_display(&coverage.shown.display().to_string(), 400);
         match ask {
-            Ask::Working { lines } => TabCard {
-                title: format!("{label} is working"),
-                lines: lines.iter().cloned().chain(unsent).collect(),
-                actions: vec![
-                    (Reply::SwitchWhenDone, "Switch when it finishes"),
-                    (Reply::StopAndSwitch, "Stop and switch"),
-                    (Reply::Stay, "Stay"),
-                ],
-                place: CardPlace::Dialog,
-            },
-            Ask::Losses { lines } => TabCard {
-                title: format!("Switch to the {}?", place(self.modes.mode)),
-                lines: lines.iter().cloned().chain(unsent).collect(),
-                actions: vec![(Reply::Switch, "Switch"), (Reply::Stay, "Stay")],
-                place: CardPlace::Dialog,
-            },
             Ask::Trust { coverage, then } => TabCard {
                 title: match coverage.reach() {
                     Reach::Repository => "Do you trust this repository?",
@@ -1734,7 +2284,10 @@ impl Workbench {
                 }
                 .to_owned(),
                 lines: vec![
-                    sanitize_display(&coverage.shown.display().to_string(), 400),
+                    match self.is_remote() {
+                        true => format!("{} on {}", folder, self.server_name()),
+                        false => folder,
+                    },
                     match coverage.reach() {
                         Reach::Repository => "Your answer covers its linked worktrees too.",
                         Reach::Folder => {
@@ -1769,15 +2322,6 @@ impl Workbench {
                     CardPlace::Dialog
                 },
             },
-            Ask::Close => TabCard {
-                title: format!("{label} is working"),
-                lines: vec!["Closing the tab stops the answer.".to_owned()],
-                actions: vec![
-                    (Reply::CloseTab, "Stop and close"),
-                    (Reply::KeepOpen, "Keep open"),
-                ],
-                place: CardPlace::Dialog,
-            },
         }
     }
 
@@ -1786,34 +2330,13 @@ impl Workbench {
         let ask = self.modes.ask.take();
         match reply {
             Reply::Toggle => self.request_switch(),
-            Reply::StopAndSwitch | Reply::Switch => {
-                let agreed = match ask {
-                    Some(Ask::Working { lines } | Ask::Losses { lines }) => lines,
-                    _ => Vec::new(),
-                };
-                // More may have begun while the question was open.
-                let lines = self.switch_costs();
-                if lines.iter().all(|line| agreed.contains(line)) {
-                    self.switch(true);
-                } else {
-                    self.modes.ask = Some(Ask::Losses { lines });
+            Reply::Reconnect => self.reconnect_chat(),
+            Reply::AnswerThere => {
+                if self.modes.behind && self.modes.step.is_none() {
+                    self.show_what_is_behind();
                 }
             }
-            Reply::SwitchWhenDone => {
-                let agreed = match ask {
-                    Some(Ask::Working { lines }) => lines,
-                    _ => Vec::new(),
-                };
-                self.modes.step = Some(Step::WhenIdle { agreed });
-                self.wake.wake();
-            }
-            Reply::CancelWaiting => self.modes.step = None,
-            Reply::Stay => {
-                if matches!(self.modes.step, Some(Step::WhenIdle { .. })) {
-                    self.modes.step = None;
-                }
-            }
-            Reply::KeepOpen => {}
+            Reply::Stay => {}
             Reply::NotNow => {
                 if let Some(chat) = self.modes.chat.as_mut() {
                     chat.declined = true;
@@ -1856,27 +2379,128 @@ impl Workbench {
                 }
             },
             Reply::ShowTerminal => self.modes.failure = None,
-            Reply::CloseTab => {
-                if self.has_unsaved_edits() {
-                    self.request_close_tab();
-                } else {
-                    self.modes.close_ready = true;
-                    self.wake.wake();
-                }
-            }
         }
         self.last_activity = Instant::now();
     }
 
-    /// Whether the agent works in the chat, so that closing the tab asks.
-    pub(crate) fn asks_before_close(&self) -> bool {
-        self.modes.mode == TabMode::Chat && self.agent_works()
+    /// What closing the tab would end, so that the user is asked.
+    pub fn works(&self) -> bool {
+        self.agent_works() || self.background_tasks().next().is_some() || self.hands_over()
     }
 
-    pub(crate) fn ask_before_close(&mut self) {
-        self.modes.ask = Some(Ask::Close);
-        self.set_left_surface(super::LeftSurface::Terminal);
+    pub(crate) fn agent_name(&self) -> &'static str {
+        self.agent_label()
+    }
+
+    /// Whether the agent works on when Made quits.
+    pub(crate) fn outlives_made(&self) -> bool {
+        // Codex in a terminal may run in a process of its own.
+        self.outlives_chat()
+    }
+
+    /// Whether the end of this side can leave the agent at work.
+    fn in_service(&self) -> bool {
+        match self.modes.mode {
+            TabMode::Chat if self.modes.step.is_none() => self.outlives_chat(),
+            // A connection that is not open does not tell.
+            _ => self
+                .chat_entry()
+                .is_some_and(|(_, program, _)| made_remote::sessions::joins_run(program)),
+        }
+    }
+
+    /// Close the tab. With `keeps`, its agent works on without it.
+    pub(crate) fn leave_tab(&mut self, keeps: bool) {
+        self.modes.keeps_running = keeps;
+        if keeps {
+            return self.let_close();
+        }
+        // Nothing goes on in the other side of a switch that is under way.
+        self.modes.unfinished = None;
+        if let Some(chat) = self.modes.chat.as_mut() {
+            for id in chat.waiting_messages() {
+                chat.conversation.remove_queued(id);
+            }
+        }
+        if !self.in_service() || !self.works() {
+            return self.let_close();
+        }
+        // The end of the tab does not reach a service: it has to be told.
+        self.modes.stopping = Some(Stopping {
+            since: Instant::now(),
+            pressed: None,
+        });
         self.wake.wake();
+    }
+
+    fn step_stopping(&mut self, ctx: &egui::Context, now: Instant) {
+        let Some(stopping) = self.modes.stopping.as_mut() else {
+            return;
+        };
+        // The side that a switch opens has to report the work first.
+        if self.modes.step.is_some() || self.modes.carries.is_some() {
+            stopping.since = now;
+        }
+        let waited = now.saturating_duration_since(stopping.since);
+        let pressed = stopping.pressed;
+        if waited >= STOPPING || !self.works() {
+            self.modes.stopping = None;
+            return self.let_close();
+        }
+        let again = pressed.is_none_or(|at| now.saturating_duration_since(at) >= STOP_AGAIN);
+        if again && self.modes.step.is_none() {
+            let tasks: Vec<_> = self
+                .background_tasks()
+                .map(|task| task.id.clone())
+                .collect();
+            match self.modes.mode {
+                TabMode::Terminal if self.agent_works() => self.press_escape(),
+                TabMode::Terminal => {}
+                TabMode::Chat => {
+                    if let Some(chat) = self.modes.chat.as_mut() {
+                        let conversation = &mut chat.conversation;
+                        let mut stops: Vec<_> = conversation.stop().into_iter().collect();
+                        stops.extend(tasks.iter().filter_map(|id| conversation.stop_task(id)));
+                        for stop in stops {
+                            chat.dispatch(stop);
+                        }
+                    }
+                }
+            }
+            if let Some(stopping) = self.modes.stopping.as_mut() {
+                stopping.pressed = Some(now);
+            }
+        }
+        ctx.request_repaint_after(STOP_AGAIN);
+    }
+
+    fn press_escape(&mut self) {
+        if let Some(terminal) = self.terminal.as_mut() {
+            terminal.send_key(
+                made_terminal::Key::Escape,
+                made_terminal::Modifiers::default(),
+                self.diag.log_mut(),
+            );
+        }
+    }
+
+    fn let_close(&mut self) {
+        if self.has_unsaved_edits() {
+            self.request_close_tab();
+        } else {
+            self.modes.close_ready = true;
+            self.wake.wake();
+        }
+    }
+
+    /// Whether the agent of the tab that closes now works on.
+    pub(crate) fn keeps_running(&self) -> bool {
+        self.modes.keeps_running
+    }
+
+    pub(crate) fn forget_leaving(&mut self) {
+        self.modes.keeps_running = false;
+        self.modes.stopping = None;
     }
 
     pub(super) fn take_chat_close(&mut self) -> bool {
@@ -1894,9 +2518,13 @@ impl Workbench {
 
     pub(crate) fn carry_out_chat_input(&mut self, ctx: &egui::Context) {
         let intents = std::mem::take(&mut self.modes.intents);
+        let beside = std::mem::take(&mut self.modes.beside_intents);
         let replies = std::mem::take(&mut self.modes.replies);
-        if intents.is_empty() && replies.is_empty() {
+        if intents.is_empty() && beside.is_empty() && replies.is_empty() {
             return;
+        }
+        for intent in beside {
+            self.for_beside(|tab| tab.carry_out(intent));
         }
         for intent in intents {
             self.carry_out(intent);
@@ -1926,16 +2554,28 @@ impl Workbench {
             ChatIntent::FindFiles(query) => return self.find_chat_files(query),
             _ => {}
         }
+        // It would reach the agent later than the user means it.
+        if self.chat_away().is_some() && needs_agent_now(&intent) {
+            return self.set_notice(self.chat_away().unwrap_or_default());
+        }
         let Some(chat) = self.modes.chat.as_mut() else {
             return;
         };
         let conversation = &mut chat.conversation;
         let action = match intent {
             ChatIntent::Send(prompt) => return self.send_message(prompt),
+            ChatIntent::SendTask { task, prompt } => return self.tell_task(&task, prompt),
             ChatIntent::SendQueued(id) => return self.send_queued(id),
             ChatIntent::RemoveQueued(id) => {
                 conversation.remove_queued(id);
                 None
+            }
+            ChatIntent::Stop if self.modes.behind => {
+                // The messages that wait are held as by any stop; the key does
+                // the rest.
+                let _ = conversation.stop();
+                self.press_escape();
+                return;
             }
             ChatIntent::Stop => conversation.stop(),
             // Gone means that the agent took the question back meanwhile.
@@ -1946,6 +2586,7 @@ impl Workbench {
             ChatIntent::SwitchServer { server, on } => conversation.switch_server(&server, on),
             ChatIntent::ReconnectServer(server) => conversation.reconnect_server(&server),
             ChatIntent::FollowTask { task, open } => Some(Action::Follow { task, open }),
+            ChatIntent::LookBack => conversation.look_back(),
             ChatIntent::LoadOlder { parent } => conversation.load_older(parent.as_ref()),
             ChatIntent::ListPoints => conversation.list_points(),
             ChatIntent::Preview(point) => conversation.preview(&point),
@@ -1964,13 +2605,9 @@ impl Workbench {
         if self.modes.mode != TabMode::Chat || self.modes.step.is_some() {
             return;
         }
-        if self.agent_works() || !self.switch_costs().is_empty() {
-            self.request_switch();
-        } else {
-            match self.switched_conversation() {
-                Ok(_) => self.switch(false),
-                Err(reason) => self.set_notice(reason),
-            }
+        match self.switched_conversation() {
+            Ok(_) => self.switch(false),
+            Err(reason) => self.set_notice(reason),
         }
     }
 
@@ -1980,6 +2617,26 @@ impl Workbench {
             chat.declined = false;
         }
         self.send_waiting_messages();
+    }
+
+    /// Sends a message to a subagent. One that may not go now stays beside its
+    /// field.
+    fn tell_task(&mut self, task: &TaskId, prompt: Prompt) {
+        let may = self.may_send();
+        let Some(chat) = self.modes.chat.as_mut() else {
+            return;
+        };
+        let Some(action) = chat.conversation.tell(task, prompt) else {
+            return;
+        };
+        if may {
+            return chat.dispatch(action);
+        }
+        if let Action::PromptTask { id, .. } = action {
+            let error = Reason::Refused.into();
+            let refused = Event::PromptRefused { prompt: id, error };
+            chat.conversation.apply(refused);
+        }
     }
 
     fn send_queued(&mut self, id: PromptId) {
@@ -2021,7 +2678,7 @@ impl Workbench {
     /// Whether a message may go now: not before a switch, and not while the
     /// agent works in a folder that the user has not trusted.
     fn may_send(&mut self) -> bool {
-        if self.modes.step.is_some() || self.modes.ask.is_some() {
+        if self.modes.step.is_some() || self.modes.ask.is_some() || self.modes.behind {
             return false;
         }
         let Some(chat) = self.modes.chat.as_ref() else {
@@ -2029,8 +2686,11 @@ impl Workbench {
         };
         let folder = chat.conversation.directory();
         let folder = folder.map_or(chat.folder.as_path(), |folder| folder.as_path());
-        match self.modes.shared.untrusted(folder) {
-            Ok(Some(coverage)) => {
+        let folder = folder.to_path_buf();
+        match self.untrusted_folder(&folder) {
+            // The message goes with the answer of the server.
+            None => false,
+            Some(Ok(Some(coverage))) => {
                 self.modes.ask = Some(Ask::Trust {
                     coverage,
                     then: Then::Send,
@@ -2038,21 +2698,24 @@ impl Workbench {
                 false
             }
             // Nothing can start in a folder that is gone.
-            Ok(None) | Err(_) => true,
+            Some(Ok(None) | Err(_)) => true,
         }
     }
 
     /// Where the names of files in the conversation start.
-    fn chat_directory(&self) -> Option<&Path> {
+    pub(super) fn chat_directory(&self) -> Option<&Path> {
         let chat = self.modes.chat.as_ref()?;
         let folder = chat.conversation.directory();
         Some(folder.map_or(chat.folder.as_path(), |folder| folder.as_path()))
     }
 
     fn open_chat_file(&mut self, path: &Path, line: Option<u32>) {
-        let Some(folder) = self.chat_directory() else {
+        let Some(folder) = self.chat_directory().map(Path::to_path_buf) else {
             return;
         };
+        if self.remote.is_some() {
+            return self.open_server_file(&folder, path, line);
+        }
         let path = folder.join(path);
         let Some(explorer) = self.explorer.as_mut() else {
             return self.set_notice("The file view is not available in this tab.");
@@ -2069,6 +2732,9 @@ impl Workbench {
         if let ImageSource::File(path) = &image.source {
             return self.open_chat_file(path.as_path(), None);
         }
+        if self.remote.is_some() {
+            return self.open_server_image(image);
+        }
         let Some(explorer) = self.explorer.as_mut() else {
             return self.set_notice("The file view is not available in this tab.");
         };
@@ -2083,11 +2749,20 @@ impl Workbench {
         };
         // The browser of this conversation, also when it has just begun.
         self.sync_browser();
+        if self.remote.is_some() {
+            return self.look_for_server_page(&folder, path);
+        }
         let opened = self.browser.open_page(&folder.join(&path), &folder);
-        if let (Err(why), Some(chat)) = (opened, self.modes.chat.as_mut()) {
-            chat.view.page_failed(path, why);
+        if let Err(why) = opened {
+            self.page_failed(path, why);
         }
         self.wake.wake();
+    }
+
+    pub(super) fn page_failed(&mut self, path: PathBuf, why: &'static str) {
+        if let Some(chat) = self.modes.chat.as_mut() {
+            chat.view.page_failed(path, why);
+        }
     }
 
     /// Load the image at `address`, which the user asked for, on a thread.
@@ -2154,6 +2829,9 @@ impl Workbench {
         let Some(folder) = self.chat_directory().map(Path::to_path_buf) else {
             return;
         };
+        if self.remote.is_some() {
+            return self.find_server_files(&folder, query);
+        }
         let wake = self.wake.clone();
         let Some(chat) = self.modes.chat.as_mut() else {
             return;
@@ -2172,12 +2850,17 @@ impl Workbench {
 
     /// Take what the file search has ready, and the images that arrived.
     fn take_chat_files(&mut self) {
+        let found = self.found_server_files();
         let Some(chat) = self.modes.chat.as_mut() else {
             return;
         };
         if let Some(found) = chat.finder.as_ref().and_then(Finder::take) {
             chat.files = found.files;
             chat.files_for = found.query;
+        }
+        if let Some((query, files)) = found {
+            chat.files = files;
+            chat.files_for = query;
         }
         let mut notice = None;
         let view = &mut chat.view;
@@ -2207,6 +2890,8 @@ impl Workbench {
     /// anything else by its name.
     fn attach_to_chat(&mut self, paths: Vec<PathBuf>) {
         let wake = self.wake.clone();
+        let server = self.remote.as_ref().map(|_| self.server_name());
+        let mut unread = false;
         let Some(chat) = self.modes.chat.as_mut() else {
             return;
         };
@@ -2219,9 +2904,19 @@ impl Workbench {
             });
             match kind {
                 Some(kind) => images.push((path, kind)),
+                // Its agent has no such file.
+                None if server.is_some() => unread = true,
                 None => chat.view.insert_file(path),
             }
         }
+        if let Some(server) = server.filter(|_| unread) {
+            self.set_notice(format!(
+                "The agent works on {server} and cannot read files of this computer."
+            ));
+        }
+        let Some(chat) = self.modes.chat.as_mut() else {
+            return;
+        };
         let Some(limits) = limits.filter(|_| !images.is_empty()) else {
             return;
         };
@@ -2331,9 +3026,15 @@ impl Workbench {
             _ => "Image #",
         };
         let branch = self.branch_of(&folder.to_string_lossy());
+        let away = self.chat_away();
+        let far = self.server_files();
         let Some(chat) = self.modes.chat.as_mut() else {
             return;
         };
+        if let Some(far) = far {
+            chat.view.read_from(far);
+        }
+        chat.view.set_away(away);
         let intents = chat.view.show(
             ui,
             &chat.conversation,
@@ -2364,9 +3065,25 @@ impl Workbench {
             .map(|chat| &chat.view)
     }
 
+    /// The view that has the artifacts of what the tab shows.
+    pub(super) fn artifacts_view(&self) -> Option<&ChatView> {
+        let beside = || {
+            let shows = self.content() == super::Content::Terminal;
+            self.modes.beside.as_ref().filter(|_| shows)
+        };
+        self.live_chat().or_else(|| Some(beside()?.view()))
+    }
+
     pub(super) fn show_artifacts(&mut self, ui: &egui::Ui, rect: egui::Rect, id: egui::Id) {
         let active = self.visible && self.modes.ask.is_none();
-        if let Some(chat) = self.modes.chat.as_mut() {
+        let far = self.server_files();
+        let live = self.live_chat().is_some();
+        let beside = self.modes.beside.as_mut().map(|beside| beside.chat());
+        let chat = self.modes.chat.as_deref_mut().filter(|_| live).or(beside);
+        if let Some(chat) = chat {
+            if let Some(far) = far {
+                chat.view.read_from(far);
+            }
             chat.view.show_artifacts(ui, rect, id, active);
         }
     }
@@ -2390,9 +3107,12 @@ impl Workbench {
     /// End the chat with its tab: the connection closes on a thread of its
     /// own, and the content leaves memory now.
     pub(super) fn shut_chat(&mut self) {
+        // The server ends the agent with the tab.
+        self.forget_server_chat();
         self.close_connection();
         self.modes.chat = None;
         self.modes.still = None;
+        self.modes.beside = None;
         self.modes.step = None;
         self.modes.ask = None;
         self.modes.shared.publish(&self.pane_id, Vec::new());

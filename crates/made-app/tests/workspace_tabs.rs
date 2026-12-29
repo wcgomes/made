@@ -4205,6 +4205,61 @@ fn update_tests_never_write_the_host_app_data_registry() {
     }
 }
 
+/// CV-02, CV-20: an agent on a server asks for the mode as one here does, and
+/// opens in the mode that was chosen then.
+#[test]
+fn an_agent_on_a_server_opens_in_the_chosen_mode() {
+    if isolated("an_agent_on_a_server_opens_in_the_chosen_mode") {
+        return;
+    }
+    use made_app::ssh_servers::ServerMetadata;
+    use made_app::tab_mode::{TabMode, TabModes};
+    use made_remote::protocol::{Capabilities, RemotePath, RemoteTarget};
+
+    let mut model = AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), AppOptions::new());
+    model.set_tab_modes(TabModes::stored(None));
+    let authority = model
+        .add_ssh_metadata(ServerMetadata {
+            display_name: "claude-server".into(),
+            host: "claude-server.example".into(),
+            user: None,
+            port: None,
+            key_file: None,
+            initial_directory: None,
+        })
+        .unwrap();
+    let probe = Capabilities::new(RemoteTarget::LinuxX64, "probe");
+    model.hold_ssh_probe_result(authority, Ok(probe)).unwrap();
+    model.hold_ssh_claude_detection(authority, true).unwrap();
+    let launch = |model: &mut AppModel| {
+        let target = TerminalTarget::RemoteClaude { authority };
+        let folder = RemotePath::new(b"/srv".to_vec()).unwrap();
+        model.begin_remote_workspace_in(target, folder).unwrap();
+    };
+
+    launch(&mut model);
+    assert_eq!(model.mode_question(), Some("Claude Code"));
+    model.answer_mode_question(None);
+    assert_eq!(model.workspace_count(), 0);
+    launch(&mut model);
+    model.answer_mode_question(Some(TabMode::Chat));
+    launch(&mut model);
+    assert_eq!(model.mode_question(), None, "it is remembered");
+    assert_eq!(model.workspace_count(), 2);
+    let tab = model.active_workspace_id().unwrap();
+    assert_eq!(model.workspace(tab).unwrap().mode(), TabMode::Chat);
+
+    // A shell has no mode.
+    let folder = RemotePath::new(b"/srv".to_vec()).unwrap();
+    let shell = TerminalTarget::RemoteShell { authority };
+    model.set_tab_modes(TabModes::stored(None));
+    model.begin_remote_workspace_in(shell, folder).unwrap();
+    assert_eq!(model.mode_question(), None);
+    let tab = model.active_workspace_id().unwrap();
+    assert_eq!(model.workspace(tab).unwrap().mode(), TabMode::Terminal);
+    model.shutdown();
+}
+
 #[test]
 fn claude_ssh_requires_detection_and_launches_remote_claude_directly() {
     if isolated("claude_ssh_requires_detection_and_launches_remote_claude_directly") {

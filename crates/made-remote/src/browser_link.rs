@@ -353,13 +353,9 @@ impl<In: DeserializeOwned, Out: Serialize> Link<In, Out> {
             Some((header, message[end + 1..].to_vec()))
         });
         if parsed.is_none() {
-            self.close();
+            self.end();
         }
         parsed
-    }
-
-    pub fn is_closed(&self) -> bool {
-        self.lock().closed
     }
 }
 
@@ -368,6 +364,11 @@ impl<In, Out> Link<In, Out> {
     #[must_use]
     pub fn is(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    pub fn is_closed(&self) -> bool {
+        let state = self.inner.state.lock();
+        state.unwrap_or_else(PoisonError::into_inner).closed
     }
 
     /// End the channel on this side: nothing more is sent or received.
@@ -383,6 +384,13 @@ impl<In, Out> Link<In, Out> {
         };
         drop(state);
         self.inner.changed.notify_all();
+    }
+
+    /// The same, and whoever carries the pieces learns it. Not for that one
+    /// itself.
+    pub fn end(&self) {
+        self.close();
+        (self.inner.wake)();
     }
 
     /// For whoever carries the pieces: the next one, if one may go now.
@@ -460,7 +468,7 @@ impl<In, Out> Link<In, Out> {
 /// Carry the pieces between two ends in this process until one closes. For
 /// tests, in place of a connection.
 #[doc(hidden)]
-pub fn carry(panel: PanelLink, host: HostLink) {
+pub fn carry<A: Send + 'static, B: Send + 'static>(panel: Link<A, B>, host: Link<B, A>) {
     std::thread::spawn(move || {
         while !panel.is_closed() && !host.is_closed() {
             while let Some((credit, data)) = panel.next_piece() {

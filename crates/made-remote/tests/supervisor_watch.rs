@@ -104,6 +104,7 @@ impl Companion {
                 target: LaunchTarget::OpenCode,
                 rows: 24,
                 cols: 80,
+                chat: false,
             },
         );
         let supervisor = Supervisor::create(

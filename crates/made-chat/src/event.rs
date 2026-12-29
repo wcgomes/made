@@ -1,10 +1,14 @@
 //! What a connection reports.
 
+use std::collections::VecDeque;
+
+use crate::items::images_mut;
 use crate::{
-    AgentOption, Branch, ChatError, Command, ConversationId, FilePath, Item, ItemId, ItemState,
-    OptionKind, OwnFunctions, PointId, Points, Preview, PromptId, Request, RequestId, Rewound,
-    ServerId, Servers, Task, TaskId, Text,
+    AgentOption, Branch, ChatError, Command, ConversationId, FilePath, Image, Item, ItemId,
+    ItemState, Made, OptionKind, OwnFunctions, PointId, Points, Preview, PromptId, Request,
+    RequestId, Rewound, ServerId, Servers, Task, TaskId, Text,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// A connection reports everything as one of these, in the order in which it
@@ -60,7 +64,7 @@ use serde_json::Value;
 ///   run, and after them exactly one [`Event::Rewound`]. When it cannot be read
 ///   again, the history says so in a notice or the connection ends.
 /// - **The end:** `Activity::Ended` is the last event.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Event {
     /// The agent answered and the conversation is open.
     Opened(Opened),
@@ -85,6 +89,14 @@ pub enum Event {
         items: Vec<Item>,
         more: bool,
     },
+    /// The answer to `Action::LookBack`: the items of the main conversation that
+    /// may name a file or have an image, without the rest of them. Oldest
+    /// first; loaded ones may be among them.
+    Earlier {
+        items: VecDeque<Item>,
+        /// Nothing before them was left out.
+        whole: bool,
+    },
     /// Adds an item at the end of its list, or updates the one with its
     /// identifier in its place. An empty text leaves what was received.
     Item(Item),
@@ -96,6 +108,11 @@ pub enum Event {
     ItemState {
         id: ItemId,
         state: ItemState,
+    },
+    /// Tells more of an item of the main conversation.
+    Made {
+        id: ItemId,
+        made: Made,
     },
     Task(Task),
     /// More output of a background command.
@@ -158,12 +175,38 @@ pub enum Event {
 }
 
 impl Event {
+    /// Every image that it holds, in a fixed order, for a sender that has a
+    /// better way for their bytes than text.
+    pub fn images_mut(&mut self) -> Vec<&mut Image> {
+        match self {
+            Self::History { items, .. } | Self::Older { items, .. } => items
+                .iter_mut()
+                .flat_map(|item| images_mut(&mut item.kind))
+                .collect(),
+            Self::Earlier { items, .. } => items
+                .iter_mut()
+                .flat_map(|item| images_mut(&mut item.kind))
+                .collect(),
+            Self::Item(item) => images_mut(&mut item.kind).iter_mut().collect(),
+            Self::Rewound(Rewound {
+                message: Some(message),
+                ..
+            })
+            | Self::Branched(Ok(Branch {
+                message: Some(message),
+                ..
+            })) => message.images.iter_mut().collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Whether it may matter for a tab that is not visible.
     pub fn concerns_hidden_tab(&self) -> bool {
         !matches!(
             self,
             Self::History { .. }
                 | Self::Older { .. }
+                | Self::Earlier { .. }
                 | Self::Item(_)
                 | Self::Append { .. }
                 | Self::ItemState { .. }
@@ -182,7 +225,7 @@ impl Event {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Opened {
     /// `None` while the agent has not named a new conversation.
     pub conversation: Option<ConversationId>,
@@ -193,7 +236,7 @@ pub struct Opened {
 
 /// What the view may offer. What depends on a single thing is a field of that
 /// thing, such as [`Task::can_stop`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
     /// `None` when the agent takes no images.
     pub images: Option<ImageLimits>,
@@ -203,7 +246,7 @@ pub struct Capabilities {
 }
 
 /// Tokens of the model's context, as the agent counts them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextUse {
     pub used: u64,
     pub total: u64,
@@ -214,7 +257,7 @@ pub struct ContextUse {
 }
 
 /// What of the input of the last request the provider had in its cache.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CacheUse {
     pub read: u64,
     pub written: u64,
@@ -237,7 +280,7 @@ impl CacheUse {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextPart {
     pub name: Text,
     pub tokens: u64,
@@ -257,7 +300,7 @@ impl ContextPart {
 }
 
 /// What a conversation cost, as the agent counts it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cost {
     /// In millionths of a US dollar.
     pub millionths: u64,
@@ -276,15 +319,16 @@ impl Cost {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageLimits {
     /// Bytes of one encoded image.
     pub bytes: usize,
     pub per_prompt: usize,
+    #[serde(with = "crate::fixed::list")]
     pub media_types: &'static [&'static str],
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Activity {
     /// Before `Opened`, and while a lost connection is being restored.
     Connecting,
@@ -298,7 +342,7 @@ pub enum Activity {
 }
 
 /// How the last answer ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Outcome {
     /// There was none since the conversation was opened.
     None,

@@ -646,6 +646,7 @@ fn grok_launch_target_is_additive_and_major_stays_one() {
         target: LaunchTarget::Grok,
         rows: 24,
         cols: 80,
+        chat: false,
     })
     .validate()
     .is_ok());
@@ -978,6 +979,7 @@ fn claude_launch_target_is_additive_and_keeps_existing_encodings() {
         target: LaunchTarget::Claude,
         rows: 24,
         cols: 80,
+        chat: false,
     })
     .validate()
     .is_ok());
@@ -3742,12 +3744,40 @@ mod rendered_documents {
             document_image: false,
             link_resolve: false,
             sync: false,
+            chat: 0,
         };
         assert_eq!(built, literal);
         assert_eq!(
             serde_json::to_string(&built).unwrap(),
             serde_json::to_string(&literal).unwrap()
         );
+    }
+
+    #[test]
+    fn the_chat_is_absent_from_an_older_companion_and_from_what_it_is_sent() {
+        let legacy = r#"{"target":"LinuxX64","tmux":false,"opencode":false,"shell_cwd":true,"helper_version":"0.9.1","browser":true}"#;
+        let older: Capabilities = serde_json::from_str(legacy).unwrap();
+        assert_eq!(older.chat, 0);
+        let open = |chat| Operation::Open {
+            directory: path("/work"),
+            target: LaunchTarget::Claude,
+            resume: None,
+            rows: 24,
+            cols: 80,
+            chat,
+        };
+        let plain = serde_json::to_string(&open(false)).unwrap();
+        assert!(!plain.contains("chat"), "{plain}");
+        assert!(serde_json::from_str::<Operation>(&plain).unwrap() == open(false));
+        let wire = serde_json::to_string(&open(true)).unwrap();
+        assert!(serde_json::from_str::<Operation>(&wire).unwrap() == open(true));
+        let piece = Operation::ChatLink {
+            channel: 1,
+            credit: 1,
+            data: Chunk::new(b"private".to_vec()).unwrap(),
+        };
+        assert!(!format!("{piece:?}").contains("private"));
+        assert!(request(piece).validate().is_ok());
     }
 
     #[test]
@@ -4804,6 +4834,7 @@ mod recent_sessions {
             }),
             rows: 24,
             cols: 80,
+            chat: false,
         })
     }
 
@@ -4860,8 +4891,25 @@ mod recent_sessions {
             2,
             BrowseOperation::BrowseSessions {
                 programs: vec![SessionProgram::Claude, SessionProgram::Codex],
+                chats: Vec::new(),
             },
         );
+        let named = browse(
+            &identity,
+            2,
+            BrowseOperation::BrowseSessions {
+                programs: vec![SessionProgram::Codex],
+                chats: vec![(SessionProgram::Codex, "a-1".to_owned())],
+            },
+        );
+        assert!(named.validate_request().is_ok());
+        let wire = serde_json::to_string(&named).unwrap();
+        assert_eq!(
+            serde_json::from_str::<BrowseEnvelope>(&wire).unwrap(),
+            named
+        );
+        // An older companion does not know the field.
+        assert!(!serde_json::to_string(&list).unwrap().contains("chats"));
         let check = browse(
             &identity,
             3,
@@ -4914,11 +4962,16 @@ mod recent_sessions {
             assert!(reply.validate_reply(&list).is_err());
         }
         for programs in [vec![], vec![SessionProgram::Claude, SessionProgram::Claude]] {
-            assert!(
-                browse(&identity, 4, BrowseOperation::BrowseSessions { programs })
-                    .validate_request()
-                    .is_err()
-            );
+            assert!(browse(
+                &identity,
+                4,
+                BrowseOperation::BrowseSessions {
+                    programs,
+                    chats: Vec::new()
+                }
+            )
+            .validate_request()
+            .is_err());
         }
     }
 
@@ -4975,6 +5028,7 @@ mod recent_sessions {
             2,
             BrowseOperation::BrowseSessions {
                 programs: vec![SessionProgram::Claude],
+                chats: Vec::new(),
             },
         );
         let part = |offset, size, done| {

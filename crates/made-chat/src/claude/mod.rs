@@ -7,6 +7,7 @@
 //! - `options`: model, effort, permission mode, commands and skills
 //! - `servers`: the MCP servers
 //! - `transcript`: what was said before, from the stored conversation
+//! - `watch`: reads along while the program's own interface still works
 //!
 //! The program runs with the user's own settings, hooks, skills and sign-in,
 //! none of which Made reads or changes. The arguments below only choose the
@@ -19,13 +20,16 @@ mod servers;
 mod session;
 mod tools;
 mod transcript;
+mod watch;
 
 use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc::Sender;
 
-use crate::{ChatError, Connection, Event, Open, OptionKind, Outlet, Reason, Text, Waker};
+use crate::{ChatError, Connection, Event, Found, Open, OptionKind, Outlet, Reason, Text, Waker};
+
+pub use watch::watch;
 
 /// The oldest version whose messages the connection was made for.
 pub const NEEDED: &str = "2.1.358";
@@ -174,6 +178,19 @@ fn is_supported(version: &str) -> bool {
         Some([parts.next()??, parts.next()??, parts.next()??])
     };
     numbers(version) >= numbers(NEEDED)
+}
+
+/// The files and images in the conversation `open` names, which another process
+/// may work on. `None` where nothing of it is stored.
+pub fn look(open: &Open) -> Option<Found> {
+    let id = open.conversation.as_ref()?.as_str();
+    let data = transcript::data_directory(&open.environment)?;
+    let id = Some(id).filter(|id| transcript::is_plain(id))?;
+    let files = transcript::Files::find(&data, &open.folder, id)?;
+    let since = files.interface_since(id);
+    let runs = since.is_some_and(|since| !files.background(since).is_empty());
+    let found = files.found(None)?;
+    Some(Found { runs, ..found })
 }
 
 #[cfg(test)]

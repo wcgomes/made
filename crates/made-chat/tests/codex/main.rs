@@ -58,6 +58,29 @@ fn reply(question: &str, selected: Option<&str>, written: Option<&str>) -> Reply
     }
 }
 
+#[test]
+fn an_answer_that_was_stopped_before_is_known_as_stopped() {
+    let said = |status| {
+        json!({ "id": "t1", "status": status,
+            "items": [message("a1", "I run the tests now.")] })
+    };
+    for (status, last) in [
+        ("interrupted", Outcome::Stopped),
+        ("completed", Outcome::None),
+    ] {
+        let (mut chat, page) = Chat::resuming(|_| {});
+        let next = chat.conversation.enqueue(made_chat::Prompt {
+            text: "Next".into(),
+            ..Default::default()
+        });
+        chat.answer(&page, json!({ "data": [said(status)] }));
+        chat.idle(last);
+        let queued = chat.conversation.queue().iter().map(|one| one.id());
+        assert_eq!(queued.collect::<Vec<_>>(), [next]);
+        assert!(chat.conversation.next_prompt().is_some(), "it is sent");
+    }
+}
+
 fn offered(chat: &Chat) -> Vec<String> {
     chat.conversation.requests()[0]
         .choices()
@@ -313,6 +336,29 @@ fn a_stored_conversation_opens_in_pages() {
     let history = position(&chat, |event| matches!(event, Event::History { .. }));
     let task = position(&chat, |event| matches!(event, Event::Task(_)));
     assert!(loading < history && history < task);
+
+    // What is before is looked through without loading it, also in parts.
+    let action = chat.conversation.look_back().unwrap();
+    chat.act(action);
+    let page = chat.expect("thread/turns/list");
+    assert_eq!(page["params"]["cursor"], "older-1");
+    chat.answer(&page, json!({ "data": [], "filler": "x".repeat(9 << 20) }));
+    let smaller = chat.expect("thread/turns/list");
+    assert!(smaller["params"]["limit"].as_u64() < page["params"]["limit"].as_u64());
+    let text_of = |id: &str, text: &str| turn(id, "completed", json!([message("x", text)]));
+    chat.answer(
+        &smaller,
+        json!({ "data": [text_of("t0", "Nothing")], "nextCursor": "older-0" }),
+    );
+    let last = chat.expect("thread/turns/list");
+    assert_eq!(last["params"]["cursor"], "older-0");
+    chat.answer(
+        &last,
+        json!({ "data": [text_of("t", "[page](page.html)")], "nextCursor": null }),
+    );
+    chat.until(|chat| {
+        matches!(chat.earlier(), made_chat::Earlier::Found { items, whole: true } if items.len() == 1)
+    });
 
     // Older ones, and a page that is too large comes in parts.
     let action = chat.conversation.load_older(None).unwrap();
@@ -1226,6 +1272,30 @@ fn a_subagent_has_its_own_conversation_and_goes_on_as_another_task() {
     chat.choose("allow");
     assert_eq!(chat.hear()["id"], 8);
 
+    // Codex says of each whether the user may write to it.
+    assert!(!chat.conversation.task(&task).unwrap().takes_messages);
+    chat.act(Action::Follow {
+        task: task.clone(),
+        open: true,
+    });
+    let asked = chat.expect("thread/read");
+    assert_eq!(asked["params"]["threadId"], "agent-1");
+    chat.answer(
+        &asked,
+        json!({ "thread": { "id": "agent-1", "canAcceptDirectInput": true } }),
+    );
+    chat.until(|chat| chat.task(&task).unwrap().takes_messages);
+    let action = chat.conversation.tell(&task, text_prompt("Look there"));
+    chat.act(action.unwrap());
+    let asked = chat.expect("turn/steer");
+    assert_eq!(asked["params"]["threadId"], "agent-1");
+    assert_eq!(asked["params"]["expectedTurnId"], "x1");
+    let before = chat.conversation.items(Some(&task)).len();
+    let main = chat.conversation.items(None).len();
+    chat.answer(&asked, json!({ "turnId": "x1" }));
+    chat.until(|chat| chat.items(Some(&task)).len() == before + 1 && chat.told(&task).count() == 0);
+    assert_eq!(chat.conversation.items(None).len(), main);
+
     let stop = chat.conversation.stop_task(&task).unwrap();
     chat.act(stop);
     let asked = chat.expect("turn/interrupt");
@@ -1847,4 +1917,39 @@ fn no_content_reaches_debug_or_errors() {
     let error = chat.ended();
     let shown = format!("{:?} {:?} {error} {error:?}", chat.seen, chat.conversation);
     assert!(!shown.contains(MARK), "{shown}");
+}
+
+#[test]
+fn an_answer_tells_what_wrote_it_and_a_tool_alone_no_speed() {
+    let mut chat = Chat::new();
+    let usage = json!({ "tokenUsage": { "last": { "outputTokens": 12, "totalTokens": 20 },
+        "total": { "totalTokens": 20 } } });
+    chat.say("turn/started", json!({ "turn": { "id": "turn-1" } }));
+    let command = |status: &str| {
+        json!({ "item": { "type": "commandExecution", "id": "c", "command": "ls",
+        "commandActions": [], "cwd": "/", "status": status } })
+    };
+    chat.say("item/started", command("inProgress"));
+    chat.say("item/completed", command("completed"));
+    chat.say("thread/tokenUsage/updated", usage.clone());
+    let text = json!({ "item": { "type": "agentMessage", "id": "a", "text": "Done" } });
+    chat.say("item/started", text.clone());
+    chat.say("item/completed", text);
+    chat.say("thread/tokenUsage/updated", usage);
+    chat.until(|chat| {
+        chat.items(None)
+            .iter()
+            .filter(|item| item.made.is_some())
+            .count()
+            == 2
+    });
+    let made: Vec<_> = chat
+        .conversation
+        .items(None)
+        .iter()
+        .filter_map(|item| item.made.clone())
+        .collect();
+    assert!(made.iter().all(|made| made.model.is_some()));
+    assert_eq!(made[0].written, None);
+    assert_eq!(made[1].written.unwrap().0, 12);
 }

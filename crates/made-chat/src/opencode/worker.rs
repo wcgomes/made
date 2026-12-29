@@ -2,7 +2,7 @@
 //! state, and doing so again after the connection was lost.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,8 @@ use super::rewind::{own, Rewinding};
 use super::service::Finder;
 use super::settings::{InUse, Offer};
 use super::{stream, Instruction, Pending};
+use crate::look::{Finds, Found};
+use crate::process::start;
 use crate::watch::Watch;
 use crate::{
     Action, Activity, AnswerText, Capabilities, ChatError, ContextUse, Event, FilePath,
@@ -41,6 +43,8 @@ const MODEL_PARTS: [&str; 11] = [
 
 /// Messages of a page. A page that is too large is asked for again with fewer.
 const PAGE: [usize; 3] = [50, 10, 1];
+/// Pages that are looked through for files and images.
+const LOOK_BACK: usize = 400;
 /// Pages that are read to find where a lost connection left off. After more,
 /// the conversation is loaded anew.
 const GAP: usize = 4;
@@ -674,30 +678,24 @@ impl Worker {
 
     /// One page, oldest message first.
     pub(super) fn page(&self, session: &str, cursor: Option<&str>) -> Step<Page> {
-        let mut sizes = PAGE.iter();
-        let mut size = sizes.next().copied().unwrap_or(1);
-        loop {
-            let mut path = Self::session_path(session, &format!("/message?limit={size}"));
-            match cursor {
-                Some(cursor) => path.push_str(&format!("&cursor={}", escape(cursor))),
-                None => path.push_str("&order=desc"),
-            }
-            let mut answer = match (self.client()?.get(&path), sizes.next()) {
-                (Err(HttpError::TooLarge), Some(fewer)) => {
-                    size = *fewer;
-                    continue;
-                }
-                (answer, _) => answer?,
-            };
-            let mut messages = match answer["data"].take() {
-                Value::Array(messages) => messages,
-                _ => return Err(Halt::End(Reason::Protocol.into())),
-            };
-            let older = str_of(&answer["cursor"], "next")
-                .filter(|_| messages.len() >= size)
-                .map(str::to_owned);
-            messages.reverse();
-            return Ok(Page { messages, older });
+        page_of(self.client()?, session, cursor)
+    }
+
+    /// Looks for files and images before the loaded messages, on a thread of
+    /// its own: there may be many.
+    pub(super) fn look_back(&mut self) {
+        let session = self.session.clone().unwrap_or_default();
+        let cursor = self.talks.get(&session).and_then(|talk| talk.older.clone());
+        let (Some(client), Some(cursor)) = (self.client.clone(), cursor) else {
+            return self.emit(Finds::default().event(false));
+        };
+        let (folder, outlet) = (self.folder.clone(), self.outlet.clone());
+        let started = start("made-chat", move || {
+            let found = found_from(&client, &session, Some(cursor), None, &folder);
+            outlet.send(found.event());
+        });
+        if started.is_err() {
+            self.emit(Finds::default().event(false));
         }
     }
 
@@ -880,6 +878,12 @@ impl Worker {
             }
             let task = talk.task.clone();
             let mut items = content::items(message, &self.folder);
+            if kind == "assistant" && task.is_none() && !message["time"]["completed"].is_null() {
+                let made = content::made(message, self.offer.told(&message["model"]));
+                if let Some(item) = items.last_mut() {
+                    item.made = Some(made);
+                }
+            }
             if let (Some(typed), Some(item)) = (self.typed.get(id), items.first_mut()) {
                 item.kind = ItemKind::User(typed.clone());
             }
@@ -1019,6 +1023,8 @@ impl Worker {
             task.ended = task.ended.or(known.ended);
         }
         task.can_stop = task.state == TaskState::Running;
+        // A subagent has a session of its own, which goes on with a message.
+        task.takes_messages = task.kind == TaskKind::Subagent;
         if known.is_none_or(|known| known.task != task) {
             let read = known.map_or(0, |known| known.read);
             self.emit(Event::Task(task.clone()));
@@ -1212,4 +1218,64 @@ fn put_result(task: &mut Task, text: &Text) {
             task.output = text.as_str().into();
         }
     }
+}
+
+fn page_of(client: &Client, session: &str, cursor: Option<&str>) -> Step<Page> {
+    let mut sizes = PAGE.iter();
+    let mut size = sizes.next().copied().unwrap_or(1);
+    loop {
+        let mut path = Worker::session_path(session, &format!("/message?limit={size}"));
+        match cursor {
+            Some(cursor) => path.push_str(&format!("&cursor={}", escape(cursor))),
+            None => path.push_str("&order=desc"),
+        }
+        let mut answer = match (client.get(&path), sizes.next()) {
+            (Err(HttpError::TooLarge), Some(fewer)) => {
+                size = *fewer;
+                continue;
+            }
+            (answer, _) => answer?,
+        };
+        let mut messages = match answer["data"].take() {
+            Value::Array(messages) => messages,
+            _ => return Err(Halt::End(Reason::Protocol.into())),
+        };
+        let older = str_of(&answer["cursor"], "next")
+            .filter(|_| messages.len() >= size)
+            .map(str::to_owned);
+        messages.reverse();
+        return Ok(Page { messages, older });
+    }
+}
+
+/// The files and images in the messages before `cursor`, or in all of them.
+/// What comes from the message `reverted` on was taken back.
+pub(super) fn found_from(
+    client: &Client,
+    session: &str,
+    mut cursor: Option<String>,
+    mut reverted: Option<&str>,
+    folder: &Path,
+) -> Found {
+    let mut finds = Finds::default();
+    for _ in 0..LOOK_BACK {
+        let Ok(mut page) = page_of(client, session, cursor.as_deref()) else {
+            break;
+        };
+        if let Some(first) = reverted {
+            let at = page.messages.iter().position(|one| one["id"] == first);
+            page.messages.truncate(at.unwrap_or(0));
+            reverted = reverted.filter(|_| at.is_none());
+        }
+        let items = page.messages.iter();
+        let items = items.flat_map(|message| content::items(message, folder));
+        if !finds.take(items.collect()) {
+            break;
+        }
+        cursor = page.older;
+        if cursor.is_none() {
+            return finds.found(true);
+        }
+    }
+    finds.found(false)
 }

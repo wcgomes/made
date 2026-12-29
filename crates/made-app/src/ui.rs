@@ -3832,7 +3832,7 @@ pub(crate) fn tab_brand(workbench: &Workbench) -> Option<(IntegrationRef, Presen
             .presentation_of(index)
             .map(|presentation| (list[index], presentation))
     });
-    if workbench.is_remote() {
+    if workbench.is_remote() && !workbench.is_outside_terminal() {
         // BEGIN remote-path (AIA-02)
         return remote_tab_brand(workbench, list, generic);
         // END remote-path
@@ -3950,7 +3950,7 @@ fn tab_programs(workbench: &Workbench) -> Vec<(IntegrationRef, Presentation)> {
     let mut found: Vec<_> = (0..list.len())
         .filter_map(|index| Some((list[index], workbench.presentation_of(index)?)))
         .collect();
-    if workbench.is_remote() {
+    if workbench.is_remote() && !workbench.is_outside_terminal() {
         for (entry, presentation) in remote_tab_programs(workbench) {
             if !found.iter().any(|(known, _)| *known == entry) {
                 found.push((entry, presentation));
@@ -5066,6 +5066,12 @@ pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui, chrome: &ChromeLayout)
     if let Some(id) = frame.close {
         model.close_workspace(id);
     }
+    let closing = model.close_question().and_then(|id| {
+        let index = model.tab_strip_slot(id)?;
+        let close = tab_slot_close_id(&model.tab_slots()[index]);
+        ui.ctx().read_response(close).map(|response| response.rect)
+    });
+    crate::close_question_ui::show(model, ui.ctx(), closing);
     if let Some(notice) = model.remote_close_notice() {
         // A floating notice in the window's bottom-left corner, never a label
         // in the strip's layout flow.
@@ -7871,10 +7877,12 @@ impl Workbench {
             .filter(|field| ui.memory(|memory| memory.has_focus(*field)));
         let terminal_error = self.terminal_error.clone();
         let tab_card = self.tab_card();
-        let other_content = self.other_content_ui(&mut body_ui, body_rect);
+        let server_card = self.server_card_shows();
+        let other_content = !server_card && self.other_content_ui(&mut body_ui, body_rect);
+        self.take_panel_keys(ui);
         let mut terminal = self.terminal.take();
-        // A panel of the chat may have the place of the controls too.
-        let covered = other_content && self.chat_is_filled();
+        // A panel of artifacts may have the place of the controls too.
+        let covered = self.chat_is_filled();
         let browser_button = self.browser_button_rect(card_rect).filter(|_| !covered);
         let desktop_button = self
             .desktop_button_rect(card_rect, browser_button)
@@ -7887,18 +7895,20 @@ impl Workbench {
             terminal.set_pointer_exclusion(if covered {
                 Some(body_rect)
             } else {
-                let controls = [browser_button, desktop_button, mode_switch];
+                let artifacts = self.artifacts_rect(ui, card_rect);
+                let panel = self.panel_over_terminal();
+                let controls = [
+                    browser_button,
+                    desktop_button,
+                    mode_switch,
+                    artifacts,
+                    panel,
+                ];
                 controls.into_iter().flatten().reduce(egui::Rect::union)
             });
         }
         let mut output = TerminalUiOutput::default();
-        if self.is_remote()
-            && (self.remote_needs_consent()
-                || self.remote_needs_update()
-                || self.remote_needs_host_approval()
-                || self.remote_auth().is_some()
-                || self.remote_can_reconnect())
-        {
+        if server_card {
             remote_open_card(&mut body_ui, layout, self);
         } else if other_content {
             // The conversation, or the terminal that ended, is there already.
@@ -7936,6 +7946,9 @@ impl Workbench {
         self.terminal = terminal;
 
         self.switch_motion_ui(ui, body_rect, layout.card_radius);
+        if !other_content {
+            self.panel_over_terminal_ui(ui, body_rect);
+        }
         if !covered {
             self.artifacts_button_ui(ui, card_rect);
         }

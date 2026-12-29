@@ -298,6 +298,10 @@ impl TabState for ClaudeTabState {
         self.tab()?.latest_dot().filter(|dot| *dot < dots)
     }
 
+    fn stopped_by_error(&self) -> bool {
+        self.tab().is_some_and(ClaudeTab::stopped_by_error)
+    }
+
     fn row(&self, remote: bool) -> Option<RowReport> {
         Some(self.diagnostics(remote).into())
     }

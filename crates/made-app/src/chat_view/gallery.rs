@@ -1,8 +1,9 @@
 //! The images, pages and files that the agent made or showed, in a panel over
 //! the conversation, and the control that opens it.
 //!
-//! They come from the loaded items alone. No folder is searched, nothing is
-//! kept on disk, and no thumbnail is read while the panel is closed.
+//! They come from the loaded items and from what the connection found before
+//! those. No folder is searched, nothing is kept on disk, and no thumbnail is
+//! read while the panel is closed.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -14,16 +15,16 @@ use eframe::egui::{
     self, Color32, CornerRadius, Id, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder,
 };
 use made_chat::{
-    Activity, Conversation, Image, ImageSource, Item, ItemId, ItemKind, ItemState, Older, TaskId,
-    TaskState,
+    Activity, Conversation, Earlier, Image, ImageSource, Item, ItemId, ItemKind, ItemState, Older,
+    TaskId, TaskState,
 };
 
 use super::escape::one_line;
-use super::files::{things_of, FileLook, Thing, Watch};
+use super::files::{things_of, Thing, Watch};
 use super::images::Look;
 use super::item::{
     faint_icon, file_name, image_name, near, page_words, paint_dashed, row_button, two_lines_in,
-    Cx, GONE,
+    Cx, REFUSED,
 };
 use super::kit::{self, icon_button};
 use super::search::show_older;
@@ -148,6 +149,8 @@ pub(super) enum Wish {
 #[derive(Default)]
 pub(super) struct Gallery {
     main: Scope,
+    /// Of the items that are not loaded.
+    earlier: Scope,
     tasks: HashMap<TaskId, Scope>,
     /// Newest first.
     list: Vec<Artifact>,
@@ -182,9 +185,17 @@ impl Gallery {
     }
 
     /// Takes what is new in the conversation, once a frame.
-    pub(super) fn update(&mut self, cx: &Cx<'_>) {
+    pub(super) fn update(&mut self, cx: &mut Cx<'_>) {
         let conversation = cx.conversation;
         let mut changed = self.main.update(conversation.items(None), cx);
+        match conversation.earlier() {
+            Earlier::Unasked if conversation.older(None) != Older::No => {
+                cx.intents.push(ChatIntent::LookBack);
+            }
+            Earlier::Found { items, .. } => changed |= self.earlier.update(items, cx),
+            // Until the answer is here, what was found stays.
+            _ => {}
+        }
         let tasks = conversation.tasks();
         for task in tasks {
             if !self.tasks.contains_key(&task.id) {
@@ -209,7 +220,16 @@ impl Gallery {
         let mut found: Vec<Found<'_>> = Vec::new();
         // Where the subagents were started.
         let mut calls: HashMap<&TaskId, usize> = HashMap::new();
+        if let Earlier::Found { items, .. } = conversation.earlier() {
+            let away = |item: &&Item| conversation.item(&item.id).is_none();
+            for (index, item) in items.iter().filter(away).enumerate() {
+                for thing in self.earlier.things.get(&item.id).into_iter().flatten() {
+                    found.push(((0, index), None, &item.id, thing));
+                }
+            }
+        }
         for (index, item) in conversation.items(None).iter().enumerate() {
+            let index = index + 1;
             if let ItemKind::Tool(tool) = &item.kind {
                 if let Some(task) = &tool.task {
                     calls.insert(task, index);
@@ -400,9 +420,15 @@ impl Gallery {
     }
 
     fn foot(&self, cx: &Cx<'_>) -> f32 {
-        match cx.conversation.older(None) {
-            Older::No => 0.0,
-            _ => FOOT,
+        let conversation = cx.conversation;
+        let all_known = match conversation.earlier() {
+            Earlier::Unasked | Earlier::Looking => true,
+            Earlier::Found { whole, .. } => *whole,
+        };
+        if all_known || conversation.older(None) == Older::No {
+            0.0
+        } else {
+            FOOT
         }
     }
 
@@ -589,10 +615,11 @@ fn show_image(ui: &mut Ui, image: &Image, rect: Rect, id: Id, cx: &mut Cx<'_>) -
     let radius = CornerRadius::same(12);
     let name = image_name(image).unwrap_or_else(|| "Image".to_owned());
     let mut look = cx.image(&image.source, true);
-    let gone = match &image.source {
-        ImageSource::File(path) => cx.files.look(path, cx.now) == FileLook::Gone,
-        _ => false,
+    let missing = match &image.source {
+        ImageSource::File(path) => cx.files.look(path, cx.now).missing(),
+        _ => None,
     };
+    let gone = missing.is_some();
     if gone {
         look = Look::Missing;
     }
@@ -635,7 +662,7 @@ fn show_image(ui: &mut Ui, image: &Image, rect: Rect, id: Id, cx: &mut Cx<'_>) -
                 LineIcon::Image,
                 theme::TEXT_DISABLED,
             );
-            let why = if gone { GONE } else { "Cannot be shown" };
+            let why = missing.unwrap_or(REFUSED);
             words(ui, why, theme::WARNING);
         }
         Look::Unasked => {
@@ -660,7 +687,11 @@ fn show_image(ui: &mut Ui, image: &Image, rect: Rect, id: Id, cx: &mut Cx<'_>) -
         Look::Shown(..) => Some((LineIcon::Expand, "Enlarge")),
     };
     let side = egui::Vec2::splat(34.0);
-    let shift = if opens.is_some() { 21.0 } else { 0.0 };
+    let shift = if opens.is_some() && cx.places {
+        21.0
+    } else {
+        0.0
+    };
     let first = Rect::from_center_size(place.center() - egui::vec2(shift, 0.0), side);
     let second = Rect::from_center_size(place.center() + egui::vec2(shift, 0.0), side);
     let ground = ui.interact(
@@ -674,8 +705,12 @@ fn show_image(ui: &mut Ui, image: &Image, rect: Rect, id: Id, cx: &mut Cx<'_>) -
         (icon, does, response, pressed)
     });
     let show = format!("Show {name} in chat");
-    let (go, goes) = row_button(ui, second, id.with("place"), &show, cx);
-    let held = go.has_focus() || open.as_ref().is_some_and(|open| open.2.has_focus());
+    let go = cx
+        .places
+        .then(|| row_button(ui, second, id.with("place"), &show, cx));
+    let goes = go.as_ref().is_some_and(|(_, pressed)| *pressed);
+    let held = go.as_ref().is_some_and(|(go, _)| go.has_focus())
+        || open.as_ref().is_some_and(|open| open.2.has_focus());
     let lit = held || ui.rect_contains_pointer(place);
     let line = if lit {
         Stroke::new(2.0, theme::ACCENT)
@@ -725,10 +760,12 @@ fn show_image(ui: &mut Ui, image: &Image, rect: Rect, id: Id, cx: &mut Cx<'_>) -
         response.on_hover_text(does);
         opened = pressed || (ground.clicked() && !goes);
     }
-    if lit {
-        button(ui, second, LineIcon::Place, &go);
+    if let Some((go, _)) = go {
+        if lit {
+            button(ui, second, LineIcon::Place, &go);
+        }
+        go.on_hover_text("Show in chat");
     }
-    go.on_hover_text("Show in chat");
     if opened {
         cx.intents.push(match &image.source {
             ImageSource::Remote(address) if look == Look::Unasked => {
@@ -766,7 +803,8 @@ fn show_file(
 ) -> bool {
     let name = file_name(path);
     let look = cx.files.look(path, cx.now);
-    let gone = look == FileLook::Gone;
+    let missing = look.missing();
+    let gone = missing.is_some();
     let icon = egui::pos2(rect.left() + 23.0, rect.center().y);
     if gone {
         paint_dashed(ui, rect);
@@ -778,8 +816,16 @@ fn show_file(
     }
     let side = egui::Vec2::splat(32.0);
     let last = Rect::from_center_size(egui::pos2(rect.right() - 24.0, rect.center().y), side);
-    let place = last.translate(egui::vec2(-40.0, 0.0));
-    let mut end = last.left();
+    let place = if cx.places {
+        last.translate(egui::vec2(-40.0, 0.0))
+    } else {
+        last
+    };
+    let mut end = if cx.places {
+        last.left()
+    } else {
+        rect.right() - 8.0
+    };
     if !gone && cx.browser {
         end = place.left();
         let open = format!("Open {name} beside the chat");
@@ -798,12 +844,12 @@ fn show_file(
         }
     }
     let show = format!("Show {name} in chat");
-    let go = icon_button(ui, last, id.with("place"), LineIcon::Place, &show, cx);
+    let go = cx.places && icon_button(ui, last, id.with("place"), LineIcon::Place, &show, cx);
     let left = egui::pos2(rect.left() + 46.0, rect.center().y);
     let room = end - 4.0 - left.x;
     let failed = cx.pages.get(path).copied();
-    let (below, colors) = match (gone, failed) {
-        (true, _) => (GONE.to_owned(), [theme::TEXT_SECONDARY, theme::WARNING]),
+    let (below, colors) = match (missing, failed) {
+        (Some(why), _) => (why.to_owned(), [theme::TEXT_SECONDARY, theme::WARNING]),
         (_, Some(why)) => (why.to_owned(), [theme::TEXT_PRIMARY, theme::WARNING]),
         _ => (
             page_words(kind, look),

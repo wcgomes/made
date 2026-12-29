@@ -9,8 +9,9 @@ use serde_json::{Map, Value};
 use super::settings;
 use crate::{
     AnswerText, Diff, FileChange, FileChangeKind, FilePath, Image, ImageSource, Item, ItemId,
-    ItemKind, ItemState, Mention, Notice, NoticeKind, Question, QuestionOption, QuestionRecord,
-    Reply, TaskId, TaskKind, Text, Thinking, Tool, ToolUse, Unknown, UserMessage, Written,
+    ItemKind, ItemState, Made, Mention, Notice, NoticeKind, Question, QuestionOption,
+    QuestionRecord, Reply, TaskId, TaskKind, Text, Thinking, Tool, ToolUse, Unknown, UserMessage,
+    Written,
 };
 
 pub(super) fn answer_id(message: &str, ordinal: u64) -> ItemId {
@@ -78,6 +79,24 @@ pub(super) fn items(message: &Value, folder: &Path) -> Vec<Item> {
         };
     }
     items
+}
+
+/// What answered a message of the agent, with the names that the service has.
+/// The service tells when the last word came, apart from the end of the tools.
+pub(super) fn made(message: &Value, told: (Option<Text>, Option<Text>)) -> Made {
+    let (tokens, time) = (&message["tokens"], &message["time"]);
+    let tokens = [&tokens["output"], &tokens["reasoning"]];
+    let count = tokens.iter().filter_map(|count| count.as_u64()).sum();
+    let took = time["streamed"].as_u64().zip(time["created"].as_u64());
+    let took = took.and_then(|(end, start)| end.checked_sub(start));
+    let (model, effort) = told;
+    Made {
+        model,
+        effort,
+        written: took
+            .filter(|took| *took > 0 && count > 0)
+            .map(|took| (count, Duration::from_millis(took))),
+    }
 }
 
 fn made_of(message: &Value, folder: &Path) -> Vec<Item> {

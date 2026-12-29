@@ -326,22 +326,37 @@ fn start_planned(
     modes: TabModes,
     prepared_at: Instant,
 ) -> Workbench {
-    let is_branch = resume
-        .as_ref()
-        .is_some_and(|resume| modes.is_arriving(&(resume.program, resume.id.clone())));
-    // Without an answer yet there is no chat for this program.
-    let mode = match modes.next() {
-        _ if is_branch => TabMode::Chat,
-        next => next.unwrap_or(TabMode::Terminal),
-    };
+    let mode = mode_for(&modes, resume.as_ref());
     Workbench::start_in_mode(integrations, plan, target, resume, modes, mode, prepared_at)
+}
+
+/// Where an agent starts.
+enum LaunchPlace {
+    Here(LaunchPlan),
+    OnServer {
+        target: TerminalTarget,
+        directory: RemotePath,
+        /// The folder is gone, and the home folder takes its place.
+        missing: Option<Option<RemotePath>>,
+    },
+}
+
+/// The mode in which an agent opens, for a stored session when there is one.
+fn mode_for(modes: &TabModes, resume: Option<&ResumeSession>) -> TabMode {
+    let is_branch =
+        resume.is_some_and(|resume| modes.is_arriving(&(resume.program, resume.id.clone())));
+    if is_branch {
+        return TabMode::Chat;
+    }
+    // Without an answer yet there is no chat for this program.
+    modes.next().unwrap_or(TabMode::Terminal)
 }
 
 /// A launch of an agent that waits for the choice between the terminal and the
 /// chat. Nothing else has changed for it.
 struct ModeQuestion {
     tui: IntegrationRef,
-    plan: LaunchPlan,
+    place: LaunchPlace,
     resume: Option<ResumeSession>,
     group_origin: Option<TabMember>,
 }
@@ -394,12 +409,29 @@ fn load_ssh_registry() -> Result<ServerRegistry<PrivateMetadataStorage>, String>
     })
 }
 
+/// The answer to closing a tab whose agent works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseAnswer {
+    /// The tab goes and the agent works on.
+    KeepRunning,
+    Stop,
+    Cancel,
+}
+
+/// How long an agent in the background is at rest before its tab ends.
+const BACKGROUND_REST: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The app model for one process.
 pub struct AppModel {
     /// Wakes the window from the app's workers; bound by the first pass.
     wake: AppWake,
     launch: WorkspaceLaunch,
     workspaces: Vec<(WorkspaceId, Workbench)>,
+    /// Those of [`Self::workspaces`] whose tab was closed while their agent
+    /// works on, with the time since when it rests. They are not in the strip.
+    background: Vec<(WorkspaceId, Option<Instant>)>,
+    /// The tab whose closing waits for the user's answer.
+    closing: Option<WorkspaceId>,
     /// Strip order and groups of the open workspaces; `workspaces` keeps
     /// creation order.
     tab_strip: TabStrip,
@@ -619,6 +651,8 @@ impl AppModel {
             wake,
             launch,
             workspaces: Vec::new(),
+            background: Vec::new(),
+            closing: None,
             tab_strip: TabStrip::default(),
             group_origin: None,
             chrome_family: PlatformFamily::current(),
@@ -768,6 +802,11 @@ impl AppModel {
         self.tab_strip.slots()
     }
 
+    /// The place of workspace `id` in the strip.
+    pub(crate) fn tab_strip_slot(&self, id: WorkspaceId) -> Option<usize> {
+        self.tab_strip.slot_of_workspace(id)
+    }
+
     /// Move the tab at `slot` before the tab at `before` (`tab_slots().len()`
     /// for the end). Presentation only: no workspace or selection changes.
     pub fn reorder_tab(&mut self, slot: usize, before: usize) -> bool {
@@ -810,6 +849,9 @@ impl AppModel {
     pub fn sync_file_tab_members(&mut self) {
         let ids: Vec<WorkspaceId> = self.workspace_ids().collect();
         for id in ids {
+            if self.background.iter().any(|(hidden, _)| *hidden == id) {
+                continue;
+            }
             let has_file = self
                 .workspace(id)
                 .is_some_and(|workbench| workbench.file_tab_member().is_some());
@@ -956,6 +998,9 @@ impl AppModel {
                 directory,
             );
             self.group_origin = None;
+            if let Some(question) = self.mode_question.as_mut() {
+                question.group_origin = Some(member);
+            }
             return started;
         }
         let path = workbench
@@ -2018,7 +2063,7 @@ impl AppModel {
         if can_chat && self.modes.next().is_none() {
             self.mode_question = Some(ModeQuestion {
                 tui,
-                plan,
+                place: LaunchPlace::Here(plan),
                 resume,
                 group_origin: None,
             });
@@ -2049,9 +2094,20 @@ impl AppModel {
             return;
         }
         let mut tabs = self.workspaces.iter_mut();
-        let Some((session, folder)) = tabs.find_map(|(_, tab)| tab.take_branch()) else {
+        let branch = tabs.find_map(|(_, tab)| Some((tab.take_branch()?, tab.remote_authority())));
+        let Some(((session, folder), server)) = branch else {
             return;
         };
+        if let Some(server) = server {
+            let folder = folder.to_str().and_then(|path| RemotePath::new(path).ok());
+            let started = folder
+                .ok_or_else(|| "The folder of the branch is not known.".to_owned())
+                .and_then(|folder| self.begin_remote_session_in(server, session, folder));
+            if let (Err(error), Some(workbench)) = (started, self.workbench_mut()) {
+                workbench.set_notice(error);
+            }
+            return;
+        }
         let Some(tui) = self.session_integration(session.program) else {
             return;
         };
@@ -2083,8 +2139,36 @@ impl AppModel {
         if let Err(note) = self.modes.choose(mode) {
             self.record_update_note(crate::diagnostics::LogLevel::Warn, note);
         }
-        self.start_tui_plan(question.tui, question.plan, question.resume);
-        self.group_origin = question.group_origin;
+        match question.place {
+            LaunchPlace::Here(plan) => {
+                self.start_tui_plan(question.tui, plan, question.resume);
+                self.group_origin = question.group_origin;
+            }
+            LaunchPlace::OnServer {
+                target,
+                directory,
+                missing,
+            } => {
+                self.group_origin = question.group_origin;
+                let started = self.start_remote_launch(target, directory, question.resume);
+                self.group_origin = None;
+                match (started, missing) {
+                    (Err(error), _) => {
+                        if let Some(screen) = self.screen.as_mut() {
+                            screen.launch_error = Some(error);
+                        } else if let Some(workbench) = self.workbench_mut() {
+                            workbench.set_notice(error);
+                        }
+                    }
+                    (Ok(()), Some(home)) => {
+                        if let Some(workbench) = self.workbench_mut() {
+                            workbench.mark_remote_folder_missing(home);
+                        }
+                    }
+                    (Ok(()), None) => {}
+                }
+            }
+        }
     }
 
     /// Share the choice of the mode and the trusted folders. The default opens
@@ -2191,12 +2275,41 @@ impl AppModel {
         self.begin_remote_launch(target, directory, None)
     }
 
+    /// Start the target, or first ask as [`Self::begin_tui_plan`] does.
     fn begin_remote_launch(
         &mut self,
         target: TerminalTarget,
-        directory: made_remote::protocol::RemotePath,
+        directory: RemotePath,
         resume: Option<ResumeSession>,
     ) -> Result<(), String> {
+        let tui = target
+            .agent()
+            .and_then(|program| self.session_integration(program));
+        let outside = resume.as_ref().is_some_and(ResumeSession::needs_interface);
+        let asks =
+            |tui: &IntegrationRef| tui.chat().is_some() && !outside && self.modes.next().is_none();
+        if let Some(tui) = tui.filter(asks) {
+            self.launch_snapshot(target)?;
+            self.mode_question = Some(ModeQuestion {
+                tui,
+                place: LaunchPlace::OnServer {
+                    target,
+                    directory,
+                    missing: None,
+                },
+                resume,
+                group_origin: None,
+            });
+            return Ok(());
+        }
+        self.start_remote_launch(target, directory, resume)
+    }
+
+    /// The saved server of `target`, when it can start there.
+    fn launch_snapshot(
+        &self,
+        target: TerminalTarget,
+    ) -> Result<crate::ssh_servers::ServerSnapshot, String> {
         let Some(authority) = target.authority() else {
             return Err("Choose a saved server for an SSH launch.".to_owned());
         };
@@ -2217,12 +2330,28 @@ impl AppModel {
                 "{label} was not detected on that server. Nothing was started locally."
             ));
         }
+        Ok(snapshot)
+    }
+
+    fn start_remote_launch(
+        &mut self,
+        target: TerminalTarget,
+        directory: RemotePath,
+        resume: Option<ResumeSession>,
+    ) -> Result<(), String> {
+        let snapshot = self.launch_snapshot(target)?;
+        let modes = self.modes.on(target.authority());
+        let mode = mode_for(&modes, resume.as_ref());
         let workbench = Workbench::start_remote_in(
             self.integrations,
             snapshot,
             directory,
             target,
-            resume,
+            crate::workbench::RemoteStart {
+                resume,
+                modes,
+                mode,
+            },
             Instant::now(),
         )?;
         let source = self.launch.source();
@@ -2263,6 +2392,7 @@ impl AppModel {
         if self.workspace(id).is_none() {
             return false;
         }
+        self.bring_back(id);
         // Every selection path keeps a group's selected member focused.
         let member = self.restored_member(id);
         self.tab_strip.focus(member);
@@ -2346,9 +2476,9 @@ impl AppModel {
         let Some(workbench) = self.workspace_mut(id) else {
             return false;
         };
-        if workbench.asks_before_close() {
-            workbench.ask_before_close();
-            self.switch_workspace(id);
+        workbench.forget_leaving();
+        if workbench.works() {
+            self.closing = Some(id);
             return false;
         }
         if workbench.has_unsaved_edits() {
@@ -2359,21 +2489,102 @@ impl AppModel {
         self.force_close_workspace(id)
     }
 
+    /// The tab whose closing waits for an answer, because its agent works.
+    pub fn close_question(&self) -> Option<WorkspaceId> {
+        self.closing.filter(|id| self.workspace(*id).is_some())
+    }
+
+    /// Answer [`Self::close_question`].
+    pub fn answer_close(&mut self, answer: CloseAnswer) {
+        let Some(id) = self.close_question() else {
+            return;
+        };
+        self.closing = None;
+        let Some(workbench) = self.workspace_mut(id) else {
+            return;
+        };
+        match answer {
+            CloseAnswer::Cancel => return,
+            CloseAnswer::KeepRunning => workbench.leave_tab(true),
+            CloseAnswer::Stop => workbench.leave_tab(false),
+        }
+        if workbench.has_unsaved_edits() {
+            self.switch_workspace(id);
+        }
+    }
+
+    /// Take tab `id` out of the strip while its agent works on. Opening its
+    /// conversation brings it back.
+    fn hide_workspace(&mut self, id: WorkspaceId) {
+        let Some(workbench) = self.workspace_mut(id) else {
+            return;
+        };
+        workbench.forget_leaving();
+        workbench.set_visible(false);
+        self.background.push((id, None));
+        let outcome = self.tab_strip.close(id);
+        self.select_after(id, outcome.selected_after);
+    }
+
+    /// Put a tab that works in the background into the strip again.
+    fn bring_back(&mut self, id: WorkspaceId) {
+        let before = self.background.len();
+        self.background.retain(|(hidden, _)| *hidden != id);
+        if self.background.len() < before {
+            self.tab_strip.open(id);
+        }
+    }
+
+    /// The tabs that work in the background.
+    pub fn background_workspaces(&self) -> impl Iterator<Item = WorkspaceId> + '_ {
+        self.background.iter().map(|(id, _)| *id)
+    }
+
+    /// End what worked in the background and has finished. Its conversation is
+    /// in the session list.
+    fn end_finished_background(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let mut finished = Vec::new();
+        for (id, rests_since) in &mut self.background {
+            let works = self
+                .workspaces
+                .iter()
+                .any(|(key, workbench)| key == id && workbench.works());
+            if works {
+                *rests_since = None;
+                continue;
+            }
+            let rested = now.saturating_duration_since(*rests_since.get_or_insert(now));
+            if rested >= BACKGROUND_REST {
+                finished.push(*id);
+            } else {
+                ctx.request_repaint_after(BACKGROUND_REST - rested);
+            }
+        }
+        for id in finished {
+            self.force_close_workspace(id);
+        }
+    }
+
+    fn select_after(&mut self, id: WorkspaceId, next: Option<TabMember>) {
+        if self.active == Some(id) {
+            self.reset_ui_focus = true;
+            self.active = None;
+            if let Some(next) = next {
+                self.switch_tab_member(next);
+            } else {
+                self.begin_new_workspace();
+            }
+        }
+    }
+
     /// Shut down only this tab. Closing the final tab returns to the picker.
     fn force_close_workspace(&mut self, id: WorkspaceId) -> bool {
         let Some((selected_after, watch)) = self.end_workspace(id) else {
             return false;
         };
         self.remote_closes.extend(watch);
-        if self.active == Some(id) {
-            self.reset_ui_focus = true;
-            self.active = None;
-            if let Some(next) = selected_after {
-                self.switch_tab_member(next);
-            } else {
-                self.begin_new_workspace();
-            }
-        }
+        self.select_after(id, selected_after);
         true
     }
 
@@ -2401,6 +2612,7 @@ impl AppModel {
     )> {
         let index = self.workspaces.iter().position(|(key, _)| *key == id)?;
         let (_, mut workbench) = self.workspaces.remove(index);
+        self.background.retain(|(hidden, _)| *hidden != id);
         let outcome = self.tab_strip.close(id);
         self.workspace_sources.retain(|(key, _)| *key != id);
         let watch = workbench.take_remote_close();
@@ -2904,7 +3116,24 @@ impl AppModel {
             .filter_map(|(id, workbench)| workbench.take_close_tab_ready().then_some(*id))
             .collect();
         for id in ready {
-            self.force_close_workspace(id);
+            let keeps = self.workspace(id).is_some_and(|tab| tab.keeps_running());
+            if keeps {
+                self.hide_workspace(id);
+            } else {
+                self.force_close_workspace(id);
+            }
+        }
+        self.end_finished_background(ctx);
+        // The agent may finish, or the tab close, while the question is open.
+        if let Some(id) = self.closing {
+            match self.workspace(id) {
+                None => self.closing = None,
+                Some(workbench) if !workbench.works() => {
+                    self.closing = None;
+                    self.close_workspace(id);
+                }
+                Some(_) => {}
+            }
         }
         self.push_integration_diagnostics();
         self.poll_updates(ctx);
@@ -4928,7 +5157,11 @@ impl AppModel {
             }
             HostId::Ssh(_) => match screen.remote.as_mut().map(|session| &mut session.link) {
                 Some(RemoteLink::Browsing(connection)) => {
-                    connection.browse_mut().read_sessions(programs).is_ok()
+                    let chats = self.modes.on(authority_of(host)).begun();
+                    connection
+                        .browse_mut()
+                        .read_sessions_with_chats(programs, chats.into_iter().collect())
+                        .is_ok()
                 }
                 _ => false,
             },
@@ -5596,7 +5829,11 @@ impl AppModel {
                     .and_then(|screen| screen.server_home.clone());
                 let started = self.begin_remote_session_in(id, session, path);
                 if started.is_ok() && missing {
-                    if let Some(workbench) = self.workbench_mut() {
+                    if let Some(question) = self.mode_question.as_mut() {
+                        if let LaunchPlace::OnServer { missing, .. } = &mut question.place {
+                            *missing = Some(home);
+                        }
+                    } else if let Some(workbench) = self.workbench_mut() {
                         workbench.mark_remote_folder_missing(home);
                     }
                 }
@@ -7813,7 +8050,8 @@ mod tests {
         assert_eq!(
             request.operation,
             BrowseOperation::BrowseSessions {
-                programs: vec![SessionProgram::Claude]
+                programs: vec![SessionProgram::Claude],
+                chats: Vec::new(),
             }
         );
         fixture.server().reply(

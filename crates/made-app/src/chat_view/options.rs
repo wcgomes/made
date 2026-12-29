@@ -17,9 +17,9 @@ use crate::theme::{self, paint_line_icon, LineIcon};
 /// is no answer.
 const SEEN: f64 = 0.5;
 const WIDTH: f32 = 328.0;
-/// Height of a level of effort, and the least width of one beside others.
+/// Height of a level of effort, and the least room beside its name.
 const LEVEL: f32 = 26.0;
-const BESIDE: f32 = 54.0;
+const ASIDE: f32 = 5.0;
 /// Room for the word before the levels.
 const EFFORT: f32 = 56.0;
 
@@ -168,7 +168,7 @@ impl Options {
                     warn_of_default(ui);
                 }
                 if let Some(effort) = effort {
-                    most -= levels(ui, effort).1 + 18.0;
+                    most -= Levels::of(ui, effort).height() + 18.0;
                 }
                 self.models.show(ui, popup, model, most, pressed, cx);
             }
@@ -515,37 +515,83 @@ fn trigger(
     (response, pressed)
 }
 
-/// How many levels of effort stand beside each other, and how high all are.
-fn levels(ui: &Ui, option: &AgentOption) -> (usize, f32) {
-    let room = ui.available_width() - EFFORT - 14.0;
-    let most = (room / BESIDE).floor().max(1.0) as usize;
-    let rows = option.values.len().div_ceil(most);
-    (most.min(option.values.len()), rows as f32 * LEVEL + 6.0)
+/// Where the levels of effort stand: in one line where their names fit, with
+/// the word for them before or above it, or in several that are all full.
+struct Levels {
+    above: bool,
+    /// The widths of each line.
+    lines: Vec<Vec<f32>>,
+}
+
+impl Levels {
+    fn of(ui: &Ui, option: &AgentOption) -> Self {
+        let color = theme::TEXT_PRIMARY;
+        let names = option.values.iter().map(|value| {
+            let name = one_line(&value.name, 40);
+            // The one in use is bold.
+            let words = ui.painter().layout_no_wrap(name, kit::bold(12.5), color);
+            words.size().x + 2.0 * ASIDE
+        });
+        let names: Vec<f32> = names.collect();
+        let whole = ui.available_width() - 14.0;
+        let sum = |names: &[f32]| names.iter().sum::<f32>();
+        let above = sum(&names) > whole - EFFORT;
+        let room = if above { whole } else { whole - EFFORT };
+        let count = names.len().max(1);
+        let split = |lines: usize| names.chunks(count.div_ceil(lines));
+        let fits = |lines: &usize| split(*lines).all(|line| sum(line) <= room);
+        let lines = (1..count).find(fits).unwrap_or(count);
+        let fill = |line: &[f32]| {
+            let more = (room - sum(line)) / line.len() as f32;
+            line.iter().map(|name| (name + more).min(room)).collect()
+        };
+        let lines = split(lines).map(fill).collect();
+        Self { above, lines }
+    }
+
+    fn height(&self) -> f32 {
+        let word = if self.above { LEVEL } else { 0.0 };
+        word + self.lines.len() as f32 * LEVEL + 6.0
+    }
+
+    /// The place of each, from the left top of the first.
+    fn places(&self) -> impl Iterator<Item = Rect> + '_ {
+        self.lines.iter().enumerate().flat_map(|(line, widths)| {
+            let mut left = 0.0;
+            widths.iter().map(move |width| {
+                let at = egui::pos2(left, line as f32 * LEVEL);
+                left += width;
+                Rect::from_min_size(at, egui::vec2(*width, LEVEL))
+            })
+        })
+    }
 }
 
 /// The levels of effort beside each other. Returns whether the keyboard chose
 /// one.
 fn show_levels(ui: &mut Ui, id: Id, option: &AgentOption, opened: bool, cx: &mut Cx<'_>) -> bool {
-    let (beside, height) = levels(ui, option);
-    let size = egui::vec2(ui.available_width(), height);
+    let levels = Levels::of(ui, option);
+    let size = egui::vec2(ui.available_width(), levels.height());
     let (whole, _) = ui.allocate_exact_size(size, Sense::hover());
     let kind = words::option_name(option.kind);
     let at = egui::pos2(whole.left() + 10.0, whole.top() + 3.0 + LEVEL / 2.0);
     let color = theme::TEXT_TERTIARY;
     kit::text(ui, at, kind, kit::font(12.5), color, EFFORT - 10.0);
-    let whole = whole.with_min_x(whole.left() + EFFORT + 4.0);
+    let whole = if levels.above {
+        whole.with_min_y(whole.top() + LEVEL)
+    } else {
+        whole.with_min_x(whole.left() + EFFORT)
+    };
+    let whole = whole.with_min_x(whole.left() + 4.0);
     let whole = whole.with_max_x(whole.right() - 4.0);
     let ground = Color32::from_rgb(0x19, 0x1D, 0x23);
     ui.painter()
         .rect_filled(whole, CornerRadius::same(9), ground);
     let inner = whole.shrink(3.0);
-    let width = inner.width() / beside as f32;
     let mut by_key = false;
-    for (index, value) in option.values.iter().enumerate() {
+    for (index, (value, place)) in option.values.iter().zip(levels.places()).enumerate() {
         let current = option.current.as_ref() == Some(&value.id);
-        let place = egui::vec2((index % beside) as f32, (index / beside) as f32);
-        let at = inner.min + place * egui::vec2(width, LEVEL);
-        let rect = Rect::from_min_size(at, egui::vec2(width, LEVEL));
+        let rect = place.translate(inner.min.to_vec2());
         let id = id.with(index);
         if opened && (current || (index == 0 && option.current.is_none())) {
             ui.memory_mut(|memory| memory.request_focus(id));
@@ -566,7 +612,7 @@ fn show_levels(ui: &mut Ui, id: Id, option: &AgentOption, opened: bool, cx: &mut
             (false, true) => (kit::font(12.5), theme::TEXT_PRIMARY),
             (false, false) => (kit::font(12.5), theme::TEXT_SECONDARY),
         };
-        let job = theme::ellipsized_job(name.as_str(), font, color, width - 4.0);
+        let job = theme::ellipsized_job(name.as_str(), font, color, rect.width() - 4.0);
         let galley = ui.painter().layout_job(job);
         let at = rect.center() - galley.size() / 2.0;
         let cut = galley.elided;

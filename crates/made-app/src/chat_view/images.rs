@@ -14,7 +14,7 @@ use eframe::egui::{self, ColorImage, Id, TextureHandle, TextureId, TextureOption
 use made_chat::{Image, ImageSource};
 use made_explorer::media::MEDIA_SIZE_LIMIT;
 
-use super::files::FileLook;
+use super::files::{FarFiles, FileLook};
 
 /// Decoded pixels of all chats of a window.
 pub(super) const MOST_DECODED: usize = 64 * 1024 * 1024;
@@ -114,6 +114,8 @@ pub(super) enum Look {
 }
 
 pub(super) struct Images {
+    /// Where the files are, when that is not here.
+    pub(super) far: Option<Arc<dyn FarFiles>>,
     owner: u64,
     entries: HashMap<Key, Entry>,
     shelf: Option<Shelf>,
@@ -198,6 +200,7 @@ impl Entry {
 impl Images {
     pub(super) fn new(owner: u64) -> Self {
         Self {
+            far: None,
             owner,
             entries: HashMap::new(),
             shelf: None,
@@ -293,7 +296,7 @@ impl Images {
                 if running >= AT_ONCE {
                     continue;
                 }
-                entry.next = load(&key, None);
+                entry.next = load(&key, self.far.as_ref(), None);
             }
             entry.found = found;
         }
@@ -356,7 +359,7 @@ impl Images {
                         || held.iter().any(|held| held.key == *key)
                 });
             }
-            let state = start(&key, bytes.clone());
+            let state = start(&key, self.far.as_ref(), bytes.clone());
             self.entries.insert(key, Entry::new(state, bytes, looked));
             return Look::Waiting;
         }
@@ -392,7 +395,7 @@ impl Images {
                 }
                 drop(held);
                 if running < AT_ONCE {
-                    entry.state = start(&key, entry.bytes.clone());
+                    entry.state = start(&key, self.far.as_ref(), entry.bytes.clone());
                 }
                 Look::Waiting
             }
@@ -429,7 +432,7 @@ impl Images {
     pub(super) fn arrived(&mut self, address: &str, bytes: Option<Arc<[u8]>>) {
         let key = Key::Remote(address.to_owned());
         let state = match &bytes {
-            Some(_) => start(&key, bytes.clone()),
+            Some(_) => start(&key, self.far.as_ref(), bytes.clone()),
             None => State::Missing,
         };
         self.looks += 1;
@@ -469,12 +472,16 @@ fn make_room(held: &mut Vec<Held>, bytes: usize) {
     }
 }
 
-fn start(key: &Key, bytes: Option<Arc<[u8]>>) -> State {
-    load(key, bytes).map_or(State::Missing, State::Waiting)
+fn start(key: &Key, far: Option<&Arc<dyn FarFiles>>, bytes: Option<Arc<[u8]>>) -> State {
+    load(key, far, bytes).map_or(State::Missing, State::Waiting)
 }
 
 /// Reads and decodes on a thread of its own.
-fn load(key: &Key, bytes: Option<Arc<[u8]>>) -> Option<Receiver<Loaded>> {
+fn load(
+    key: &Key,
+    far: Option<&Arc<dyn FarFiles>>,
+    bytes: Option<Arc<[u8]>>,
+) -> Option<Receiver<Loaded>> {
     let (key, longest) = match key {
         Key::Small(large) => (&**large, LONGEST_SMALL),
         _ => (key, LONGEST),
@@ -485,13 +492,25 @@ fn load(key: &Key, bytes: Option<Arc<[u8]>>) -> Option<Receiver<Loaded>> {
     };
     let (sender, result) = mpsc::channel();
     let wake = crate::wake::ambient();
+    let far = far.cloned();
     let spawned = std::thread::Builder::new()
         .name("made-chat-image".to_owned())
         .spawn(move || {
-            let file = path.as_deref().map_or(FileLook::Waiting, FileLook::of);
+            let file = match (&path, &far) {
+                (None, _) => FileLook::Waiting,
+                (Some(path), None) => FileLook::of(path),
+                (Some(path), Some(far)) => {
+                    let look = far.look(std::slice::from_ref(path));
+                    look.and_then(|look| look.first().copied())
+                        .unwrap_or(FileLook::Waiting)
+                }
+            };
             let bytes = match (bytes, path) {
                 (Some(bytes), _) => Some(bytes.to_vec()),
-                (None, Some(path)) => read(&path),
+                (None, Some(path)) => match far {
+                    Some(far) => far.read(&path),
+                    None => read(&path),
+                },
                 (None, None) => None,
             };
             let image = bytes.and_then(|bytes| {

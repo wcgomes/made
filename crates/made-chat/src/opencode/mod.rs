@@ -27,8 +27,9 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use crate::{Action, ChatError, Connection, Event, Open, Outlet, Reason, RequestId, Waker};
+use crate::{Action, ChatError, Connection, Event, Found, Open, Outlet, Reason, RequestId, Waker};
 use http::Sockets;
+use service::Finder;
 use worker::{Input, Worker};
 
 /// A standing instruction for the agent, which the service keeps with the
@@ -85,6 +86,19 @@ pub fn open_instructed(
     }))
 }
 
+/// The files and images in the conversation `open` names, which another window
+/// may show. `None` where no service runs: none is started for it.
+pub fn look(open: &Open) -> Option<Found> {
+    let session = open.conversation.as_ref()?.as_str();
+    let service = Finder::new(open).running(&Sockets::default()).ok()??;
+    let path = worker::Worker::session_path(session, "");
+    let info = service.client.get(&path).ok()?;
+    let reverted = info["data"]["revert"]["messageID"].as_str();
+    let folder = &open.folder;
+    let found = worker::found_from(&service.client, session, None, reverted, folder);
+    Some(found)
+}
+
 /// The requests that wait for an answer; `None` after the end.
 #[derive(Clone)]
 struct Pending(Arc<Mutex<Option<HashSet<RequestId>>>>);
@@ -133,6 +147,10 @@ impl Connection for OpenCode {
         self.inputs
             .send(Input::Action(action))
             .map_err(|_| Reason::Ended.into())
+    }
+
+    fn outlives_tab(&self) -> bool {
+        true
     }
 
     fn close(self: Box<Self>, limit: Duration) {

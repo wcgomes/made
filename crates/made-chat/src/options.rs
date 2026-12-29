@@ -1,10 +1,11 @@
 //! Model, effort and mode, and the commands the agent offers.
 
 use crate::{ChatError, CommandId, ProviderId, Text, ValueId};
+use serde::{Deserialize, Serialize};
 
 /// A setting of the conversation with the values that the agent offers now.
 /// One without values is not shown.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentOption {
     pub kind: OptionKind,
     /// The value in use, also when the user's own configuration chose it.
@@ -14,7 +15,9 @@ pub struct AgentOption {
     /// The agent can change it only as the default of later conversations
     /// too. The control says so before the change.
     pub changes_default: bool,
+    #[serde(skip)]
     pub(crate) changing: Option<ValueId>,
+    #[serde(skip)]
     pub(crate) refused: Option<ChatError>,
 }
 
@@ -48,7 +51,7 @@ impl AgentOption {
 
 /// There is at most one option of each kind. An agent with one list for both
 /// kinds of mode reports it as `Permission`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OptionKind {
     Model,
     Effort,
@@ -58,7 +61,7 @@ pub enum OptionKind {
     Permission,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OptionValue {
     pub id: ValueId,
     pub name: Text,
@@ -91,7 +94,7 @@ impl OptionValue {
 
 /// What the agent tells about a model. What it does not tell is `None`, and
 /// comes from nowhere else.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelFacts {
     /// Who sells the use of it, for an agent with models of several.
     pub provider: Option<Provider>,
@@ -101,7 +104,7 @@ pub struct ModelFacts {
     pub price: Option<Price>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Provider {
     pub id: ProviderId,
     pub name: Text,
@@ -110,7 +113,7 @@ pub struct Provider {
 }
 
 /// What a million tokens cost, in millionths of a US dollar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Price {
     Free,
     Tokens {
@@ -122,7 +125,7 @@ pub enum Price {
 }
 
 /// Who made a model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Maker {
     Alibaba,
     Anthropic,
@@ -196,7 +199,7 @@ impl Maker {
 /// A connection leaves out a command that needs the agent's own interface, and
 /// one that turns approvals off: that is a value of
 /// [`OptionKind::Permission`], where the user is asked first.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Command {
     pub id: CommandId,
     pub kind: CommandKind,
@@ -207,7 +210,7 @@ pub struct Command {
     pub hint: Option<Text>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CommandKind {
     Command,
     Skill,

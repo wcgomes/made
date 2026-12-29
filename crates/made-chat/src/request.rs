@@ -1,11 +1,13 @@
 //! What the agent asks the user, and the user's answers.
 
+use crate::fixed::Words;
 use crate::{
     ChoiceId, FileChange, FilePath, ItemId, OptionId, QuestionId, RequestId, TaskId, Text,
 };
+use serde::{Deserialize, Serialize};
 
 /// A permission, question or plan that waits for the user.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {
     pub id: RequestId,
     /// The subagent that asks; `None` for the main agent.
@@ -15,6 +17,7 @@ pub struct Request {
     /// The agent goes on without the answer, as Codex does with its questions.
     pub optional: bool,
     pub kind: RequestKind,
+    #[serde(skip)]
     pub(crate) ticket: u64,
 }
 
@@ -80,7 +83,7 @@ impl Request {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Ticket(pub(crate) u64);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RequestKind {
     Permission(Permission),
     Questions(Questions),
@@ -93,7 +96,7 @@ pub enum RequestKind {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Permission {
     /// Everything that is asked for, complete and unchanged.
     pub subjects: Vec<Subject>,
@@ -106,7 +109,7 @@ pub struct Permission {
     pub choices: Vec<Choice>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Subject {
     Command {
         command: Text,
@@ -125,18 +128,19 @@ pub enum Subject {
     },
     /// Anything else, with English words for what it is.
     Other {
-        label: &'static str,
+        #[serde(with = "crate::fixed::words")]
+        label: Words,
         content: Text,
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Access {
     Read,
     Write,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Incomplete {
     /// The agent did not send the content.
     Missing,
@@ -147,7 +151,7 @@ pub enum Incomplete {
 }
 
 /// One way to decide. The view makes its words from the fields.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Choice {
     pub id: ChoiceId,
     pub effect: Effect,
@@ -177,7 +181,7 @@ impl Choice {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Effect {
     Allow,
     /// The agent goes on, knowing that it was refused.
@@ -186,7 +190,7 @@ pub enum Effect {
     RefuseAndStop,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Lasts {
     Once,
     /// Until the conversation is closed.
@@ -195,7 +199,7 @@ pub enum Lasts {
     Always,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Cover {
     /// A rule in the agent's own form, such as a command's beginning.
     Rule(Text),
@@ -209,7 +213,7 @@ pub enum Cover {
 }
 
 /// A plan submitted for approval.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanApproval {
     /// Markdown.
     pub text: Text,
@@ -218,7 +222,7 @@ pub struct PlanApproval {
 }
 
 /// Questions that are answered together.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Questions {
     /// What the agent says before them.
     pub text: Option<Text>,
@@ -250,7 +254,7 @@ impl Questions {
 }
 
 /// One question. A yes-or-no question has two options.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Question {
     pub id: QuestionId,
     /// A short title.
@@ -292,7 +296,7 @@ impl Question {
 }
 
 /// Whether the user may answer in own words, and in which kind of field.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Written {
     No,
     Text,
@@ -301,7 +305,7 @@ pub enum Written {
     Secret,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuestionOption {
     pub id: OptionId,
     pub label: Text,
@@ -319,7 +323,7 @@ impl QuestionOption {
 }
 
 /// What the user decided about a request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Answer {
     /// For a permission, a plan or an unknown request.
     Choice {
@@ -332,7 +336,7 @@ pub enum Answer {
     Skip,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reply {
     pub question: QuestionId,
     pub selected: Vec<OptionId>,

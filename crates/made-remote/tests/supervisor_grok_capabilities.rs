@@ -57,6 +57,7 @@ fn supervisor_capabilities_report_grok_found_only_in_the_user_install_dir() {
             target: LaunchTarget::Shell,
             rows: 24,
             cols: 80,
+            chat: false,
         },
     );
     let supervisor = Supervisor::create(

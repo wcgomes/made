@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use serde::{de::Error, Deserialize, Deserializer, Serialize};
+
 /// The most output kept for one tool call or background command.
 pub const MAX_OUTPUT: usize = 256 * 1024;
 
@@ -15,7 +17,7 @@ const SLACK: usize = HALF / 2;
 /// dropped from the middle, and [`Output::dropped`] says how much.
 ///
 /// The text is as the agent sent it and may hold escape sequences.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Output {
     head: String,
     tail: String,
@@ -75,6 +77,24 @@ impl Output {
 
     fn hidden(&self) -> usize {
         boundary_after(&self.tail, self.tail.len().saturating_sub(HALF))
+    }
+}
+
+/// The limits hold for what another program sent too.
+impl<'de> Deserialize<'de> for Output {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Sent {
+            head: String,
+            tail: String,
+            cut: u64,
+        }
+        let Sent { head, tail, cut } = Sent::deserialize(from)?;
+        if head.len() > HALF || tail.len() > HALF + SLACK {
+            return Err(D::Error::custom("too much output"));
+        }
+        let cut = usize::try_from(cut.min(u64::from(u32::MAX))).unwrap_or(0);
+        Ok(Self { head, tail, cut })
     }
 }
 

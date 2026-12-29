@@ -6,7 +6,8 @@ use made_platform::{Environment, PathsInputs, Platform, PlatformFamily, PtyReque
 use made_remote::{
     antigravity,
     browser_host::{self, BrowserHost},
-    claude, codex,
+    chat_agents::ChatAgent,
+    chat_link, claude, codex,
     filesystem::{native, remote, Filesystem},
     git::GitRunner,
     git_branch::WriteControl,
@@ -21,7 +22,7 @@ use made_remote::{
 };
 use serde::Deserialize;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
     fs,
     io::{self, Read},
@@ -135,6 +136,7 @@ fn capabilities() -> io::Result<Capabilities> {
         watch_dirs: true,
         start_shell: true,
         browser: true,
+        chat: chat_link::VERSION,
         editing: true,
         media: true,
         file_ops: true,
@@ -169,7 +171,7 @@ fn run() -> io::Result<()> {
         }
         Some("--stdio") => frontend(),
         Some("--supervisor") => daemon(),
-        Some("--child") => child(&PathBuf::from(args.next().ok_or_else(fail)?)),
+        Some("--child") => child(&PathBuf::from(args.next().ok_or_else(fail)?), args),
         Some(mode @ ("cwd-report" | "cd-report")) => {
             let socket = PathBuf::from(args.next().ok_or_else(fail)?);
             let path = PathBuf::from(args.next().ok_or_else(fail)?);
@@ -667,10 +669,11 @@ fn serve_browse(
             BrowseOperation::BrowseBranchList { path } => browse_branch_list(path),
             // At most one session read, one question to each program about
             // active ones and one deletion of the grant run.
-            BrowseOperation::BrowseSessions { programs } => {
+            BrowseOperation::BrowseSessions { programs, chats } => {
                 let programs = programs.clone();
+                let chats = chats.iter().cloned().collect();
                 match answer_beside(output, &request, &reading_sessions, move || {
-                    browse_sessions(&programs)
+                    browse_sessions(&programs, chats)
                 }) {
                     Ok(()) => continue,
                     Err(code) => browse_error(code),
@@ -980,8 +983,16 @@ fn browse_branch_list(path: &RemotePath) -> Vec<BrowseOperation> {
 
 /// The recent sessions of `programs`, as one chunked structured value. Only
 /// metadata leaves this server, and nothing is written or logged.
-fn browse_sessions(programs: &[SessionProgram]) -> Vec<BrowseOperation> {
-    browse_session_list(&sessions::read_sessions(programs, &Environment::current()))
+fn browse_sessions(
+    programs: &[SessionProgram],
+    chats: HashSet<sessions::Conversation>,
+) -> Vec<BrowseOperation> {
+    let environment = Environment::current();
+    browse_session_list(&sessions::read_sessions_with_chats(
+        programs,
+        &environment,
+        chats,
+    ))
 }
 
 /// Which sessions of `program` are active, asked as its launch on this server
@@ -1211,6 +1222,7 @@ fn daemon() -> io::Result<()> {
         cwd,
         env: composed.launch,
     };
+    let agent_program = launch.program.clone();
     let mut supervisor = convert(Supervisor::create(
         &first,
         runtime,
@@ -1254,9 +1266,13 @@ fn daemon() -> io::Result<()> {
             env: composed.follow_up,
             integration,
         });
+    if let Some(agent) = ChatAgent::of(*target) {
+        supervisor = supervisor.with_chat(agent, agent_program, Some(home));
+    }
     convert(supervisor.run())
 }
-fn child(state: &Path) -> io::Result<()> {
+/// Arguments that no file may hold come through a pipe (`--told`).
+fn child(state: &Path, mut rest: impl Iterator<Item = OsString>) -> io::Result<()> {
     let (directory, name) = state
         .parent()
         .zip(state.file_name().and_then(|name| name.to_str()))
@@ -1270,6 +1286,12 @@ fn child(state: &Path) -> io::Result<()> {
     let launch: ChildLaunch = serde_json::from_slice(&bytes).map_err(|_| fail())?;
     let mut request = PtyRequest::new(launch.program.as_os_str(), launch.cwd);
     request.args = launch.args;
+    if rest.next().is_some_and(|word| word == "--told") {
+        let pipe = rest.next().ok_or_else(fail)?;
+        request
+            .args
+            .extend(made_platform::take_over(Path::new(&pipe))?);
+    }
     request.env = launch.env;
     // Platform exec replaces this wrapper; no shell-command concatenation.
     convert(made_platform::exec_remote_child(&request))
@@ -1625,7 +1647,7 @@ fn stage() -> io::Result<()> {
     {
         return Err(fail());
     }
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     for file in &manifest.files {
         if !artifacts.contains(&file.name.as_str())
             || !seen.insert(&file.name)

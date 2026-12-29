@@ -166,6 +166,11 @@ impl TabState for AntigravityTabState {
         Some(self.tab.as_ref()?.latest_id()?.to_owned())
     }
 
+    fn stopped_by_error(&self) -> bool {
+        let tab = self.tab.as_ref();
+        tab.is_some_and(AntigravityTab::stopped_by_error)
+    }
+
     fn displayed_conversation(&self) -> Option<String> {
         Some(self.tab.as_ref()?.displayed_id()?.to_owned())
     }

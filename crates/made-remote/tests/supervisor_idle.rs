@@ -90,6 +90,7 @@ fn idle_tab(claude_spool: bool) {
             target: LaunchTarget::Shell,
             rows: 24,
             cols: 80,
+            chat: false,
         },
     );
     // An interactive shell at its prompt, launched the way the companion

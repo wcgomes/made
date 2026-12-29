@@ -241,6 +241,7 @@ pub fn first_operation(
     resume: Option<made_remote::protocol::SessionResume>,
     rows: u16,
     cols: u16,
+    chat: bool,
 ) -> Operation {
     match open {
         SessionOpen::New => Operation::Open {
@@ -249,6 +250,7 @@ pub fn first_operation(
             target,
             rows,
             cols,
+            chat,
         },
         SessionOpen::Reattach => Operation::Attach { rows, cols },
     }
@@ -426,6 +428,7 @@ mod tests {
             None,
             24,
             80,
+            false,
         );
         assert!(matches!(open, Operation::Open { .. }));
         let attach = first_operation(
@@ -435,6 +438,7 @@ mod tests {
             None,
             24,
             80,
+            false,
         );
         assert!(matches!(attach, Operation::Attach { rows: 24, cols: 80 }));
         assert!(allow_before_attached(&open));

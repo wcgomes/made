@@ -225,6 +225,7 @@ impl Worker {
                 let model = self.talks.get(session).map(|talk| talk.model.clone());
                 self.usage = Some((model.unwrap_or_default(), data["tokens"].clone()));
                 self.tell_context();
+                self.tell_made(session, message)?;
             }
             "session.step.failed" => {
                 if let Some(item) = content::failure(message, &data["error"]) {
@@ -308,6 +309,17 @@ impl Worker {
                 self.tell_call(session, message, part);
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// Reports what answered, once a step is over.
+    fn tell_made(&mut self, session: &str, message: &str) -> Step {
+        let path = Self::session_path(session, &format!("/message/{}", escape(message)));
+        let stored = self.read(&path)?.unwrap_or_default();
+        if let Some(item) = content::items(&stored, &self.folder).pop() {
+            let made = content::made(&stored, self.offer.told(&stored["model"]));
+            self.emit(Event::Made { id: item.id, made });
         }
         Ok(())
     }

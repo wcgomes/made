@@ -28,6 +28,7 @@ use super::escape::{one_line, path, plain, readable, reveal, Shown};
 use super::files::{files_of, images_of, FileLook, Files, Thing};
 use super::images::{Images, Look};
 use super::kit::{self, Button, Kind, Notice};
+use super::numbered;
 use super::text_block::{Style, TextBlock};
 use super::words::{self, Phrase};
 use super::{ChatIntent, TEXT_INTERVAL};
@@ -81,6 +82,8 @@ pub(super) struct Cx<'a> {
     pub(super) conversation: &'a Conversation,
     pub(super) folder: &'a Path,
     pub(super) browser: bool,
+    /// What the agent calls an image, before its number.
+    pub(super) form: &'static str,
     pub(super) mark: Option<crate::integrations::Mark>,
     pub(super) images: &'a mut Images,
     pub(super) files: &'a mut Files,
@@ -90,6 +93,8 @@ pub(super) struct Cx<'a> {
     pub(super) serial: u64,
     pub(super) now: f64,
     pub(super) active: bool,
+    /// Why nothing reaches the agent now.
+    pub(super) away: Option<&'a str>,
     /// New text may be drawn in this frame.
     pub(super) feed: bool,
     /// Some was, or waits for its turn.
@@ -109,6 +114,8 @@ pub(super) struct Cx<'a> {
     pub(super) corner_width: f32,
     /// What lies over the conversation.
     pub(super) covered: Option<Rect>,
+    /// The artifacts have a place on screen to go to.
+    pub(super) places: bool,
     /// When the item that is painted was sent or finished, while it is
     /// pointed at.
     pub(super) when: Option<String>,
@@ -423,9 +430,16 @@ pub(super) fn estimate(item: &Item, width: f32) -> f32 {
         ItemKind::Plan(plan) => {
             lines(plan.text.len(), 15.0, 24.0) + plan.steps.len() as f32 * STEP + STEPS_TOP
         }
+        ItemKind::Question(record) if is_open_question(record, item.state) => 0.0,
         ItemKind::Question(record) => record.questions.len() as f32 * 60.0,
         ItemKind::Notice(notice) => lines(notice.text.len(), 12.5, 18.0),
     }
+}
+
+/// Whether it is a question without a reply so far: its card stands over the
+/// message field, and the conversation shows it once that is decided.
+fn is_open_question(record: &QuestionRecord, state: ItemState) -> bool {
+    state == ItemState::Running && record.replies.is_empty() && !record.skipped
 }
 
 /// Room above `item`, after the one before it.
@@ -433,6 +447,9 @@ pub(super) fn gap(before: Option<&Item>, item: &Item) -> f32 {
     let line = |item: &Item| matches!(item.kind, ItemKind::Tool(_) | ItemKind::Thinking(_));
     match before {
         None => 0.0,
+        Some(_) if matches!(&item.kind, ItemKind::Question(asked) if is_open_question(asked, item.state)) => {
+            0.0
+        }
         Some(_) if matches!(item.kind, ItemKind::User(_)) => 28.0,
         Some(before) if matches!(before.kind, ItemKind::User(_)) => 20.0,
         Some(before) if line(before) && line(item) => 3.0,
@@ -500,8 +517,9 @@ impl Body {
         }
         if self.state != item.state {
             self.state = item.state;
-            if matches!(item.kind, ItemKind::Tool(_)) {
-                // Its end decides about the cards and the output below it.
+            if matches!(item.kind, ItemKind::Tool(_) | ItemKind::Question(_)) {
+                // Its end decides about the cards and the output below it, and
+                // a question shows only then.
                 self.build(item, cx);
             } else {
                 // Only words about the item change: what is laid out stays.
@@ -603,6 +621,9 @@ impl Body {
                             let style = Style::reading(theme::TEXT_PRIMARY);
                             let mut block = TextBlock::of(style, &words);
                             block.set_code(code);
+                            if !user.images.is_empty() {
+                                block.set_labels(numbered::labels(&words, cx.form));
+                            }
                             Content::Bubble(block)
                         }
                         Piece::Lines(lines) => {
@@ -725,6 +746,9 @@ impl Body {
     }
 
     fn build_question(&mut self, record: &QuestionRecord, state: ItemState) {
+        if is_open_question(record, state) {
+            return;
+        }
         let mut answered = Vec::new();
         for question in &record.questions {
             let mut replies = record.replies.iter();
@@ -747,12 +771,7 @@ impl Body {
                 }
             }
             if chosen.is_empty() {
-                let words = if state == ItemState::Running && !record.skipped {
-                    "Waiting for your answer"
-                } else {
-                    "Not answered"
-                };
-                chosen.push((false, words.to_owned()));
+                chosen.push((false, "Not answered".to_owned()));
             }
             answered.push((readable(question.text.trim()), chosen));
         }
@@ -1613,7 +1632,7 @@ impl Line<'_> {
             let color = theme::TEXT_TERTIARY;
             paint_line_icon(ui.painter(), mark, 16.0, self.head.words.icon, color);
         } else if self.head.state == ItemState::Running {
-            kit::pulse(ui, mark, busy);
+            kit::pulsing_icon(ui, mark, self.head.words.icon, busy);
         } else {
             paint_state(ui, mark, self.head.state);
         }
@@ -2204,6 +2223,8 @@ pub(super) fn page_words(kind: PageKind, look: FileLook) -> String {
 }
 
 pub(super) const GONE: &str = "Not there any more";
+/// A file of a server that is not for Made to read.
+pub(super) const REFUSED: &str = "Cannot be shown";
 
 /// The icon of a file that is gone.
 pub(super) fn faint_icon(ui: &mut Ui, center: Pos2, side: f32, name: &str) {
@@ -2222,15 +2243,15 @@ fn paint_page(ui: &mut Ui, path: &Path, kind: PageKind, rect: Rect, id: Id, cx: 
     let name = file_name(path);
     let icon = egui::pos2(rect.left() + 27.0, rect.center().y);
     let look = cx.files.look(path, cx.now);
-    if look == FileLook::Gone {
+    if let Some(missing) = look.missing() {
         paint_dashed(ui, rect);
         faint_icon(ui, icon, 28.0, &name);
         let at = egui::pos2(rect.left() + 54.0, rect.center().y);
         let colors = [theme::TEXT_SECONDARY, theme::WARNING];
         let room = rect.right() - 13.0 - at.x;
-        two_lines_in(ui, at, [&name, GONE], kit::mono(13.5), colors, room);
+        two_lines_in(ui, at, [&name, missing], kit::mono(13.5), colors, room);
         let response = ui.interact(rect, id.with("gone"), Sense::hover());
-        let words = format!("{name}. {GONE}");
+        let words = format!("{name}. {missing}");
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &words));
         return;
     }

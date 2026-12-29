@@ -220,6 +220,8 @@ impl Line {
         let waits = !cx.conversation.requests().is_empty();
         let (words, busy) = match cx.conversation.activity() {
             _ if told.is_some() => told.unwrap_or_default(),
+            // Nothing is known of the agent meanwhile.
+            _ if cx.away.is_some() => (cx.away.unwrap_or_default(), false),
             // What is asked for says it.
             Activity::Working if waits => return,
             Activity::Working => (self.follow(cx), true),

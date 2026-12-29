@@ -101,6 +101,7 @@ fn attach(client: &RemoteClient) -> u64 {
                 target: LaunchTarget::Shell,
                 rows: 24,
                 cols: 80,
+                chat: false,
             },
             None,
         )
@@ -550,6 +551,7 @@ fn reset_discards_late_correlated_replies_but_keeps_attach_snapshot() {
                 target: LaunchTarget::Shell,
                 rows: 24,
                 cols: 80,
+                chat: false,
             },
             None,
         )

@@ -242,6 +242,16 @@ pub type OpenChat = fn(
 pub struct ChatDecl {
     /// Opens a conversation. It does not wait for the agent.
     pub open: OpenChat,
+    /// Shows a conversation while the program's own interface works on it,
+    /// where what it stores is enough for that. It starts no process.
+    pub watch: Option<OpenChat>,
+    /// Finds the files and images of a conversation that the program's own
+    /// interface may have open. It takes its time, changes nothing and starts
+    /// nothing; `None` where that conversation cannot be read.
+    pub look: Option<fn(&made_chat::Open) -> Option<made_chat::Found>>,
+    /// What goes before a first message on the program's command line, which
+    /// is its last argument.
+    pub prompt: &'static [&'static str],
     /// Whose the process is that the connection starts.
     pub process: ChatProcess,
     /// The documented options with which the program begins or resumes a
@@ -944,6 +954,12 @@ pub trait TabState: Any + Send {
     /// dots are in the order their sessions were opened.
     fn reported_dot(&self, dots: usize) -> Option<usize> {
         dots.checked_sub(1)
+    }
+
+    /// Whether that session calls for the user because its turn ended with an
+    /// error. Its dot is the same as for a question, but nothing goes on.
+    fn stopped_by_error(&self) -> bool {
+        false
     }
 
     /// How the integration brands the tab, or `None` when it does not. The

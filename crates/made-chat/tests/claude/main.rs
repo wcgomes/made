@@ -2695,3 +2695,264 @@ fn rules_that_the_program_leaves_out_are_told_once() {
     let told = |item: &&Item| matches!(&item.kind, ItemKind::Notice(notice) if notice.text.as_str().contains("allow rules"));
     assert_eq!(chat.conversation.items(None).iter().filter(told).count(), 1);
 }
+
+/// The interface works on the conversation: it is read along, and nothing is
+/// started or sent.
+#[test]
+fn a_conversation_of_the_running_interface_is_read_along() {
+    let mut store = Store::new();
+    store.user("u1", "Old");
+    store.add(
+        "a1",
+        answer("a1", called("t1", "Bash", json!({ "command": "old" }))),
+    );
+    store.user("u2", "Now");
+    store.add(
+        "a2",
+        answer("a2", called("t2", "Bash", json!({ "command": "sleep 9" }))),
+    );
+    store.write();
+    let (events, seen) = std::sync::mpsc::channel();
+    let open = made_chat::Open {
+        program: "/nowhere/claude".into(),
+        arguments: Vec::new(),
+        folder: store.home.path().to_path_buf(),
+        environment: vec![(
+            "CLAUDE_CONFIG_DIR".into(),
+            store.home.path().join("claude").into(),
+        )],
+        conversation: Some(RESUMED.into()),
+        branch: None,
+        options: Vec::new(),
+    };
+    let connection = made_chat::claude::watch(open, events, std::sync::Arc::new(|_| {})).unwrap();
+    let mut conversation = made_chat::Conversation::new();
+    let until = |conversation: &mut made_chat::Conversation,
+                 done: &dyn Fn(&made_chat::Conversation) -> bool| {
+        while !done(conversation) {
+            let event = seen.recv_timeout(std::time::Duration::from_secs(10));
+            conversation.apply(event.expect("it is reported"));
+        }
+    };
+    let states = |conversation: &made_chat::Conversation| -> Vec<ItemState> {
+        let tools = conversation.items(None).iter();
+        tools
+            .filter(|item| matches!(item.kind, ItemKind::Tool(_)))
+            .map(|item| item.state)
+            .collect()
+    };
+    until(&mut conversation, &|it| it.is_working());
+    assert_eq!(
+        states(&conversation),
+        [ItemState::Interrupted, ItemState::Running]
+    );
+    let refused = connection.send(made_chat::Action::Stop);
+    assert!(refused.is_err(), "it only reads");
+
+    store.add("r2", result("t2", "slept", json!({ "stdout": "slept" })));
+    store.text("a3", "Finished");
+    store.write();
+    until(&mut conversation, &|it| it.items(None).len() == 5);
+    assert_eq!(
+        states(&conversation),
+        [ItemState::Interrupted, ItemState::Done]
+    );
+    assert!(conversation.is_working(), "the owner tells the end");
+    connection.close(std::time::Duration::from_secs(2));
+}
+
+/// A command in the background goes on after the answer that started it, as
+/// long as the same interface runs.
+#[test]
+fn background_work_of_the_running_interface_is_known() {
+    // All entries of `Store` were written at 1767323045 s.
+    let since = |started: u64, ending: &[(&str, &str)], stopped: bool| {
+        let mut store = Store::new();
+        store.user("u1", "Serve");
+        let input = json!({ "command": "serve", "run_in_background": true });
+        store.add("a1", answer("a1", called("t1", "Bash", input)));
+        store.add(
+            "r1",
+            result("t1", "running", json!({ "backgroundTaskId": "b1" })),
+        );
+        store.text("a2", "It serves");
+        store.user("u2", "Thanks");
+        store.text("a3", "Fine");
+        for (uuid, text) in ending {
+            store.user(uuid, *text);
+        }
+        if stopped {
+            let stop = called("t2", "TaskStop", json!({ "task_id": "b1" }));
+            store.add("a4", answer("a4", stop));
+            store.add("r4", result("t2", "stopped", json!({})));
+        }
+        let sessions = store.home.path().join("claude/sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let process = json!({ "sessionId": RESUMED, "startedAt": started * 1000 });
+        std::fs::write(sessions.join("1.json"), process.to_string()).unwrap();
+        store.write();
+        store
+    };
+    let open = |store: &Store| made_chat::Open {
+        program: "/nowhere/claude".into(),
+        arguments: Vec::new(),
+        folder: store.home.path().to_path_buf(),
+        environment: vec![(
+            "CLAUDE_CONFIG_DIR".into(),
+            store.home.path().join("claude").into(),
+        )],
+        conversation: Some(RESUMED.into()),
+        branch: None,
+        options: Vec::new(),
+    };
+    let runs = |store: &Store| made_chat::claude::look(&open(store)).unwrap().runs;
+    let end = "<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n</task-notification>";
+    let mut store = since(1_767_323_000, &[], false);
+    assert!(runs(&store));
+    assert!(!runs(&since(1_767_323_100, &[], false)), "an older one's");
+    assert!(!runs(&since(1_767_323_000, &[("n1", end)], false)));
+    assert!(
+        !runs(&since(1_767_323_000, &[], true)),
+        "the agent ended it"
+    );
+
+    let (events, seen) = std::sync::mpsc::channel();
+    let connection =
+        made_chat::claude::watch(open(&store), events, std::sync::Arc::new(|_| {})).unwrap();
+    let mut conversation = made_chat::Conversation::new();
+    let mut until = |state: TaskState| {
+        while conversation.tasks().first().map(|task| task.state) != Some(state) {
+            let event = seen.recv_timeout(Duration::from_secs(10));
+            conversation.apply(event.expect("it is reported"));
+        }
+    };
+    until(TaskState::Running);
+    store.user("n1", end);
+    store.write();
+    until(TaskState::Done);
+    connection.close(Duration::from_secs(2));
+}
+
+// --- How an answer was made ----------------------------------------------
+
+#[test]
+fn a_stored_answer_tells_what_wrote_it_without_the_time_of_its_tools() {
+    let mut store = Store::new();
+    let at = |second: u32| format!("2026-01-02T03:04:{second:02}.000Z");
+    let part = |message: &str, second: u32, block: Value| {
+        with(
+            answer(message, block),
+            json!({ "timestamp": at(second), "effort": "medium", "message": {
+                "id": message, "model": "unlisted-1", "usage": { "output_tokens": 90 } } }),
+        )
+    };
+    store.user("u1", "Go");
+    store.lines.last_mut().unwrap()["timestamp"] = at(0).into();
+    let text = |text: &str| json!({ "type": "text", "text": text });
+    let mut first = part("m", 2, text("I look"));
+    first["message"]["content"] = json!([text("I look")]);
+    store.add("a1", first);
+    let mut look = part("m", 3, json!({}));
+    look["message"]["content"] = json!([called("t1", "Bash", json!({ "command": "a" }))]);
+    store.add("a2", look);
+    store.add(
+        "r1",
+        with(
+            result("t1", "done", json!({})),
+            json!({ "timestamp": at(40) }),
+        ),
+    );
+    let mut last = part("n", 46, json!({}));
+    last["message"]["content"] = json!([text("Done")]);
+    store.add("a3", last);
+    let chat = store.open();
+    let made: Vec<_> = chat
+        .conversation
+        .items(None)
+        .iter()
+        .map(|item| item.made.clone())
+        .collect();
+    let told = |seconds| {
+        Some(made_chat::Made {
+            model: Some("unlisted-1".into()),
+            effort: Some("medium".into()),
+            written: Some((90, Duration::from_secs(seconds))),
+        })
+    };
+    // Once for each request, at its last item.
+    assert_eq!(made, [None, None, told(3), told(6)]);
+}
+
+#[test]
+fn a_live_answer_tells_what_wrote_it() {
+    let mut chat = Chat::new();
+    chat.ask("Hello");
+    chat.begin();
+    chat.piece(json!({ "type": "message_start",
+        "message": { "id": "m", "model": "unlisted-1" } }));
+    chat.piece(json!({ "type": "content_block_start", "index": 0,
+        "content_block": { "type": "text", "text": "Hi" } }));
+    chat.piece(json!({ "type": "content_block_stop", "index": 0 }));
+    chat.piece(json!({ "type": "message_delta", "usage": { "output_tokens": 7 } }));
+    chat.piece(json!({ "type": "message_stop" }));
+    chat.until(|chat| {
+        chat.item(&"m:0".into())
+            .is_some_and(|item| item.made.is_some())
+    });
+    let made = chat
+        .conversation
+        .item(&"m:0".into())
+        .unwrap()
+        .made
+        .clone()
+        .unwrap();
+    assert_eq!(made.model.as_deref(), Some("unlisted-1"));
+    assert_eq!(made.written.unwrap().0, 7);
+}
+
+#[test]
+fn a_look_back_finds_files_before_the_loaded_items() {
+    let mut store = Store::new();
+    store.user("u", "Make a page");
+    store.text("a", "It is [here](page.html).");
+    for turn in 0..60 {
+        store.user(&format!("u{turn}"), "And?");
+        store.text(&format!("a{turn}"), "Nothing new.");
+    }
+    let mut chat = store.open();
+    assert_eq!(chat.texts().len(), 40);
+    let action = chat.conversation.look_back().unwrap();
+    assert!(chat.conversation.look_back().is_none(), "once");
+    chat.act(action);
+    chat.until(|chat| matches!(chat.earlier(), made_chat::Earlier::Found { .. }));
+    let made_chat::Earlier::Found { items, whole } = chat.conversation.earlier() else {
+        unreachable!()
+    };
+    assert!(*whole);
+    let found: Vec<_> = items.iter().map(described).collect();
+    assert_eq!(found, ["answer: It is [here](page.html)."]);
+    // It loads nothing, and older items still come in their order.
+    assert_eq!(chat.texts().len(), 40);
+    chat.load_all();
+    assert_eq!(chat.texts().len(), 122);
+}
+
+#[test]
+fn a_look_from_outside_needs_no_program() {
+    let mut store = Store::new();
+    store.user("u", "Make a page");
+    store.text("a", "It is [here](page.html).");
+    store.write();
+    let (mut open, listener) = open_with(store.home.path(), |open| {
+        open.conversation = Some(RESUMED.into());
+    });
+    let found = claude::look(&open).unwrap();
+    assert!(found.whole);
+    let items: Vec<_> = found.items.iter().map(described).collect();
+    assert_eq!(items, ["answer: It is [here](page.html)."]);
+
+    open.conversation = Some("not-stored".into());
+    assert!(claude::look(&open).is_none());
+    listener.set_nonblocking(true).unwrap();
+    assert!(listener.accept().is_err(), "it started the program");
+}

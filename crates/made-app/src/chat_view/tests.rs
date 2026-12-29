@@ -21,10 +21,12 @@ use crate::theme;
 mod artifacts;
 mod asked;
 mod costs;
+mod far;
 mod models;
 mod narrow;
 mod pictures;
 mod reading;
+mod recipients;
 mod references;
 mod rewinding;
 mod servers;
@@ -111,6 +113,8 @@ struct Bench {
     texts: Vec<Painted>,
     /// Makes the triangles of each frame, for what it costs.
     triangles: bool,
+    /// What was drawn, for a test that wants it.
+    drawing: Option<Vec<egui::epaint::ClippedShape>>,
     controls: Vec<Control>,
     focus: Option<accesskit::NodeId>,
     /// When the view asked for its next frame.
@@ -151,6 +155,7 @@ impl Bench {
             intents: Vec::new(),
             texts: Vec::new(),
             triangles: false,
+            drawing: None,
             controls: Vec::new(),
             focus: None,
             delay: Duration::MAX,
@@ -251,6 +256,9 @@ impl Bench {
     fn read(&mut self, mut output: egui::FullOutput) {
         output.textures_delta.clear();
         self.texts = texts(&output);
+        if let Some(drawing) = &mut self.drawing {
+            drawing.clone_from(&output.shapes);
+        }
         if self.triangles {
             let shapes = std::mem::take(&mut output.shapes);
             let _ = self.ctx.tessellate(shapes, output.pixels_per_point);
@@ -298,6 +306,7 @@ impl Bench {
                 self.chat.enqueue(prompt);
                 self.chat.next_prompt()
             }
+            ChatIntent::SendTask { task, prompt } => self.chat.tell(&task, prompt),
             ChatIntent::SendQueued(id) => self.chat.prompt_now(id),
             ChatIntent::RemoveQueued(id) => {
                 self.chat.remove_queued(id);
@@ -315,6 +324,7 @@ impl Bench {
             ChatIntent::SwitchServer { server, on } => self.chat.switch_server(&server, on),
             ChatIntent::ReconnectServer(server) => self.chat.reconnect_server(&server),
             ChatIntent::FollowTask { task, open } => Some(Action::Follow { task, open }),
+            ChatIntent::LookBack => self.chat.look_back(),
             ChatIntent::LoadOlder { parent } => self.chat.load_older(parent.as_ref()),
             ChatIntent::ListPoints => self.chat.list_points(),
             ChatIntent::Preview(point) => self.chat.preview(&point),
@@ -638,3 +648,21 @@ fn finish(&mut self) -> Option<Block> {
 | one block | 14 ms | 3 ms |
 
 See [the parser](src/parser.rs#L42) for the rest.";
+
+#[test]
+fn a_task_that_is_open_is_not_opened_again() {
+    let mut bench = Bench::with(vec![user("u1", "go")]);
+    let mut intents = Vec::new();
+    for task in ["one", "one", "two", "two", "one"] {
+        bench.view.open_task(task.into(), &mut intents);
+    }
+    let opened: Vec<_> = bench
+        .view
+        .tasks
+        .iter()
+        .map(|open| open.id.as_str())
+        .collect();
+    assert_eq!(opened, ["one"]);
+    // Each was opened once, and "two" was left on the way back.
+    assert_eq!(intents.len(), 3);
+}

@@ -140,7 +140,7 @@ Made is for people who want a UI and for people who live in the terminal. The ch
 
 ### Works with your agents
 
-Antigravity, Claude Code, Codex, Grok Build and OpenCode v2 are integrated: status, titles, sessions and folder follow. All five work in the chat and in the terminal; over SSH, in the terminal. Any other terminal agent runs normally in a tab.
+Antigravity, Claude Code, Codex, Grok Build and OpenCode v2 are integrated: status, titles, sessions and folder follow. All five work in the chat and in the terminal, on your computer and over SSH. Any other terminal agent runs normally in a tab.
 
 To follow them, Made adds a small status plugin to Antigravity, Codex and Grok Build when it finds them. Codex asks you to approve it once.
 

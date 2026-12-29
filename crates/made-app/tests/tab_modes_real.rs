@@ -216,6 +216,78 @@ fn there_and_back(it: &mut Tab, model: Option<&str>, remove: impl Fn(&str)) {
     });
     assert_eq!(it.tab().conversation().unwrap().id(), Some(&id));
     assert_eq!(mode(it.tab()), before, "the permission mode");
+    while_it_works(it, model.is_none());
+}
+
+/// Both ways in the middle of one answer, without a question and without a
+/// message of the user.
+fn while_it_works(it: &mut Tab, service: bool) {
+    let working = |tab: &Workbench| tab.conversation().is_some_and(|it| it.is_working());
+    let ended = |tab: &Workbench| {
+        let items = tab.conversation().unwrap().items(None);
+        items.iter().any(|item| match &item.kind {
+            ItemKind::Answer(text) => text.text.as_str().contains("\n400"),
+            _ => false,
+        })
+    };
+    it.say("Write the numbers from 1 to 400 in digits, one per line, by yourself without a tool.");
+    it.wait("the long answer begins", |tab| {
+        working(tab) && answers(tab) == 2
+    });
+    it.toggle();
+    assert!(it.tab().tab_card().is_none(), "a question at the switch");
+    if service {
+        // Its interface does not report here: the test has no built plugin.
+        it.wait("the terminal shows", |tab| {
+            tab.terminal().is_some_and(|it| it.output_bytes() > 2000)
+        });
+    } else {
+        it.wait("the terminal works on", |tab| {
+            tab.mode() == TabMode::Terminal && tab.agent_works()
+        });
+    }
+    it.toggle();
+    assert!(it.tab().tab_card().is_none(), "a question at the switch");
+    assert_eq!(it.tab().terminal().is_some(), !service, "it works behind");
+    it.wait("the chat has the whole answer", |tab| {
+        tab.mode() == TabMode::Chat && idle(tab) && ended(tab)
+    });
+    it.wait("only the chat is left", |tab| tab.terminal().is_none());
+    it.wait("the chat is at rest", idle);
+    let messages = it.tab().conversation().unwrap().items(None);
+    let messages = messages.iter();
+    let sent = messages.filter(|item| matches!(item.kind, ItemKind::User(_)));
+    // Only an agent that was interrupted is told to go on.
+    assert_eq!(sent.count(), if service { 2 } else { 3 });
+    let before = answers(it.tab());
+    it.say("Answer with the single word: green");
+    it.wait("it answers in the chat", |tab| {
+        idle(tab) && answers(tab) > before
+    });
+    if service {
+        return;
+    }
+
+    // Stop reaches the interface behind the chat.
+    let before = answers(it.tab());
+    it.say("Write the numbers from 1 to 2000 in digits, one per line, by yourself without a tool.");
+    it.wait("another long answer begins", |tab| {
+        working(tab) && answers(tab) > before
+    });
+    it.toggle();
+    it.wait("the terminal works on again", |tab| {
+        tab.mode() == TabMode::Terminal && tab.agent_works()
+    });
+    it.toggle();
+    assert!(it.tab().terminal().is_some(), "it works behind");
+    it.app
+        .model
+        .workspace_mut(it.id)
+        .unwrap()
+        .carry_out(ChatIntent::Stop);
+    it.wait("the chat takes over after the stop", |tab| {
+        tab.terminal().is_none() && idle(tab)
+    });
 }
 
 #[test]

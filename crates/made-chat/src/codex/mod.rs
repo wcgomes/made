@@ -34,11 +34,13 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::{Activity, ChatError, Connection, Event, Open, Outlet, Reason, Waker};
+use crate::{Activity, ChatError, Connection, Event, Found, Open, Outlet, Reason, Waker};
 use made_platform::Platform as _;
+use server::Server;
 
 /// The oldest version whose messages the connection was made for.
 pub const NEEDED: &str = "0.180.0";
@@ -92,6 +94,19 @@ pub fn open(
             failed.send(Event::Activity(Activity::Ended(error)));
         },
     )
+}
+
+/// The files and images in the conversation `open` names, which another window
+/// may show. `None` where no shared server runs: none is started for it.
+pub fn look(open: &Open) -> Option<Found> {
+    const LIMIT: Duration = Duration::from_secs(20);
+    const LARGEST: usize = 16 * 1024 * 1024;
+    let thread = open.conversation.as_ref()?.as_str();
+    let socket = server::socket(&home(&open.environment)?);
+    let mut server = Server::connect(&socket, Instant::now() + LIMIT, LARGEST).ok()??;
+    server.ask("initialize", greeting()).ok()??;
+    server.send(&json!({ "method": "initialized" })).ok()?;
+    threads::found(&mut server, thread)
 }
 
 /// What Made tells about itself.

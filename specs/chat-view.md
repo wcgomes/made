@@ -2,18 +2,18 @@
 
 ## Purpose
 
-The conversation of an agent tab as a chat, in place of the agent's own terminal interface and at the user's choice. Made adds a view of the agents that the user installed and no agent of its own. "Agent" is one of Antigravity, Claude Code, Codex, Grok Build and OpenCode; "agent tab" is a local tab that Made opened with an agent as its program; "terminal mode" shows the agent's own interface in the terminal; "chat mode" shows the conversation natively; "working" means that an answer is being produced or the agent waits for the user inside one.
+The conversation of an agent tab as a chat, in place of the agent's own terminal interface and at the user's choice. Made adds a view of the agents that the user installed and no agent of its own. "Agent" is one of Antigravity, Claude Code, Codex, Grok Build and OpenCode; "agent tab" is a tab that Made opened with an agent as its program, on this computer or on a server; "terminal mode" shows the agent's own interface in the terminal; "chat mode" shows the conversation natively; "working" means that an answer is being produced or the agent waits for the user inside one.
 
 ## Requirements
 
 ### Requirement: Two modes, one at a time (CV-01)
 
-Every agent tab MUST be in terminal mode or in chat mode. In chat mode the agent's own interface MUST NOT run in that tab, and in terminal mode no connection of the chat MUST run; background services that an agent shares between its own windows are the agent's and may stay. Both modes MUST show the same conversation of the same agent, with the user's own installation, sign-in, configuration, instructions, skills and permission rules; where an agent leaves out part of these without its interface, as Claude Code does with the allow rules of a project that it has not been told to trust itself, the chat MUST say so once per conversation instead of making up for it. Requirements elsewhere that say that opening an agent starts its interface describe terminal mode. Shell tabs and SSH tabs MUST have no chat mode and no switch, and an agent typed in a shell tab is unaffected.
+Every agent tab MUST be in terminal mode or in chat mode. In chat mode the agent's own interface MUST NOT run in that tab, and in terminal mode no connection of the chat MUST run; background services that an agent shares between its own windows are the agent's and may stay. The one exception is an interface that still works when the user switches to the chat (CV-03): it MAY finish unseen while the chat only reads its conversation. Both modes MUST show the same conversation of the same agent, with the user's own installation, sign-in, configuration, instructions, skills and permission rules; where an agent leaves out part of these without its interface, as Claude Code does with the allow rules of a project that it has not been told to trust itself, the chat MUST say so once per conversation instead of making up for it. Requirements elsewhere that say that opening an agent starts its interface describe terminal mode. Shell tabs, local or on a server, MUST have no chat mode and no switch, and an agent typed in a shell tab is unaffected.
 
 Chat mode MUST NOT add a model, an account, a sign-in or a provider of Made's own, and MUST NOT send a conversation anywhere but to the agent.
 
 #### Scenario: Only one interface runs
-- Given an agent tab in chat mode with an idle conversation, for each of the five agents
+- Given an agent tab in chat mode with an idle conversation that was idle at the last switch, for each of the five agents
 - When the processes that belong to the tab are listed
 - Then none of them is the agent's own interface, and after switching to terminal mode none of them is a connection of the chat
 
@@ -22,8 +22,8 @@ Chat mode MUST NOT add a model, an account, a sign-in or a provider of Made's ow
 - When the user switches to terminal mode, sends a message there and switches back
 - Then the chat shows the messages of both modes in order, and the agent answers from all of them
 
-#### Scenario: Remote and shell tabs
-- Given an SSH tab with an agent and a local shell tab where an agent was typed
+#### Scenario: Shell tabs
+- Given an SSH shell tab and a local shell tab where an agent was typed
 - When their controls are drawn
 - Then neither has a switch and both work as before
 
@@ -52,9 +52,15 @@ When Made knows before the launch that the chat cannot be used, which is for a s
 
 An agent tab MUST show a switch in the top right corner of its content, left of the desktop control of AD-02 and the globe of AB-07 as far as those show, and in their place otherwise, with the tooltip and accessible name `Switch to Chat User Interface` or `Switch to Terminal User Interface`. It MUST stay reachable while the browser is shown beside the terminal or chat, and MUST be keyboard reachable. A file or diff opened over the content covers it.
 
-While the agent does not work, the switch MUST end the current mode and open the same conversation in the other. While it works, the switch MUST ask with three answers: stop the answer and switch, switch when it finishes, or stay. Before background commands, subagents or queued messages would be lost, Made MUST name what it knows would end and ask. Switching from the terminal MUST say in that question, or in the tooltip when there is none, that text not yet sent is lost, because Made cannot read it. Text in the chat's message field MUST be kept for when the tab returns to the chat.
+The switch MUST show the same conversation in the other mode at once and MUST NOT ask anything, whether or not the agent works, except whether to trust a folder that the user never trusted (CV-11). Work under way MUST go on through the switch, in the first of these ways that the agent allows:
 
-The model, the effort and the working or permission mode in use MUST be the same after the switch when Made knows them and the agent lets Made set them. When the permission mode cannot be kept, or is not known, and the other side could ask for less than before, Made MUST say so and switch only after the user agrees. The chat always shows those in use (CV-06). A terminal in which no Enter and no paste with a line break was sent since its program started for a new conversation counts as one in which nothing was sent, and such a conversation opens the other mode on a new conversation. In every other case in which Made does not know which conversation the terminal shows, or that conversation runs in a process outside the tab, the switch MUST be disabled with the reason in its tooltip. Made MUST NOT start the same conversation in two processes, and MUST NOT open another conversation in place of one that cannot be opened.
+1. An agent that works in a service of its own is not stopped, and the other mode shows the same work.
+2. An interface whose conversation Made can read while it is written, which is so for Claude Code, stays at work unseen. The chat shows its progress, keeps the user's messages until it has finished, and then takes the conversation over. Until then switching back MUST show that same interface, `Stop` MUST reach it, and when it waits for the user the tab MUST show that and the chat MUST say so with a control that shows it. Background work of that interface keeps it alive until the user sends the next message; the agent is then told what ended with it.
+3. Otherwise the current mode ends, and the agent is told in the other one to go on, that the change of interface interrupted it and not the user, to check what is done before it repeats a command, and which background commands and subagents ended with it. Messages of text that waited in the chat go with it. When the other mode does not open, none of this is lost: it goes to whichever mode opens next.
+
+What a switch cannot keep, which is a permission mode that Made does not know or cannot set, other sessions in the same terminal, or messages that stay unsent in the chat, MUST be told in a notice that waits for no answer. The tooltip of the switch to the chat MUST say that text not yet sent in the terminal is lost, because Made cannot read it. Text in the chat's message field MUST be kept for when the tab returns to the chat.
+
+The model, the effort and the working or permission mode in use MUST be the same after the switch when Made knows them and the agent lets Made set them. When the permission mode cannot be kept, or is not known, the agent uses the one that the user configured, and the notice says so. The chat always shows those in use (CV-06). A terminal in which no Enter and no paste with a line break was sent since its program started for a new conversation counts as one in which nothing was sent, and such a conversation opens the other mode on a new conversation. In every other case in which Made does not know which conversation the terminal shows, or that conversation runs in a process outside the tab, the switch MUST be disabled with the reason in its tooltip. Made MUST NOT let two processes write to the same conversation, and MUST NOT open another conversation in place of one that cannot be opened.
 
 The conversation's content MUST be on screen while the other side opens, with a short transition. When it cannot be opened, the content MUST stay, with the reason and the actions to try again and to use the other mode.
 
@@ -64,14 +70,24 @@ The conversation's content MUST be on screen while the other side opens, with a 
 - Then the agent's interface opens on that conversation in the same tab, folder and explorer root, and the tab keeps its place, group and name
 
 #### Scenario: Switch while working
-- Given an agent in the middle of an answer
-- When the user activates the switch and chooses to switch when it finishes
-- Then the answer completes in the current mode and the other mode opens after it
+- Given each agent in the middle of an answer, in each mode
+- When the user activates the switch
+- Then the other mode opens without a question and the work goes on in it, without a message of the user
+
+#### Scenario: Interface that finishes behind the chat
+- Given Claude Code running a command in terminal mode
+- When the user switches to the chat, writes a message, and the answer ends
+- Then the command ran once, the chat showed the rest of the answer, and the message is sent after it
+
+#### Scenario: Question behind the chat
+- Given an interface that works behind the chat
+- When it asks for a permission
+- Then the chat says that it waits, and one click shows the interface with its question
 
 #### Scenario: Background command
 - Given a Claude Code conversation in chat mode with a command running in the background
 - When the user activates the switch
-- Then Made names the command and switches only after the user agrees, and the command does not keep running unseen
+- Then the command does not keep running unseen, and the agent is told in the terminal that it ended
 
 #### Scenario: Fresh terminal
 - Given a tab of each agent in terminal mode in which nothing was sent
@@ -81,7 +97,7 @@ The conversation's content MUST be on screen while the other side opens, with a 
 #### Scenario: Stricter permission mode
 - Given a conversation whose permission mode asks for everything, chosen in one mode of the tab, and a configuration of the user that asks for less
 - When the user switches, in each direction
-- Then the other side asks for everything too, or Made said before the switch that it will not and the user agreed
+- Then the other side asks for everything too, or a notice says that it does not
 
 #### Scenario: Unknown conversation
 - Given a Codex tab in terminal mode in which a first message was sent and whose conversation Made cannot identify yet
@@ -104,6 +120,8 @@ The view MUST follow the end while it is there, MUST stay where the user scrolle
 A finished answer MUST have a control that copies all of it as the agent wrote it. The user MUST be able to search the text of the conversation with the platform's find shortcut, go through the matches, and see how many there are; when older messages are not loaded, the search MUST say so and offer to load them.
 
 The states no messages yet, loading, connecting, and connection lost MUST be distinct. When the agent ends unexpectedly, the conversation MUST stay readable with the reason and a way to reconnect, and an unfinished answer MUST be marked as interrupted.
+
+An item that is running MUST show the icon of what it does, in the accent color, pulsing slowly; with reduced motion it MUST be steady. The surface of the chat MUST be as dark as that of the terminal's primary screen, or darker.
 
 #### Scenario: Answer as it is produced
 - Given an agent writing a long answer with a code block
@@ -130,6 +148,11 @@ The states no messages yet, loading, connecting, and connection lost MUST be dis
 - When it arrives between two messages
 - Then a plain line names it and both messages show normally
 
+#### Scenario: Running command
+- Given an agent that runs a command
+- When its line is shown
+- Then its icon is the one it has when it is done, in green and pulsing, and no other mark takes its place
+
 ### Requirement: Message field (CV-05)
 
 The chat MUST have a message field for several lines: Enter sends, Shift+Enter starts a new line, and Enter that confirms an input method's composition does not send. It MUST grow with its text up to a share of the view and then scroll. What the user wrote MUST survive a change of tab, a refused or failed sending, and a loss of connection.
@@ -141,6 +164,8 @@ Text between backticks, and lines between fences of three or more backticks, MUS
 Where the agent suggests the next message, the empty field MUST show it while the agent is idle, marked as a suggestion with the key that takes it. Taking it MUST only write it into the field. Made MUST NOT send it by itself, nor write suggestions of its own, and it MUST be gone once another message is sent.
 
 While the agent works, a message MUST be queued, shown as waiting, and be removable until it is sent; it MUST be sent when the answer ends, or at once where the agent accepts messages during an answer and the user asks for it. A control MUST stop the answer, also with Escape while no list or question is open. Stopping MUST keep what was received.
+
+A reference to an image in a message that was sent MUST look as it did in the message field, and be copied in the agent's words.
 
 #### Scenario: Refer to pasted images
 - Given a message in which the user pasted two images while writing
@@ -182,9 +207,16 @@ While the agent works, a message MUST be queued, shown as waiting, and be remova
 - When the user stops the answer
 - Then the received part stays, the agent stops, and the queued message is kept for the user to send or remove, not sent on its own
 
+#### Scenario: Reference in the history
+- Given a sent message with an image and the text `[Image #1]`
+- When the chat shows it, also after it was opened again
+- Then the reference shows as a mark with an icon and the words `Image #1`
+
 ### Requirement: Model, effort and mode (CV-06)
 
 Beside the message field the chat MUST show the model in use and, where the agent has them, its effort and its working mode, such as planning or its permission mode, and MUST let the user change each to a value that the agent offers. A change MUST apply to this conversation from the next message at the latest. When the agent can only change it as the default for later conversations too, the control MUST say so before the change. A refused change MUST show the reason and keep the earlier value. A model MUST show the mark of who makes it, as far as the agent tells or the model's own identifier says, and a neutral mark otherwise; it MUST NOT show the agent's mark in its place. Where the agent offers models of several providers, they MUST be grouped by provider under the name the agent gives it, in the agent's order. A long list MUST have a filter that takes the typing at once, matches the names of models and providers, and keeps the groups; a short list MUST NOT show one. The size of the context and the prices MUST be shown where the agent tells them, with their unit, and MUST NOT come from anywhere else. Where the agent tells how much of the model's context is in use, the chat MUST show it beside the message field, in words on request, with the parts it is made of, the use of the provider's cache in the last request and the cost of the conversation as far as the agent tells them, and MUST show nothing otherwise. These MUST NOT come from anywhere else, and a cost that the agent reckons from list prices MUST be called an estimate. A mode in which the agent runs commands without asking MUST be chosen only by the user, MUST ask for a confirmation that says what it allows, and MUST stay marked beside the message field by its name, a sign and a color of its own while it is in use, with words on request that it runs without asking, also when the user's own configuration started the conversation in it and the agent says so.
+
+The names of the levels of effort MUST be readable without a pointer where the menu has room for them.
 
 #### Scenario: Many providers
 - Given OpenCode with models of three providers, of which two offer the same model
@@ -210,6 +242,11 @@ Beside the message field the chat MUST show the model in use and, where the agen
 - Given a model that has no effort levels
 - When it is chosen
 - Then no effort control shows
+
+#### Scenario: Many levels
+- Given a model with seven levels of effort, one of them `Persistent`
+- When the menu of the model opens
+- Then all of them stand in one line with their whole names
 
 ### Requirement: Approvals (CV-07)
 
@@ -265,6 +302,8 @@ A tab whose agent waits for an answer MUST show the attention status of `One sta
 
 A question that the agent asks with its own tool MUST show as a card with the question, its options and their descriptions, single or multiple choice, and a field for an own answer where the agent allows one. Number keys MUST choose an option while the card has the keyboard. Several questions MUST be answered together or in steps as the agent groups them. Skipping MUST tell the agent that the user did not answer, where it accepts that. A plan submitted for approval MUST show as rendered Markdown with the choices that the agent offers. A question written as plain text is an ordinary message. After the answer, the conversation MUST show what was asked and chosen.
 
+While a question waits for the answer, only its card MUST show it.
+
 #### Scenario: Answer a question
 - Given an agent that asks to choose between two options with its question tool
 - When the user chooses the second
@@ -275,9 +314,16 @@ A question that the agent asks with its own tool MUST show as a card with the qu
 - When the user approves it
 - Then the agent leaves planning as it does in its own interface and begins the work
 
+#### Scenario: Question on screen once
+- Given a question that waits
+- When the user looks at the chat, and then answers
+- Then only the card shows the question before the answer, and only the conversation after it
+
 ### Requirement: Subagents and background work (CV-09)
 
 While there are any, the chat MUST show the subagents and background commands of the conversation in one place, each with its description, its state and how long it has run. A subagent MUST be shown by the name the agent gives it, with a mark and a color that stay the same for that name, and with its model and effort where the agent tells them; what the agent does not tell MUST be left out, never guessed. Color MUST NOT be the only difference. A subagent that the main agent waits for MUST stand in the conversation, and one known to run in the background, like a background command, above the message field. A subagent MUST open to its task, steps and result, as far as the agent reveals them, with a way back; a command MUST open to its output. Made MUST offer to stop each one where the agent lets a client do so, and otherwise MUST NOT show a stop control for it. Finished ones MUST stay readable in the conversation. A running foreground command MUST show its output as the agent delivers it.
+
+Opening a subagent or a command that is open already MUST NOT open it again: one step back always leaves it. While a subagent is open, the message field MUST be its own where the agent has a function for a message to it, and MUST NOT show otherwise, nor while a command is open.
 
 #### Scenario: Watch and stop a background command
 - Given an agent that lets a client stop background commands and has one running
@@ -293,6 +339,31 @@ While there are any, the chat MUST show the subagents and background commands of
 - Given an agent that started a subagent
 - When the user opens it while it works
 - Then its task and steps show, and returning leads to the same place in the conversation
+
+#### Scenario: Opened twice
+- Given a subagent or a background command
+- When the user presses it several times, also from different places of the chat
+- Then going back once returns to where the user was before it
+
+#### Scenario: Subagent that takes messages
+- Given a subagent of an agent that lets the user write to it: one of OpenCode, or one at work that Codex says takes input
+- When the user opens it
+- Then the message field is that subagent's, with its name, and its border and send button have its color; what is sent goes to it at once and shows among its steps, and the draft for the main agent is as it was after going back
+
+#### Scenario: Nobody to write to
+- Given a background command, or a subagent of an agent that offers no way to write to it
+- When the user opens it
+- Then no message field shows, and it is there again after going back
+
+#### Scenario: Message that was not taken
+- Given a message to a subagent that has ended meanwhile
+- When the agent refuses it
+- Then it stays beside the field with the reason, and the user can take its text back or remove it
+
+#### Scenario: Long task
+- Given a subagent with a long task, a long command or a long result
+- When the user asks for more of it
+- Then all of it shows without scrolling in its box, up to a limit of the view, beyond which it scrolls; the user can go back to the short form
 
 ### Requirement: Images and pages (CV-10)
 
@@ -352,7 +423,7 @@ An idle chat MUST run no frames, under the terms of RE-01, and MUST NOT poll. A 
 
 On the reference machine, with a conversation of 2,000 messages: drawing an arriving answer SHOULD use no more CPU than 1.2 times what Made's terminal uses for the same text at the same frame limit; 95% of the frames while scrolling, and while an answer arrives, SHOULD take less than 8 ms of work and none more than 16 ms; and the conversation SHOULD add less than 40 MB of memory without images. Memory for images and for tool output MUST be bounded.
 
-In chat mode Made MUST start no more than one lasting process of its own choice per tab for the agent, besides those that the agent starts and short commands of the agent about its MCP servers (CV-18). That process and those it started MUST have ended 5 seconds after the tab closes, also when they do not react.
+In chat mode Made MUST start no more than one lasting process of its own choice per tab for the agent, besides those that the agent starts and short commands of the agent about its MCP servers (CV-18). That process and those it started MUST have ended 5 seconds after the tab closes, also when they do not react, unless the user let the agent work on in the background (CV-15); then this counts from the end of that work.
 
 #### Scenario: Idle chat
 - Given a chat with 2,000 messages, visible and idle for one second
@@ -392,7 +463,11 @@ Conversation content, message text not yet sent, and credentials of an agent's c
 
 ### Requirement: The rest of the tab in chat mode (CV-15)
 
-In chat mode the tab's name, mark and status, the explorer's root and following, the Git view, the browser and its panel, page feedback, the session list, groups, closing questions and restart MUST work for the conversation as they do in terminal mode, from what the connection reports. `Add to message` of AB-14 MUST put the image and text into the chat's message field without sending. Links opened by an agent process that Made started MUST reach the question of `URL Open Confirmation Card`; those of a shared service, which outlives the tab and serves other windows, open as that service opens them. The agent MUST be able to use the conversation's browser as AB-10 and AB-11 define, and MUST be told of it also where that is done today by a plugin inside the agent's own interface. Closing a tab whose agent works MUST ask as it does for a running terminal program. Every control of the chat MUST follow `Keyboard Focus and Accessibility`, and the chat MUST remain usable at 720×480 and with the browser beside it.
+In chat mode the tab's name, mark and status, the explorer's root and following, the Git view, the browser and its panel, page feedback, the session list, groups, closing questions and restart MUST work for the conversation as they do in terminal mode, from what the connection reports. `Add to message` of AB-14 MUST put the image and text into the chat's message field without sending. Links opened by an agent process that Made started MUST reach the question of `URL Open Confirmation Card`; those of a shared service, which outlives the tab and serves other windows, open as that service opens them. The agent MUST be able to use the conversation's browser as AB-10 and AB-11 define, and MUST be told of it also where that is done today by a plugin inside the agent's own interface. Closing an agent tab is defined below. Every control of the chat MUST follow `Keyboard Focus and Accessibility`, and the chat MUST remain usable at 720×480 and with the browser beside it.
+
+Closing a tab whose agent works, in either mode, or whose chat has background work, MUST ask in a popover that hangs from the tab, with `Keep running in background`, `Stop and close` and `Cancel`. Escape and a click elsewhere cancel. The popover MUST have the keyboard, and MUST say when quitting Made would stop the work. An agent at rest closes without a question, also when it comes to rest while the question is open, and also after an error. Work that a switch is taking to the other mode, and messages that wait for the agent there, count as work. With `Keep running in background` the tab MUST leave the strip and the agent MUST go on; opening its conversation MUST bring the same tab back, and otherwise it MUST end soon after the work has finished. With `Stop and close` the work MUST stop, also where a service of the agent does it. Quitting Made ends what works in the background, except in such a service.
+
+The popover of the closing question MUST be small, with one line for each answer, and MUST show a focus ring only after the keyboard moved the choice.
 
 #### Scenario: Explorer follows
 - Given a chat whose agent changes to another worktree in a way Made follows in terminal mode
@@ -413,6 +488,11 @@ In chat mode the tab's name, mark and status, the explorer's root and following,
 - Given a chat with a request waiting
 - When the user works with the keyboard alone at 720×480
 - Then the request, the message field, the switch and an opened tool call can each be reached, used and left, with visible focus
+
+#### Scenario: Small question
+- Given a tab whose agent works
+- When the user closes it with the pointer
+- Then the popover is no wider than 240 points and no higher than 140, no ring is shown, and Enter keeps the agent running
 
 ### Requirement: Taking back messages and branching (CV-16)
 
@@ -467,11 +547,13 @@ The text of the message taken back MUST return to the message field without losi
 
 ### Requirement: Artifacts of the conversation (CV-17)
 
-While the loaded conversation has at least one artifact, the chat MUST show a control with their number at the top, beside the switch between terminal and chat; without one the control MUST NOT appear. An artifact is an image, page, video, sound or PDF file that the agent made or showed, also through a subagent as far as the agent reveals it. Images that the user sent and other changed files MUST NOT count. The same file shown several times MUST appear once, at its latest place.
+Made MUST look for artifacts in the whole conversation when it opens, without loading the earlier messages into the view, without delaying it, and within a limit of bytes; while the conversation has at least one artifact, the chat MUST show a control with their number at the top, beside the switch between terminal and chat; without one the control MUST NOT appear. Going to the place of an artifact in messages that are not loaded MUST load them up to it. The panel offers to load earlier messages only when the look back stopped at its limit. An artifact is an image, page, video, sound or PDF file that the agent made or showed, also through a subagent as far as the agent reveals it. Images that the user sent and other changed files MUST NOT count. The same file shown several times MUST appear once, at its latest place.
 
-The control MUST open a panel over the chat with the images as thumbnails and the others as a list, each newest first, with the names and icons of the explorer. From each the user MUST be able to open it, under the rules of CV-10, and to go to its place in the conversation. The panel MUST leave the message field and a waiting request visible and usable; where there is no room for both, it MUST take the place of the chat and close when a request arrives. Escape MUST close it before it does anything else. A file that is gone MUST stay listed and say so. An image of another server MUST NOT be loaded by opening the panel. While earlier messages are not loaded, the panel MUST say so and offer to load them.
+The control MUST open a panel over the chat with the images as thumbnails and the others as a list, each newest first, with the names and icons of the explorer. From each the user MUST be able to open it, under the rules of CV-10, and to go to its place in the conversation. The panel MUST leave the message field and a waiting request visible and usable; where there is no room for both, it MUST take the place of the chat and close when a request arrives. Escape MUST close it before it does anything else. A file that is gone MUST stay listed and say so. An image of another server MUST NOT be loaded by opening the panel.
 
 A new artifact MUST change the number with a short highlight that does not repeat and respects reduced motion. Made MUST NOT search folders for artifacts, keep copies or a list of them on disk, or read thumbnails while the panel is closed, and an idle chat with the panel open MUST run no frames.
+
+In terminal mode the tab MUST have the same control and panel for the conversation that the terminal shows, where Made can read that conversation without a second process that works on it: for Claude Code, for OpenCode, and for Codex on its shared server. The panel stands over the terminal, has no way to a place in the conversation, and Escape closes it without reaching the terminal. Reading MUST NOT write to the conversation. For other agents there is no control in terminal mode.
 
 #### Scenario: Find an artifact again
 - Given a long conversation in which the agent showed an image and made a page
@@ -492,6 +574,21 @@ A new artifact MUST change the number with a short highlight that does not repea
 - Given the panel open at 720×480
 - When the agent asks for permission
 - Then the panel closes and the request is visible
+
+#### Scenario: Artifact at the start of a long conversation
+- Given a stored conversation whose only page was made in its first answer, before what the chat loads
+- When the user opens it in the chat
+- Then the control shows without scrolling, and going to its place brings that answer on screen
+
+#### Scenario: Artifacts beside the terminal
+- Given Claude Code in terminal mode in a conversation that made a page and an image
+- When the user opens the panel and chooses the page
+- Then it opens as from the chat, and keys go to the terminal again after the panel closed
+
+#### Scenario: New artifact in the terminal
+- Given the same tab
+- When the agent makes another image
+- Then the number grows within a few seconds after the answer
 
 ### Requirement: MCP servers (CV-18)
 
@@ -523,6 +620,8 @@ Where the agent offers a function or a command to turn a server on or off, the l
 
 While the user points at one of their messages or at an answer, the chat MUST show at its end the date and time at which it was sent or finished and how long ago that was, and at the last answer to a message also how long it took since that message. For a message from the stored conversation the time MUST be the one that the agent keeps; where nobody knows it, the chat MUST show nothing. Showing a time MUST NOT move or cover anything in the conversation.
 
+At the last answer to a message the chat MUST also show the model, the effort and the tokens generated per second, each only where the agent tells what is needed for it, and never guessed. The speed is that of the whole answer without the time of its tools.
+
 #### Scenario: Look at an earlier answer
 - Given a conversation of yesterday whose agent keeps the times of its messages
 - When the user opens it in the chat and points at an answer
@@ -532,3 +631,60 @@ While the user points at one of their messages or at an answer, the chat MUST sh
 - Given an agent that does not tell the times of stored messages
 - When the user points at one of them
 - Then no time shows
+
+#### Scenario: How an answer was made
+- Given an answer of Claude Code with the model Opus 5.6 and medium effort
+- When the user points at it
+- Then after the time it took the line shows the model, the effort and the speed
+
+#### Scenario: Effort not told
+- Given an agent that tells the model of an answer and not its effort
+- When the user points at the answer
+- Then the model shows, and nothing stands for the effort
+
+### Requirement: Chat on a server (CV-20)
+
+An agent tab that Made opened on an SSH server MUST have both modes and the switch, under CV-01 to CV-19, with the agent, its version, sign-in, configuration, commands, stored conversations and files of the server's user. Where these requirements speak of the user's computer they mean the server, except for what is drawn, chosen or pasted here. SSH shell tabs MUST have neither. Made MUST NOT send a sign-in, configuration or conversation of this computer to the server, and nothing of the conversation MUST be written to a file or log of Made on either side, except images that an agent takes only as files, which follow the rules of `Clipboard image paste` on the server.
+
+The remembered choice of mode (CV-02) MUST hold for tabs on servers too. The question about a folder (CV-11) MUST name the server, and its answer MUST hold for that server alone. A companion that cannot run the chat MUST leave the terminal working and give the reason in the tooltip of the disabled switch; a new tab then opens in terminal mode without changing the remembered choice.
+
+Files, images and artifacts that the chat names MUST be those of the server, read only under the guards of SSH-03, and MUST open in Made's remote preview. One that these guards refuse MUST stay named and say that it cannot be shown. A page that the agent made opens as the tab's browser on that server allows.
+
+While the connection is lost, the conversation MUST stay readable, sending and answering MUST be unavailable, what the user writes MUST be kept, and the agent MUST go on with its answer. After the reconnect the chat MUST show everything that happened meanwhile, each item once and in order; what is more than the server keeps for it (32 MB) MUST be told, and shown once the agent is at rest. A request that still waits MUST be answerable. An answer to a request, a message or a stop MUST reach the agent at most once. When the session on the server is gone, the chat MUST say so and offer to open the stored conversation again.
+
+A switch in an SSH tab MUST keep the tab's connection, and MUST follow CV-03. Closing with `Keep running in background` MUST keep the tab connected until the work has finished; `Stop and close` and quitting Made MUST end the agent on the server as SSH-07 requires. Quitting without a connection leaves it to the lease of SSH-07.
+
+#### Scenario: Conversation on a server
+- Given a server with a signed-in agent
+- When the user opens it there in chat mode, sends a message, allows a command and opens the changed file
+- Then the command ran on the server, and the file is the one of the server
+
+#### Scenario: Switch on a server
+- Given an answer in progress in an SSH tab, in each mode
+- When the user activates the switch
+- Then the other mode shows the same conversation without a question and without a new sign-in to the server, and the work goes on as in a local tab
+
+#### Scenario: Connection lost during an answer
+- Given a long answer in an SSH chat
+- When the connection breaks and returns within the time of SSH-07
+- Then the whole answer is there, no text is missing or doubled, and the agent was not interrupted
+
+#### Scenario: Permission asked while disconnected
+- Given a connection that broke before the agent asked for permission
+- When it returns
+- Then the request is shown and one answer reaches the agent
+
+#### Scenario: Trust per server
+- Given a folder that is trusted on this computer
+- When a chat opens in the same path on a server for the first time
+- Then Made asks, naming the server, and nothing of the agent runs before the answer
+
+#### Scenario: Older companion
+- Given a server whose companion has no chat, and a user who does not agree to update it
+- When an agent tab opens there
+- Then it opens in the terminal, and the switch is disabled and says why
+
+#### Scenario: Closing
+- Given an SSH chat whose agent process does not react
+- When the user stops and closes it while connected
+- Then that process and its children have ended on the server within 5 seconds, and other tabs of the server go on

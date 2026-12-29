@@ -98,9 +98,11 @@ pub struct RemoteFileView {
     images: Option<ServerImages>,
     /// Where to scroll once the document is rendered.
     anchor: Option<String>,
+    /// The line to go to once the text is there.
+    line: Option<usize>,
     /// The preview of the file went while it had unsaved edits: it stays open,
     /// whatever becomes of them, until the preview is back or the user closes
-    /// it.
+    /// it. An image of the conversation never has one.
     kept: bool,
 }
 
@@ -129,6 +131,8 @@ pub enum Outcome {
     CloseTab,
     /// Replace the file view with a change diff.
     Diff(crate::diff_view::DiffTarget),
+    /// Replace the file with an image of the conversation.
+    Image(made_chat::Image),
 }
 
 fn display_path(path: &RemotePath) -> PathBuf {
@@ -190,6 +194,7 @@ impl RemoteFileView {
             markup_revision: 0,
             images,
             anchor: None,
+            line: None,
             kept: false,
             unsaved: UnsavedEdits::new(display.clone()),
             path,
@@ -205,8 +210,38 @@ impl RemoteFileView {
         }
     }
 
+    /// An image of the conversation, which has its bytes here and no file on
+    /// the server. `None` when it cannot be shown.
+    pub fn of_image(image: &made_chat::Image) -> Option<Self> {
+        let made_chat::ImageSource::Data { bytes, .. } = &image.source else {
+            return None;
+        };
+        let kind = crate::rendered_images::image_kind(bytes)?;
+        let name = image.name.as_ref().map_or("Image", |name| name.as_str());
+        // No file has this path, so that nothing the server says is about it.
+        let mut view = Self::new(RemotePath::new("/").ok()?);
+        view.display = name.into();
+        let size = bytes.len() as u64;
+        let bytes = bytes.to_vec();
+        view.media = Some(MediaView::from_remote(
+            name,
+            kind,
+            MediaState::Loaded,
+            size,
+            bytes,
+        ));
+        view.kept = true;
+        Some(view)
+    }
+
     pub fn path(&self) -> &RemotePath {
         &self.path
+    }
+
+    /// The name of an image of the conversation, `None` for a file.
+    pub fn image_name(&self) -> Option<String> {
+        let is_image = self.path.as_bytes() == b"/";
+        is_image.then(|| self.display.to_string_lossy().into_owned())
     }
 
     pub fn display_path(&self) -> &std::path::Path {
@@ -364,6 +399,15 @@ impl RemoteFileView {
     /// Scroll to `anchor` as soon as the document is rendered.
     pub fn scroll_to(&mut self, anchor: Option<String>) {
         self.anchor = anchor;
+    }
+
+    /// Go to `line` of the source, counted from one, as soon as it is there.
+    pub fn go_to_line(&mut self, line: usize) {
+        self.set_doc_mode(DocMode::Source);
+        match self.editing.as_mut() {
+            Some(editing) => editing.editor.go_to_line(line),
+            None => self.line = Some(line),
+        }
     }
 
     /// The request for a relative link written as `raw`, `None` for a link
@@ -567,6 +611,9 @@ impl RemoteFileView {
                             EditorView::new(document, self.display.clone(), plain_lines(text));
                         // The colors are made off the UI thread.
                         editor.note_document_changed();
+                        if let Some(line) = self.line.take() {
+                            editor.go_to_line(line);
+                        }
                         self.editing = Some(Editing { editor, version });
                     }
                 }
@@ -672,8 +719,7 @@ impl RemoteFileView {
             Intent::Refresh => Outcome::Reload,
             Intent::CloseTab => Outcome::CloseTab,
             Intent::OpenDiff(target) => Outcome::Diff(target),
-            // Only a local conversation has one.
-            Intent::OpenImage(_) => Outcome::None,
+            Intent::OpenImage(image) => Outcome::Image(image),
         }
     }
 
@@ -1177,6 +1223,27 @@ mod tests {
         };
         assert_eq!(file.save_result(save_id, &saved), Outcome::Open(target));
         assert!(!file.is_dirty());
+    }
+
+    /// CV-10: an image of the conversation takes the place of a file only when
+    /// the user lets its edits go.
+    #[test]
+    fn an_image_of_the_conversation_asks_before_it_replaces_edits() {
+        let mut file = opened("text");
+        type_text(&mut file, "more");
+        let image = made_chat::Image {
+            source: made_chat::ImageSource::Missing,
+            name: None,
+        };
+        let opens = Outcome::Image(image.clone());
+        assert_eq!(
+            file.request(Intent::OpenImage(image.clone())),
+            Outcome::None
+        );
+        assert_eq!(file.prompt(), Some(&Intent::OpenImage(image.clone())));
+        assert_eq!(file.choose(Choice::DontSave), opens);
+        assert_eq!(file.request(Intent::OpenImage(image.clone())), opens);
+        assert!(RemoteFileView::of_image(&image).is_none());
     }
 
     #[test]

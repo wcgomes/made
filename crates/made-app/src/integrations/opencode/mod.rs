@@ -10,6 +10,7 @@ use std::sync::mpsc::Sender;
 use made_chat::opencode::Instruction;
 use made_chat::{ChatError, Connection, Event, Open, Waker};
 use made_platform::Platform as _;
+use made_remote::chat_agents::browser_instruction;
 use made_remote::sessions::SessionProgram;
 
 use super::{
@@ -51,6 +52,9 @@ impl Integration for OpenCode {
     fn chat(&self) -> Option<ChatDecl> {
         Some(ChatDecl {
             open: open_chat,
+            watch: None,
+            look: Some(made_chat::opencode::look),
+            prompt: &["--prompt"],
             process: ChatProcess::Shared,
             options: &[],
             permission: PermissionScope::Conversation,
@@ -143,17 +147,6 @@ fn packaged_skill(name: &str) -> Option<PathBuf> {
     let package = paths.plugin_package_dir("opencode-made")?;
     let skill = package.join("skills").join(name).join("SKILL.md");
     skill.is_file().then_some(skill)
-}
-
-/// The words of `browserInstruction` in the plugin.
-fn browser_instruction(skill: &Path) -> String {
-    let skill = serde_json::Value::from(skill.to_string_lossy());
-    format!(
-        "While this conversation is open in Made, a terminal app, it has a real browser beside it, \
-         which the user sees and can use too. To open, look at, test or debug a web page, or when \
-         the user speaks of the browser, first read {skill} and use the program it describes. \
-         OpenCode's own `browser` skill and `tools.browser` need its desktop app instead."
-    )
 }
 
 /// The words of `desktopInstruction` in the plugin.

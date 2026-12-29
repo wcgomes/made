@@ -7,9 +7,11 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use crate::{
-    Answer, BranchOf, ChatError, ConversationId, Event, OptionKind, PointId, Prompt, PromptId,
-    RequestId, Scope, ServerId, TaskId, Text, ValueId,
+    Answer, BranchOf, ChatError, ConversationId, Event, Image, OptionKind, PointId, Prompt,
+    PromptId, RequestId, Scope, ServerId, TaskId, Text, ValueId,
 };
 
 /// The connection to one conversation of one agent.
@@ -32,6 +34,18 @@ pub trait Connection: Send {
         None
     }
 
+    /// Whether the agent runs where it goes on working after the connection is
+    /// closed, such as a server that it shares between its windows.
+    fn outlives_tab(&self) -> bool {
+        false
+    }
+
+    /// The owner took this many events. Only a connection to another computer
+    /// has to know how many wait.
+    fn took(&self, events: usize) {
+        let _ = events;
+    }
+
     /// Ends the connection in the agent's own way, and after `limit` by force,
     /// with the processes that it and the agent started. It returns when they
     /// have ended, so it is called on a worker thread. A pending request is
@@ -43,10 +57,17 @@ pub trait Connection: Send {
 
 /// What the user asks of the agent. The conversation makes them; see its
 /// methods.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Action {
     /// A message, or a command or skill with what follows it.
     Prompt {
+        id: PromptId,
+        prompt: Prompt,
+    },
+    /// A message to a subagent that takes them. It is accepted or refused as
+    /// any other.
+    PromptTask {
+        task: TaskId,
         id: PromptId,
         prompt: Prompt,
     },
@@ -70,6 +91,9 @@ pub enum Action {
         on: bool,
     },
     ReconnectServer(ServerId),
+    /// Looks through what is before the loaded items for files and images. It
+    /// loads nothing, and the answer is `Event::Earlier`.
+    LookBack,
     /// Asks for the items before the oldest one of a list.
     LoadOlder {
         parent: Option<TaskId>,
@@ -101,6 +125,18 @@ pub enum Action {
         before: Option<PointId>,
         name: Option<Text>,
     },
+}
+
+impl Action {
+    /// The images that go with a message, like [`Event::images_mut`].
+    pub fn images_mut(&mut self) -> Vec<&mut Image> {
+        match self {
+            Self::Prompt { prompt, .. } | Self::PromptTask { prompt, .. } => {
+                prompt.images.iter_mut().collect()
+            }
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// What a connection starts from. The caller has checked `conversation` as it

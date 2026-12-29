@@ -510,8 +510,8 @@ fn an_open_task_keeps_its_parts_apart_with_little_room() {
             } else {
                 vec!["echo 7", "Output 7"]
             };
-            let end = bench.control("Attach").or(bench.control("Add"));
-            let end = end.unwrap().rect.top() - 50.0;
+            // Neither of them takes messages, so there is no field below.
+            let end = height - 20.0;
             let mut y = 64.0;
             while y < end.max(65.0) && !left.is_empty() {
                 for _ in 0..30 {
@@ -553,8 +553,7 @@ fn the_keyboard_brings_the_parts_of_an_open_task_on_screen() {
     bench.settle_text();
     bench.press("Subagent: Find the callers");
     bench.settle_text();
-    let end = bench.control("Attach").or(bench.control("Add"));
-    let end = end.unwrap().rect.top();
+    let end = bench.size.y;
     let mut found = 0;
     for _ in 0..40 {
         bench.key(Key::Tab);

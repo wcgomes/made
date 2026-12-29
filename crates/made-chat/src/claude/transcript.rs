@@ -15,18 +15,21 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use made_platform::Platform as _;
 use serde::Deserialize;
 use serde_json::Value;
 
 use super::tools::{asked_effort, called, finish, flag, image, list, string, Ending};
+use crate::look::{Finds, Found, MOST_READ};
+use crate::process::start;
 use crate::text::moment;
 use crate::wire::MAX_MESSAGE;
 use crate::{
-    AnswerText, CommandId, Item, ItemKind, ItemState, Notice, NoticeKind, Output, Task, TaskId,
-    TaskKind, TaskState, Text, Thinking, Tool, ToolUse, Unknown, UserMessage, MAX_OUTPUT,
+    AnswerText, CommandId, Item, ItemKind, ItemState, Made, Notice, NoticeKind, Outlet, Output,
+    Task, TaskId, TaskKind, TaskState, Text, Thinking, Tool, ToolUse, Unknown, UserMessage,
+    MAX_OUTPUT,
 };
 
 /// A page ends at a message of the user when it has this many items,
@@ -60,6 +63,7 @@ pub(super) fn data_directory(environment: &[(OsString, OsString)]) -> Option<Pat
 }
 
 /// The files of one conversation.
+#[derive(Clone)]
 pub(super) struct Files {
     /// The data directory, without links.
     root: PathBuf,
@@ -140,6 +144,12 @@ impl Files {
         made_platform::open_regular_nonblocking(&path).ok()
     }
 
+    /// How long the file of a subagent is.
+    pub(super) fn subagent_length(&self, agent: &str) -> Option<u64> {
+        let pages = self.subagent(agent)?;
+        Some(pages.lines.end)
+    }
+
     /// How long the conversation's file is.
     pub(super) fn length(&self) -> Option<u64> {
         Some(self.open(&self.transcript)?.metadata().ok()?.len())
@@ -171,6 +181,80 @@ impl Files {
             pages.wanted = Wanted::Uuid(until.to_owned());
         }
         Some(pages)
+    }
+
+    /// Since when the interface runs that shows the conversation `id` now, as
+    /// Claude Code notes it for each of its processes.
+    pub(super) fn interface_since(&self, id: &str) -> Option<SystemTime> {
+        const LARGEST: u64 = 64 * 1024;
+        let entries = std::fs::read_dir(self.root.join("sessions")).ok()?;
+        let begun = |entry: std::fs::DirEntry| {
+            let path = entry.path();
+            path.extension().filter(|kind| *kind == "json")?;
+            let mut text = Vec::new();
+            let file = self.open(&path)?;
+            file.take(LARGEST).read_to_end(&mut text).ok()?;
+            let process: Value = serde_json::from_slice(&text).ok()?;
+            if string(&process, "sessionId") != Some(id) {
+                return None;
+            }
+            let begun = Duration::from_millis(process.get("startedAt")?.as_u64()?);
+            SystemTime::UNIX_EPOCH.checked_add(begun)
+        };
+        entries.flatten().filter_map(begun).max()
+    }
+
+    /// What was started in the background since then and has no end.
+    pub(super) fn background(&self, since: SystemTime) -> Vec<Task> {
+        let mut running = Vec::new();
+        let Some(mut pages) = self.conversation(None) else {
+            return running;
+        };
+        let end = pages.lines.end;
+        loop {
+            let page = pages.next(self, None);
+            let mut times = page.items.iter().filter_map(|item| item.at);
+            let earlier = times.any(|at| at < since);
+            let runs = page
+                .tasks
+                .into_iter()
+                .filter(|task| runs_since(task, since));
+            running.extend(runs);
+            if !page.more || earlier || end - pages.lines.end > MOST_READ {
+                return running;
+            }
+        }
+    }
+
+    /// The files and images in the conversation up to the entry `until`.
+    pub(super) fn found(&self, until: Option<&str>) -> Option<Found> {
+        let mut finds = Finds::default();
+        let mut pages = self.conversation(until)?;
+        let end = pages.lines.end;
+        loop {
+            let page = pages.next(self, None);
+            let within = finds.take(page.items);
+            if !page.more || !within || end - pages.lines.end > MOST_READ {
+                return Some(finds.found(within && !page.more));
+            }
+        }
+    }
+
+    /// Looks for files and images in the conversation up to the entry `until`,
+    /// on a thread of its own: it may be very long.
+    pub(super) fn look_back(&self, until: Option<String>, outlet: Outlet) {
+        let files = self.clone();
+        let started = start("made-chat", {
+            let outlet = outlet.clone();
+            move || {
+                let found = files.found(until.as_deref());
+                let found = found.unwrap_or_else(|| Finds::default().found(false));
+                outlet.send(found.event());
+            }
+        });
+        if started.is_err() {
+            outlet.send(Finds::default().event(false));
+        }
     }
 
     /// The last messages of the user up to the entry `until`.
@@ -316,6 +400,12 @@ pub(super) fn is_plain(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
+/// Whether it went on in the background, with an interface that runs since
+/// then, and no end of it was written.
+pub(super) fn runs_since(task: &Task, since: SystemTime) -> bool {
+    task.state == TaskState::Lost && task.background && task.started >= Some(since)
+}
+
 /// The items before those already taken, oldest first.
 pub(super) struct Page {
     pub items: Vec<Item>,
@@ -349,6 +439,22 @@ struct Taken<'a> {
     items: VecDeque<Item>,
     tasks: Vec<Task>,
     prompts: Vec<Prompt>,
+    asked: Option<Asked>,
+}
+
+/// The request whose answer is being taken, from its end.
+struct Asked {
+    message: String,
+    made: Made,
+    tokens: Option<u64>,
+    /// When its last part came.
+    end: Option<SystemTime>,
+    /// When what came before it was there.
+    start: Option<SystemTime>,
+    /// The items that were taken before it.
+    after: usize,
+    /// Those with its own.
+    until: usize,
 }
 
 impl Taken<'_> {
@@ -361,6 +467,19 @@ impl Taken<'_> {
             begins,
         });
         self.add(item);
+    }
+
+    /// The answer to a request was taken whole.
+    fn asked(&mut self) {
+        let Some(asked) = self.asked.take().filter(|asked| asked.until > asked.after) else {
+            return;
+        };
+        let took = asked.end.zip(asked.start);
+        let took = took.and_then(|(end, start)| end.duration_since(start).ok());
+        let mut made = asked.made;
+        made.written = asked.tokens.zip(took.filter(|took| !took.is_zero()));
+        let last = self.items.len() - 1 - asked.after;
+        self.items[last].made = Some(made);
     }
 
     fn add(&mut self, item: Item) {
@@ -416,6 +535,8 @@ pub(super) struct Pages {
     /// The name the user gave, and the one the program made.
     named: Option<Text>,
     titled: Option<Text>,
+    /// The request that the last page ended in.
+    counted: Option<String>,
 }
 
 impl Pages {
@@ -435,7 +556,13 @@ impl Pages {
             subagents: None,
             named: None,
             titled: None,
+            counted: None,
         })
+    }
+
+    /// How a task ended, as far as the lines taken so far tell.
+    pub(super) fn end_of(&self, task: &TaskId) -> Option<&(TaskState, Option<Text>)> {
+        self.ended.get(task.as_str())
     }
 
     /// Whether the file turned out not to have this entry.
@@ -480,6 +607,7 @@ impl Pages {
             items: VecDeque::new(),
             tasks: Vec::new(),
             prompts: Vec::new(),
+            asked: None,
         };
         loop {
             if matches!(self.wanted, Wanted::None) {
@@ -506,6 +634,11 @@ impl Pages {
                 break;
             }
         }
+        if let Some(asked) = &taken.asked {
+            // The rest of it is on the next page, which does not count it.
+            self.counted = Some(asked.message.clone());
+        }
+        taken.asked();
         taken.tasks.reverse();
         Page {
             items: taken.items.into(),
@@ -583,14 +716,21 @@ impl Pages {
         // it does not go back to what it summarized.
         let is_chained = !matches!(self.wanted, Wanted::Any) && !self.compacted;
         self.advance(&head);
+        if let Some(asked) = taken.asked.as_mut().filter(|_| head.kind != "assistant") {
+            asked.start = asked.start.or(head.at());
+        }
         match head.kind.as_str() {
             "assistant" => {
                 let message = head.message.as_ref().and_then(|message| message.id.clone());
+                self.take_asked(message.as_deref(), &head, &line, taken);
                 let beside = message.and_then(|message| self.aside.remove(&message));
                 for (head, line) in beside.unwrap_or_default() {
                     self.take_answer(&head, &line, taken);
                 }
                 self.take_answer(&head, &line, taken);
+                if let Some(asked) = &mut taken.asked {
+                    asked.until = taken.items.len();
+                }
                 false
             }
             "user" => {
@@ -813,6 +953,46 @@ impl Pages {
             .then_some(ItemKind::User(message))
     }
 
+    /// Notes what a part of an answer says of the request it belongs to.
+    fn take_asked(
+        &mut self,
+        message: Option<&str>,
+        head: &Head,
+        line: &Value,
+        taken: &mut Taken<'_>,
+    ) {
+        if let Some(asked) = &mut taken.asked {
+            if Some(asked.message.as_str()) == message {
+                // What came between its parts did not begin it.
+                asked.start = None;
+                return;
+            }
+            taken.asked();
+        }
+        if self.subagent || self.counted.as_deref() == message {
+            return;
+        }
+        let (Some(message), Some(model)) = (message, model_of(line)) else {
+            return;
+        };
+        let usage = line.get("message").and_then(|message| message.get("usage"));
+        taken.asked = Some(Asked {
+            message: message.to_owned(),
+            made: Made {
+                model: Some(model.into()),
+                effort: string(line, "effort").map(Text::from),
+                written: None,
+            },
+            tokens: usage
+                .and_then(|usage| usage.get("output_tokens")?.as_u64())
+                .filter(|count| *count > 0),
+            end: head.at(),
+            start: None,
+            after: taken.items.len(),
+            until: taken.items.len(),
+        });
+    }
+
     fn take_answer(&mut self, head: &Head, line: &Value, taken: &mut Taken<'_>) {
         let message = line.get("message").unwrap_or(&Value::Null);
         let uuid = head.uuid.as_deref().unwrap_or_default();
@@ -821,6 +1001,9 @@ impl Pages {
                 let id = string(block, "id").unwrap_or_default();
                 let name = string(block, "name").unwrap_or_default();
                 let input = block.get("input").unwrap_or(&Value::Null);
+                if matches!(name, "TaskStop" | "KillShell") {
+                    self.take_stop(id, input);
+                }
                 let (item, task) = self.call(id, name, input, &head.timestamp, taken);
                 taken.add(item);
                 taken.tasks.extend(task);
@@ -831,6 +1014,18 @@ impl Pages {
                     taken.add(item.at(head.at()));
                 }
             }
+        }
+    }
+
+    /// The agent ended a task itself, of which there may be no other word.
+    fn take_stop(&mut self, call: &str, input: &Value) {
+        let done = self.results.get(call);
+        let done =
+            done.is_some_and(|it| !it.refused && !it.stopped && !flag(&it.block, "is_error"));
+        let task = string(input, "task_id").or_else(|| string(input, "shell_id"));
+        if let Some(task) = task.filter(|_| done) {
+            let ended = self.ended.entry(task.to_owned());
+            ended.or_insert((TaskState::Stopped, None));
         }
     }
 
