@@ -22,6 +22,24 @@ Adds: A reference to an image in a message that was sent MUST look as it did in 
 - When the chat shows it, also after it was opened again
 - Then the reference shows as a mark with an icon and the words `Image #1`
 
+### Requirement: Model, effort and mode (CV-06)
+
+Adds: The names of the levels of effort MUST be readable without a pointer where the menu has room for them.
+
+#### Scenario: Many levels
+- Given a model with seven levels of effort, one of them `Persistent`
+- When the menu of the model opens
+- Then all of them stand in one line with their whole names
+
+### Requirement: Questions and plans (CV-08)
+
+Adds: While a question waits for the answer, only its card MUST show it.
+
+#### Scenario: Question on screen once
+- Given a question that waits
+- When the user looks at the chat, and then answers
+- Then only the card shows the question before the answer, and only the conversation after it
+
 ### Requirement: Subagents and background work (CV-09)
 
 Adds: Opening a subagent or a command that is open already MUST NOT open it again: one step back always leaves it. While a subagent is open, the message field MUST be its own where the agent has a function for a message to it, and MUST NOT show otherwise, nor while a command is open.

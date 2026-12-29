@@ -430,9 +430,16 @@ pub(super) fn estimate(item: &Item, width: f32) -> f32 {
         ItemKind::Plan(plan) => {
             lines(plan.text.len(), 15.0, 24.0) + plan.steps.len() as f32 * STEP + STEPS_TOP
         }
+        ItemKind::Question(record) if is_open_question(record, item.state) => 0.0,
         ItemKind::Question(record) => record.questions.len() as f32 * 60.0,
         ItemKind::Notice(notice) => lines(notice.text.len(), 12.5, 18.0),
     }
+}
+
+/// Whether it is a question without a reply so far: its card stands over the
+/// message field, and the conversation shows it once that is decided.
+fn is_open_question(record: &QuestionRecord, state: ItemState) -> bool {
+    state == ItemState::Running && record.replies.is_empty() && !record.skipped
 }
 
 /// Room above `item`, after the one before it.
@@ -440,6 +447,9 @@ pub(super) fn gap(before: Option<&Item>, item: &Item) -> f32 {
     let line = |item: &Item| matches!(item.kind, ItemKind::Tool(_) | ItemKind::Thinking(_));
     match before {
         None => 0.0,
+        Some(_) if matches!(&item.kind, ItemKind::Question(asked) if is_open_question(asked, item.state)) => {
+            0.0
+        }
         Some(_) if matches!(item.kind, ItemKind::User(_)) => 28.0,
         Some(before) if matches!(before.kind, ItemKind::User(_)) => 20.0,
         Some(before) if line(before) && line(item) => 3.0,
@@ -735,6 +745,9 @@ impl Body {
     }
 
     fn build_question(&mut self, record: &QuestionRecord, state: ItemState) {
+        if is_open_question(record, state) {
+            return;
+        }
         let mut answered = Vec::new();
         for question in &record.questions {
             let mut replies = record.replies.iter();
@@ -757,12 +770,7 @@ impl Body {
                 }
             }
             if chosen.is_empty() {
-                let words = if state == ItemState::Running && !record.skipped {
-                    "Waiting for your answer"
-                } else {
-                    "Not answered"
-                };
-                chosen.push((false, words.to_owned()));
+                chosen.push((false, "Not answered".to_owned()));
             }
             answered.push((readable(question.text.trim()), chosen));
         }

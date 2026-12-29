@@ -42,3 +42,10 @@ Readiness: `analyze` must pass before implementation; review runs `verify` again
 
 ## Checkpoint
 - [ ] verify Subagent that takes messages, Nobody to write to, Message that was not taken, Long task, Reference in the history
+
+## 5. Effort and questions
+- [x] 5.1 Levels of effort in full lines (path: crates/made-app/src/chat_view/options.rs) (executor: main)
+- [x] 5.2 A question that waits only in its card (path: crates/made-app/src/chat_view/item.rs) (executor: main)
+
+## Checkpoint
+- [ ] verify Many levels, Question on screen once

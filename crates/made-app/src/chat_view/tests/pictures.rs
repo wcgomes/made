@@ -654,6 +654,26 @@ fn scene(name: &str, bench: &mut Bench) {
             });
             bench.frame(vec![egui::Event::PointerMoved(at.center())]);
         }
+        "efforts-many" | "efforts-more" => {
+            let Event::Options(mut options) = options() else {
+                unreachable!()
+            };
+            let effort = options.iter_mut().find(|it| it.kind == OptionKind::Effort);
+            let effort = effort.unwrap();
+            let mut names = vec!["Low", "Medium", "High", "Extra high", "Max", "Ultra"];
+            names.push("Persistent");
+            if name == "efforts-more" {
+                names.extend(["Through the night", "Until it is done"]);
+            }
+            effort.values = names
+                .iter()
+                .map(|name| OptionValue::new(name.to_lowercase(), *name))
+                .collect();
+            effort.current = Some("medium".into());
+            bench.say(Event::Options(options));
+            bench.wait(1.0);
+            bench.press("Model: Large 5, Effort: Medium");
+        }
         "efforts" => {
             let Event::Options(mut options) = options() else {
                 unreachable!()
@@ -1110,7 +1130,7 @@ fn many_tasks() -> Vec<Task> {
     tasks.collect()
 }
 
-const SCENES: [&str; 85] = [
+const SCENES: [&str; 87] = [
     "subagent-writes",
     "subagent-more",
     "image-sent",
@@ -1171,6 +1191,8 @@ const SCENES: [&str; 85] = [
     "when-within",
     "when-asked",
     "efforts",
+    "efforts-many",
+    "efforts-more",
     "lists",
     "connecting",
     "signed-out",
