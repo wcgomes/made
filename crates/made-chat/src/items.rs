@@ -5,8 +5,8 @@ use std::collections::{HashMap, VecDeque};
 use std::time::SystemTime;
 
 use crate::{
-    Image, ImageSource, Item, ItemChange, ItemId, ItemKind, ItemState, TaskId, TaskState, Text,
-    What,
+    Image, ImageSource, Item, ItemChange, ItemId, ItemKind, ItemState, Made, TaskId, TaskState,
+    Text, What,
 };
 
 /// Encoded images kept of one conversation. The oldest go first.
@@ -134,8 +134,10 @@ impl Items {
             return None;
         }
         known.at = item.at.or(known.at);
+        let told = item.made.is_some() && item.made != known.made;
+        known.made = item.made.or(known.made.take());
         let state = item.state;
-        let same_state = known.state == state;
+        let same = known.state == state && !told;
         known.state = state;
         let what = match update(&mut known.kind, item.kind) {
             Some(What::Replaced) => {
@@ -143,7 +145,7 @@ impl Items {
                 What::Replaced
             }
             Some(what) => what,
-            None if same_state => return None,
+            None if same => return None,
             None => What::State,
         };
         let parent = known.parent.clone();
@@ -199,6 +201,16 @@ impl Items {
         })
     }
 
+    pub(crate) fn set_made(&mut self, id: &ItemId, made: Made) -> Option<ItemChange> {
+        let item = self.get_mut(id)?;
+        item.made = Some(made);
+        Some(ItemChange {
+            id: id.clone(),
+            parent: item.parent.clone(),
+            what: What::State,
+        })
+    }
+
     /// Dates an item that the user just sent or that was just finished.
     pub(crate) fn date(&mut self, id: &ItemId, now: Option<SystemTime>) {
         if let Some(item) = self.get_mut(id) {
@@ -239,6 +251,7 @@ impl Items {
                     new.revision = old.revision;
                 }
                 new.at = new.at.or(old.at);
+                new.made = new.made.take().or_else(|| old.made.clone());
             }
         }
     }

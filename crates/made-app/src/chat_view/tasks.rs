@@ -146,14 +146,7 @@ fn model(task: &Task) -> Option<String> {
 }
 
 fn effort(task: &Task) -> Option<String> {
-    let effort = task.effort.as_ref().map(|effort| one_line(effort, 30))?;
-    // As the menu of the efforts writes it.
-    if effort == "xhigh" {
-        return Some("Extra high".to_owned());
-    }
-    let mut letters = effort.chars();
-    let first = letters.next()?;
-    Some(first.to_uppercase().chain(letters).collect())
+    words::effort(task.effort.as_ref()?)
 }
 
 /// What a subagent does right now, when it tells.

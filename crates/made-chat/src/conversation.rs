@@ -699,6 +699,7 @@ impl Conversation {
             Event::ItemState { id, state } => {
                 change.items.extend(self.items.set_state(&id, state));
             }
+            Event::Made { id, made } => change.items.extend(self.items.set_made(&id, made)),
             Event::Task(task) => return self.put_task(task),
             Event::TaskOutput { id, text } => {
                 if let Some(task) = self.tasks.iter_mut().find(|task| task.id == id) {

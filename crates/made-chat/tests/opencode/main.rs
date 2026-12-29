@@ -2234,3 +2234,42 @@ fn neither_content_nor_the_password_reaches_debug_or_errors() {
     );
     assert!(!text.contains("MARKER"), "{text}");
 }
+
+#[test]
+fn an_answer_tells_what_wrote_it() {
+    let server = Server::new();
+    let made_by = |id: &str| {
+        let mut message = said(id, "yes");
+        message["time"] = json!({ "created": 1_000, "streamed": 3_000, "completed": 9_000 });
+        message["tokens"] = json!({ "output": 30, "reasoning": 10, "input": 5 });
+        message["model"] = json!({ "id": "unlisted", "providerID": "acme", "variant": "low" });
+        message
+    };
+    let told = made_chat::Made {
+        model: Some("acme/unlisted".into()),
+        effort: Some("low".into()),
+        written: Some((40, Duration::from_secs(2))),
+    };
+    server
+        .state()
+        .messages
+        .insert(SESSION.into(), vec![message("m0", "old"), made_by("m1")]);
+    let mut user = fresh(&server);
+    assert_eq!(user.conversation.items(None)[1].made, Some(told.clone()));
+
+    // A live one, once its step is over.
+    user.say("go on");
+    let sent = deliver(&server);
+    server.says("session.step.started", step("m2"));
+    server.says("session.text.started", text("m2", "x", ""));
+    server.says("session.text.ended", text("m2", "text", "yes"));
+    let messages = [message(&sent, "go on"), made_by("m2")];
+    let stored = |state: &mut std::collections::HashMap<String, Vec<Value>>| {
+        state.get_mut(SESSION).unwrap().extend(messages);
+    };
+    stored(&mut server.state().messages);
+    server.says("session.step.ended", step("m2"));
+    user.until("what wrote it", |user| {
+        user.conversation.items(None).back().unwrap().made == Some(told.clone())
+    });
+}

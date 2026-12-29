@@ -64,7 +64,7 @@ pub use event::{
 };
 pub use item::{
     AnswerText, Diff, FileChange, FileChangeKind, Image, ImageSource, Item, ItemKind, ItemState,
-    Notice, NoticeKind, Plan, PlanStep, QuestionRecord, StepState, Thinking, Tool, ToolUse,
+    Made, Notice, NoticeKind, Plan, PlanStep, QuestionRecord, StepState, Thinking, Tool, ToolUse,
     Unknown, UserMessage,
 };
 pub use items::MAX_IMAGES;

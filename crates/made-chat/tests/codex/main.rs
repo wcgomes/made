@@ -1848,3 +1848,38 @@ fn no_content_reaches_debug_or_errors() {
     let shown = format!("{:?} {:?} {error} {error:?}", chat.seen, chat.conversation);
     assert!(!shown.contains(MARK), "{shown}");
 }
+
+#[test]
+fn an_answer_tells_what_wrote_it_and_a_tool_alone_no_speed() {
+    let mut chat = Chat::new();
+    let usage = json!({ "tokenUsage": { "last": { "outputTokens": 12, "totalTokens": 20 },
+        "total": { "totalTokens": 20 } } });
+    chat.say("turn/started", json!({ "turn": { "id": "turn-1" } }));
+    let command = |status: &str| {
+        json!({ "item": { "type": "commandExecution", "id": "c", "command": "ls",
+        "commandActions": [], "cwd": "/", "status": status } })
+    };
+    chat.say("item/started", command("inProgress"));
+    chat.say("item/completed", command("completed"));
+    chat.say("thread/tokenUsage/updated", usage.clone());
+    let text = json!({ "item": { "type": "agentMessage", "id": "a", "text": "Done" } });
+    chat.say("item/started", text.clone());
+    chat.say("item/completed", text);
+    chat.say("thread/tokenUsage/updated", usage);
+    chat.until(|chat| {
+        chat.items(None)
+            .iter()
+            .filter(|item| item.made.is_some())
+            .count()
+            == 2
+    });
+    let made: Vec<_> = chat
+        .conversation
+        .items(None)
+        .iter()
+        .filter_map(|item| item.made.clone())
+        .collect();
+    assert!(made.iter().all(|made| made.model.is_some()));
+    assert_eq!(made[0].written, None);
+    assert_eq!(made[1].written.unwrap().0, 12);
+}

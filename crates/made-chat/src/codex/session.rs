@@ -23,8 +23,8 @@ use crate::watch::Watch;
 use crate::wire::Message;
 use crate::{
     Activity, AgentOption, Capabilities, ChatError, Command, ConversationId, Event, Item, ItemId,
-    ItemKind, ItemState, NoticeKind, Opened, OptionKind, Outcome, Outlet, PromptId, Reason, Reply,
-    Request, RequestId, RequestKind, Server, TaskId, Text, Tool, UserMessage, ValueId,
+    ItemKind, ItemState, Made, NoticeKind, Opened, OptionKind, Outcome, Outlet, PromptId, Reason,
+    Reply, Request, RequestId, RequestKind, Server, TaskId, Text, Tool, UserMessage, ValueId,
 };
 
 /// What a conversation begins with.
@@ -69,6 +69,9 @@ pub(super) fn run(
         agents: HashMap::new(),
         background: HashMap::new(),
         pages: HashMap::new(),
+        asked: None,
+        writes: false,
+        last: None,
         turn: None,
         working: false,
         stopping: false,
@@ -235,6 +238,12 @@ pub(super) struct Session {
     /// Where the stored items of a conversation go on.
     pub pages: HashMap<String, Pages>,
 
+    /// When Codex asked the model for what it writes now.
+    asked: Option<Instant>,
+    /// It began to write text. A tool that ends then was asked for with it.
+    writes: bool,
+    /// The last item of this answer.
+    last: Option<ItemId>,
     /// The answer in progress.
     pub turn: Option<String>,
     pub working: bool,
@@ -256,6 +265,21 @@ impl Session {
     }
 
     pub(super) fn put(&mut self, item: Item) {
+        if item.parent.is_none() && self.turn.is_some() {
+            match item.kind {
+                ItemKind::Answer(_) | ItemKind::Thinking(_) => {
+                    self.writes = true;
+                    self.last = Some(item.id.clone());
+                }
+                ItemKind::Tool(_) => {
+                    self.last = Some(item.id.clone());
+                    if item.state.is_finished() && !self.writes {
+                        self.asked = Some(Instant::now());
+                    }
+                }
+                _ => {}
+            }
+        }
         self.emit(Event::Item(item));
     }
 
@@ -849,7 +873,10 @@ impl Session {
             }
             "mcpServer/startupStatus/updated" if is_main => self.server_changed(params),
             "thread/reverted" if is_main => self.reverted(),
-            "thread/tokenUsage/updated" if is_main => self.usage(params),
+            "thread/tokenUsage/updated" if is_main => {
+                self.usage(params);
+                self.request_ended_with(params);
+            }
             "thread/closed" | "thread/deleted" | "thread/archived" if is_main => {
                 self.fail(Reason::Ended.into());
             }
@@ -857,6 +884,26 @@ impl Session {
             // other windows show.
             _ => {}
         }
+    }
+
+    /// A request to the model ended. How long it took is known only when it
+    /// wrote text: a tool alone may have ended before this is told.
+    fn request_ended_with(&mut self, params: &Value) {
+        let count = params["tokenUsage"]["last"]["outputTokens"].as_u64();
+        let asked = self.asked.replace(Instant::now());
+        let asked = asked.filter(|_| std::mem::take(&mut self.writes));
+        let Some(id) = self.last.take().filter(|_| self.turn.is_some()) else {
+            return;
+        };
+        let model = self.settings.model.as_deref();
+        let made = Made {
+            model: model.map(|model| self.settings.model_name(model)),
+            effort: self.settings.effort.as_deref().map(Text::from),
+            written: count
+                .filter(|count| *count > 0)
+                .zip(asked.map(|asked| asked.elapsed())),
+        };
+        self.emit(Event::Made { id, made });
     }
 
     /// What belongs to no conversation. On the shared server it may be about
@@ -894,6 +941,9 @@ impl Session {
             return;
         }
         self.turn = Some(turn.to_owned());
+        self.asked = Some(Instant::now());
+        self.writes = false;
+        self.last = None;
         self.name();
         // The conversation went on without an answer to these.
         self.end_optional();

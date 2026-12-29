@@ -25,8 +25,8 @@ use super::tools::{asked_effort, called, finish, flag, image, list, string, Endi
 use crate::text::moment;
 use crate::wire::MAX_MESSAGE;
 use crate::{
-    AnswerText, CommandId, Item, ItemKind, ItemState, Notice, NoticeKind, Output, Task, TaskId,
-    TaskKind, TaskState, Text, Thinking, Tool, ToolUse, Unknown, UserMessage, MAX_OUTPUT,
+    AnswerText, CommandId, Item, ItemKind, ItemState, Made, Notice, NoticeKind, Output, Task,
+    TaskId, TaskKind, TaskState, Text, Thinking, Tool, ToolUse, Unknown, UserMessage, MAX_OUTPUT,
 };
 
 /// A page ends at a message of the user when it has this many items,
@@ -349,6 +349,22 @@ struct Taken<'a> {
     items: VecDeque<Item>,
     tasks: Vec<Task>,
     prompts: Vec<Prompt>,
+    asked: Option<Asked>,
+}
+
+/// The request whose answer is being taken, from its end.
+struct Asked {
+    message: String,
+    made: Made,
+    tokens: Option<u64>,
+    /// When its last part came.
+    end: Option<SystemTime>,
+    /// When what came before it was there.
+    start: Option<SystemTime>,
+    /// The items that were taken before it.
+    after: usize,
+    /// Those with its own.
+    until: usize,
 }
 
 impl Taken<'_> {
@@ -361,6 +377,19 @@ impl Taken<'_> {
             begins,
         });
         self.add(item);
+    }
+
+    /// The answer to a request was taken whole.
+    fn asked(&mut self) {
+        let Some(asked) = self.asked.take().filter(|asked| asked.until > asked.after) else {
+            return;
+        };
+        let took = asked.end.zip(asked.start);
+        let took = took.and_then(|(end, start)| end.duration_since(start).ok());
+        let mut made = asked.made;
+        made.written = asked.tokens.zip(took.filter(|took| !took.is_zero()));
+        let last = self.items.len() - 1 - asked.after;
+        self.items[last].made = Some(made);
     }
 
     fn add(&mut self, item: Item) {
@@ -416,6 +445,8 @@ pub(super) struct Pages {
     /// The name the user gave, and the one the program made.
     named: Option<Text>,
     titled: Option<Text>,
+    /// The request that the last page ended in.
+    counted: Option<String>,
 }
 
 impl Pages {
@@ -435,6 +466,7 @@ impl Pages {
             subagents: None,
             named: None,
             titled: None,
+            counted: None,
         })
     }
 
@@ -480,6 +512,7 @@ impl Pages {
             items: VecDeque::new(),
             tasks: Vec::new(),
             prompts: Vec::new(),
+            asked: None,
         };
         loop {
             if matches!(self.wanted, Wanted::None) {
@@ -506,6 +539,11 @@ impl Pages {
                 break;
             }
         }
+        if let Some(asked) = &taken.asked {
+            // The rest of it is on the next page, which does not count it.
+            self.counted = Some(asked.message.clone());
+        }
+        taken.asked();
         taken.tasks.reverse();
         Page {
             items: taken.items.into(),
@@ -583,14 +621,21 @@ impl Pages {
         // it does not go back to what it summarized.
         let is_chained = !matches!(self.wanted, Wanted::Any) && !self.compacted;
         self.advance(&head);
+        if let Some(asked) = taken.asked.as_mut().filter(|_| head.kind != "assistant") {
+            asked.start = asked.start.or(head.at());
+        }
         match head.kind.as_str() {
             "assistant" => {
                 let message = head.message.as_ref().and_then(|message| message.id.clone());
+                self.take_asked(message.as_deref(), &head, &line, taken);
                 let beside = message.and_then(|message| self.aside.remove(&message));
                 for (head, line) in beside.unwrap_or_default() {
                     self.take_answer(&head, &line, taken);
                 }
                 self.take_answer(&head, &line, taken);
+                if let Some(asked) = &mut taken.asked {
+                    asked.until = taken.items.len();
+                }
                 false
             }
             "user" => {
@@ -811,6 +856,46 @@ impl Pages {
         message.text = text.into();
         (message.command.is_some() || !message.text.trim().is_empty() || !message.images.is_empty())
             .then_some(ItemKind::User(message))
+    }
+
+    /// Notes what a part of an answer says of the request it belongs to.
+    fn take_asked(
+        &mut self,
+        message: Option<&str>,
+        head: &Head,
+        line: &Value,
+        taken: &mut Taken<'_>,
+    ) {
+        if let Some(asked) = &mut taken.asked {
+            if Some(asked.message.as_str()) == message {
+                // What came between its parts did not begin it.
+                asked.start = None;
+                return;
+            }
+            taken.asked();
+        }
+        if self.subagent || self.counted.as_deref() == message {
+            return;
+        }
+        let (Some(message), Some(model)) = (message, model_of(line)) else {
+            return;
+        };
+        let usage = line.get("message").and_then(|message| message.get("usage"));
+        taken.asked = Some(Asked {
+            message: message.to_owned(),
+            made: Made {
+                model: Some(model.into()),
+                effort: string(line, "effort").map(Text::from),
+                written: None,
+            },
+            tokens: usage
+                .and_then(|usage| usage.get("output_tokens")?.as_u64())
+                .filter(|count| *count > 0),
+            end: head.at(),
+            start: None,
+            after: taken.items.len(),
+            until: taken.items.len(),
+        });
     }
 
     fn take_answer(&mut self, head: &Head, line: &Value, taken: &mut Taken<'_>) {

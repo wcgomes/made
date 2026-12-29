@@ -880,6 +880,12 @@ impl Worker {
             }
             let task = talk.task.clone();
             let mut items = content::items(message, &self.folder);
+            if kind == "assistant" && task.is_none() && !message["time"]["completed"].is_null() {
+                let made = content::made(message, self.offer.told(&message["model"]));
+                if let Some(item) = items.last_mut() {
+                    item.made = Some(made);
+                }
+            }
             if let (Some(typed), Some(item)) = (self.typed.get(id), items.first_mut()) {
                 item.kind = ItemKind::User(typed.clone());
             }

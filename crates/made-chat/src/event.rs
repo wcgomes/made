@@ -2,8 +2,8 @@
 
 use crate::{
     AgentOption, Branch, ChatError, Command, ConversationId, FilePath, Item, ItemId, ItemState,
-    OptionKind, OwnFunctions, PointId, Points, Preview, PromptId, Request, RequestId, Rewound,
-    ServerId, Servers, Task, TaskId, Text,
+    Made, OptionKind, OwnFunctions, PointId, Points, Preview, PromptId, Request, RequestId,
+    Rewound, ServerId, Servers, Task, TaskId, Text,
 };
 use serde_json::Value;
 
@@ -96,6 +96,11 @@ pub enum Event {
     ItemState {
         id: ItemId,
         state: ItemState,
+    },
+    /// Tells more of an item of the main conversation.
+    Made {
+        id: ItemId,
+        made: Made,
     },
     Task(Task),
     /// More output of a background command.

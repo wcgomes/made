@@ -23,9 +23,9 @@ use crate::wire::Message;
 use crate::{
     Action, Activity, AgentOption, Answer, AnswerText, BranchOf, Capabilities, ChatError, Command,
     ContextUse, ConversationId, Event, Function, ImageLimits, ImageSource, Item, ItemId, ItemKind,
-    ItemState, Notice, NoticeKind, Open, Opened, OptionKind, Outcome, Outlet, Output, PointId,
-    Prompt, PromptId, Reason, Request, RequestId, RequestKind, Rewound, Scope, ServerId, Task,
-    TaskId, TaskKind, TaskState, Text, Thinking, ToolUse, Unknown, UserMessage, ValueId,
+    ItemState, Made, Notice, NoticeKind, Open, Opened, OptionKind, Outcome, Outlet, Output,
+    PointId, Prompt, PromptId, Reason, Request, RequestId, RequestKind, Rewound, Scope, ServerId,
+    Task, TaskId, TaskKind, TaskState, Text, Thinking, ToolUse, Unknown, UserMessage, ValueId,
 };
 use rewind::{Rewinding, Unproven};
 
@@ -75,6 +75,9 @@ pub(super) fn run(start: Start, outlet: Outlet, process: Process, inbox: Receive
         phase: Phase::Opening(Vec::new()),
         files: None,
         pages: None,
+        asked: None,
+        made: Made::default(),
+        last: None,
         efforts: HashMap::new(),
         subagents: HashMap::new(),
         stored: HashMap::new(),
@@ -223,6 +226,11 @@ struct Session {
     cut: Option<String>,
     files: Option<Files>,
     pages: Option<Pages>,
+    /// When the program asked the model for what it writes now.
+    asked: Option<Instant>,
+    /// What writes it, and the last item of that.
+    made: Made,
+    last: Option<ItemId>,
     /// The effort that a call asks for the subagent it starts.
     efforts: HashMap<String, String>,
     /// The subagents whose stored conversation was opened.
@@ -731,6 +739,13 @@ impl Session {
         let index = event.get("index").and_then(Value::as_u64).unwrap_or(0);
         match string(event, "type").unwrap_or_default() {
             "message_start" => {
+                let body = event.get("message").unwrap_or(&Value::Null);
+                self.made = Made {
+                    model: string(body, "model").map(|model| self.settings.model_name(model)),
+                    effort: self.settings.effort_in_use().map(Text::from),
+                    written: None,
+                };
+                self.last = None;
                 // What an attempt before it left open does not go on.
                 for text in std::mem::take(&mut self.texts) {
                     self.emit(Event::ItemState {
@@ -752,6 +767,7 @@ impl Session {
                         let name = string(block, "name").unwrap_or_default();
                         let item = Item::new(id, announced(name), ItemState::Running);
                         self.calls.insert(id.to_owned(), item.clone());
+                        self.last = Some(item.id.clone());
                         self.put(item);
                     }
                     kind @ ("text" | "thinking") => {
@@ -772,6 +788,7 @@ impl Session {
                             })
                         };
                         let item = Item::new(live.id.clone(), kind, ItemState::Running);
+                        self.last = Some(item.id.clone());
                         self.texts.push(live);
                         self.put(item);
                     }
@@ -793,6 +810,22 @@ impl Session {
                     let id = self.texts.remove(at).id;
                     let state = ItemState::Done;
                     self.emit(Event::ItemState { id, state });
+                }
+            }
+            "message_delta" => {
+                let count = event
+                    .get("usage")
+                    .and_then(|usage| usage.get("output_tokens"));
+                let count = count.and_then(Value::as_u64).filter(|count| *count > 0);
+                self.made.written = count
+                    .zip(self.asked)
+                    .map(|(count, asked)| (count, asked.elapsed()));
+            }
+            "message_stop" => {
+                self.asked = None;
+                let made = std::mem::take(&mut self.made);
+                if let Some(id) = self.last.take() {
+                    self.emit(Event::Made { id, made });
                 }
             }
             _ => {}
@@ -870,6 +903,9 @@ impl Session {
         let parent = self.subagent_of(message);
         let result = message.get("tool_use_result");
         let id = self.identifier(message);
+        if parent.is_none() {
+            self.asked = Some(Instant::now());
+        }
         let body = message.get("message").unwrap_or(&Value::Null);
         for (index, block) in list(body, "content").iter().enumerate() {
             if let Some(call) = string(block, "tool_use_id") {
@@ -1135,6 +1171,7 @@ impl Session {
     /// Comes at the beginning of each answer.
     fn turn_begins(&mut self, message: &Value) {
         self.running = true;
+        self.asked = Some(Instant::now());
         // One that does not say so begins with the message that came first.
         if let Some(sent) = self.sending.first().filter(|_| !self.tells_fate) {
             let id = sent.uuid.clone();
@@ -1807,6 +1844,10 @@ impl Session {
         };
         if let (Some(pages), Some(files)) = (pages, &self.files) {
             page = pages.next(files, parent);
+            for made in page.items.iter_mut().filter_map(|item| item.made.as_mut()) {
+                let model = made.model.take();
+                made.model = model.map(|model| self.settings.model_name(model.as_str()));
+            }
         }
         page
     }

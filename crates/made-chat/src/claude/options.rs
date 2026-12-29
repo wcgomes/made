@@ -117,6 +117,12 @@ impl Settings {
             .into()
     }
 
+    /// The effort, where the model in use has one.
+    pub(super) fn effort_in_use(&self) -> Option<&str> {
+        self.current().filter(|model| !model.efforts.is_empty())?;
+        self.effort.as_deref()
+    }
+
     pub(super) fn options(&self) -> Vec<AgentOption> {
         let current = self.current();
         let mut models: Vec<_> = self

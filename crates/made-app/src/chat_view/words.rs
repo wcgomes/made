@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime};
 use jiff::tz::TimeZone;
 use made_chat::{
     Access, ChatError, Choice, Conversation, Cover, Effect, FileChangeKind, Incomplete, Item,
-    ItemKind, ItemState, Lasts, NoticeKind, OptionKind, Permission, Reason, StepState, Subject,
-    Task, TaskKind, TaskState, Tool, ToolUse,
+    ItemKind, ItemState, Lasts, Made, NoticeKind, OptionKind, Permission, Reason, StepState,
+    Subject, Task, TaskKind, TaskState, Tool, ToolUse,
 };
 
 use super::escape::{one_line, path, readable, reveal};
@@ -361,6 +361,45 @@ pub(super) fn when(at: SystemTime, now: SystemTime, took: Option<Duration>) -> (
         format!(" · took {}", elapsed(took.as_secs().max(1)).0)
     });
     (format!("{date} · {ago}{took}"), left)
+}
+
+/// The effort as the menu of the efforts writes it.
+pub(super) fn effort(effort: &str) -> Option<String> {
+    let effort = one_line(effort, 30);
+    if effort == "xhigh" {
+        return Some("Extra high".to_owned());
+    }
+    let mut letters = effort.chars();
+    let first = letters.next()?;
+    Some(first.to_uppercase().chain(letters).collect())
+}
+
+/// What an answer was made with, as far as its parts tell: the last model with
+/// its effort, and how fast all of it was written.
+pub(super) fn made<'a>(parts: impl Iterator<Item = &'a Made>) -> String {
+    let (mut last, mut tokens, mut time) = (None, 0, Duration::ZERO);
+    for part in parts {
+        last = Some(part).filter(|part| part.model.is_some()).or(last);
+        if let Some((count, took)) = part.written {
+            tokens += count;
+            time += took;
+        }
+    }
+    let model = last.and_then(|part| part.model.as_ref());
+    let model = model.map(|model| one_line(model, 60));
+    let effort = last.and_then(|part| effort(part.effort.as_ref()?));
+    let speed = (tokens > 0 && !time.is_zero()).then(|| {
+        format!(
+            "{:.0} tokens/s",
+            (tokens as f64 / time.as_secs_f64()).max(1.0)
+        )
+    });
+    [model, effort, speed]
+        .into_iter()
+        .flatten()
+        .filter(|words| !words.is_empty())
+        .map(|words| format!(" · {words}"))
+        .collect()
 }
 
 /// Time as `8 s`, `3 min` or `2 h 5 min`, and seconds until it reads
