@@ -26,4 +26,4 @@ Readiness: `analyze` must pass before implementation; review runs `verify` again
 - [x] every scenario of CV-20 maps to a test
 
 ## 3. Real server
-- [ ] 3.1 An Apple `container` with sshd and OpenCode: chat, switch in both directions while working, lost connection; removed afterwards (executor: main)
+- [x] 3.1 An Apple `container` with sshd and OpenCode: chat, switch in both directions while working, lost connection; removed afterwards (executor: main)

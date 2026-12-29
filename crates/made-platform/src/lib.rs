@@ -271,6 +271,10 @@ pub fn hide_console_window(command: &mut std::process::Command) -> &mut std::pro
 /// watch it adds or drops, losing events in the gap (macOS FSEvents).
 pub const WATCH_BACKEND_RESTARTS_STREAM: bool = cfg!(target_os = "macos");
 
+/// Most bytes to give a program in one argument. Linux takes 128 KiB in one,
+/// and Windows 32 767 characters in the whole command line.
+pub const LONGEST_ARGUMENT: usize = if cfg!(windows) { 16 } else { 96 } * 1024;
+
 /// Environment variable that overrides the app-owned plugin directory.
 ///
 /// Development builds may point this at any staged plugin package. Release

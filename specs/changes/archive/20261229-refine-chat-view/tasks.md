@@ -17,14 +17,14 @@ Readiness: `analyze` must pass before implementation; review runs `verify` again
 - [x] 1.4 Open a task once (path: crates/made-app/src/chat_view/mod.rs) (executor: main)
 
 ## Checkpoint
-- [ ] verify Running command, Opened twice, Small question
+- [x] verify Running command, Opened twice, Small question
 
 ## 2. How an answer was made
 - [x] 2.1 Claude Code, Codex, OpenCode, and the model for ACP agents (path: crates/made-chat/src) (executor: main)
 - [x] 2.2 The line (path: crates/made-app/src/chat_view/{list,words}.rs) (executor: main)
 
 ## Checkpoint
-- [ ] verify How an answer was made, Effort not told
+- [x] verify How an answer was made, Effort not told
 
 ## 3. Artifacts
 - [x] 3.1 Look back in the connections (path: crates/made-chat/src) (executor: main)
@@ -32,7 +32,7 @@ Readiness: `analyze` must pass before implementation; review runs `verify` again
 - [x] 3.3 Terminal mode (path: crates/made-app/src/workbench/{chat,chat_ui}.rs, crates/made-app/src/integrations) (executor: main)
 
 ## Checkpoint
-- [ ] verify Artifact at the start of a long conversation, Artifacts beside the terminal, New artifact in the terminal
+- [x] verify Artifact at the start of a long conversation, Artifacts beside the terminal, New artifact in the terminal
 
 ## 4. Subagents and references
 - [x] 4.1 `Task::takes_messages`, `Action::PromptTask`, `Conversation::{tell, told}`, Codex and OpenCode (path: crates/made-chat/src) (executor: main)
@@ -41,11 +41,11 @@ Readiness: `analyze` must pass before implementation; review runs `verify` again
 - [x] 4.4 References in the history (path: crates/made-app/src/chat_view/{numbered,text_block,item}.rs) (executor: main)
 
 ## Checkpoint
-- [ ] verify Subagent that takes messages, Nobody to write to, Message that was not taken, Long task, Reference in the history
+- [x] verify Subagent that takes messages, Nobody to write to, Message that was not taken, Long task, Reference in the history
 
 ## 5. Effort and questions
 - [x] 5.1 Levels of effort in full lines (path: crates/made-app/src/chat_view/options.rs) (executor: main)
 - [x] 5.2 A question that waits only in its card (path: crates/made-app/src/chat_view/item.rs) (executor: main)
 
 ## Checkpoint
-- [ ] verify Many levels, Question on screen once
+- [x] verify Many levels, Question on screen once

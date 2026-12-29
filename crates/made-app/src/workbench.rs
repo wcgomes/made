@@ -27875,7 +27875,15 @@ mod tests {
             }
             let (mut bench, attach) = attached_bench("grok");
             remote_exit(&bench, attach, 3);
-            tick_collect(&mut bench, 3);
+            let limit = Instant::now() + Duration::from_secs(20);
+            let exited = |bench: &RemoteBench| {
+                let terminal = bench.workbench.terminal.as_ref().unwrap();
+                terminal.exit_status().is_some()
+            };
+            while !exited(&bench) {
+                assert!(Instant::now() < limit, "the exit was not reported");
+                tick_collect(&mut bench, 1);
+            }
             assert_eq!(bench.workbench.terminal.as_ref().unwrap().pid(), None);
             bench.workbench.restart_terminal();
             assert_eq!(

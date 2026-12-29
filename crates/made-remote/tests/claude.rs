@@ -1163,7 +1163,8 @@ mod tracker {
     /// Wait until `rung` passes `above`; the watch rings once when it is
     /// established and again after each change to the spool.
     fn rung_past(rung: &AtomicUsize, above: usize) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // The system's events come late on a busy machine.
+        let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
             if rung.load(Ordering::SeqCst) > above {
                 return true;

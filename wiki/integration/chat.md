@@ -1,6 +1,6 @@
 # Chat of an Agent Tab
 
-An agent tab shows its conversation as a chat or in the agent's own terminal interface. Contract: [`specs/chat-view.md`](../../specs/chat-view.md). How each agent is connected, measured facts about the five protocols, and CPU numbers: [design of the change](../../specs/changes/archive/20261228-add-chat-view/design.md).
+An agent tab shows its conversation as a chat or in the agent's own terminal interface. Contract: [`specs/chat-view.md`](../../specs/chat-view.md). How each agent is connected, measured facts about the five protocols, and CPU numbers: [design of the change](../../specs/changes/archive/20261228-add-chat-view/design.md). The link to a server, its limits and what it keeps while away: [design of the chat over SSH](../../specs/changes/archive/20261229-add-ssh-chat/design.md).
 
 ## Where things are
 
@@ -25,6 +25,7 @@ An agent tab shows its conversation as a chat or in the agent's own terminal int
 - What a running answer survives, measured with the real programs (2026-12): OpenCode and a Codex on its shared server go on without any client. Claude Code, Grok and Antigravity lose it with their process, Antigravity even when `agy acp` keeps its server. Grok survives only with `--leader`.
 - Who takes a message to a subagent (2026-12): OpenCode always, because it is a session of its own. Codex tells it per thread (`canAcceptDirectInput`), and Made offers it only while the subagent works, since a finished one would begin another task. Claude Code has the control request `send_task_message` but refuses it from clients that are not its maker's.
 - Claude Code's own background mode is no way to switch: `/bg` in the interface starts the current command again, is refused in stream-json, and `-p --resume` is refused while such a session runs.
+- Claude Code notes each running interface in `sessions/*.json` of its data folder (`sessionId`, `startedAt` in milliseconds). Made takes a background command as running when it began after that and has no end in the transcript, because an ended interface leaves none there.
 - Claude Code replays no messages on `--resume`, which is why the chat reads that transcript. It tells of rules it ignored only on its error output, and never of a changed MCP server, so the list is asked for again after answers and changes.
 - Ask Claude Code for suggestions with `promptSuggestions` in `initialize`: older versions ignore the field, but end at the argument `--prompt-suggestions`. There is none for the first answer, in plan mode, or near the plan's limit.
 - What an agent tells of its last request differs: Codex counts cached tokens within its input, Claude Code and OpenCode beside it. Grok and Antigravity have fields for it whose meaning is not verified, so the chat leaves them out.

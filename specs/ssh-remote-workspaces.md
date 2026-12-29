@@ -344,6 +344,8 @@ Online close MUST request authenticated owned-session teardown, wait at most two
 
 After every `Attached`, and before any live PTY output, the resnapshot MUST travel only on the existing `TerminalOutput` verb and MUST end with an explicit `done` bit on that same verb. A fresh PTY MAY use one empty completing frame. Zero or more frames with `done` false carry resnapshot bytes only and MUST NOT be empty; the single completing frame has `done` true, MAY be empty, and its bytes, if any, are still resnapshot. Live output after that frame MUST use the same verb with `done` false and MUST NOT be applied as more resnapshot, MUST NOT close input again, and MUST NOT be inserted into the resnapshot byte stream. The bit is required on every `TerminalOutput`; a missing bit is malformed, not completion. A second `done` true before the next `Attached` is malformed, not another snapshot. Client terminal input MUST stay closed until the completing frame has been applied. An empty poll, a timeout, or a `done` false frame MUST NOT reopen input and MUST NOT complete the resnapshot. This delimiter MUST NOT add an operation, change the protocol major, or use tmux. It does not complete the `Attach` or `Open` reply; `Attached` remains that reply. A new attach starts a new resnapshot; a previous `done` does not carry over. If the completing frame never arrives, input stays closed and the terminal is not marked current.
 
+The lease and the end of a tab's session cover the chat's agent process and what it started, as they do the terminal's.
+
 #### Scenario: Same-server tabs and close isolation
 
 - Given two remote tabs on one server and one local tab with active commands, previews and pending reads
@@ -423,6 +425,8 @@ A remote child's request to open a URL in the host browser is untrusted server c
 Codex plugin setup MAY register the stable Made-owned local marketplace and install or upgrade Made’s plugin using the Codex CLI. It MUST run only on a host where Codex was detected, after staging was authorized or an existing compatible companion was verified. It MUST preserve any disabled plugin and leave hook trust to Codex.
 
 To find the conversation of a browser command (AB-11, AB-16), and only when one arrives, the server MAY also read of the agents' own files, bounded in size and time and without writing: of a Grok Build session named by the command its kind and the folder of the session that started it, of an OpenCode session its parent, and of a Codex thread when its latest turn began. None of it is sent to Made or logged.
+
+In chat mode (CV-20) the companion also runs the agent's own program with the arguments of its chat interface, connects to the agent's own service on the server's loopback or private socket with that service's credential, and reads the stored conversation that the tab shows. Made asks it to only for the conversation and folder of the tab and after the user trusted the folder. In terminal mode it only reads that conversation, for the artifacts of CV-17, and starts nothing for it. It writes nothing of the agent's files itself.
 
 #### Scenario: Unknown or changed host key
 

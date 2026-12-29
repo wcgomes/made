@@ -61,9 +61,8 @@ const SILENT_START: Duration = Duration::from_secs(3);
 /// How long an interface behind the chat is at rest before it ends: between
 /// two steps it can seem so.
 const AT_REST: Duration = Duration::from_millis(1_200);
-/// Most bytes that a program is told first: Linux takes 128 KiB in one argument,
-/// and Windows 32 767 characters in all.
-const LONGEST_TOLD: usize = if cfg!(windows) { 16 } else { 96 } * 1024;
+/// Most bytes that a program is told first.
+const LONGEST_TOLD: usize = made_platform::LONGEST_ARGUMENT;
 /// How long a new side may take to report the work that goes on in it.
 const REPORTS: Duration = Duration::from_secs(5);
 /// How long closing waits for a service to stop the answer.
