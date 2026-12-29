@@ -41,6 +41,20 @@ fn shown(bench: &Bench) -> Vec<String> {
     commands.map(str::to_owned).collect()
 }
 
+/// Where the image is once it is read, which happens on another thread.
+#[track_caller]
+fn image_of(bench: &mut Bench, name: &str) -> Rect {
+    let name = format!("Open image {name}");
+    for _ in 0..2000 {
+        if let Some(control) = bench.control(&name) {
+            return control.rect;
+        }
+        bench.frame(Vec::new());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!("{name:?} does not show");
+}
+
 #[test]
 fn a_block_counts_each_kind_and_keeps_what_went_wrong_in_sight() {
     let mut failed = command("make b");
@@ -199,7 +213,7 @@ fn what_the_agent_made_stands_below_a_closed_block_and_in_its_place_in_an_open_o
     assert!(line.bottom() < image.top() && image.bottom() < card.top());
     assert!(card.bottom() < bench.at("Below").top());
     assert_eq!(count(&bench, "report.html"), 1, "one file, one card");
-    let small = bench.control("Open image before.png").unwrap().rect;
+    let small = image_of(&mut bench, "before.png");
     assert!(small.width() <= 168.0 && small.height() <= 110.0);
     bench.press("1 command");
     bench.settle();
@@ -209,7 +223,7 @@ fn what_the_agent_made_stands_below_a_closed_block_and_in_its_place_in_an_open_o
     bench.view.thread.scroll(Scroll::End);
     bench.settle();
     assert!(bench.at("before.png").bottom() < bench.at("make a").top());
-    let large = bench.control("Open image before.png").unwrap().rect;
+    let large = image_of(&mut bench, "before.png");
     assert!(large.width() > 300.0);
     assert_eq!(count(&bench, "before.png"), 1);
     bench.assert_idle();
@@ -238,22 +252,18 @@ fn many_images_are_the_newest_in_one_row_and_a_way_to_the_others() {
         bench.size.x = width;
         bench.open(Vec::clone(&items), false);
         bench.settle();
-        let image = |bench: &Bench, name: &str| {
-            let control = bench.control(&format!("Open image {name}"));
-            control.map(|control| control.rect)
-        };
-        assert!(image(&bench, "s2.png").is_none());
+        assert!(bench.control("Open image s2.png").is_none());
         let tops: Vec<f32> = names[3..]
             .iter()
-            .map(|name| image(&bench, name).expect(name).top())
+            .map(|name| image_of(&mut bench, name).top())
             .collect();
         assert!(tops.iter().all(|top| *top == tops[0]), "{tops:?}");
-        assert!(image(&bench, "s6.png").unwrap().right() <= width);
+        assert!(image_of(&mut bench, "s6.png").right() <= width);
         bench.press("Show 3 more images");
         bench.settle();
         bench.view.thread.scroll(Scroll::Start);
         bench.settle();
-        assert!(image(&bench, "s0.png").is_some());
+        image_of(&mut bench, "s0.png");
     }
 }
 
