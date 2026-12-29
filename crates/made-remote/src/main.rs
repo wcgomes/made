@@ -1271,8 +1271,8 @@ fn daemon() -> io::Result<()> {
     }
     convert(supervisor.run())
 }
-/// `told` are arguments that no file may hold.
-fn child(state: &Path, told: impl Iterator<Item = OsString>) -> io::Result<()> {
+/// Arguments that no file may hold come through a pipe (`--told`).
+fn child(state: &Path, mut rest: impl Iterator<Item = OsString>) -> io::Result<()> {
     let (directory, name) = state
         .parent()
         .zip(state.file_name().and_then(|name| name.to_str()))
@@ -1286,7 +1286,12 @@ fn child(state: &Path, told: impl Iterator<Item = OsString>) -> io::Result<()> {
     let launch: ChildLaunch = serde_json::from_slice(&bytes).map_err(|_| fail())?;
     let mut request = PtyRequest::new(launch.program.as_os_str(), launch.cwd);
     request.args = launch.args;
-    request.args.extend(told);
+    if rest.next().is_some_and(|word| word == "--told") {
+        let pipe = rest.next().ok_or_else(fail)?;
+        request
+            .args
+            .extend(made_platform::take_over(Path::new(&pipe))?);
+    }
     request.env = launch.env;
     // Platform exec replaces this wrapper; no shell-command concatenation.
     convert(made_platform::exec_remote_child(&request))

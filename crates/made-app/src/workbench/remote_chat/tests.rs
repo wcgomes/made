@@ -50,9 +50,9 @@ fn runs_elsewhere(name: &str) -> bool {
 /// into `say`.
 const COMPANION: &str = r#"#!/bin/sh
 cd "$(dirname "$0")"
+echo "$*" >> arguments
 { tr -d '\n' < "$2"; echo; } >> plans
-shift 2
-echo "$*" >> told
+if [ "$3" = --told ]; then tr '\0' ' ' < "$4" | cut -d' ' -f2-; else echo; fi >> told
 echo "The agent is here"
 while :; do cat say; done
 "#;
@@ -419,6 +419,12 @@ impl Bench {
     /// The arguments of each start of the program in the terminal, and what
     /// it was told with them.
     fn started(&self) -> Vec<String> {
+        // Every user of the server can read the arguments of the companion.
+        for line in self.lines("arguments") {
+            let words: Vec<_> = line.split(' ').collect();
+            let private = matches!(words[..], ["--child", _] | ["--child", _, "--told", _]);
+            assert!(private, "{line}");
+        }
         let plans = self.lines("plans").into_iter().zip(self.lines("told"));
         plans
             .map(|(plan, told)| {

@@ -1966,13 +1966,15 @@ impl Supervisor {
         let child_bytes = serde_json::to_vec(&launch).map_err(io_error)?;
         publish_private(&self.runtime, "child-agent.json", &child_bytes)?;
         let child_path = self.runtime.join("child-agent.json").into_os_string();
+        let mut arguments = vec![OsString::from("--child"), child_path];
+        if !start.told.is_empty() {
+            // Neither a file nor these arguments may have it.
+            let pipe = made_platform::hand_over(&self.runtime, &start.told).map_err(io_error)?;
+            arguments.extend(["--told".into(), pipe.into_os_string()]);
+        }
         let options = PtyOptions::new(&start.folder)
             .with_shell(&self.companion)
-            .with_args(
-                [OsString::from("--child"), child_path]
-                    .into_iter()
-                    .chain(start.told),
-            )
+            .with_args(arguments)
             .with_size(PtySize {
                 rows: self.pty_size.0,
                 cols: self.pty_size.1,
