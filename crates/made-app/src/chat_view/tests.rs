@@ -20,6 +20,7 @@ use crate::theme;
 
 mod artifacts;
 mod asked;
+mod blocks;
 mod costs;
 mod far;
 mod models;

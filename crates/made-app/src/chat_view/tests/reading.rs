@@ -35,6 +35,7 @@ fn every_kind_of_item_shows_in_order() {
     let mut bench = Bench::with(vec![
         user("u", "Look at this"),
         thinking("t", "Where does it begin?", ItemState::Done),
+        answer("b", "I look for it.", ItemState::Done),
         call("c", read, ItemState::Done),
         answer("a", "It begins **here**.", ItemState::Done),
         plan("p"),
@@ -47,6 +48,7 @@ fn every_kind_of_item_shows_in_order() {
     let order = [
         "Look at this",
         "Thought",
+        "I look for it",
         "src/main.rs",
         "It begins",
         "Write a test for empty input",
@@ -284,7 +286,9 @@ fn a_failed_call_shows_its_error_and_each_state_has_words() {
     failed.error = Some("No rule to make target".into());
     let bench = Bench::with(vec![
         call("c1", failed, ItemState::Failed),
+        answer("b1", "Then", ItemState::Done),
         call("c2", command("rm x"), ItemState::Refused),
+        answer("b2", "And", ItemState::Done),
         call("c3", command("sleep 9"), ItemState::Interrupted),
         answer("a", "I begin", ItemState::Interrupted),
     ]);
@@ -782,73 +786,6 @@ fn a_subagent_without_a_place_in_the_conversation_stands_above_the_field() {
     assert!(bench.has("Look around") && bench.control("Subagent: Look around").is_some());
 }
 
-#[test]
-fn calls_that_look_stand_together_but_no_failed_or_running_one() {
-    let quiet = super::pictures::quiet;
-    let read = |id: &str, name: &str, state| {
-        let mut item = quiet(id, Some(name));
-        item.state = state;
-        item
-    };
-    let mut items: Vec<Item> = (0..4)
-        .map(|index| quiet(&format!("q{index}"), Some(&format!("f{index}.rs"))))
-        .collect();
-    items.push(quiet("s", None));
-    items.push(read("bad", "bad.rs", ItemState::Failed));
-    items.push(quiet("one", Some("one.rs")));
-    items.push(quiet("two", Some("two.rs")));
-    items.push(read("now", "now.rs", ItemState::Running));
-    let mut bench = Bench::with(items);
-    assert!(bench.has("Read 4 files, searched once"));
-    assert!(!bench.has("f0.rs") && !bench.has("f3.rs"));
-    // Two are no group, and what failed or runs is never in one.
-    for name in ["bad.rs", "one.rs", "two.rs", "now.rs"] {
-        assert!(bench.has(name), "{name}");
-    }
-    bench.press("Read 4 files, searched once");
-    bench.settle();
-    let group = bench.at("Read 4 files");
-    assert!(bench.has("f0.rs") && bench.has("f3.rs"));
-    assert!(bench.at("f0.rs").top() > group.top());
-    // One more at the end joins its two neighbours when it is done.
-    bench.say(Event::ItemState {
-        id: "now".into(),
-        state: ItemState::Done,
-    });
-    bench.settle();
-    assert!(bench.has("Read 3 files") && !bench.has("one.rs") && bench.has("bad.rs"));
-    bench.press("Read 4 files, searched once");
-    bench.settle();
-    assert!(!bench.has("f0.rs"));
-    bench.assert_idle();
-}
-
-#[test]
-fn a_group_shows_what_is_opened_in_it() {
-    let quiet = super::pictures::quiet;
-    let mut read = quiet("a", Some("a.rs"));
-    let ItemKind::Tool(tool) = &mut read.kind else {
-        unreachable!()
-    };
-    tool.output.push("fn inside() {}\n");
-    let mut items = long(20);
-    items.extend([read, quiet("b", Some("b.rs")), quiet("c", Some("c.rs"))]);
-    items.extend(long(9).into_iter().map(|mut item| {
-        item.id = format!("after-{}", item.id.as_str()).as_str().into();
-        item
-    }));
-    let mut bench = Bench::with(items);
-    bench.view.thread.scroll(Scroll::To(20));
-    bench.settle();
-    let before = bench.at("Read 3 files");
-    bench.press("Read 3 files");
-    bench.settle();
-    assert_eq!(bench.at("Read 3 files"), before, "it opens in its place");
-    bench.press("Read src/a.rs");
-    bench.settle();
-    assert!(bench.has("fn inside() {}"));
-}
-
 fn steps(states: &[StepState]) -> Item {
     let steps = states.iter().enumerate().map(|(index, state)| PlanStep {
         text: format!("Part {index}").as_str().into(),
@@ -1048,9 +985,7 @@ fn task_status_marks_stay_aligned_after_the_duration() {
         let duration = bench
             .texts
             .iter()
-            .find(|text| {
-                (text.text.contains(" min") || text.text.contains(" h")) && in_row(text)
-            })
+            .find(|text| (text.text.contains(" min") || text.text.contains(" h")) && in_row(text))
             .unwrap_or_else(|| panic!("a duration in the row at {}", stop.center().y));
         assert!(
             mark.x > duration.rect.right(),

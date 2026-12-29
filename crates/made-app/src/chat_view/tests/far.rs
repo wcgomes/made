@@ -94,12 +94,7 @@ fn nothing_is_sent_while_the_server_is_away() {
 
 #[test]
 fn local_chat_files_are_read_only_when_the_folder_is_allowed() {
-    let base: PathBuf = if cfg!(unix) {
-        PathBuf::from("/tmp")
-    } else {
-        std::env::temp_dir()
-    };
-    let temp = tempfile::tempdir_in(&base).unwrap();
+    let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("root");
     let outside = temp.path().join("outside");
     std::fs::create_dir_all(&root).unwrap();

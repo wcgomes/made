@@ -2,6 +2,7 @@
 //! the user wants. It starts nothing. The only files it reads are the images
 //! that the conversation names, on a thread of its own.
 
+mod block;
 mod changes;
 mod code;
 mod composer;
@@ -308,6 +309,7 @@ fn frame<'a>(
         seek: None,
         sought: None,
         follow: None,
+        unfold: false,
         wants: None,
         note: None,
         selecting: None,

@@ -401,6 +401,71 @@ fn own_scene(name: &str, bench: &mut Bench) -> bool {
                 _ => {}
             }
         }
+        "block-live" | "block-done" | "block-open" | "block-images" => {
+            let shot = |id: &str, name: &str| {
+                let mut tool = Tool::new(ToolUse::Other("browser_screenshot".into()));
+                let mut image = picture(688, 452);
+                image.name = Some(name.into());
+                tool.images = vec![image];
+                call(id, tool, ItemState::Done)
+            };
+            let mut failed = command("cargo test -p parser");
+            failed.exit_code = Some(101);
+            let text = "Before I choose the fix, I look at why the summary runs apart.";
+            let mut items = vec![
+                user("u", "Fix the summary"),
+                answer("a", text, ItemState::Done),
+            ];
+            if name == "block-images" {
+                let shots = (1..8).map(|at| shot(&format!("s{at}"), &format!("page-{at}.png")));
+                items.extend(shots);
+            } else {
+                let report = "/work/project/report.html";
+                items.extend([
+                    call(
+                        "c1",
+                        command("cd /work/project; git log --oneline"),
+                        ItemState::Done,
+                    ),
+                    quiet("r1", Some("a.rs")),
+                    quiet("r2", Some("b.rs")),
+                    quiet("q", None),
+                    thinking("t1", "It runs apart.", ItemState::Done),
+                    call(
+                        "e1",
+                        edit("/work/project/src/a.rs", "1\n2\n", "1\n3\n4\n"),
+                        ItemState::Done,
+                    ),
+                    call("c2", failed, ItemState::Failed),
+                    call("e2", edit(report, "", "<p>Report</p>\n"), ItemState::Done),
+                    shot("s1", "before.png"),
+                    shot("s2", "after.png"),
+                ]);
+            }
+            let is_live = name == "block-live";
+            let state = if is_live {
+                ItemState::Running
+            } else {
+                ItemState::Done
+            };
+            let last = call("c3", command("cargo test --workspace"), state);
+            if !is_live {
+                items.push(last.clone());
+                items.push(answer("z", "The report is ready.", ItemState::Done));
+            }
+            bench.open(items, false);
+            bench.say(options());
+            if is_live {
+                bench.say(Event::Activity(Activity::Working));
+                bench.say(Event::Item(last));
+            }
+            if name == "block-open" {
+                bench.settle();
+                bench.view.thread.scroll(super::super::list::Scroll::To(2));
+                bench.settle();
+                bench.press("3 commands");
+            }
+        }
         "steps" | "steps-away" | "steps-done" => {
             let done = if name == "steps-done" { 5 } else { 2 };
             bench.open(
@@ -442,6 +507,7 @@ fn own_scene(name: &str, bench: &mut Bench) -> bool {
             bench.open(items, false);
             bench.say(options());
             bench.frames(2);
+            bench.press("6 read");
             bench.view.thread.open("t2");
         }
         "side" => {
@@ -563,6 +629,9 @@ fn scene(name: &str, bench: &mut Bench) {
     bench.settle();
     match name {
         "opened" => {
+            bench.view.thread.scroll(super::super::list::Scroll::Start);
+            bench.settle();
+            bench.press("3 commands");
             bench.view.thread.open("c2");
             bench.view.thread.open("c3");
             bench.view.thread.scroll(super::super::list::Scroll::Start);
@@ -1138,7 +1207,11 @@ fn many_tasks() -> Vec<Task> {
     tasks.collect()
 }
 
-const SCENES: [&str; 87] = [
+const SCENES: [&str; 91] = [
+    "block-live",
+    "block-done",
+    "block-open",
+    "block-images",
     "subagent-writes",
     "subagent-more",
     "image-sent",

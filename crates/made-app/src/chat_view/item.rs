@@ -15,13 +15,14 @@ use eframe::egui::{
     StrokeKind, Ui,
 };
 use made_chat::{
-    Conversation, Diff, FileChangeKind, Image, ImageSource, Item, ItemKind, ItemState, NoticeKind,
-    Output, QuestionRecord, StepState, TaskId, TaskKind, TaskState, ToolUse, Written,
+    Conversation, Diff, Image, ImageSource, Item, ItemKind, ItemState, NoticeKind, Output,
+    QuestionRecord, StepState, TaskId, TaskKind, TaskState, ToolUse, Written,
 };
 use made_explorer::markup::links::{
     classify, drive_path, FileRef, LinkTarget, PathBase, TargetKind,
 };
 
+use super::block::{self, Made};
 use super::changes::{self, Changed};
 use super::code::{self, Piece};
 use super::escape::{one_line, path, plain, printed, readable, reveal, Ink, Printed, Shown};
@@ -55,6 +56,11 @@ const IMAGE: egui::Vec2 = egui::vec2(480.0, 320.0);
 /// The same for one that the user sent, and for one beside another.
 const IMAGE_SENT: egui::Vec2 = egui::vec2(190.0, 150.0);
 const IMAGE_BESIDE: f32 = 244.0;
+/// And for one below a closed block.
+const IMAGE_SMALL: egui::Vec2 = egui::vec2(168.0, 110.0);
+/// The control for those that do not show there, and the room between them.
+const MORE: f32 = 56.0;
+const SMALL_GAP: f32 = 10.0;
 const CAPTION: f32 = 26.0;
 /// Lines of a card in the conversation.
 const CARD_LINE: f32 = 62.0;
@@ -126,6 +132,8 @@ pub(super) struct Cx<'a> {
     pub(super) sought: Option<Rect>,
     /// A task to show instead of the conversation.
     pub(super) follow: Option<TaskId>,
+    /// The block below which this is painted opens.
+    pub(super) unfold: bool,
     /// What a text in the message field asked for instead of a message.
     pub(super) wants: Option<super::rewind::Wants>,
     /// Something to say about a link that does not open.
@@ -303,6 +311,11 @@ enum Content {
         images: Vec<Image>,
         /// At the right, as what the user says.
         right: bool,
+    },
+    /// The newest images of a closed block, small, and how many more it has.
+    Few {
+        images: Vec<Image>,
+        more: usize,
     },
     /// Words of the interface.
     Label(String, Color32),
@@ -665,13 +678,8 @@ impl Body {
                     self.rest.push(part(Content::Tail(block), 4.0, INDENT));
                 }
                 self.add_images(&tool.images, false);
-                // Before it is done the file may not be there yet.
-                let done = item.state == ItemState::Done;
-                for change in tool.changes.iter().filter(|_| done) {
-                    let kind = page_kind(&change.path);
-                    if let Some(kind) = kind.filter(|_| change.kind != FileChangeKind::Deleted) {
-                        self.add_page(cx.folder.join(change.path.as_path()), kind, false);
-                    }
+                for (path, kind) in block::pages(tool, item.state) {
+                    self.add_page(cx.folder.join(path), kind, false);
                 }
             }
             ItemKind::Plan(plan) => {
@@ -890,14 +898,15 @@ impl Body {
 
     /// Lays out `width` wide what is `visible`, measured from the top of the
     /// item. `open` is how far the fold is open; `last` says that nothing more
-    /// follows on what the user said.
+    /// follows on what the user said; `brief` leaves out what stands below the
+    /// line, as its block tells it.
     pub(super) fn lay_out(
         &mut self,
         ui: &mut Ui,
         item: &Item,
         (width, visible): (f32, Rangef),
         open: f32,
-        last: bool,
+        (last, brief): (bool, bool),
         cx: &mut Cx<'_>,
     ) -> Extent {
         self.update(item, cx);
@@ -928,10 +937,12 @@ impl Body {
         }
         stack.y = fold_top + (self.fold_height * open).round();
         for part in &mut self.rest {
-            // What it shows is in the open call as well.
-            if let Content::Tail(_) = part.content {
-                part.hidden = open > 0.0;
-            }
+            part.hidden = match part.content {
+                // What it shows is in the open call as well.
+                Content::Tail(_) => brief || open > 0.0,
+                Content::Images { .. } | Content::Page { .. } => brief,
+                _ => brief && open <= 0.0,
+            };
         }
         stack.lay_out(&mut self.rest, ui, cx);
         if self.head.is_some() && self.rest.iter().any(|part| !part.hidden) {
@@ -1057,7 +1068,8 @@ impl Body {
                         if look == Look::Waiting {
                             return None;
                         }
-                        let (placed, _) = place_images(images, self.width - part.indent, false, cx);
+                        let width = self.width - part.indent;
+                        let (placed, _) = place_images(images, width, Size::Full, cx);
                         let place = placed[at].1.y_range();
                         return Some(Rangef::new(part.top + place.min, part.top + place.max));
                     }
@@ -1205,6 +1217,71 @@ impl Body {
             Content::Doc(doc) => Some(&doc.document),
             _ => None,
         })
+    }
+}
+
+/// What the agent made, below its closed block.
+pub(super) struct Kept {
+    parts: Vec<Part>,
+    pub(super) height: f32,
+    width: f32,
+}
+
+impl Kept {
+    pub(super) fn new(made: Made, folder: &Path) -> Self {
+        let mut parts = Vec::new();
+        let mut height = 0.0;
+        if !made.images.is_empty() {
+            height += 8.0 + IMAGE_SMALL.y;
+            if made.images.iter().any(|image| image_name(image).is_some()) {
+                height += CAPTION;
+            }
+            let (images, more) = (made.images, made.more);
+            parts.push(part(Content::Few { images, more }, 8.0, 0.0));
+        }
+        for (path, kind) in made.pages {
+            height += 8.0 + CARD_LINE;
+            let (path, right) = (folder.join(path), false);
+            parts.push(part(Content::Page { path, kind, right }, 8.0, 0.0));
+        }
+        Self {
+            parts,
+            height,
+            width: 0.0,
+        }
+    }
+
+    pub(super) fn lay_out(
+        &mut self,
+        ui: &mut Ui,
+        (width, visible): (f32, Rangef),
+        cx: &mut Cx<'_>,
+    ) -> Extent {
+        let mut stack = Stack {
+            y: 0.0,
+            shift: 0.0,
+            width,
+            same: (self.width - width).abs() < 0.5,
+            visible,
+        };
+        self.width = width;
+        stack.lay_out(&mut self.parts, ui, cx);
+        self.height = stack.y;
+        Extent {
+            height: stack.y,
+            shift: stack.shift,
+        }
+    }
+
+    /// Paints below the block that begins with `item`. Returns whether that is
+    /// to open.
+    pub(super) fn paint(&mut self, ui: &mut Ui, item: &str, origin: Pos2, cx: &mut Cx<'_>) -> bool {
+        cx.unfold = false;
+        for (index, part) in self.parts.iter_mut().enumerate() {
+            let id = part_id(cx.serial, item, "kept", index);
+            part.paint(ui, origin, self.width, id, cx);
+        }
+        cx.unfold
     }
 }
 
@@ -1780,7 +1857,12 @@ impl Part {
             Content::Lines { block, .. } => {
                 lines_height(ui, block, width, (cx.screen * 0.6).clamp(120.0, 420.0))
             }
-            Content::Images { images, right } => place_images(images, width, *right, cx).1,
+            Content::Images { images, right } => {
+                place_images(images, width, Size::of(*right), cx).1
+            }
+            Content::Few { images, more } => {
+                place_images(images, width - more_room(*more), Size::Small, cx).1
+            }
             Content::Label(..) | Content::Ending(..) => 20.0,
             Content::Page { .. } => CARD_LINE,
             Content::CopyAnswer => COPY,
@@ -1881,10 +1963,25 @@ impl Part {
                 follow,
             } => paint_lines(ui, block, rect, id, name, *follow, cx),
             Content::Images { images, right } => {
-                let (placed, _) = place_images(images, rect.width(), *right, cx);
+                let (placed, _) = place_images(images, rect.width(), Size::of(*right), cx);
                 for (index, (image, (look, place))) in images.iter().zip(&placed).enumerate() {
                     let at = place.translate(rect.min.to_vec2());
                     paint_image(ui, image, *look, at, *right, id.with(index), cx);
+                }
+            }
+            Content::Few { images, more } => {
+                let room = more_room(*more);
+                if *more > 0 {
+                    // As tall as the images, without their names.
+                    let tall = (rect.height() - CAPTION).clamp(HEAD, IMAGE_SMALL.y);
+                    let size = egui::vec2(MORE, tall);
+                    let place = Rect::from_min_size(rect.min, size);
+                    cx.unfold |= paint_more(ui, place, *more, id.with("more"), cx);
+                }
+                let (placed, _) = place_images(images, rect.width() - room, Size::Small, cx);
+                for (index, (image, (look, place))) in images.iter().zip(&placed).enumerate() {
+                    let at = place.translate(rect.min.to_vec2() + egui::vec2(room, 0.0));
+                    paint_image(ui, image, *look, at, false, id.with(index), cx);
                 }
             }
             Content::Label(words, color) => {
@@ -2001,12 +2098,72 @@ fn paint_words(ui: &Ui, rect: Rect, words: &str, font: FontId, color: Color32) {
 
 type PlacedImages = Vec<(Look, Rect)>;
 
+/// How large images stand in the conversation.
+#[derive(Clone, Copy, PartialEq)]
+enum Size {
+    Full,
+    /// At the right, as what the user sent.
+    Sent,
+    /// Below a closed block.
+    Small,
+}
+
+impl Size {
+    fn of(sent: bool) -> Self {
+        if sent {
+            Self::Sent
+        } else {
+            Self::Full
+        }
+    }
+}
+
+/// The room at the left for the control that shows `more` images.
+fn more_room(more: usize) -> f32 {
+    if more > 0 {
+        MORE + SMALL_GAP
+    } else {
+        0.0
+    }
+}
+
+/// The control in place of the images that do not show below a closed block.
+/// Returns whether it was activated.
+fn paint_more(ui: &Ui, rect: Rect, more: usize, id: Id, cx: &mut Cx<'_>) -> bool {
+    let name = if more == 1 {
+        "Show 1 more image".to_owned()
+    } else {
+        format!("Show {more} more images")
+    };
+    let (response, pressed) = row_button(ui, rect, id, &name, cx);
+    let radius = CornerRadius::same(12);
+    let (fill, color) = if response.hovered() || response.has_focus() {
+        (kit::SOFT, theme::TEXT_PRIMARY)
+    } else {
+        (kit::PANEL, theme::TEXT_SECONDARY)
+    };
+    ui.painter().rect_filled(rect, radius, fill);
+    let align = egui::Align2::CENTER_CENTER;
+    let words = format!("+{more}");
+    ui.painter()
+        .text(rect.center(), align, words, kit::font(14.0), color);
+    if response.has_focus() {
+        theme::paint_inside_focus_ring(ui.painter(), rect, radius);
+    }
+    pressed
+}
+
 /// Places images beside and below each other, and tells how tall that is.
-fn place_images(images: &[Image], width: f32, sent: bool, cx: &mut Cx<'_>) -> (PlacedImages, f32) {
-    let gap = if sent { 8.0 } else { 16.0 };
+fn place_images(images: &[Image], width: f32, size: Size, cx: &mut Cx<'_>) -> (PlacedImages, f32) {
+    let (sent, small) = (size == Size::Sent, size == Size::Small);
+    let gap = match size {
+        Size::Full => 16.0,
+        Size::Sent => 8.0,
+        Size::Small => SMALL_GAP,
+    };
     let looks: Vec<Look> = images
         .iter()
-        .map(|image| cx.image(&image.source, false))
+        .map(|image| cx.image(&image.source, small))
         .collect();
     let shown = looks
         .iter()
@@ -2014,6 +2171,11 @@ fn place_images(images: &[Image], width: f32, sent: bool, cx: &mut Cx<'_>) -> (P
         .count();
     let most = if sent {
         IMAGE_SENT
+    } else if small {
+        // All of them in one row.
+        let count = images.len().max(1) as f32;
+        let each = (width - (count - 1.0) * gap) / count;
+        egui::vec2(each.floor().min(IMAGE_SMALL.x), IMAGE_SMALL.y)
     } else if shown > 1 {
         egui::vec2((width - gap) / 2.0, IMAGE_BESIDE)
     } else {
@@ -2040,9 +2202,12 @@ fn place_images(images: &[Image], width: f32, sent: bool, cx: &mut Cx<'_>) -> (P
             }
             Look::Unasked => egui::vec2(width, CARD_LINE),
             Look::Missing => egui::vec2(most.x.max(width.min(360.0)), 44.0),
+            // Nothing moves when it comes.
+            Look::Waiting if small => most,
             Look::Waiting => IMAGE_WAITING.min(most),
         };
-        if matches!(look, Look::Shown(..)) && !sent && image_name(image).is_some() {
+        let named = matches!(look, Look::Shown(..)) || (small && look == Look::Waiting);
+        if named && !sent && image_name(image).is_some() {
             size.y += CAPTION;
         }
         if at.x > 0.0 && at.x + size.x > width + 0.5 {
@@ -2098,10 +2263,11 @@ fn paint_image(
                 _ => None,
             };
             let activation = file.as_ref().map(|_| {
-                let label = name.as_ref().map_or(
-                    "Open the file in the file view".to_owned(),
-                    |name| format!("Open file {name} in the file view"),
-                );
+                let label = name
+                    .as_ref()
+                    .map_or("Open the file in the file view".to_owned(), |name| {
+                        format!("Open file {name} in the file view")
+                    });
                 row_button(ui, rect, id, &label, cx)
             });
             let text = name.map_or("An image cannot be shown".to_owned(), |name| {
