@@ -7,9 +7,11 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use crate::{
-    Answer, BranchOf, ChatError, ConversationId, Event, OptionKind, PointId, Prompt, PromptId,
-    RequestId, Scope, ServerId, TaskId, Text, ValueId,
+    Answer, BranchOf, ChatError, ConversationId, Event, Image, OptionKind, PointId, Prompt,
+    PromptId, RequestId, Scope, ServerId, TaskId, Text, ValueId,
 };
 
 /// The connection to one conversation of one agent.
@@ -49,7 +51,7 @@ pub trait Connection: Send {
 
 /// What the user asks of the agent. The conversation makes them; see its
 /// methods.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Action {
     /// A message, or a command or skill with what follows it.
     Prompt {
@@ -107,6 +109,16 @@ pub enum Action {
         before: Option<PointId>,
         name: Option<Text>,
     },
+}
+
+impl Action {
+    /// The images that go with a message, like [`Event::images_mut`].
+    pub fn images_mut(&mut self) -> Vec<&mut Image> {
+        match self {
+            Self::Prompt { prompt, .. } => prompt.images.iter_mut().collect(),
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// What a connection starts from. The caller has checked `conversation` as it

@@ -1,9 +1,10 @@
 //! The MCP servers of a conversation, with the agent's own switch for each.
 
 use crate::{ChatError, ServerId, Text};
+use serde::{Deserialize, Serialize};
 
 /// What the agent tells about its servers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Servers {
     /// In the agent's own order. Empty when none is configured.
     pub list: Vec<Server>,
@@ -16,13 +17,13 @@ pub struct Servers {
 
 /// What turning a server on or off does. It is the agent's own function, and
 /// the agent keeps what was chosen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Switch {
     /// How long the agent keeps it, and where it holds.
     pub kept: Kept,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kept {
     /// For all conversations in the folder, until the agent's service
     /// restarts.
@@ -33,7 +34,7 @@ pub enum Kept {
     Everywhere,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Server {
     pub id: ServerId,
     pub name: Text,
@@ -48,11 +49,13 @@ pub struct Server {
     /// when it is opened again.
     pub after_reopening: bool,
     /// What the user chose and the agent has not confirmed.
+    #[serde(skip)]
     pub(crate) changing: Option<bool>,
+    #[serde(skip)]
     pub(crate) refused: Option<ChatError>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ServerState {
     /// Turned on; the agent does not tell whether it is connected.
     On,

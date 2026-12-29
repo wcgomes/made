@@ -2,10 +2,12 @@
 
 use std::ops::Range;
 
+use serde::{Deserialize, Serialize};
+
 use crate::{ChatError, CommandId, FilePath, Image, Text};
 
 /// A message as the user wrote it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Prompt {
     /// With `command`, what follows the command's name. Without, the whole
     /// message, which reaches the agent as text even when it begins with `/`
@@ -19,7 +21,7 @@ pub struct Prompt {
 }
 
 /// A file or folder that the message refers to.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mention {
     /// Absolute.
     pub path: FilePath,
@@ -29,7 +31,7 @@ pub struct Mention {
 }
 
 /// Made's own identifier of a message in the queue.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PromptId(pub(crate) u64);
 
 impl PromptId {

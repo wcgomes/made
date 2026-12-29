@@ -4,10 +4,12 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use serde::{Deserialize, Serialize};
+
 use crate::{CommandId, FilePath, ItemId, Mention, Output, Question, Reply, TaskId, Text};
 
 /// One entry of the conversation, or of a subagent's own conversation.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Item {
     pub id: ItemId,
     /// The subagent it belongs to; `None` in the main conversation.
@@ -17,6 +19,7 @@ pub struct Item {
     /// When the user sent it, or when it was finished. `None` while it runs
     /// and where nobody knows.
     pub at: Option<SystemTime>,
+    #[serde(skip)]
     pub(crate) revision: u64,
 }
 
@@ -54,7 +57,7 @@ impl Item {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ItemState {
     /// Text is still arriving, or the tool still works.
     Running,
@@ -78,7 +81,7 @@ impl ItemState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ItemKind {
     User(UserMessage),
     Answer(AnswerText),
@@ -93,7 +96,7 @@ pub enum ItemKind {
 
 /// A message of the user, sent from here, from the terminal or from another
 /// window.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserMessage {
     pub text: Text,
     /// The command or skill it ran.
@@ -103,33 +106,33 @@ pub struct UserMessage {
 }
 
 /// Markdown.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnswerText {
     pub text: Text,
     pub images: Vec<Image>,
 }
 
 /// Markdown. Empty where the agent says only that it thinks.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Thinking {
     pub text: Text,
 }
 
 /// What the agent plans: a list of steps, a document, or both.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Plan {
     /// Markdown.
     pub text: Text,
     pub steps: Vec<PlanStep>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanStep {
     pub text: Text,
     pub state: StepState,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StepState {
     Open,
     Running,
@@ -138,7 +141,7 @@ pub enum StepState {
 }
 
 /// A question as asked, with the replies once there are some.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuestionRecord {
     pub questions: Vec<Question>,
     pub replies: Vec<Reply>,
@@ -146,13 +149,13 @@ pub struct QuestionRecord {
     pub skipped: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Notice {
     pub kind: NoticeKind,
     pub text: Text,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NoticeKind {
     Information,
     Warning,
@@ -164,7 +167,7 @@ pub enum NoticeKind {
 }
 
 /// Something this release does not know. The view shows a plain line.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unknown {
     /// The agent's name for it.
     pub name: Text,
@@ -172,7 +175,7 @@ pub struct Unknown {
 
 /// A tool call. An [`crate::Event::Item`] for a known call replaces all of it,
 /// except that an empty `output` leaves the output received so far.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tool {
     /// What it does and to what, for the line in plain words.
     pub what: ToolUse,
@@ -206,7 +209,7 @@ impl Tool {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolUse {
     Command {
         command: Text,
@@ -231,14 +234,14 @@ pub enum ToolUse {
     Other(Text),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileChange {
     pub path: FilePath,
     pub kind: FileChangeKind,
     pub diff: Diff,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FileChangeKind {
     Added,
     Modified,
@@ -247,7 +250,7 @@ pub enum FileChangeKind {
 }
 
 /// Agents report a change in one of two forms.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Diff {
     /// The hunks of a unified diff, with or without file headers.
     Patch(Text),
@@ -258,17 +261,18 @@ pub enum Diff {
 }
 
 /// An image that the user sent or the agent produced.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Image {
     pub source: ImageSource,
     pub name: Option<Text>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ImageSource {
     /// The encoded file.
     Data {
         media_type: Text,
+        #[serde(with = "crate::fixed::bytes")]
         bytes: Arc<[u8]>,
     },
     File(FilePath),
