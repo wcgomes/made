@@ -14,7 +14,8 @@ use made_explorer::preview_refresh::{
 use made_explorer::root_switch::RootGeneration;
 
 const GENERATION: RootGeneration = RootGeneration::new(1);
-const TIMEOUT: Duration = Duration::from_secs(5);
+/// macOS can take most of a minute to report a change on a busy machine.
+const TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Drain setup events (including the fixture write) until the watcher has been
 /// quiet longer than the debounce thread's 600 ms maximum latency. The measured

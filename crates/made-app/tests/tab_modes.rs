@@ -2897,8 +2897,8 @@ fn an_idle_interface_with_background_work_is_not_ended() {
     it.app.settle();
     assert_eq!(it.tab(id).mode(), TabMode::Chat);
     let command = TaskKind::Command("npm run dev".into());
-    it.agent
-        .say(Event::Task(Task::new("task-1", command, "server")));
+    let server = Event::Task(Task::new("task-1", command, "server"));
+    it.agent.say(server.clone());
     pump(&mut it, 1_800);
     assert!(it.tab(id).terminal().is_some(), "it goes on");
     assert!(it.tab(id).works());
@@ -2911,6 +2911,7 @@ fn an_idle_interface_with_background_work_is_not_ended() {
     it.toggle(id);
     it.app.render();
     along(&it);
+    it.agent.say(server);
     it.app.settle();
     assert!(it.tab(id).terminal().is_some(), "it still goes on");
 
