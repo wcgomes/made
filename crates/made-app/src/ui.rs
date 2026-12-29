@@ -3765,11 +3765,7 @@ fn most_urgent_status(sessions: &[SessionActivity]) -> Option<SessionActivity> {
 pub(crate) fn busy_dot_color(ui: &Ui) -> Color32 {
     let time = ui.input(|input| input.time);
     // Beside a turning globe it shows in the frames of that one.
-    let next = if theme::globe_turns(ui.ctx()) {
-        crate::metrics::BUSY_REPAINT_INTERVAL
-    } else {
-        next_busy_step(time)
-    };
+    let next = theme::shared_frames(ui.ctx()).unwrap_or_else(|| next_busy_step(time));
     ui.ctx().request_repaint_after(next);
     let alpha = workspace_busy_status_alpha(time);
     fade_color(theme::ACCENT, f32::from(alpha) / 255.0)
@@ -7312,6 +7308,7 @@ impl Workbench {
             return;
         }
         self.record_paint();
+        self.native_backdrop_applied = native_backdrop_applied;
         let layout = Layout::for_window(ui.available_width(), ui.ctx().content_rect().height());
         let margin = egui::Margin {
             left: layout.gutter as i8,
@@ -7840,7 +7837,11 @@ impl Workbench {
             .terminal
             .as_ref()
             .is_none_or(|terminal| terminal.alternate_screen());
-        let terminal_fill = theme::terminal_surface(alternate_screen);
+        let terminal_fill = if self.shows_conversation() {
+            theme::chat_surface(self.native_backdrop_applied)
+        } else {
+            theme::terminal_surface(alternate_screen)
+        };
         let mut card_ui = ui.new_child(
             UiBuilder::new()
                 .max_rect(card_rect)

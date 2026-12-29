@@ -243,17 +243,18 @@ fn detached_watcher_follows_subscriptions_inside_and_outside_its_root() {
     .expect("an event inside a subscribed directory outside the root");
 
     // An unsubscribed sibling stays quiet, and so does a released directory.
+    let is_other =
+        |event: &WatchEvent| event.path != one.join("a.txt") && event.path != beside.join("b.txt");
     fs::write(two.join("c.txt"), "x").unwrap();
+    let quiet = Duration::from_millis(1500);
+    assert_eq!(wait_for(&mut watcher, quiet, is_other), None);
     watcher.unwatch_path(&one);
     watcher.unwatch_path(&beside);
+    // Windows releases a directory on another thread, a moment later.
+    std::thread::sleep(Duration::from_millis(500));
     fs::write(one.join("d.txt"), "x").unwrap();
     fs::write(beside.join("e.txt"), "x").unwrap();
-    assert!(
-        wait_for(&mut watcher, Duration::from_millis(1500), |event| {
-            event.path != one.join("a.txt") && event.path != beside.join("b.txt")
-        })
-        .is_none()
-    );
+    assert_eq!(wait_for(&mut watcher, quiet, is_other), None);
 }
 
 #[test]

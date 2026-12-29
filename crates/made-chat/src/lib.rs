@@ -58,7 +58,10 @@ pub use change::{Change, ItemChange, ListChange, ListWhat, What};
 pub use connection::{Action, Connection, Open, Outlet, Wake, Waker};
 pub use conversation::{AnswerError, Asked, Conversation, Older};
 pub use error::{ChatError, Reason};
-pub use event::{Activity, Capabilities, ContextUse, Event, ImageLimits, Opened, Outcome};
+pub use event::{
+    Activity, CacheUse, Capabilities, ContextPart, ContextUse, Cost, Event, ImageLimits, Opened,
+    Outcome,
+};
 pub use item::{
     AnswerText, Diff, FileChange, FileChangeKind, Image, ImageSource, Item, ItemKind, ItemState,
     Notice, NoticeKind, Plan, PlanStep, QuestionRecord, StepState, Thinking, Tool, ToolUse,

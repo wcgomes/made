@@ -7,10 +7,10 @@ use std::time::SystemTime;
 use crate::items::Items;
 use crate::{
     Action, Activity, AgentOption, Answer, Branch, Capabilities, Change, ChatError, Command,
-    Connection, ContextUse, ConversationId, Event, FilePath, FileRule, Function, Item, ItemId,
-    ListChange, ListWhat, OptionKind, Outcome, OwnCommand, Part, PointId, Points, Preview, Prompt,
-    PromptId, Queued, QueuedState, Reason, Request, RequestId, Rewound, Scope, ServerId, Servers,
-    Task, TaskId, TaskState, Text, Ticket, Typed, ValueId,
+    Connection, ContextUse, ConversationId, Cost, Event, FilePath, FileRule, Function, Item,
+    ItemId, ListChange, ListWhat, OptionKind, Outcome, OwnCommand, Part, PointId, Points, Preview,
+    Prompt, PromptId, Queued, QueuedState, Reason, Request, RequestId, Rewound, Scope, ServerId,
+    Servers, Task, TaskId, TaskState, Text, Ticket, Typed, ValueId,
 };
 
 /// Everything known about one conversation, kept by the tab as long as it
@@ -44,6 +44,9 @@ pub struct Conversation {
     queue: Vec<Queued>,
     prompts: u64,
     context: Option<ContextUse>,
+    cost: Option<Cost>,
+    compacting: bool,
+    suggestion: Option<Text>,
     points: Asked<Points>,
     preview: Option<(PointId, Asked<Preview>)>,
     restorable: bool,
@@ -131,6 +134,9 @@ impl Conversation {
             queue: Vec::new(),
             prompts: 0,
             context: None,
+            cost: None,
+            compacting: false,
+            suggestion: None,
             points: Asked::Not,
             preview: None,
             restorable: false,
@@ -236,8 +242,24 @@ impl Conversation {
     }
 
     /// How much of the model's context is in use, when the agent tells.
-    pub fn context(&self) -> Option<ContextUse> {
-        self.context
+    pub fn context(&self) -> Option<&ContextUse> {
+        self.context.as_ref()
+    }
+
+    /// What it has cost so far, when the agent tells.
+    pub fn cost(&self) -> Option<Cost> {
+        self.cost
+    }
+
+    /// Whether the agent shortens the conversation it works from, when it
+    /// tells so other than with an item.
+    pub fn is_compacting(&self) -> bool {
+        self.compacting
+    }
+
+    /// What the agent thinks that the user may want to write next.
+    pub fn suggestion(&self) -> Option<&Text> {
+        self.suggestion.as_ref()
     }
 
     /// The agent's own commands that Made carries out with a function of the
@@ -644,6 +666,7 @@ impl Conversation {
                     change.tasks = !self.tasks.is_empty();
                     self.tasks.clear();
                     self.older.clear();
+                    self.suggestion = None;
                 }
                 self.items.replace(parent.as_ref(), items);
                 change.items.extend(self.items.limit_images());
@@ -705,6 +728,7 @@ impl Conversation {
                     .retain(|queued| queued.id != id || queued.state != QueuedState::Sending);
                 if self.queue.len() != before {
                     self.activity = Activity::Working;
+                    self.suggestion = None;
                     self.forget_points();
                     change.queue = true;
                     change.status = true;
@@ -746,6 +770,13 @@ impl Conversation {
                 }
             }
             Event::Context(context) => change.context = replace(&mut self.context, context),
+            Event::Cost(cost) => change.context = replace(&mut self.cost, Some(cost)),
+            Event::Compacting(compacting) => {
+                change.status = replace(&mut self.compacting, compacting);
+            }
+            Event::Suggestion(text) => {
+                change.status = replace(&mut self.suggestion, Some(text));
+            }
             Event::Points(points) => {
                 if self.points == Asked::Waiting {
                     self.points = points.into();
@@ -799,11 +830,13 @@ impl Conversation {
             }
             Activity::Working => {
                 // The agent may have begun by itself.
+                self.suggestion = None;
                 self.forget_points();
                 Change::default()
             }
             Activity::Connecting | Activity::Loading => Change::default(),
         };
+        self.compacting &= activity == Activity::Working;
         change.status |= replace(&mut self.activity, activity);
         change
     }

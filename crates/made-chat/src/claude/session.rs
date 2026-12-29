@@ -171,6 +171,7 @@ enum Ours {
         tries: bool,
     },
     Context,
+    Cost,
     Servers,
     /// To turn a server on or off, or to connect it again.
     Server(ServerId),
@@ -291,7 +292,8 @@ impl Session {
     }
 
     fn greet(&mut self) {
-        let hello = json!({ "subtype": "initialize", "hooks": {} });
+        // Older versions ignore the field, unlike the argument for the same.
+        let hello = json!({ "subtype": "initialize", "hooks": {}, "promptSuggestions": true });
         self.ask(hello, Ours::Initialize);
         self.ask(json!({ "subtype": "get_settings" }), Ours::Settings(None));
     }
@@ -480,7 +482,14 @@ impl Session {
             }
             // Counts and signs of life.
             "rate_limit_event" | "tool_progress" | "tool_use_summary" | "keep_alive"
-            | "auth_status" | "prompt_suggestion" => {}
+            | "auth_status" => {}
+            "prompt_suggestion" => {
+                // One for an answer that others came after is late.
+                let text = string(&message, "suggestion").map(str::trim);
+                if let Some(text) = text.filter(|text| !text.is_empty() && !self.working) {
+                    self.emit(Event::Suggestion(text.into()));
+                }
+            }
             other => self.unknown(other, &message),
         }
     }
@@ -627,6 +636,7 @@ impl Session {
             Ours::Preview(point) => self.previewed(point, error, &body),
             Ours::Files { tries } => self.files_told(tries, error, &body),
             Ours::Context => self.context_told(error, &body),
+            Ours::Cost => self.cost_told(&body),
             Ours::Servers => {
                 let list = servers::read(&body).filter(|_| error.is_none());
                 for event in self.servers.listed(list) {
@@ -712,6 +722,7 @@ impl Session {
             self.emit(Event::Activity(Activity::Idle(Outcome::None)));
         }
         self.ask_context();
+        self.ask_cost();
         self.servers.ask();
     }
 
@@ -990,6 +1001,7 @@ impl Session {
             self.notice(id, NoticeKind::Error, text);
         }
         self.told = false;
+        self.set_cost(message["total_cost_usd"].as_f64());
         self.settle();
     }
 
@@ -1045,6 +1057,10 @@ impl Session {
                 if let Some(mode) = string(message, "permissionMode") {
                     self.mode_is(mode);
                 }
+                if message.get("status").is_some() {
+                    let compacting = string(message, "status") == Some("compacting");
+                    self.emit(Event::Compacting(compacting));
+                }
             }
             "session_title_changed" => {
                 if let Some(title) = string(message, "title").filter(|title| !title.is_empty()) {
@@ -1077,6 +1093,7 @@ impl Session {
                     for task in tasks {
                         self.emit(Event::Task(task));
                     }
+                    self.ask_cost();
                 }
             }
             "compact_boundary" => {

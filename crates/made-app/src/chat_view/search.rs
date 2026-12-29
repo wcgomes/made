@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Id, Key, Modifiers, Rect, Sense, Ui};
 use made_chat::{Conversation, Item, ItemId, ItemKind, ItemState, NoticeKind, Older, TaskId};
 
+use super::code;
 use super::escape::readable;
 use super::files::Watch;
 use super::item::{user_words, Cx, Target};
@@ -70,7 +71,7 @@ fn text_of(item: &Item) -> Option<&str> {
 
 fn read(item: &Item, conversation: &Conversation) -> String {
     match &item.kind {
-        ItemKind::User(user) => folded(&user_words(user, conversation)),
+        ItemKind::User(user) => folded(&code::readable(&user_words(user, conversation))),
         ItemKind::Notice(notice) => folded(&readable(notice.text.trim())),
         _ => text_of(item).map_or_else(String::new, |text| Document::read(text).words()),
     }

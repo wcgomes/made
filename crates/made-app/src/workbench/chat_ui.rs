@@ -117,6 +117,11 @@ impl Workbench {
         }
     }
 
+    /// The tab shows a conversation, also one that takes nothing any more.
+    pub(crate) fn shows_conversation(&self) -> bool {
+        matches!(self.content(), Content::Chat { .. })
+    }
+
     /// A panel of the chat has the place of all of it.
     pub(crate) fn chat_is_filled(&self) -> bool {
         self.live_chat().is_some_and(|view| view.is_filled())

@@ -203,36 +203,6 @@ pub(super) fn color_of(name: &str) -> Color32 {
     COLORS[hash as usize % COLORS.len()]
 }
 
-/// How much effort a word of an agent means, of four.
-pub(super) fn effort_level(name: &str) -> Option<usize> {
-    let name = name.trim().to_ascii_lowercase();
-    Some(match name.as_str() {
-        "none" | "off" => 0,
-        "minimal" | "low" => 1,
-        "medium" | "normal" | "default" => 2,
-        "high" => 3,
-        "xhigh" | "extra high" | "max" | "maximum" | "ultra" => 4,
-        _ => return None,
-    })
-}
-
-pub(super) const BARS: Vec2 = egui::vec2(18.0, 14.0);
-
-/// Bars of rising height, `level` of them lit, with their left end at `left`.
-pub(super) fn bars(ui: &Ui, left: Pos2, level: usize, color: Color32) {
-    let bottom = left.y + BARS.y / 2.0;
-    for index in 0..4 {
-        let at = left.x + index as f32 * 5.0;
-        let height = 5.0 + index as f32 * 3.0;
-        let bar = Rect::from_min_max(
-            egui::pos2(at, bottom - height),
-            egui::pos2(at + 3.0, bottom),
-        );
-        let color = if index < level { color } else { UNLIT };
-        ui.painter().rect_filled(bar, CornerRadius::same(1), color);
-    }
-}
-
 /// Parts of a whole in `rect`: done, at work, and left.
 pub(super) fn progress(ui: &Ui, rect: Rect, done: usize, running: bool, all: usize) {
     let left = Color32::from_rgb(0x2F, 0x36, 0x42);
@@ -617,12 +587,5 @@ mod tests {
         kinds.sort_unstable();
         kinds.dedup();
         assert!(kinds.len() >= 3, "{colors:?}");
-    }
-
-    #[test]
-    fn only_an_effort_that_is_known_has_a_level() {
-        assert_eq!(effort_level("High"), Some(3));
-        assert_eq!(effort_level("max"), Some(4));
-        assert_eq!(effort_level("turbo"), None);
     }
 }

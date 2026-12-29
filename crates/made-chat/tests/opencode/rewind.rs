@@ -431,15 +431,35 @@ fn a_copy_is_whole_or_ends_before_a_message() {
     assert!(user.branched(None).is_err());
 }
 
+fn parts(told: &[(&str, u64)]) -> Vec<ContextPart> {
+    let parts = told.iter().map(|(name, tokens)| ContextPart {
+        name: (*name).into(),
+        tokens: *tokens,
+    });
+    parts.collect()
+}
+
 #[test]
 fn the_context_in_use_is_that_of_the_last_answer() {
     let (server, mut user) = open();
-    let context = |user: &User| user.conversation.context();
+    let context = |user: &User| user.conversation.context().cloned();
     assert_eq!(
         context(&user),
         Some(ContextUse {
             used: 5235,
-            total: 200_000
+            total: 200_000,
+            parts: parts(&[
+                ("Cached input", 4000),
+                ("Newly cached input", 5),
+                ("New input", 1000),
+                ("Reasoning", 30),
+                ("Answer", 200)
+            ]),
+            cache: Some(CacheUse {
+                read: 4000,
+                written: 5,
+                input: 5005
+            }),
         })
     );
     server.says("session.execution.started", json!({}));
@@ -456,6 +476,12 @@ fn the_context_in_use_is_that_of_the_last_answer() {
             == Some(ContextUse {
                 used: 6011,
                 total: 200_000,
+                parts: parts(&[("Cached input", 6000), ("New input", 10), ("Answer", 1)]),
+                cache: Some(CacheUse {
+                    read: 6000,
+                    written: 0,
+                    input: 6010,
+                }),
             })
     });
     // The size of the other model is not known.
@@ -468,6 +494,20 @@ fn the_context_in_use_is_that_of_the_last_answer() {
         json!({ "assistantMessageID": "m8", "tokens": { "input": 10 } }),
     );
     user.until("no counts", |user| context(user).is_none());
+}
+
+#[test]
+fn the_cost_is_that_of_the_whole_session() {
+    let (server, mut user) = open();
+    let cost = |user: &User| user.conversation.cost();
+    assert_eq!(cost(&user), None);
+    let told = |cost: f64| json!({ "cost": cost, "tokens": { "input": 10 } });
+    server.says("session.usage.updated", told(0.0375));
+    let known = Some(Cost {
+        millionths: 37_500,
+        estimate: true,
+    });
+    user.until("the cost", |user| cost(user) == known);
 }
 
 #[test]

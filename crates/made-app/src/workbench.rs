@@ -1211,6 +1211,8 @@ impl Origin {
 
 /// One workspace owner; siblings share no process, bridge or load receiver.
 pub struct Workbench {
+    /// Whether the system draws a material behind the window.
+    pub(crate) native_backdrop_applied: bool,
     pub(crate) platform: made_platform::HostPlatform,
     pub(crate) plan: Option<LaunchPlan>,
     pub(crate) workspace_error: Option<WorkspaceError>,
@@ -1804,6 +1806,7 @@ impl Workbench {
                 std::process::id(),
                 NEXT_PANE.fetch_add(1, Ordering::Relaxed)
             ),
+            native_backdrop_applied: false,
             visible: true,
             left_surface: LeftSurface::Terminal,
             explorer_visible: true,
@@ -11525,6 +11528,47 @@ mod tests {
         out
     }
 
+    #[test]
+    fn a_chat_stands_on_glass() {
+        if crate::isolated_home::isolated("workbench::tests::a_chat_stands_on_glass") {
+            return;
+        }
+        let (temp, mut bench, _writes) = browser_workbench();
+        bench.terminal_target = TerminalTarget::Tui(crate::integrations::CLAUDE_CODE);
+        let _agent = bench.pretend_chat(temp.path(), Some("one"), None);
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut has = |backdrop: bool, fill: egui::Color32| {
+            let mut found = false;
+            for _ in 0..3 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1000.0, 600.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut updates = crate::updates::UpdatePanel::default();
+                let mut out = ctx.run_ui(raw, |ui| {
+                    bench.ui(ui, &mut false, &mut updates, backdrop);
+                });
+                out.textures_delta.clear();
+                let large = |shape: &egui::Shape| {
+                    let egui::Shape::Rect(rect) = shape else {
+                        return false;
+                    };
+                    rect.fill == fill && rect.rect.height() > 300.0
+                };
+                found = out.shapes.iter().any(|clipped| large(&clipped.shape));
+            }
+            found
+        };
+        let [plain, native] = [false, true].map(crate::theme::chat_surface);
+        assert!(has(false, plain) && !has(false, native));
+        assert!(has(true, native) && !has(true, plain));
+        assert!(!has(true, crate::theme::BG_TERMINAL));
+    }
+
     /// Where the text shape whose job contains `needle` is painted.
     fn text_rect(output: &egui::FullOutput, needle: &str) -> Option<(egui::Rect, bool)> {
         fn visit(shape: &egui::Shape, needle: &str) -> Option<(egui::Rect, bool)> {
@@ -14221,6 +14265,7 @@ mod tests {
             }),
             instrumentation: RuntimeInstrumentation::new(),
             pane_id: "grok-running-probe".to_owned(),
+            native_backdrop_applied: false,
             visible: false,
             left_surface: LeftSurface::Terminal,
             explorer_visible: false,
@@ -14377,8 +14422,14 @@ mod tests {
         });
         let pid = |probe: &GrokRunningProbe| probe.terminal.as_ref().and_then(TerminalPane::pid);
         let first = pid(&probe);
+        // Windows keeps the folder of a program that runs.
+        let leave = |probe: &mut GrokRunningProbe| {
+            let mut log = crate::diagnostics::DiagnosticLog::new();
+            probe.terminal.as_mut().unwrap().terminate(&mut log);
+        };
         let cwd = |probe: &GrokRunningProbe| probe.terminal.as_ref().unwrap().options().cwd.clone();
         probe.terminal_cwd.clone_from(&folder);
+        leave(&mut probe);
         std::fs::remove_dir(&folder).unwrap();
         probe.restart_terminal();
         let second = pid(&probe);
@@ -14397,6 +14448,7 @@ mod tests {
         follow.follow_directory(GROK, Some(&elsewhere));
         probe.plan = Some(plan);
         probe.follow = Some(follow);
+        leave(&mut probe);
         std::fs::remove_dir(&folder).unwrap();
         probe.restart_terminal();
         let home = host_platform().home_dir().unwrap();

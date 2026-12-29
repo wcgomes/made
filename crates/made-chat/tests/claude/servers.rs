@@ -24,6 +24,7 @@ impl Chat {
             match message["request"]["subtype"].as_str() {
                 Some("mcp_status") => self.servers = Some(message),
                 Some("get_context_usage") => self.context = Some(message),
+                Some("get_session_cost") => self.cost = Some(message),
                 _ => panic!("{message}"),
             }
         }

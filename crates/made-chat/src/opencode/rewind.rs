@@ -9,9 +9,9 @@ use super::http::{escape, HttpError};
 use super::settings::SERVERS;
 use super::worker::{Halt, Step, Worker};
 use crate::{
-    Branch, Branching, ChatError, ContextUse, EscapeTwice, Event, FilePath, FileRule, Function,
-    NotCovered, OwnCommand, OwnFunctions, Part, Point, PointId, Points, Reason, Restored, Rewound,
-    Scope, TakingBack, UserMessage,
+    Branch, Branching, CacheUse, ChatError, ContextPart, ContextUse, Cost, EscapeTwice, Event,
+    FilePath, FileRule, Function, NotCovered, OwnCommand, OwnFunctions, Part, Point, PointId,
+    Points, Reason, Restored, Rewound, Scope, TakingBack, UserMessage,
 };
 
 /// Messages of the user that a list offers.
@@ -378,20 +378,35 @@ impl Worker {
 
     pub(super) fn tell_context(&mut self) {
         let context = self.usage.as_ref().and_then(|(model, tokens)| {
-            let counts = [
-                &tokens["input"],
-                &tokens["output"],
-                &tokens["reasoning"],
-                &tokens["cache"]["read"],
-                &tokens["cache"]["write"],
-            ];
-            let used = counts.into_iter().filter_map(Value::as_u64).sum();
+            let parts = ContextPart::list([
+                ("Cached input", tokens["cache"]["read"].as_u64()),
+                ("Newly cached input", tokens["cache"]["write"].as_u64()),
+                ("New input", tokens["input"].as_u64()),
+                ("Reasoning", tokens["reasoning"].as_u64()),
+                ("Answer", tokens["output"].as_u64()),
+            ]);
+            let used = parts.iter().map(|part| part.tokens).sum();
             let total = self.offer.context(model)?;
-            (used > 0).then_some(ContextUse { used, total })
+            let (read, written) = (&tokens["cache"]["read"], &tokens["cache"]["write"]);
+            let input = [read, written, &tokens["input"]];
+            let input = input.into_iter().filter_map(Value::as_u64).sum();
+            (used > 0).then_some(ContextUse {
+                used,
+                total,
+                parts,
+                cache: CacheUse::of(read, written, Some(input)),
+            })
         });
         if self.context != context {
-            self.context = context;
+            self.context.clone_from(&context);
             self.emit(Event::Context(context));
+        }
+    }
+
+    /// Takes over what the whole session cost, by the prices of the list.
+    pub(super) fn tell_cost(&mut self, cost: &Value) {
+        if let Some(cost) = cost.as_f64().and_then(|cost| Cost::of(cost, true)) {
+            self.emit(Event::Cost(cost));
         }
     }
 

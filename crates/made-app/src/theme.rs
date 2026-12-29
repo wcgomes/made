@@ -43,6 +43,10 @@ pub const BG_TERMINAL: Color32 = Color32::from_rgb(11, 13, 16);
 /// Primary-screen terminal card fill: the `BG_TERMINAL` RGB at glass alpha.
 /// This is the sole glass layer; body/chrome overlays are transparent.
 pub const BG_TERMINAL_GLASS: Color32 = Color32::from_rgba_unmultiplied_const(11, 13, 16, 160);
+/// The card of a chat, in the same tone: lighter glass over a native backdrop,
+/// which blurs what is behind the window, and close to opaque without one.
+pub const BG_CHAT_GLASS: Color32 = Color32::from_rgba_unmultiplied_const(11, 13, 16, 188);
+pub const BG_CHAT_GLASS_NATIVE: Color32 = Color32::from_rgba_unmultiplied_const(11, 13, 16, 120);
 pub const BG_ELEVATED: Color32 = Color32::from_rgb(27, 31, 38);
 pub const BG_HOVER: Color32 = Color32::from_rgb(29, 33, 41);
 pub const BG_SELECTED: Color32 = Color32::from_rgb(34, 42, 53);
@@ -848,6 +852,16 @@ pub fn terminal_surface(alternate_screen: bool) -> Color32 {
         BG_TERMINAL
     } else {
         BG_TERMINAL_GLASS
+    }
+}
+
+/// The fill of a chat's card. It is the only glass there: what stands on it is
+/// opaque or a light tint.
+pub fn chat_surface(native_backdrop_applied: bool) -> Color32 {
+    if native_backdrop_applied {
+        BG_CHAT_GLASS_NATIVE
+    } else {
+        BG_CHAT_GLASS
     }
 }
 
@@ -1907,15 +1921,30 @@ pub fn computer_action(
     )
 }
 
-fn turning_id() -> egui::Id {
-    egui::Id::unique("made-globe-turns")
+fn frames_id() -> egui::Id {
+    egui::Id::unique("made-shared-frames")
 }
 
-/// Whether a globe turned in this pass or the last one, and so keeps the window
-/// repainting.
-pub(crate) fn globe_turns(ctx: &egui::Context) -> bool {
-    let turned = ctx.data(|data| data.get_temp::<u64>(turning_id()));
-    turned.is_some_and(|pass| ctx.cumulative_pass_nr().saturating_sub(pass) <= 1)
+/// How far apart the frames are that something draws at even times, in this
+/// pass or the last one. What else moves shows in them and needs none of its
+/// own.
+pub(crate) fn shared_frames(ctx: &egui::Context) -> Option<std::time::Duration> {
+    let (pass, apart) = ctx.data(|data| data.get_temp(frames_id()))?;
+    (ctx.cumulative_pass_nr().saturating_sub(pass) <= 1).then_some(apart)
+}
+
+/// Keeps the window repainting, with the next frame after `apart` or sooner.
+pub(crate) fn keep_moving(ctx: &egui::Context, apart: std::time::Duration) {
+    let known = shared_frames(ctx);
+    ctx.request_repaint_after(known.map_or(apart, |known| known.min(apart)));
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|data| {
+        // The slower one keeps the faster one, which says so in each pass.
+        let known = data.get_temp::<(u64, std::time::Duration)>(frames_id());
+        if known.is_none_or(|(at, known)| at != pass || apart < known) {
+            data.insert_temp(frames_id(), (pass, apart));
+        }
+    });
 }
 
 /// How far apart the globe's meridians are.
@@ -1945,10 +1974,7 @@ fn globe_turn(ui: &Ui, id: egui::Id, turning: bool) -> Option<f32> {
         return None;
     }
     ui.data_mut(|data| data.insert_temp(id, (began, ends)));
-    ui.ctx()
-        .request_repaint_after(crate::metrics::BUSY_REPAINT_INTERVAL);
-    let pass = ui.ctx().cumulative_pass_nr();
-    ui.data_mut(|data| data.insert_temp(turning_id(), pass));
+    keep_moving(ui.ctx(), crate::metrics::BUSY_REPAINT_INTERVAL);
     Some(((now - began) / STEP_SECONDS).fract() as f32)
 }
 
@@ -3768,6 +3794,34 @@ pub fn format_bytes(bytes: u64) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_faster_of_two_motions_sets_the_frames_in_any_order() {
+        let [fast, slow] = [50, 66].map(std::time::Duration::from_millis);
+        for order in [[fast, slow], [slow, fast]] {
+            let ctx = egui::Context::default();
+            let frame = |moves: &[std::time::Duration]| {
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    for apart in moves {
+                        keep_moving(ui.ctx(), *apart);
+                    }
+                });
+                out.textures_delta.clear();
+            };
+            for _ in 0..3 {
+                frame(&order);
+                assert_eq!(shared_frames(&ctx), Some(fast));
+            }
+            // The slower one alone has its own pace again.
+            frame(&[slow]);
+            frame(&[slow]);
+            assert_eq!(shared_frames(&ctx), Some(slow));
+            for _ in 0..3 {
+                frame(&[]);
+            }
+            assert_eq!(shared_frames(&ctx), None);
+        }
+    }
+
     /// The card fill and its border share one rect and radius, and the header
     /// layer on top never passes the border's curve at the top corners.
     #[test]
@@ -4083,6 +4137,14 @@ mod tests {
             "terminal glass must preserve the BG_TERMINAL RGB: {terminal_glass:?} vs {terminal:?}"
         );
         assert_eq!(terminal_glass[3], 160);
+        for (native, alpha) in [(false, 188), (true, 120)] {
+            let chat = chat_surface(native).to_srgba_unmultiplied();
+            let same = chat[..3].iter().zip(&terminal[..3]);
+            assert!(same
+                .into_iter()
+                .all(|(one, other)| one.abs_diff(*other) <= 1));
+            assert_eq!(chat[3], alpha);
+        }
         assert_eq!(terminal_surface(false), BG_TERMINAL_GLASS);
         assert_eq!(terminal_surface(true), BG_TERMINAL);
         let layout = Layout::for_window(1280.0, 800.0);

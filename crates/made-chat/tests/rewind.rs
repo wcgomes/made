@@ -323,9 +323,51 @@ fn the_context_in_use_is_what_the_agent_last_told() {
     let context = Some(ContextUse {
         used: 10,
         total: 100,
+        parts: vec![ContextPart {
+            name: "Messages".into(),
+            tokens: 10,
+        }],
+        cache: None,
     });
-    assert!(chat.say(Event::Context(context)).context);
-    assert!(!chat.say(Event::Context(context)).context);
-    assert_eq!(chat.conversation.context(), context);
+    assert!(chat.say(Event::Context(context.clone())).context);
+    assert!(!chat.say(Event::Context(context.clone())).context);
+    assert_eq!(chat.conversation.context(), context.as_ref());
     assert!(chat.say(Event::Context(None)).context);
+}
+
+#[test]
+fn the_cost_is_what_the_agent_last_told() {
+    let mut chat = chat_with(OwnFunctions::default());
+    assert_eq!(chat.conversation.cost(), None);
+    let cost = Cost {
+        millionths: 1_250_000,
+        estimate: true,
+    };
+    assert!(chat.say(Event::Cost(cost)).context);
+    assert!(!chat.say(Event::Cost(cost)).context);
+    assert_eq!(chat.conversation.cost(), Some(cost));
+}
+
+#[test]
+fn a_suggestion_goes_with_the_next_message() {
+    let mut chat = chat_with(OwnFunctions::default());
+    let next = |chat: &mut Chat| chat.say(Event::Suggestion("Run the tests".into())).status;
+    assert!(next(&mut chat) && !next(&mut chat));
+    let known = chat.conversation.suggestion().map(|text| text.as_str());
+    assert_eq!(known, Some("Run the tests"));
+    chat.say(Event::Activity(Activity::Working));
+    assert_eq!(chat.conversation.suggestion(), None);
+
+    // Only an agent at work shortens its conversation.
+    assert!(chat.say(Event::Compacting(true)).status && chat.conversation.is_compacting());
+    chat.say(Event::Activity(Activity::Idle(Outcome::Completed)));
+    assert!(!chat.conversation.is_compacting());
+
+    assert!(next(&mut chat));
+    chat.say(Event::History {
+        parent: None,
+        items: Vec::new(),
+        more: false,
+    });
+    assert_eq!(chat.conversation.suggestion(), None);
 }

@@ -182,6 +182,7 @@ fn only_the_models_in_sight_are_laid_out() {
             let controls = bench.controls.iter();
             controls
                 .filter(|known| known.role == accesskit::Role::RadioButton)
+                .filter(|known| !known.name.starts_with("Effort: "))
                 .count()
         };
         assert!((5..12).contains(&rows(&bench)), "{} rows", rows(&bench));

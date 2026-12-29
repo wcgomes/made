@@ -7,8 +7,8 @@ use crate::acp::{list, string};
 use crate::items::Items;
 use crate::text::moment;
 use crate::{
-    Activity, Branch, ChatError, ContextUse, Event, Function, ItemKind, OptionKind, Outcome, Part,
-    Point, PointId, Points, Preview, Reason, Rewound, Scope, TaskId, TaskState, UserMessage,
+    Activity, Branch, ChatError, ContextUse, Cost, Event, Function, ItemKind, OptionKind, Outcome,
+    Part, Point, PointId, Points, Preview, Reason, Rewound, Scope, TaskId, TaskState, UserMessage,
 };
 
 /// Messages that a list offers.
@@ -321,6 +321,12 @@ impl Session {
         let update = params.get("update").unwrap_or(&Value::Null);
         let told = if string(update, "sessionUpdate") == Some("usage_update") {
             self.size = update["size"].as_u64().or(self.size);
+            let cost = &update["cost"];
+            let dollars = cost["amount"].as_f64();
+            let dollars = dollars.filter(|_| string(cost, "currency") == Some("USD"));
+            if let Some(cost) = dollars.and_then(|dollars| Cost::of(dollars, false)) {
+                self.emit(Event::Cost(cost));
+            }
             update["used"].as_u64()
         } else {
             self.agent.used(params)
@@ -347,9 +353,14 @@ impl Session {
         let context = self
             .used
             .zip(total.filter(|total| *total > 0))
-            .map(|(used, total)| ContextUse { used, total });
+            .map(|(used, total)| ContextUse {
+                used,
+                total,
+                parts: Vec::new(),
+                cache: None,
+            });
         if self.context != context {
-            self.context = context;
+            self.context.clone_from(&context);
             self.emit(Event::Context(context));
         }
     }

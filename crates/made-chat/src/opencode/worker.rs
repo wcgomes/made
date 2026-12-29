@@ -580,6 +580,7 @@ impl Worker {
         if let Some(folder) = str_of(&info["location"], "directory") {
             self.folder = folder.into();
         }
+        self.tell_cost(&info["cost"]);
         if self.opened {
             self.tell_title(str_of(&info, "title").unwrap_or_default());
             self.emit(Event::Directory(self.folder.clone().into()));

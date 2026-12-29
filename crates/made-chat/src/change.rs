@@ -10,7 +10,8 @@ pub struct Change {
     pub items: Vec<ItemChange>,
     /// Lists that were replaced or got older items.
     pub lists: Vec<ListChange>,
-    /// Activity or requests: what the tab's status depends on.
+    /// Activity or requests: what the tab's status depends on. Also what the
+    /// agent suggests to write next, and whether it shortens the conversation.
     pub status: bool,
     pub requests: bool,
     pub tasks: bool,
@@ -21,7 +22,7 @@ pub struct Change {
     pub queue: bool,
     /// Identifier, title, directory, version or capabilities.
     pub about: bool,
-    /// How much of the model's context is in use.
+    /// How much of the model's context is in use, or what was paid.
     pub context: bool,
     /// Taking back, restoring or branching: what can be chosen or restored,
     /// what a preview says, or what became of it.

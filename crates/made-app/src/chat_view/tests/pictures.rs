@@ -56,6 +56,33 @@ pub(super) fn options() -> Event {
     ])
 }
 
+/// The context in use, with what it is made of or without.
+pub(super) fn context(split: bool) -> Event {
+    let parts = [
+        ("System prompt", 3_575),
+        ("System tools", 11_362),
+        ("MCP tools", 720),
+        ("Custom agents", 247),
+        ("Memory files", 2_575),
+        ("Skills", 7_470),
+        ("Messages", 275_051),
+    ];
+    let parts = parts.map(|(name, tokens)| made_chat::ContextPart {
+        name: name.into(),
+        tokens,
+    });
+    Event::Context(Some(made_chat::ContextUse {
+        used: 301_000,
+        total: 1_000_000,
+        parts: if split { parts.into() } else { Vec::new() },
+        cache: split.then_some(made_chat::CacheUse {
+            read: 296_400,
+            written: 1_200,
+            input: 297_604,
+        }),
+    }))
+}
+
 pub(super) fn commands() -> Event {
     let command = |id: &str, name: &str, details: &str| made_chat::Command {
         id: id.into(),
@@ -304,6 +331,10 @@ const CODE: &str = "Two changes fix it. `finish` now returns early:\n\n```rust:s
     Some(Block::new(open.start, self.at))\n}\n```\n\n| Test | Before | After |\n| --- | --- | \
     --- |\n| Empty input | fails | passes |\n| One block | 14 ms | 3 ms |\n";
 
+const CODE_MESSAGE: &str = "Why does `Parser::finish` return `None` here?\n```rust\n\
+    let mut parser = Parser::new(\"\");\nassert_eq!(parser.finish(), None);\n```\n\
+    It should be an error.";
+
 /// States that begin with an empty conversation. Returns whether `name` is
 /// one of them.
 fn own_scene(name: &str, bench: &mut Bench) -> bool {
@@ -348,13 +379,17 @@ fn own_scene(name: &str, bench: &mut Bench) -> bool {
             request.task = Some("b".into());
             bench.say(Event::Request(request));
         }
-        "agents" | "agents-shown" | "builder" => {
+        "agents" | "when-agents-shown" | "builder" => {
             bench.open(vec![user("u", "Fix the parser")], false);
             bench.say(options());
             say_all(bench, agents());
             bench.frames(3);
             match name {
-                "agents-shown" => bench.press("Show details"),
+                "when-agents-shown" => {
+                    let at = bench.place("Command: ");
+                    bench.frame(vec![egui::Event::PointerMoved(at)]);
+                    bench.wait(0.4);
+                }
                 "builder" => bench.press("Subagent: builder"),
                 _ => {}
             }
@@ -620,6 +655,11 @@ fn scene(name: &str, bench: &mut Bench) {
             bench.frame(vec![egui::Event::PointerMoved(at.center())]);
         }
         "efforts" => {
+            let Event::Options(mut options) = options() else {
+                unreachable!()
+            };
+            options.remove(0);
+            bench.say(Event::Options(options));
             bench.wait(1.0);
             bench.press("Effort: High");
         }
@@ -643,6 +683,38 @@ fn scene(name: &str, bench: &mut Bench) {
             for event in tasks() {
                 bench.say(event);
             }
+        }
+        "code-sent" => {
+            bench.say(Event::Item(user("u8", CODE_MESSAGE)));
+        }
+        "code-field" => {
+            bench.enter();
+            bench.view.insert_text(CODE_MESSAGE);
+        }
+        "code-open" => {
+            bench.enter();
+            bench.view.insert_text("```sh\ncargo test -p parser\n");
+        }
+        "suggested" => {
+            bench.enter();
+            bench.say(Event::Suggestion("run the whole suite and commit".into()));
+        }
+        "now-title" => {
+            bench.say(Event::Activity(Activity::Working));
+            let thought = "**Looking for who calls the parser**\n\nIt may be the view.";
+            bench.say(Event::Item(thinking("th", thought, ItemState::Running)));
+        }
+        "now-step" => {
+            bench.say(Event::Activity(Activity::Working));
+            bench.say(Event::Item(five_steps("st", 2)));
+        }
+        "when-panel" => {
+            bench.say(Event::Activity(Activity::Working));
+            for task in many_tasks() {
+                bench.say(Event::Task(task));
+            }
+            bench.frames(3);
+            bench.press("6 subagents");
         }
         "subagent" => {
             for event in tasks() {
@@ -702,14 +774,17 @@ fn scene(name: &str, bench: &mut Bench) {
             bench.frame(vec![egui::Event::PointerMoved(chip)]);
             bench.frames(2);
         }
-        "context" => {
+        "context" | "context-plain" => {
             bench.wait(1.0);
-            bench.say(Event::Context(Some(made_chat::ContextUse {
-                used: 148_000,
-                total: 200_000,
-            })));
+            bench.say(context(name == "context"));
+            if name == "context" {
+                bench.say(Event::Cost(made_chat::Cost {
+                    millionths: 4_301_250,
+                    estimate: true,
+                }));
+            }
             bench.frames(2);
-            bench.press("74% of the context");
+            bench.press("30% of the context");
         }
         name if name.starts_with("back-") => taking_back(name, bench),
         name if name.starts_with("artifacts") => artifacts(name, bench),
@@ -957,7 +1032,60 @@ pub(super) fn tasks() -> Vec<Event> {
     ]
 }
 
-const SCENES: [&str; 74] = [
+/// More subagents than have a pill each.
+fn many_tasks() -> Vec<Task> {
+    let now = SystemTime::now();
+    let told = [
+        ("builder", "Add the wind chart with its types", "High"),
+        ("reviewer", "Check the parser against the brief", "Xhigh"),
+        ("builder", "Move the settings into their own file", "Medium"),
+        ("researcher", "Find every caller of the old request", "Low"),
+        ("Explore", "Read how the forecast is stored", ""),
+        (
+            "builder",
+            "Write the tests of the import, of empty files and of long lines",
+            "High",
+        ),
+        (
+            "reviewer",
+            "Look at the colors of the chart in both themes",
+            "High",
+        ),
+        ("researcher", "Compare the libraries for dates", "Low"),
+        ("builder", "Fix the names of the months", "Medium"),
+    ];
+    let tasks = told
+        .into_iter()
+        .enumerate()
+        .map(|(at, (name, does, effort))| {
+            let mut task = Task::new(format!("m{at}"), TaskKind::Subagent, does);
+            task.name = Some(name.into());
+            task.background = true;
+            let model = if effort == "Low" {
+                "Sonnet 5.6"
+            } else {
+                "Opus 5.6"
+            };
+            task.model = Some(model.into());
+            task.effort = (!effort.is_empty()).then(|| effort.into());
+            task.started = now.checked_sub(Duration::from_secs(74 * (at as u64 + 1)));
+            task.can_stop = true;
+            if at > 5 {
+                task.state = made_chat::TaskState::Done;
+                task.ended = Some(now);
+            }
+            task
+        });
+    tasks.collect()
+}
+
+const SCENES: [&str; 82] = [
+    "code-sent",
+    "code-field",
+    "code-open",
+    "suggested",
+    "now-title",
+    "now-step",
     "artifacts",
     "artifacts-older",
     "artifacts-gone",
@@ -968,6 +1096,8 @@ const SCENES: [&str; 74] = [
     "failed",
     "references",
     "context",
+    "context-plain",
+    "when-panel",
     "back-commands",
     "back-escape",
     "back-only-there",
@@ -980,7 +1110,7 @@ const SCENES: [&str; 74] = [
     "back-losing",
     "whole",
     "agents",
-    "agents-shown",
+    "when-agents-shown",
     "builder",
     "steps",
     "steps-away",
@@ -1079,7 +1209,7 @@ fn render(name: &str, size: egui::Vec2, state: RenderState, folder: &Path) {
             ui.ctx()
                 .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
             let rect = ui.ctx().content_rect();
-            ui.painter().rect_filled(rect, 0.0, theme::BG_CARD);
+            ui.painter().rect_filled(rect, 0.0, theme::BG_TERMINAL);
             let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
             ui.set_clip_rect(rect);
             let context = ChatContext {

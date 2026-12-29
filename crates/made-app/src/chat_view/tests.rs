@@ -273,9 +273,12 @@ impl Bench {
                 .iter()
                 .map(|(id, node)| {
                     let bounds = node.bounds().unwrap_or_default();
+                    // Words that are no control have them as their value.
+                    let is_words = node.role() == accesskit::Role::Label;
+                    let words = node.value().filter(|_| is_words);
                     Control {
                         id: *id,
-                        name: node.label().unwrap_or_default().to_owned(),
+                        name: node.label().or(words).unwrap_or_default().to_owned(),
                         role: node.role(),
                         rect: Rect::from_min_max(
                             Pos2::new(bounds.x0 as f32, bounds.y0 as f32),

@@ -13,11 +13,14 @@ An agent tab shows its conversation as a chat or in the agent's own terminal int
 - **One mode at a time.** Two clients of one conversation cost memory and can write to it at once; the switch may take a moment instead.
 - **No single protocol.** ACP would need adapters for Claude Code and Codex that Made would have to ship, and a private server for OpenCode.
 - **MCP switches belong to the agent.** Made calls its function or command and never writes its configuration. How long it holds differs: Claude Code per project, OpenCode until its service restarts, Grok and Antigravity for all conversations. Codex has no such function. Antigravity applies it only to a conversation opened later and tells only on or off.
+- **Suggestions come from the agent only.** Claude Code is the one that hands its suggested next message to other programs. Codex and OpenCode have none, Grok shows it only in its own interface, and Antigravity's prompts belong to its plugins.
 - **Accepted costs.** Arriving lines glide at up to 60 frames per second, so the chat uses more CPU than the terminal; the user preferred it. Release builds use thin LTO and one codegen unit for less work per frame, at the price of a longer build.
 
 ## Not visible in the code
 
 - Claude Code replays no messages on `--resume`, which is why the chat reads that transcript. It tells of rules it ignored only on its error output, and never of a changed MCP server, so the list is asked for again after answers and changes.
+- Ask Claude Code for suggestions with `promptSuggestions` in `initialize`: older versions ignore the field, but end at the argument `--prompt-suggestions`. There is none for the first answer, in plan mode, or near the plan's limit.
+- What an agent tells of its last request differs: Codex counts cached tokens within its input, Claude Code and OpenCode beside it. Grok and Antigravity have fields for it whose meaning is not verified, so the chat leaves them out.
 - OpenCode's experimental path (`/api/experimental/mcp/{server}/connect`) switches servers; `/api/mcp/{server}/…` answers 404. A command's message may lack the words that were typed.
 - Grok refuses to switch a server of a folder that it does not trust, and shows it as off.
 - An egui popup measures itself in a first pass in which nothing can take the keyboard: ask for the focus again in the next one (`fresh` in [`servers.rs`](../../crates/made-app/src/chat_view/servers.rs)).

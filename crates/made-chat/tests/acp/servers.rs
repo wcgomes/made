@@ -22,6 +22,9 @@ impl Beside {
     /// Writes `text` and ends.
     fn ends(mut self, text: &str, code: i32) {
         writeln!(self.says, "{}\n!exit {code}", text.trim_end()).unwrap();
+        // Hanging up before it has read all of this could take the rest away
+        // from it.
+        self.wait_for_end();
     }
 
     /// Waits until it was ended by the connection.

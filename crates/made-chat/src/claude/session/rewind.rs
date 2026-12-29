@@ -17,10 +17,10 @@ use crate::claude::transcript::{Files, Prompts};
 use crate::claude::{command, new_id};
 use crate::process::Input;
 use crate::{
-    Branch, BranchOf, Branching, ChatError, ContextUse, EscapeTwice, Event, FilePath, FileRule,
-    Function, ItemId, ItemKind, NotCovered, OptionKind, OwnCommand, OwnFunctions, Part, Point,
-    PointId, Points, Preview, Reason, Restored, Rewound, Scope, TakingBack, Text, UserMessage,
-    ValueId,
+    Branch, BranchOf, Branching, CacheUse, ChatError, ContextPart, ContextUse, Cost, EscapeTwice,
+    Event, FilePath, FileRule, Function, ItemId, ItemKind, NotCovered, OptionKind, OwnCommand,
+    OwnFunctions, Part, Point, PointId, Points, Preview, Reason, Restored, Rewound, Scope,
+    TakingBack, Text, UserMessage, ValueId,
 };
 
 /// Messages that a list offers. The program keeps the files of as many.
@@ -513,22 +513,71 @@ impl Session {
         self.ask(request, Ours::Context);
     }
 
+    /// An answer tells the cost by itself; one that was opened again had some
+    /// before.
+    pub(super) fn ask_cost(&mut self) {
+        self.ask(json!({ "subtype": "get_session_cost" }), Ours::Cost);
+    }
+
+    /// It answers with a text for the user, of which only the amount is read.
+    pub(super) fn cost_told(&mut self, body: &Value) {
+        let text = string(body, "text").unwrap_or_default();
+        let amount = text.lines().find_map(|line| {
+            let amount = line.strip_prefix("Estimated cost:")?.trim();
+            let amount = amount.strip_prefix('$')?.split_whitespace().next()?;
+            amount.replace(',', "").parse().ok()
+        });
+        self.set_cost(amount);
+    }
+
+    pub(super) fn set_cost(&mut self, dollars: Option<f64>) {
+        if let Some(cost) = dollars.and_then(|dollars| Cost::of(dollars, true)) {
+            self.emit(Event::Cost(cost));
+        }
+    }
+
     pub(super) fn context_told(&mut self, error: Option<String>, body: &Value) {
         let number = |key: &str| body.get(key).and_then(Value::as_u64);
         let context = number("totalTokens").zip(number("rawMaxTokens"));
+        // Others are free, kept free, or loaded when they are needed.
+        let used = list(body, "categories")
+            .iter()
+            .filter(|part| string(part, "kind") == Some("used"));
+        let parts = used.filter_map(|part| {
+            Some(ContextPart {
+                name: string(part, "name")?.into(),
+                tokens: part["tokens"].as_u64().filter(|tokens| *tokens > 0)?,
+            })
+        });
         self.set_context(
             context
                 .filter(|(_, total)| error.is_none() && *total > 0)
-                .map(|(used, total)| ContextUse { used, total }),
+                .map(|(used, total)| ContextUse {
+                    used,
+                    total,
+                    parts: parts.collect(),
+                    cache: cache(&body["apiUsage"]),
+                }),
         );
     }
 
     fn set_context(&mut self, context: Option<ContextUse>) {
         if self.context != context {
-            self.context = context;
+            self.context.clone_from(&context);
             self.emit(Event::Context(context));
         }
     }
+}
+
+/// The cache in the last request, whose new input is counted by itself.
+fn cache(usage: &Value) -> Option<CacheUse> {
+    let (read, written) = (
+        &usage["cache_read_input_tokens"],
+        &usage["cache_creation_input_tokens"],
+    );
+    let all = [read, written, &usage["input_tokens"]];
+    let input = all.into_iter().filter_map(Value::as_u64).sum();
+    CacheUse::of(read, written, Some(input))
 }
 
 /// The arguments that name the conversation `id`, which exists.

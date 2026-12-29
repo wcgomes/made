@@ -6,14 +6,15 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui::text::{CCursor, CCursorRange};
 use eframe::egui::{
-    self, Color32, CornerRadius, EventFilter, Id, Key, KeyboardShortcut, Margin, Modifiers, Rect,
-    Sense, Shape, Stroke, StrokeKind, TextFormat, Ui,
+    self, Color32, CornerRadius, EventFilter, FontId, Id, Key, KeyboardShortcut, Margin, Modifiers,
+    Rect, Sense, Shape, Stroke, StrokeKind, TextFormat, Ui,
 };
 use made_chat::{
     Activity, CommandKind, ContextUse, Conversation, Function, Image, ImageSource, Mention, Prompt,
     Queued, QueuedState, Typed, UserMessage,
 };
 
+use super::code::{self, Code};
 use super::escape::one_line;
 use super::images::Look;
 use super::item::{row_button, Cx};
@@ -22,7 +23,7 @@ use super::numbered::{self, Attachments, Marks};
 use super::options::Options;
 use super::request::note;
 use super::rewind::Wants;
-use super::servers::Servers;
+use super::servers::{self, Servers};
 use super::{words, ChatIntent};
 use crate::theme::{self, paint_line_icon, LineIcon};
 
@@ -623,9 +624,15 @@ impl Composer {
     ) {
         let focused = cx.active && ui.memory(|memory| memory.has_focus(field));
         let before = self.text.len();
+        let next = self.suggested(cx.conversation);
+        if let Some(next) = next.as_ref().filter(|_| focused && !self.composing) {
+            self.take_suggestion(ui, field, next, cx.folder);
+        }
         if focused {
             self.take_keys(ui, field, given, cx);
         }
+        // It may have been taken, or a letter come before it.
+        let next = next.filter(|_| self.text.is_empty());
         let empty = "The conversation has ended";
         let hint = match cx.conversation.activity() {
             Activity::Ended(_) => empty.to_owned(),
@@ -634,13 +641,16 @@ impl Composer {
         };
         let font = kit::font(15.0);
         let filter = EventFilter {
-            tab: self.list.is_some(),
+            tab: self.list.is_some() || next.is_some(),
             horizontal_arrows: true,
             vertical_arrows: true,
             escape: true,
         };
         let line = KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter);
-        let hint_text = egui::RichText::new(&hint).font(font.clone()).color(HINT);
+        let shown_hint = if next.is_some() { "" } else { &hint };
+        let hint_text = egui::RichText::new(shown_hint)
+            .font(font.clone())
+            .color(HINT);
         // What was found at the last look, as the text may change in this one.
         let typed = self.list.clone();
         let shown = self.images.of(&self.text).count();
@@ -661,7 +671,10 @@ impl Composer {
             .max_height(most)
             .show(ui, |ui| {
                 ui.visuals_mut().text_cursor.stroke = Stroke::new(2.0, theme::ACCENT);
-                let under = ui.painter().add(Shape::Noop);
+                // The ground of lines of code reaches beside the text.
+                let clip = ui.clip_rect().expand2(egui::vec2(BESIDE, 0.0));
+                let wide = ui.painter().with_clip_rect(clip);
+                let under = wide.add(Shape::Noop);
                 let output = egui::TextEdit::multiline(&mut self.text)
                     .id(field)
                     .text_color(theme::TEXT_PRIMARY)
@@ -680,15 +693,24 @@ impl Composer {
                     .event_filter(filter)
                     .show(ui);
                 let text = self.text.as_str();
-                let mut grounds = paint_named(ui, text, &self.named, &output);
+                let mut grounds = paint_code(ui, text, &output);
+                grounds.extend(paint_named(ui, text, &self.named, &output));
                 let (marks, places) = images.paint(ui, text, form, self.lit, &output);
                 grounds.extend(marks);
-                ui.painter().set(under, Shape::Vec(grounds));
+                wide.set(under, Shape::Vec(grounds));
                 (output, places)
             })
             .inner;
         let (output, places) = output;
         self.images.places = places;
+        // A letter that came in this frame takes its place.
+        let next = next.filter(|_| self.text.is_empty() && !self.composing);
+        if let Some(next) = &next {
+            let at = output.galley_pos + egui::vec2(3.0, row / 2.0);
+            let room = ui.max_rect().right() - at.x - 44.0;
+            let end = kit::text(ui, at, &one_line(next, 400), font.clone(), HINT, room);
+            kit::key(ui, egui::pos2(end + 9.0, at.y), "Tab");
+        }
         if let Some(was) = was.filter(|_| self.images.of(&self.text).count() < shown) {
             // One step back brings an image, however soon it went.
             remember(ui, field, &was);
@@ -697,8 +719,12 @@ impl Composer {
         self.give_words(ui);
         let response = &output.response.response;
         let written = self.written();
+        let label = match &next {
+            Some(next) => format!("{hint}. Tab writes: {next}"),
+            None => hint,
+        };
         response.widget_info(|| egui::WidgetInfo {
-            label: Some(hint.clone()),
+            label: Some(label.clone()),
             ..egui::WidgetInfo::text_edit(true, "", written.as_str(), "")
         });
         if response.changed() || self.text.len() != before {
@@ -840,6 +866,49 @@ impl Composer {
         egui::TextEdit::store_state(ui.ctx(), field, state);
     }
 
+    /// What the agent thinks that the user may want to write into the empty
+    /// field.
+    fn suggested(&self, conversation: &Conversation) -> Option<String> {
+        let free = self.text.is_empty()
+            && matches!(conversation.activity(), Activity::Idle(_))
+            && !conversation.is_working()
+            && conversation.queue().is_empty()
+            && conversation.requests().is_empty();
+        let next = conversation.suggestion().filter(|_| free)?;
+        Some(super::escape::readable(next.trim()))
+    }
+
+    /// Writes it into the field, where it can be changed before it is sent.
+    fn take_suggestion(&mut self, ui: &mut Ui, field: Id, next: &str, folder: &Path) {
+        let key = |modifiers, key| ui.input_mut(|input| input.consume_key(modifiers, key));
+        if key(Modifiers::SHIFT, Key::Tab) {
+            // The field holds this one too.
+            ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::Previous));
+        } else if key(Modifiers::NONE, Key::Tab) || key(Modifiers::NONE, Key::ArrowRight) {
+            self.insert_text(next);
+            self.insert(ui, field, folder);
+        }
+        drop_tabs(ui);
+    }
+
+    /// The code around the cursor.
+    fn code_at(&self, cursor: usize) -> Option<Code> {
+        let mut found = code::find(&self.text).into_iter();
+        found.find(|code| {
+            code.has_line_at(cursor) || code.whole.start < cursor && cursor < code.whole.end
+        })
+    }
+
+    /// Whether the cursor is in lines of code, where Enter begins another.
+    fn is_in_lines(&self, ui: &Ui, field: Id) -> bool {
+        let state = egui::TextEdit::load_state(ui.ctx(), field);
+        let range = state.and_then(|state| state.cursor.char_range());
+        range.is_some_and(|range| {
+            let at = byte(&self.text, range.primary.index.0);
+            self.code_at(at).is_some_and(|code| code.has_line_at(at))
+        })
+    }
+
     fn take_keys(&mut self, ui: &mut Ui, field: Id, given: &Given<'_>, cx: &mut Cx<'_>) {
         let composed = self.follow_input_method(ui);
         self.take_clipboard_keys(ui, cx);
@@ -868,17 +937,19 @@ impl Composer {
                     return;
                 }
             } else {
-                // It completes, and has nothing to: no tab goes into the text.
+                // It completes, and has nothing to.
                 key(Key::Tab);
             }
+            drop_tabs(ui);
         }
         // Enter that ends a composition is the input method's.
         if composed {
             return;
         }
+        let in_lines = self.is_in_lines(ui, field);
         let enter = ui.input_mut(|input| {
             let mut sent = false;
-            input.events.retain(|event| {
+            input.events.retain_mut(|event| {
                 let egui::Event::Key {
                     key: Key::Enter,
                     pressed: true,
@@ -892,7 +963,12 @@ impl Composer {
                 if modifiers.shift || modifiers.alt {
                     return true;
                 }
-                sent |= !repeat;
+                if in_lines && !(modifiers.command || modifiers.ctrl) {
+                    // As the field knows it.
+                    *modifiers = Modifiers::SHIFT;
+                    return true;
+                }
+                sent |= !*repeat;
                 false
             });
             sent
@@ -973,6 +1049,9 @@ impl Composer {
     fn find_word(&mut self, cursor: Option<usize>, cx: &mut Cx<'_>) {
         let word = cursor.and_then(|cursor| {
             let at = byte(&self.text, cursor);
+            if self.code_at(at).is_some() {
+                return None;
+            }
             let before = &self.text[..at];
             let start = before.rfind(char::is_whitespace).map_or(0, |space| {
                 space + before[space..].chars().next().map_or(1, char::len_utf8)
@@ -1229,7 +1308,8 @@ impl Composer {
             self.inserts.push(Insert::Text(self.opening(&left, field)));
             self.closed = None;
         }
-        self.options.show(&mut left, field, cx);
+        let after = servers::width(&left, cx);
+        self.options.show(&mut left, field, after, cx);
         self.servers.show(&mut left, field, agent, cx);
         let height = (left.min_rect().height() + 2.0).max(BUTTON);
         ui.allocate_space(egui::vec2(width, height));
@@ -1490,8 +1570,20 @@ fn mentions(text: &str, named: &[Named]) -> Vec<Mention> {
     mentions
 }
 
+/// The field holds the key while it completes something, also with others that
+/// mean nothing here: no tab goes into the text.
+fn drop_tabs(ui: &mut Ui) {
+    ui.input_mut(|input| {
+        let is_tab = |event: &egui::Event| matches!(event, egui::Event::Key { key: Key::Tab, .. });
+        input.events.retain(|event| !is_tab(event));
+    });
+}
+
+/// How far the ground of lines of code reaches beside the text.
+const BESIDE: f32 = 8.0;
+
 /// The text of the field with the files that it names, and the word that a
-/// list is open for, in their color.
+/// list is open for, in their color, and with its code.
 fn lay_out_text(
     text: &str,
     named: &[Named],
@@ -1504,11 +1596,39 @@ fn lay_out_text(
     // The icon of the file stands there.
     let mut sign = plain.clone();
     sign.color = Color32::TRANSPARENT;
+    let mut signs = plain.clone();
+    signs.font_id = kit::mono(13.0);
+    signs.color = theme::TEXT_TERTIARY;
+    let mut inside = signs.clone();
+    inside.color = theme::TEXT_PRIMARY;
+    let codes = code::find(text);
+    let append = |job: &mut egui::text::LayoutJob, range: Range<usize>, mut leading: f32| {
+        let mut at = range.start;
+        let parts = codes.iter().flat_map(|code| {
+            [
+                (code.whole.start, &plain),
+                (code.inner.start, &signs),
+                (code.inner.end, &inside),
+                (code.whole.end, &signs),
+            ]
+        });
+        for (end, format) in parts.chain([(range.end, &plain)]) {
+            let end = end.min(range.end);
+            if end > at {
+                marks.append(job, &text[at..end], leading, format);
+                leading = 0.0;
+                at = end;
+            }
+        }
+        if range.is_empty() {
+            marks.append(job, "", leading, &plain);
+        }
+    };
     let mut job = egui::text::LayoutJob::default();
     let mut at = 0;
     for mention in mentions(text, named) {
         let range = mention.at;
-        marks.append(&mut job, &text[at..range.start], 0.0, &plain);
+        append(&mut job, at..range.start, 0.0);
         job.append(&text[range.start..range.start + 1], 4.0, sign.clone());
         job.append(&text[range.start + 1..range.end], 7.0, file.clone());
         at = range.end;
@@ -1523,17 +1643,98 @@ fn lay_out_text(
     });
     match word {
         Some(word) => {
-            marks.append(&mut job, &text[at..word.start], after, &plain);
+            append(&mut job, at..word.start, after);
             job.append(&text[word.clone()], 0.0, file);
-            marks.append(&mut job, &text[word.end..], 0.0, &plain);
+            append(&mut job, word.end..text.len(), 0.0);
         }
-        None => marks.append(&mut job, &text[at..], after, &plain),
+        None => append(&mut job, at..text.len(), after),
     }
     job
 }
 
 /// Room between the name of a file and what follows it.
 const AFTER_FILE: f32 = 7.0;
+
+/// The grounds of the code in the text.
+fn paint_code(ui: &Ui, text: &str, output: &egui::text_edit::TextEditOutput) -> Vec<Shape> {
+    let codes = code::find(text);
+    let mut grounds = Vec::new();
+    if codes.is_empty() {
+        return grounds;
+    }
+    let moved = output.galley_pos.to_vec2();
+    let clip = ui.clip_rect();
+    let line = Stroke::new(1.0, kit::LINE);
+    // Everything is in order, so one way through the text is enough.
+    let (mut gone, mut count) = (0, 0);
+    let mut letters = |at: usize| {
+        count += text[gone..at].chars().count();
+        gone = at;
+        count
+    };
+    let mut rows = Vec::with_capacity(output.galley.rows.len());
+    let mut first = 0;
+    for row in &output.galley.rows {
+        rows.push((first, row));
+        first += row.glyphs.len() + usize::from(row.ends_with_newline);
+    }
+    let mut from = 0;
+    for code in codes {
+        // The line that begins a block may have words before its backticks.
+        let block = code.block.is_some();
+        let before = text[..code.whole.start].rsplit('\n').next();
+        let alone = before.is_none_or(|words| words.trim().is_empty());
+        if block && !alone && !text[..code.inner.start].ends_with('\n') {
+            // It has no line of its own yet.
+            continue;
+        }
+        let begins = if block && !alone {
+            code.inner.start
+        } else {
+            code.whole.start
+        };
+        let (start, end) = (letters(begins), letters(code.whole.end));
+        from += rows[from..].partition_point(|(first, _)| *first <= start);
+        from = from.saturating_sub(1);
+        let mut to = from + rows[from..].partition_point(|(first, _)| *first <= end);
+        if !block && to > from + 1 && rows[to - 1].0 == end {
+            // It ends where that row begins.
+            to -= 1;
+        }
+        let part = &rows[from..to.max(from + 1)];
+        if block {
+            let place = |row: &(usize, &egui::epaint::text::PlacedRow)| row.1.rect();
+            let (top, bottom) = (place(&part[0]).top(), place(&part[part.len() - 1]).bottom());
+            let ground = Rect::from_min_max(
+                egui::pos2(output.galley_pos.x - BESIDE, top + moved.y),
+                egui::pos2(ui.max_rect().right(), bottom + moved.y),
+            );
+            if ground.intersects(clip) {
+                let radius = CornerRadius::same(8);
+                let kind = StrokeKind::Inside;
+                let shape = egui::epaint::RectShape::new(ground, radius, kit::CODE, line, kind);
+                grounds.push(shape.into());
+            }
+            continue;
+        }
+        for (first, row) in part {
+            let place = row.rect().translate(moved);
+            if !place.intersects(clip) {
+                continue;
+            }
+            let x = |letter: usize| {
+                let glyph = row.glyphs.get(letter.saturating_sub(*first));
+                glyph.map_or(place.right(), |glyph| place.left() + glyph.pos.x)
+            };
+            let ground = Rect::from_min_max(
+                egui::pos2(x(start) - 1.0, place.top() + 1.5),
+                egui::pos2(x(end) + 1.0, place.bottom() - 1.5),
+            );
+            grounds.push(Shape::rect_filled(ground, CornerRadius::same(5), kit::CODE));
+        }
+    }
+    grounds
+}
 
 /// Puts the files that the text names on a ground of their own, with their
 /// icons.
@@ -1717,11 +1918,22 @@ const STOP: Color32 = Color32::from_rgb(0x2F, 0x36, 0x42);
 
 /// How much of the model's context is in use: a ring that fills, and the words
 /// for who asks.
-fn show_context(ui: &mut Ui, rect: Rect, id: Id, context: ContextUse, cx: &mut Cx<'_>) {
+fn show_context(ui: &mut Ui, rect: Rect, id: Id, context: &ContextUse, cx: &mut Cx<'_>) {
     let share = (context.used as f64 / context.total as f64).clamp(0.0, 1.0) as f32;
     let percent = (share * 100.0).round() as u32;
     let (used, total) = (words::tokens(context.used), words::tokens(context.total));
-    let told = format!("{percent}% of the context is in use: {used} of {total} tokens");
+    let mut told = format!("{percent}% of the context is in use: {used} of {total} tokens");
+    let cost = cx.conversation.cost().map(|cost| {
+        let kind = if cost.estimate {
+            "Estimated session cost"
+        } else {
+            "Session cost"
+        };
+        (kind, words::cost(cost.millionths))
+    });
+    if let Some((kind, cost)) = &cost {
+        told.push_str(&format!(". {kind}: {cost}"));
+    }
     let rect = Rect::from_center_size(rect.center(), egui::Vec2::splat(28.0));
     let (response, pressed) = row_button(ui, rect, id, &told, cx);
     let menu = id.with("menu");
@@ -1760,17 +1972,162 @@ fn show_context(ui: &mut Ui, rect: Rect, id: Id, context: ContextUse, cx: &mut C
         .gap(8.0)
         .frame(kit::menu_frame().inner_margin(Margin::symmetric(14, 12)))
         .show(|ui| {
-            ui.set_width(240.0);
-            ui.spacing_mut().item_spacing.y = 5.0;
-            let title = egui::RichText::new(format!("Context: {percent}%"))
-                .font(kit::bold(13.5))
-                .color(theme::TEXT_PRIMARY);
-            ui.add(egui::Label::new(title).selectable(false));
-            let words = format!("{used} of {total} tokens are in use.");
-            note(ui, &words, theme::TEXT_SECONDARY);
+            ui.set_width(272.0);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let color = match percent {
+                80.. => color,
+                _ => theme::TEXT_PRIMARY,
+            };
+            let title = (kit::bold(13.5), theme::TEXT_PRIMARY);
+            let value = (kit::bold(13.5), color);
+            show_pair(
+                ui,
+                20.0,
+                0.0,
+                ("Context", title),
+                (&format!("{percent}%"), value),
+            );
+            let quiet = (kit::font(12.5), theme::TEXT_SECONDARY);
+            let words = format!("{used} of {total} tokens");
+            show_pair(ui, 19.0, 0.0, (&words, quiet.clone()), ("", quiet.clone()));
+            let parts = parts(context);
+            show_parts(ui, context, &parts, color);
+            if let Some((kind, cost)) = &cost {
+                let value = (kit::bold(12.5), theme::TEXT_PRIMARY);
+                show_pair(ui, 21.0, 0.0, (kind, quiet.clone()), (cost, value));
+            }
+            if let Some(cache) = &context.cache {
+                let value = (kit::bold(12.5), theme::TEXT_PRIMARY);
+                // Down, so that all of it means all.
+                let share = 100 * cache.read / cache.input.max(1);
+                let name = ("Last request from cache", quiet.clone());
+                show_pair(ui, 21.0, 0.0, name, (&format!("{share}%"), value));
+                let rest = cache.input - cache.read - cache.written;
+                let told = [
+                    (cache.read, "read"),
+                    (cache.written, "written"),
+                    (rest, "new"),
+                ];
+                let told = told.map(|(count, what)| format!("{} {what}", words::tokens(count)));
+                let small = (kit::font(12.0), theme::TEXT_TERTIARY);
+                let told = told.join("  \u{b7}  ");
+                show_pair(ui, 17.0, 0.0, (&told, small.clone()), ("", small));
+            }
+            if parts.is_empty() {
+                return;
+            }
+            let size = egui::vec2(ui.available_width(), 13.0);
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            let line = Stroke::new(1.0, kit::LINE);
+            ui.painter().hline(rect.x_range(), rect.center().y, line);
+            for (name, tokens, color) in &parts {
+                let share = 100.0 * *tokens as f64 / context.total as f64;
+                let share = match share {
+                    1.0.. => format!("{share:.0}%"),
+                    0.1.. => format!("{share:.1}%"),
+                    _ => "<0.1%".to_owned(),
+                };
+                let font = kit::font(12.0);
+                let quiet_color = theme::TEXT_TERTIARY;
+                let value = (font.clone(), quiet_color);
+                let pair = (name.as_str(), (font.clone(), theme::TEXT_SECONDARY));
+                let row = show_pair(ui, 20.0, 16.0, pair, (&share, value));
+                // In a column of its own.
+                let tokens = words::tokens(*tokens);
+                say(&row, &format!("{name}: {tokens}, {share}"));
+                let row = row.rect;
+                let right = row.right_center() - egui::vec2(48.0, 0.0);
+                kit::text_before(ui, right, &tokens, font, quiet_color);
+                let mark = egui::pos2(row.left() + 4.0, row.center().y);
+                let mark = Rect::from_center_size(mark, egui::Vec2::splat(8.0));
+                ui.painter()
+                    .rect_filled(mark, CornerRadius::same(2), *color);
+            }
         });
     if !open {
         response.on_hover_text(told);
+    }
+}
+
+/// A line of words `inside` of the left edge, and a value at the right one.
+fn show_pair(
+    ui: &mut Ui,
+    height: f32,
+    inside: f32,
+    (name, (font, color)): (&str, (FontId, Color32)),
+    (value, (value_font, value_color)): (&str, (FontId, Color32)),
+) -> egui::Response {
+    let size = egui::vec2(ui.available_width(), height);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    let told = [name, value].join(" ");
+    say(&response, told.trim_end());
+    let right = rect.right_center();
+    let end = kit::text_before(ui, right, value, value_font, value_color);
+    let left = rect.left_center() + egui::vec2(inside, 0.0);
+    kit::text(ui, left, name, font, color, end - 8.0 - left.x);
+    response
+}
+
+/// Tells words that are painted to who does not see them.
+fn say(response: &egui::Response, words: &str) {
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, words));
+}
+
+/// Apart from each other for the eyes of most, in this order.
+const PARTS: [Color32; 8] = [
+    Color32::from_rgb(0x5B, 0x9B, 0xE0),
+    Color32::from_rgb(0xD9, 0x82, 0x4F),
+    Color32::from_rgb(0x3F, 0xA5, 0x84),
+    Color32::from_rgb(0xB9, 0x8F, 0x2B),
+    Color32::from_rgb(0xCC, 0x73, 0x9F),
+    Color32::from_rgb(0x64, 0xA0, 0x45),
+    Color32::from_rgb(0x9A, 0x86, 0xDC),
+    Color32::from_rgb(0xD9, 0x6C, 0x6C),
+];
+
+/// The parts of the context with a color for each. More than there are colors
+/// become one.
+fn parts(context: &ContextUse) -> Vec<(String, u64, Color32)> {
+    let told = &context.parts;
+    let own = if told.len() > PARTS.len() {
+        PARTS.len() - 1
+    } else {
+        told.len()
+    };
+    let mut parts: Vec<_> = told[..own]
+        .iter()
+        .zip(PARTS)
+        .map(|(part, color)| (one_line(&part.name, 60), part.tokens, color))
+        .collect();
+    let rest = told[own..].iter().map(|part| part.tokens).sum();
+    if rest > 0 {
+        parts.push(("Other".to_owned(), rest, theme::TEXT_DISABLED));
+    }
+    parts
+}
+
+/// Draws the whole context as a bar with what fills it: its parts, or `color`
+/// where they are not known.
+fn show_parts(ui: &mut Ui, context: &ContextUse, parts: &[(String, u64, Color32)], color: Color32) {
+    const GAP: f32 = 2.0;
+    let size = egui::vec2(ui.available_width(), 18.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let bar = rect.shrink2(egui::vec2(0.0, 5.0));
+    let radius = CornerRadius::same(3);
+    ui.painter().rect_filled(bar, radius, kit::UNLIT);
+    let whole = [(String::new(), context.used, color)];
+    let parts = if parts.is_empty() { &whole } else { parts };
+    let ground = ui.painter().with_clip_rect(bar);
+    let mut left = bar.left();
+    for (_, tokens, color) in parts {
+        let share = *tokens as f64 / context.total as f64;
+        // Each can be seen, however small.
+        let width = (share as f32 * bar.width()).max(GAP + 1.5);
+        let part = Rect::from_x_y_ranges(left..=left + width - GAP, bar.y_range());
+        let after = part.with_min_x(part.right()).with_max_x(left + width);
+        ground.rect_filled(part, CornerRadius::same(2), *color);
+        ground.rect_filled(after, CornerRadius::ZERO, kit::MENU);
+        left += width;
     }
 }
 

@@ -3,6 +3,7 @@
 //! that the conversation names, on a thread of its own.
 
 mod changes;
+mod code;
 mod composer;
 mod escape;
 mod files;
@@ -175,6 +176,7 @@ pub struct ChatView {
     composer: Composer,
     requests: Requests,
     rewind: Rewind,
+    line: status::Line,
     strip: Strip,
     /// The tasks that are open, one from within the other.
     tasks: Vec<OpenTask>,
@@ -204,6 +206,7 @@ impl Default for ChatView {
             composer: Composer::default(),
             requests: Requests::default(),
             rewind: Rewind::default(),
+            line: status::Line::default(),
             strip: Strip::default(),
             tasks: Vec::new(),
             images: Images::new(serial),
@@ -353,7 +356,7 @@ impl ChatView {
                         let empty = items.is_empty();
                         let note = self.note.as_deref().map(|note| (note, false));
                         let told = self.rewind.line(conversation).or(note);
-                        status::show_line(ui, empty, told, &cx);
+                        self.line.show(ui, empty, told, &cx);
                     }
                     // While the agent works, its step stays in sight.
                     let working = *conversation.activity() == Activity::Working;

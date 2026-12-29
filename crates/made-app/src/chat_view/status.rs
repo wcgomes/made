@@ -1,11 +1,11 @@
 //! What the chat says about itself: that it connects, works, waits, is empty
 //! or has ended.
 
-use eframe::egui::{self, Id, Rect, Sense, Ui};
+use eframe::egui::{self, Color32, Id, Rect, Sense, Ui};
 use made_chat::{Activity, ChatError, CommandKind, ItemState, Reason};
 use made_platform::PlatformFamily;
 
-use super::item::{paint_busy, Cx, INDENT};
+use super::item::{Cx, INDENT};
 use super::kit::{self, Button, Kind, Notice};
 use super::{words, ChatIntent};
 use crate::theme::{self, LineIcon};
@@ -40,12 +40,87 @@ pub(super) fn show_empty(
             return;
         }
     };
+    let font = kit::font(14.0);
     let color = theme::TEXT_SECONDARY;
-    let galley = ui.painter().layout_no_wrap(words, kit::font(14.0), color);
-    let at = rect.center() - galley.size() / 2.0;
-    let mark = egui::pos2(at.x - 14.0, rect.center().y);
-    ui.painter().galley(at, galley, color);
-    paint_busy(ui, mark);
+    let galley = ui.painter().layout_no_wrap(words, font, color);
+    let left = rect.center().x - galley.size().x / 2.0;
+    paint_work(ui, egui::pos2(left - 16.0, rect.center().y));
+    paint_lit(ui, egui::pos2(left, rect.center().y), galley, color);
+}
+
+/// Where the light of what is at work is at `time`, in a way of `length` that
+/// it begins again and again.
+fn light(time: f64, speed: f64, length: f64) -> f32 {
+    (time * speed).rem_euclid(length) as f32
+}
+
+/// The mark of the agent at work: dots that a light goes over, unless motion
+/// is off.
+fn paint_work(ui: &Ui, center: egui::Pos2) {
+    const APART: f32 = 4.6;
+    // One that nobody sees asks for no frames.
+    if !ui.clip_rect().contains(center) {
+        return;
+    }
+    let moves = super::motion(ui.ctx());
+    if moves {
+        theme::keep_moving(ui.ctx(), crate::metrics::WORK_REPAINT_INTERVAL);
+    }
+    let time = ui.input(|input| input.time);
+    for place in 0..9_u8 {
+        let (x, y) = (f32::from(place % 3), f32::from(place / 3));
+        // From the lower left to the upper right.
+        let step = (x + 2.0 - y) / 4.0;
+        let share = if moves {
+            let far = (light(time, 1.0, 1.4) / 1.4 - step * 0.55).rem_euclid(1.0);
+            let near = 1.0 - (far.min(1.0 - far) * 3.2).min(1.0);
+            0.22 + 0.78 * near * near * (3.0 - 2.0 * near)
+        } else {
+            0.4 + 0.6 * step
+        };
+        let at = center + egui::vec2((x - 1.0) * APART, (y - 1.0) * APART);
+        let color = theme::ACCENT.gamma_multiply(share);
+        ui.painter().circle_filled(at, 1.65, color);
+    }
+}
+
+/// Draws words from `left` on that a light goes over, unless motion is off.
+/// The mark beside them asks for the frames.
+fn paint_lit(ui: &Ui, left: egui::Pos2, galley: std::sync::Arc<egui::Galley>, color: Color32) {
+    /// Half of the light, in parts of one brightness each.
+    const PARTS: i8 = 6;
+    const PART: f32 = 7.0;
+    let size = galley.size();
+    let at = left - egui::vec2(0.0, size.y / 2.0);
+    if !super::motion(ui.ctx()) {
+        ui.painter().galley(at, galley, color);
+        return;
+    }
+    let time = ui.input(|input| input.time);
+    let reach = f32::from(PARTS) * PART;
+    // It is away for a moment between two passes.
+    let way = size.x + 2.0 * reach + 90.0;
+    let middle = at.x - reach + light(time, 150.0, f64::from(way));
+    let clip = ui.clip_rect();
+    let paint = |from: f32, to: f32, share: f32| {
+        let part = clip.intersect(Rect::from_x_y_ranges(from..=to, clip.y_range()));
+        if part.is_positive() {
+            let color = color.lerp_to_gamma(theme::TEXT_PRIMARY, share);
+            let painter = ui.painter().with_clip_rect(part);
+            painter.galley_with_override_text_color(at, galley.clone(), color);
+        }
+    };
+    paint(clip.left(), middle - reach, 0.0);
+    for part in -PARTS..PARTS {
+        let from = middle + f32::from(part) * PART;
+        let far = (f32::from(part) + 0.5).abs() / f32::from(PARTS);
+        paint(
+            from,
+            from + PART,
+            (1.0 - far) * (1.0 - far) * (1.0 + 2.0 * far),
+        );
+    }
+    paint(middle + reach, clip.right(), 0.0);
 }
 
 /// Where the agent will work, and what can be put into the first message.
@@ -122,30 +197,69 @@ fn show_start(ui: &Ui, rect: Rect, branch: Option<&str>, cx: &Cx<'_>) {
     kit::keys(ui, left, &hints, 18.0);
 }
 
-/// Draws the line between the conversation and the message field. It keeps
-/// its place while it is empty, so that nothing moves when work begins.
-pub(super) fn show_line(ui: &mut Ui, empty: bool, told: Option<(&str, bool)>, cx: &Cx<'_>) {
-    let size = egui::vec2(ui.available_width(), LINE);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
-    let waits = !cx.conversation.requests().is_empty();
-    let (words, busy) = match cx.conversation.activity() {
-        _ if told.is_some() => told.unwrap_or_default(),
-        // What is asked for says it.
-        Activity::Working if waits => return,
-        Activity::Working => ("Working…", true),
-        Activity::Connecting if !empty => ("Connecting again…", true),
-        Activity::Loading if !empty => ("Loading the conversation…", true),
-        _ => return,
-    };
-    let mut left = egui::pos2(rect.left(), rect.center().y - 3.0);
-    if busy {
-        paint_busy(ui, left + egui::vec2(8.0, 0.0));
-        left.x += INDENT;
+/// The line between the conversation and the message field.
+#[derive(Default)]
+pub(super) struct Line {
+    /// What the agent does, as it is shown, and since when.
+    doing: String,
+    since: f64,
+}
+
+impl Line {
+    /// Draws it. It keeps its place while it is empty, so that nothing moves
+    /// when work begins.
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        empty: bool,
+        told: Option<(&str, bool)>,
+        cx: &Cx<'_>,
+    ) {
+        let size = egui::vec2(ui.available_width(), LINE);
+        let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+        let waits = !cx.conversation.requests().is_empty();
+        let (words, busy) = match cx.conversation.activity() {
+            _ if told.is_some() => told.unwrap_or_default(),
+            // What is asked for says it.
+            Activity::Working if waits => return,
+            Activity::Working => (self.follow(cx), true),
+            Activity::Connecting if !empty => ("Connecting again…", true),
+            Activity::Loading if !empty => ("Loading the conversation…", true),
+            _ => {
+                self.doing.clear();
+                return;
+            }
+        };
+        let mut left = egui::pos2(rect.left(), rect.center().y - 3.0);
+        let (font, color) = (kit::font(12.5), theme::TEXT_TERTIARY);
+        if busy {
+            paint_work(ui, left + egui::vec2(8.0, 0.0));
+            left.x += INDENT;
+            let room = rect.right() - left.x;
+            let job = theme::ellipsized_job(words, font, color, room);
+            paint_lit(ui, left, ui.painter().layout_job(job), color);
+        } else {
+            kit::text(ui, left, words, font, color, rect.right() - left.x);
+        }
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, words));
     }
-    let color = theme::TEXT_TERTIARY;
-    let room = rect.right() - left.x;
-    kit::text(ui, left, words, kit::font(12.5), color, room);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, words));
+
+    /// What the agent does now. Each is there for long enough to be read.
+    fn follow(&mut self, cx: &Cx<'_>) -> &str {
+        const LEAST: f64 = 0.6;
+        let doing = words::doing(cx.conversation, cx.folder);
+        if self.doing != doing {
+            let left = self.since + LEAST - cx.now;
+            if self.doing.is_empty() || left <= 0.0 {
+                self.doing = doing;
+                self.since = cx.now;
+            } else {
+                let left = std::time::Duration::from_secs_f64(left);
+                cx.ctx.request_repaint_after(left);
+            }
+        }
+        &self.doing
+    }
 }
 
 /// Why the conversation ended, and what the user can do.

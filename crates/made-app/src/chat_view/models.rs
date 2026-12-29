@@ -20,14 +20,18 @@ use super::options::chosen;
 use super::{kit, ChatIntent};
 use crate::theme::{self, paint_line_icon, LineIcon};
 
-pub(super) const WIDTH: f32 = 372.0;
+pub(super) const WIDTH: f32 = 400.0;
 /// More models than this have a filter.
 const SHORT: usize = 10;
 /// Most of a long list that shows at once.
-const LIST: f32 = 380.0;
+const LIST: f32 = 400.0;
 const GAP: f32 = 1.0;
-const HEAD: f32 = 26.0;
-const ROW: f32 = 32.0;
+/// A provider: a band with some room above it.
+const HEAD: f32 = 33.0;
+const BAND: f32 = 26.0;
+/// A model of which only the name is known, and one with details below it.
+const ROW: f32 = 30.0;
+const TALL: f32 = 40.0;
 const NOTE: f32 = 31.0;
 const FILTER: f32 = 40.0;
 /// Where the name of a model begins in its row.
@@ -35,8 +39,6 @@ const NAME: f32 = 36.0;
 const PAD: f32 = 10.0;
 /// Room for the sign of the model in use, which every row leaves free.
 const SIGN: f32 = 25.0;
-/// Between two columns of a row.
-const APART: f32 = 10.0;
 /// A description with less room than this is left out.
 const LEAST: f32 = 48.0;
 /// Rows that a page key moves by.
@@ -76,8 +78,6 @@ pub(super) struct Models {
     /// What `lines` was made of.
     values: Vec<OptionValue>,
     made_for: Option<MadeFor>,
-    /// How wide the column of the prices is.
-    prices: f32,
     /// The line that the keyboard is on while it writes into the filter.
     marked: usize,
     reveal: Reveal,
@@ -133,24 +133,16 @@ impl Models {
             picked = self.show_filter(ui, id.with("filter"), option, opened, cx);
         }
         let by_key = picked.is_some();
-        self.arrange(ui, option);
-        let shows = |told: fn(&OptionValue) -> bool| {
-            self.lines.iter().any(|line| match line.what {
-                What::Model(at) => told(&option.values[at]),
-                What::Provider { .. } => false,
-            })
-        };
-        let sized = shows(|value| value.model.context.is_some());
-        let priced = shows(|value| matches!(value.model.price, Some(Price::Tokens { .. })));
-        let about = match (sized, priced) {
-            (true, true) => "Context in tokens · US$ per million tokens, in / out",
-            (true, false) => "Context in tokens",
-            (false, true) => "US$ per million tokens, in / out",
-            (false, false) => "",
-        };
+        self.arrange(option);
+        let priced = self.lines.iter().any(|line| match line.what {
+            What::Model(at) => {
+                matches!(option.values[at].model.price, Some(Price::Tokens { .. }))
+            }
+            What::Provider { .. } => false,
+        });
         let used = ui.cursor().top() - ui.min_rect().top();
         let mut rest = most - 14.0 - used;
-        if !about.is_empty() {
+        if priced {
             rest -= NOTE;
         }
         if long {
@@ -159,8 +151,8 @@ impl Models {
         picked = self
             .show_lines(ui, id, option, rest.max(60.0), opened, cx)
             .or(picked);
-        if !about.is_empty() {
-            show_note(ui, about);
+        if priced {
+            show_note(ui, "Prices in US$ per million tokens");
         }
 
         let pressed = |keys: &[Key]| {
@@ -321,7 +313,7 @@ impl Models {
     }
 
     /// Finds the lines that show, when something changed.
-    fn arrange(&mut self, ui: &Ui, option: &AgentOption) {
+    fn arrange(&mut self, option: &AgentOption) {
         let made_for = MadeFor {
             query: self.query.clone(),
             current: option.current.clone(),
@@ -341,9 +333,6 @@ impl Models {
         }
         self.made_for = Some(made_for);
         self.lines.clear();
-        let prices = self.values.iter().filter_map(|value| price(ui, value));
-        self.prices = prices.map(|price| price.size().x).fold(0.0, f32::max);
-
         let mut groups: Vec<(Option<&ProviderId>, Vec<usize>)> = Vec::new();
         for (at, value) in self.values.iter().enumerate() {
             let provider = value.model.provider.as_ref().map(|provider| &provider.id);
@@ -386,7 +375,9 @@ impl Models {
                 add(HEAD, What::Provider { of, count });
             }
             for at in rows {
-                add(ROW, What::Model(at));
+                let value = &self.values[at];
+                let is_told = value.description.is_some() || !facts(value).is_empty();
+                add(if is_told { TALL } else { ROW }, What::Model(at));
             }
         }
         let mut lines = self.lines.iter();
@@ -526,7 +517,6 @@ impl Models {
                             current: option.current.as_ref() == Some(&value.id),
                             marked: long && at == self.marked,
                             long,
-                            prices: self.prices,
                             query: &self.query,
                         };
                         let id = id.with(index);
@@ -562,7 +552,12 @@ fn show_note(ui: &mut Ui, words: &str) {
 }
 
 fn show_provider(ui: &Ui, rect: Rect, provider: &Provider, count: usize, query: &str) {
-    let center = rect.bottom() - 12.0;
+    let band = rect.with_min_y(rect.bottom() - BAND - 2.0);
+    let band = band.with_max_y(rect.bottom() - 2.0);
+    let ground = Color32::from_rgb(0x17, 0x1B, 0x21);
+    ui.painter()
+        .rect_filled(band, CornerRadius::same(7), ground);
+    let center = band.center().y;
     let at = egui::pos2(rect.left() + PAD + 6.5, center);
     let known = [Some(&provider.id), provider.known_as.as_ref()];
     let mut known = known.into_iter().flatten();
@@ -587,7 +582,6 @@ struct Row<'a> {
     current: bool,
     marked: bool,
     long: bool,
-    prices: f32,
     query: &'a str,
 }
 
@@ -620,41 +614,17 @@ impl Row<'_> {
         let center = rect.center().y;
         let mark = egui::pos2(rect.left() + PAD + 8.0, center);
         maker_mark(ui, mark, 16.0, self.value.model.maker);
-
         let mut right = rect.right() - PAD;
         if self.current {
             let at = egui::pos2(right - 7.5, center);
             paint_line_icon(ui.painter(), at, 15.0, LineIcon::Check, theme::ACCENT);
         }
         right -= SIGN;
-        let middle = |galley: &egui::Galley| center - galley.size().y / 2.0;
-        if let Some(price) = price(ui, self.value) {
-            let at = egui::pos2(right - price.size().x, middle(&price));
-            if self.value.model.price == Some(Price::Free) {
-                let ground = theme::ACCENT.gamma_multiply(0.13);
-                let badge = Rect::from_min_size(at, price.size());
-                let badge = badge.expand2(egui::vec2(FREE, 1.0));
-                let badge = badge.translate(egui::vec2(-FREE, 0.0));
-                let corners = CornerRadius::same(5);
-                ui.painter().rect_filled(badge, corners, ground);
-                let at = at - egui::vec2(FREE, 0.0);
-                ui.painter().galley(at, price, theme::ACCENT);
-            } else {
-                ui.painter().galley(at, price, theme::TEXT_TERTIARY);
-            }
-        }
-        if self.prices > 0.0 {
-            // Also without a price, so that the sizes stand below each other.
-            right -= self.prices + APART;
-        }
-        if let Some(size) = self.value.model.context {
-            let at = egui::pos2(right, center);
-            let color = theme::TEXT_TERTIARY;
-            right = kit::text_before(ui, at, &tokens(size), kit::font(12.0), color) - APART;
-        }
-
         let left = rect.left() + NAME;
-        let room = (right - left).max(20.0);
+        let room = right - left;
+
+        let tall = rect.height() > ROW;
+        let upper = if tall { center - 8.0 } else { center };
         let font = if self.current {
             kit::bold(13.5)
         } else {
@@ -662,25 +632,27 @@ impl Row<'_> {
         };
         let plain = TextFormat::simple(font, theme::TEXT_PRIMARY);
         let typed = TextFormat::simple(kit::bold(13.5), theme::ACCENT);
-        let label = lay_out(ui, &name, self.query, plain, typed, room);
+        let free = (self.value.model.price == Some(Price::Free)).then(|| {
+            let color = theme::ACCENT;
+            let words = ui.painter();
+            words.layout_no_wrap("Free".to_owned(), kit::bold(10.5), color)
+        });
+        let badge = free.as_ref().map_or(0.0, |free| free.size().x + 20.0);
+        let label = lay_out(ui, &name, self.query, plain, typed, room - badge);
         let mut cut = label.elided;
-        let next = left + label.size().x + APART;
-        let at = egui::pos2(left, middle(&label));
+        let at = egui::pos2(left, upper - label.size().y / 2.0);
+        let next = left + label.size().x + 14.0;
         ui.painter().galley(at, label, theme::TEXT_PRIMARY);
-        let about = self.value.description.as_ref();
-        let about = about.map_or(String::new(), |text| one_line(text, 160));
-        if !about.is_empty() {
-            let color = theme::TEXT_TERTIARY;
-            let room = right - next;
-            if room < LEAST {
-                cut = true;
-            } else {
-                let job = theme::ellipsized_job(about.as_str(), kit::font(12.5), color, room);
-                let about = ui.painter().layout_job(job);
-                cut |= about.elided;
-                let at = egui::pos2(next, middle(&about));
-                ui.painter().galley(at, about, color);
-            }
+        if let Some(free) = free {
+            let at = egui::pos2(next, upper - free.size().y / 2.0);
+            let place = Rect::from_min_size(at, free.size()).expand2(egui::vec2(6.0, 1.0));
+            let ground = theme::ACCENT.gamma_multiply(0.13);
+            ui.painter()
+                .rect_filled(place, CornerRadius::same(5), ground);
+            ui.painter().galley(at, free, theme::ACCENT);
+        }
+        if tall {
+            cut |= self.show_below(ui, egui::pos2(left, center + 8.5), room);
         }
         let details = details(self.value);
         if response.has_focus() {
@@ -708,53 +680,66 @@ impl Row<'_> {
             chosen(ui, &response)
         }
     }
+
+    /// Draws what is known of the model besides its name. What it is for gives
+    /// way to its numbers. Returns whether something was cut.
+    fn show_below(&self, ui: &Ui, mut at: Pos2, room: f32) -> bool {
+        let color = theme::TEXT_TERTIARY;
+        let font = kit::font(11.5);
+        let about = self.value.description.as_ref();
+        let about = about.map_or(String::new(), |text| one_line(text, 160));
+        let mut facts = facts(self.value).join(" · ");
+        let end = at.x + room;
+        let mut cut = false;
+        if !about.is_empty() {
+            if !facts.is_empty() {
+                facts.insert_str(0, " · ");
+            }
+            let painter = ui.painter();
+            let wide = painter.layout_no_wrap(facts.clone(), font.clone(), color);
+            let room = room - wide.size().x;
+            if room < LEAST {
+                facts = facts.trim_start_matches(" · ").to_owned();
+                cut = true;
+            } else {
+                let job = theme::ellipsized_job(about.as_str(), font.clone(), color, room);
+                let about = painter.layout_job(job);
+                cut = about.elided;
+                let place = egui::pos2(at.x, at.y - about.size().y / 2.0);
+                at.x += about.size().x;
+                painter.galley(place, about, color);
+            }
+        }
+        kit::text(ui, at, &facts, font, color, end - at.x);
+        cut
+    }
 }
 
-/// Room on each side of the word in the badge of a free model.
-const FREE: f32 = 6.0;
-
-/// What a model costs, as its row says it.
-fn price(ui: &Ui, value: &OptionValue) -> Option<Arc<egui::Galley>> {
-    let (words, font, color) = match value.model.price? {
-        Price::Free => ("Free".to_owned(), kit::bold(10.5), theme::ACCENT),
-        Price::Tokens {
+/// The numbers that the agent told about a model.
+fn facts(value: &OptionValue) -> Vec<String> {
+    let context = value.model.context;
+    let context = context.map(|size| format!("{}-token context", tokens(size)));
+    let price = match value.model.price {
+        Some(Price::Tokens {
             input,
             output,
             from,
-        } => {
+        }) => {
             let from = if from { "from " } else { "" };
-            let words = format!("{from}{} / {}", dollars(input), dollars(output));
-            (words, kit::font(12.0), theme::TEXT_TERTIARY)
+            let (input, output) = (dollars(input), dollars(output));
+            Some(format!("{from}{input} in / {output} out"))
         }
+        _ => None,
     };
-    Some(ui.painter().layout_no_wrap(words, font, color))
+    context.into_iter().chain(price).collect()
 }
 
 /// All that the agent told about a model, in words.
 fn details(value: &OptionValue) -> String {
-    let mut parts = Vec::new();
-    if let Some(text) = &value.description {
-        let text = readable(text).trim().to_owned();
-        if !text.is_empty() {
-            parts.push(text);
-        }
-    }
-    parts.extend(
-        value
-            .model
-            .context
-            .map(|size| format!("{} context", tokens(size))),
-    );
-    if let Some(Price::Tokens {
-        input,
-        output,
-        from,
-    }) = value.model.price
-    {
-        let from = if from { "from " } else { "" };
-        let (input, output) = (dollars(input), dollars(output));
-        parts.push(format!("{from}{input} in / {output} out"));
-    }
+    let about = value.description.as_ref();
+    let about = about.map(|text| readable(text).trim().to_owned());
+    let mut parts: Vec<String> = about.filter(|text| !text.is_empty()).into_iter().collect();
+    parts.extend(facts(value));
     parts.join(" · ")
 }
 

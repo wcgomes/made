@@ -108,6 +108,7 @@ impl Worker {
                     self.end_run(session, Outcome::Failed, &error)?;
                 }
             },
+            "session.usage.updated" if main => self.tell_cost(&data["cost"]),
             "session.renamed" if main => {
                 self.tell_title(str_of(data, "title").unwrap_or_default());
             }

@@ -34,6 +34,8 @@ struct Chat {
     listener: TcpListener,
     /// The last question about the context in use.
     context: Option<Value>,
+    /// The last question about the cost.
+    cost: Option<Value>,
     /// The last question about the servers.
     servers: Option<Value>,
 }
@@ -84,6 +86,7 @@ impl Chat {
             lines: Cell::new(0),
             listener,
             context: None,
+            cost: None,
             servers: None,
         };
         chat.start = chat.hear();
@@ -121,6 +124,7 @@ impl Chat {
     fn greet(&mut self, other: Value) {
         let asked = self.hear();
         assert_eq!(asked["request"]["subtype"], "initialize");
+        assert_eq!(asked["request"]["promptSuggestions"], true);
         self.settings = self.hear();
         assert_eq!(self.settings["request"]["subtype"], "get_settings");
         let mut body = json!({
@@ -189,6 +193,7 @@ impl Chat {
             let message = self.hear_all();
             match message["request"]["subtype"].as_str() {
                 Some("get_context_usage") => self.context = Some(message),
+                Some("get_session_cost") => self.cost = Some(message),
                 Some("mcp_status") => self.servers = Some(message),
                 _ => return message,
             }
