@@ -44,12 +44,14 @@ const TOO_LARGE: &str = "The result is too large to show.";
 
 mod rewind;
 mod servers;
+mod usage;
 
 /// What a session begins with.
 pub(super) struct Start {
     pub folder: PathBuf,
     pub conversation: Option<String>,
     pub options: Vec<(OptionKind, ValueId)>,
+    pub usage_enabled: bool,
 }
 
 /// Runs until the agent ends or the connection is closed.
@@ -62,6 +64,7 @@ pub(super) fn run(
     inbox: Receiver<Input>,
 ) {
     let mut session = Session {
+        usage: usage::Usage::default(),
         agent,
         id: start.conversation.clone().unwrap_or_default(),
         start,
@@ -112,7 +115,13 @@ pub(super) fn run(
     let mut reads = true;
     while !matches!(session.phase, Phase::Over) {
         session.look_at_servers();
-        let look = session.servers.wait();
+        session.look_at_usage();
+        let look = session
+            .servers
+            .wait()
+            .into_iter()
+            .chain(session.usage.wait())
+            .min();
         let look = look.map(|at| at.saturating_duration_since(Instant::now()));
         let poll = (!session.followed.is_empty()).then_some(OUTPUT_EVERY);
         let input = match look.into_iter().chain(poll).min() {
@@ -168,6 +177,8 @@ enum Ours {
     Fork,
     /// Letting go of the branch, which the agent opened too.
     Closed(String),
+    /// Which model scope the usage response belongs to.
+    Usage(u64),
     /// The MCP servers.
     Servers,
     /// Turning one on or off.
@@ -267,6 +278,7 @@ struct Session {
     /// As last reported.
     context: Option<ContextUse>,
 
+    usage: usage::Usage,
     servers: Watch,
     /// Servers that were turned on or off here, until the agent shows it.
     switched: HashMap<ServerId, bool>,
@@ -543,6 +555,7 @@ impl Session {
             (Ours::Fork, answer) => self.forked(answer),
             // Without it the branch is there too.
             (Ours::Closed(branch), _) => self.branched(&branch),
+            (Ours::Usage(scope), answer) => self.usage_told(scope, answer),
             (Ours::Servers, answer) => self.servers_told(answer),
             (Ours::Server(server, on), answer) => self.server_switched(server, on, answer),
             (Ours::Other, _) => {}
@@ -1112,6 +1125,7 @@ impl Session {
         }
         self.working = false;
         self.emit(Event::Activity(Activity::Idle(outcome)));
+        self.ask_usage();
     }
 
     fn tell_options(&mut self) {
@@ -1119,6 +1133,7 @@ impl Session {
         self.emit(Event::Options(options));
         // Each model has its own size.
         self.tell_context();
+        self.usage_model_changed();
     }
 }
 

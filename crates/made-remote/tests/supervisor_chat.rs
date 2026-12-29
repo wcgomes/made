@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use isolated_home::isolated;
 use made_chat::fake::FakeAgent;
-use made_chat::{Activity, Connection, Event, OptionKind, Outcome};
+use made_chat::{Activity, Connection, Event, OptionKind, Outcome, ProviderUsage, UsageBilling};
 use made_platform::ssh::SshEvent;
 use made_remote::chat_agents::{ChatAgent, Recorded};
 use made_remote::chat_link::{self, Answer, ChildChange, Question, Spec};
@@ -456,8 +456,23 @@ fn an_answer_goes_on_while_the_tab_has_no_connection() {
     agent.say(Event::Activity(Activity::Working));
     assert_eq!(activity(&events), Activity::Working);
     tab.lose_connection();
+    let usage = ProviderUsage {
+        provider: "Remote provider".into(),
+        plan: None,
+        windows: Vec::new(),
+        balance: None,
+        billing: Some(UsageBilling::Api),
+        fallback_enabled: None,
+        triggered_windows: Vec::new(),
+        stale: false,
+    };
+    agent.say(Event::ProviderUsage(Some(usage.clone())));
     agent.say(Event::Activity(Activity::Idle(Outcome::Completed)));
     tab.connect_again();
+    let message = events
+        .recv_timeout(LIMIT)
+        .expect("the provider usage update");
+    assert!(matches!(message, Event::ProviderUsage(Some(received)) if received == usage));
     assert_eq!(activity(&events), Activity::Idle(Outcome::Completed));
     assert_eq!(agent.opened().len(), 1);
     tab.close();

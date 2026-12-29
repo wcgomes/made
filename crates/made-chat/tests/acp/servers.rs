@@ -596,3 +596,70 @@ fn a_history_says_when_things_were_said_and_done() {
         }
     }
 }
+
+#[test]
+fn provider_usage_arrives_beside_acp_and_clears_on_model_change() {
+    for (agent, model, usage, expected) in [
+        (
+            Grok,
+            "grok-4.7",
+            json!({
+                "status":"ok", "period":"weekly","usedPercent":41.0,"plan":"SuperGrok",
+                "resetsAt":"2026-12-26T03:09:02Z","raw":"SENSITIVE_USAGE_MARKER"
+            }),
+            59.0,
+        ),
+        (
+            Antigravity,
+            "gemini-4-neon",
+            json!({
+                "status":"SUCCESS", "response":"SENSITIVE_USAGE_MARKER",
+                "command":{"name":"usage","data":{"groups":[{"buckets":[
+                    {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.75},
+                    {"id":"3p-weekly","window":"weekly","remaining_fraction":0.25}
+                ]}]}}
+            }),
+            75.0,
+        ),
+    ] {
+        let mut chat = Chat::start_listening(agent, |_| {});
+        let asked = chat.greet();
+        chat.respond(
+            &asked,
+            json!({"sessionId":ID,"configOptions":options(agent, model, "low", "default")}),
+        );
+        chat.idle(Outcome::None);
+
+        let program = chat.beside();
+        let program = if program.arguments() == ["usage", "--json"] {
+            program
+        } else {
+            let usage = chat.beside();
+            program.ends("[]", 0);
+            usage
+        };
+        assert_eq!(program.arguments(), ["usage", "--json"]);
+
+        // The agent can report other events while the usage command waits.
+        chat.update("session_info_update", json!({"title":"Still responsive"}));
+        chat.until(|chat| {
+            chat.title()
+                .is_some_and(|title| title.as_str() == "Still responsive")
+        });
+        assert!(chat.conversation.provider_usage().is_none());
+
+        program.ends(&usage.to_string(), 0);
+        chat.until(|chat| chat.provider_usage().is_some());
+        let snapshot = chat.conversation.provider_usage().unwrap();
+        assert_eq!(snapshot.windows[0].remaining_percent, Some(expected));
+        assert!(!serde_json::to_string(snapshot)
+            .unwrap()
+            .contains("SENSITIVE_USAGE_MARKER"));
+
+        chat.update(
+            "config_option_update",
+            json!({"configOptions":options(agent, "unrelated", "low", "default")}),
+        );
+        chat.until(|chat| chat.provider_usage().is_none());
+    }
+}

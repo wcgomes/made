@@ -17,6 +17,7 @@ use super::requests::{self, Asked, Call};
 use super::rewind::{own, Look, Rewind};
 use super::settings::{Catalog, Settings};
 use super::threads::{Agent, Background, Facts, Pages};
+use super::usage::Usage;
 use super::{greeting, is_supported, version_in, NEEDED};
 use crate::look::Finds;
 use crate::process::Input;
@@ -82,6 +83,13 @@ pub(super) fn run(
         rewind: Rewind::default(),
         servers: Watch::default(),
         count: 0,
+        provider_usage: Usage::default(),
+        usage_plan: None,
+        usage_provider: None,
+        usage_ready: false,
+        usage_stale: false,
+        usage_read_at: None,
+        usage_due: None,
     };
     match greeted {
         Some(answer) => session.greeted(Ok(answer)),
@@ -90,8 +98,13 @@ pub(super) fn run(
     let mut reads = true;
     while !matches!(session.phase, Phase::Over) {
         session.look_at_servers();
+        session.look_at_provider_usage();
         let due = session.branch_due().into_iter();
-        let input = match due.chain(session.servers.wait()).min() {
+        let input = match due
+            .chain(session.servers.wait())
+            .chain(session.usage_due)
+            .min()
+        {
             None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
             Some(due) => inbox.recv_timeout(due.saturating_duration_since(Instant::now())),
         };
@@ -133,6 +146,7 @@ pub(super) enum Phase {
 pub(super) enum Ours {
     Initialize,
     Account,
+    ProviderUsage,
     Thread,
     /// The settings that were missing at the opening.
     Prepared(Map<String, Value>, Vec<OptionKind>),
@@ -267,6 +281,13 @@ pub(super) struct Session {
     pub rewind: Rewind,
     pub servers: Watch,
     count: u64,
+    provider_usage: Usage,
+    usage_plan: Option<String>,
+    usage_provider: Option<String>,
+    usage_ready: bool,
+    usage_stale: bool,
+    usage_read_at: Option<Instant>,
+    usage_due: Option<Instant>,
 }
 
 impl Session {
@@ -444,13 +465,16 @@ impl Session {
         self.ask("account/read", json!({}), Ours::Account);
     }
 
-    /// Only whether there is a sign-in is read, never whose it is.
+    /// Read the sign-in mode and plan without retaining account identity.
     fn account(&mut self, answer: &Value) {
         let is_out =
             answer.get("account").is_some_and(Value::is_null) && flag(answer, "requiresOpenaiAuth");
         if is_out {
             return self.fail(Reason::SignedOut.into());
         }
+        let account = &answer["account"];
+        self.provider_usage.account(string(account, "type"));
+        self.set_usage_plan(account);
         let mut params = json!({ "cwd": self.start.folder });
         for (option, value) in &self.start.options {
             if *option == OptionKind::Model {
@@ -477,6 +501,9 @@ impl Session {
         self.is_active = thread
             .get("status")
             .is_some_and(|status| string(status, "type") == Some("active"));
+        self.usage_provider = string(answer, "modelProvider")
+            .or_else(|| string(thread, "modelProvider"))
+            .map(str::to_owned);
         self.settings.read(answer);
         self.emit(Event::Opened(Opened {
             conversation: self.is_named.then(|| ConversationId::from(id)),
@@ -527,6 +554,8 @@ impl Session {
         };
         self.tell_options();
         self.tell_commands();
+        self.tell_provider_usage();
+        self.ask_provider_usage();
         for option in refused {
             let error = error.clone().unwrap_or_else(|| Reason::Refused.into());
             self.emit(Event::OptionRefused { option, error });
@@ -739,10 +768,23 @@ impl Session {
         match (what, answer) {
             (Ours::Initialize, answer) => self.greeted(answer),
             (Ours::Account, answer) => self.account(&answer.unwrap_or_default()),
+            (Ours::ProviderUsage, answer) => match answer {
+                Ok(answer) => {
+                    self.provider_usage.read(&answer);
+                    self.usage_ready = true;
+                    self.usage_stale = false;
+                    self.tell_provider_usage();
+                }
+                Err(_) => {
+                    self.usage_ready = true;
+                    self.usage_stale = true;
+                    self.tell_provider_usage();
+                }
+            },
             (Ours::Thread, Ok(answer)) => self.thread_opened(&answer),
             (Ours::Thread, Err(error)) => self.fail(refusal(&error)),
             (Ours::Prepared(change, refused), Ok(_)) => {
-                self.settings.read(&change.into());
+                self.read_settings(&change.into());
                 self.opened(refused, None);
             }
             (Ours::Prepared(..), Err(error)) => {
@@ -761,7 +803,7 @@ impl Session {
             (Ours::Servers(before), answer) => self.servers_told(before, answer),
             (Ours::Prompt { id, steers }, answer) => self.prompt_answered(&id, steers, answer),
             (Ours::Set { change, .. }, Ok(_)) => {
-                self.settings.read(&change);
+                self.read_settings(&change);
                 // The value is confirmed, also when it was in use already.
                 self.options.clear();
                 self.tell_options();
@@ -890,7 +932,7 @@ impl Session {
             }
             "thread/settings/updated" if is_main => {
                 if let Some(settings) = params.get("threadSettings") {
-                    self.settings.read(settings);
+                    self.read_settings(settings);
                     self.tell_options();
                     if let Some(folder) = string(settings, "cwd").map(PathBuf::from) {
                         if folder != self.directory {
@@ -941,10 +983,104 @@ impl Session {
         self.emit(Event::Made { id, made });
     }
 
+    fn set_usage_plan(&mut self, account: &Value) {
+        self.usage_plan = string(account, "planType")
+            .filter(|plan| plan.len() <= 40)
+            .map(str::to_owned);
+    }
+
+    fn read_settings(&mut self, settings: &Value) {
+        let before = self.settings.model.clone();
+        let provider = string(settings, "modelProvider");
+        let provider_changed =
+            provider.is_some_and(|provider| self.usage_provider.as_deref() != Some(provider));
+        self.settings.read(settings);
+        if provider_changed {
+            self.usage_provider = provider.map(str::to_owned);
+            self.provider_usage.clear();
+        }
+        if self.settings.model != before || provider_changed {
+            self.ours
+                .retain(|_, what| !matches!(what, Ours::ProviderUsage));
+            self.usage_due = None;
+            self.tell_provider_usage();
+            self.ask_provider_usage();
+        }
+    }
+
+    fn tell_provider_usage(&mut self) {
+        let usage = self.usage_provider.as_deref().and_then(|provider| {
+            self.provider_usage.snapshot(
+                provider,
+                self.settings.model.as_deref(),
+                self.usage_plan.as_deref(),
+                self.usage_stale,
+            )
+        });
+        self.emit(Event::ProviderUsage(usage));
+    }
+
+    fn ask_provider_usage(&mut self) {
+        if !matches!(self.phase, Phase::Open)
+            || !self
+                .usage_provider
+                .as_deref()
+                .is_some_and(|provider| provider != "openai" || self.provider_usage.has_limits())
+            || self
+                .ours
+                .values()
+                .any(|what| matches!(what, Ours::ProviderUsage))
+        {
+            return;
+        }
+        let now = Instant::now();
+        self.usage_due = Some(
+            self.usage_read_at
+                .map_or(now, |asked| (asked + Duration::from_secs(30)).max(now)),
+        );
+    }
+
+    fn look_at_provider_usage(&mut self) {
+        let now = Instant::now();
+        if self.usage_due.is_some_and(|due| due <= now) {
+            self.usage_due = None;
+            self.usage_read_at = Some(now);
+            self.ask(
+                "account/rateLimits/read",
+                json!({ "threadId": self.thread, "excludeResetCreditDetails": true }),
+                Ours::ProviderUsage,
+            );
+        }
+    }
+
     /// What belongs to no conversation. On the shared server it may be about
     /// another one.
     fn general(&mut self, method: &str, params: &Value) {
         match method {
+            "account/updated" => {
+                self.ours
+                    .retain(|_, what| !matches!(what, Ours::ProviderUsage));
+                self.provider_usage.account(string(params, "authMode"));
+                self.set_usage_plan(params);
+                self.usage_ready = false;
+                self.usage_stale = false;
+                self.usage_read_at = None;
+                self.usage_due = None;
+                self.tell_provider_usage();
+                self.ask_provider_usage();
+            }
+            "account/rateLimits/updated"
+                if self.usage_ready
+                    && self.usage_provider.as_deref() == Some("openai")
+                    && self.provider_usage.has_limits()
+                    && params["rateLimits"].is_object() =>
+            {
+                self.ours
+                    .retain(|_, what| !matches!(what, Ours::ProviderUsage));
+                self.provider_usage.update(&params["rateLimits"]);
+                self.usage_stale = false;
+                self.tell_provider_usage();
+            }
             "skills/changed" => self.ask_skills(),
             "mcpServer/startupStatus/updated" => self.server_changed(params),
             "configWarning" | "deprecationNotice" | "warning" if self.link.own().is_some() => {
@@ -1049,6 +1185,7 @@ impl Session {
             self.show_request(format!("plan-{item}").into(), asked);
         }
         self.emit(Event::Activity(Activity::Idle(outcome)));
+        self.ask_provider_usage();
     }
 
     fn skips_approvals(&self) -> bool {

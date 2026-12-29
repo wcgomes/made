@@ -20,9 +20,11 @@ mod servers;
 mod service;
 mod settings;
 mod stream;
+mod usage;
 mod worker;
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -58,6 +60,18 @@ pub fn open_instructed(
     events: Sender<Event>,
     waker: Waker,
 ) -> Result<Box<dyn Connection>, ChatError> {
+    open_with_usage(open, instructions, None, events, waker)
+}
+
+/// Opens the chat with the app-owned usage plugin available to a new service.
+/// Services that already run keep their existing plugin configuration.
+pub fn open_with_usage(
+    open: Open,
+    instructions: Vec<Instruction>,
+    usage_plugin: Option<PathBuf>,
+    events: Sender<Event>,
+    waker: Waker,
+) -> Result<Box<dyn Connection>, ChatError> {
     let (inputs, receiver) = channel();
     let (ended, end) = channel();
     let sockets = Sockets::default();
@@ -70,7 +84,8 @@ pub fn open_instructed(
         pending.clone(),
         inputs.clone(),
         receiver,
-    );
+    )
+    .with_usage_plugin(usage_plugin);
     std::thread::Builder::new()
         .name("opencode-chat".into())
         .spawn(move || {

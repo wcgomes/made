@@ -2323,3 +2323,67 @@ fn a_look_back_finds_files_before_the_loaded_messages() {
     let found = opencode::look(&open).unwrap();
     assert_eq!((found.items.len(), found.whole), (1, true));
 }
+
+#[test]
+fn go_quota_uses_the_effective_model_and_disappears_on_provider_change() {
+    let server = Server::new();
+    let endpoint = "/api/rpc/made-provider-usage/read";
+    {
+        let mut state = server.state();
+        let mut go = model("go-model", &[]);
+        go["providerID"] = "opencode-go".into();
+        state.models.insert(0, go);
+        state.answers.insert(
+            format!("POST {endpoint}"),
+            (
+                200,
+                json!({"output":{"windows":{
+                    "rolling":{"percent":25,"resetsAt":"2027-01-01T00:00:00Z"},
+                    "weekly":{"percent":50},
+                    "monthly":{"percent":75}
+                },"private":"do-not-forward"}}),
+            ),
+        );
+    }
+    let mut user = fresh(&server);
+    let request = server.wait_for("POST", endpoint);
+    assert_eq!(
+        request.body,
+        json!({"input":{"providerID":"opencode-go","modelID":"go-model"}}),
+    );
+    user.until("Go quota", |user| {
+        user.conversation.provider_usage().is_some()
+    });
+    let usage = user.conversation.provider_usage().unwrap();
+    assert_eq!(usage.windows.len(), 3);
+    assert_eq!(usage.windows[0].remaining_percent, Some(75.0));
+    assert!(!serde_json::to_string(usage)
+        .unwrap()
+        .contains("do-not-forward"));
+
+    server.state().answers.insert(
+        format!("POST {endpoint}"),
+        (
+            200,
+            json!({"output":{"windows":{"rolling":{"percent":41}}}}),
+        ),
+    );
+    server.says_of(FOLDER, "provider.updated", json!({}));
+    user.until("old configuration cleared", |user| {
+        user.conversation.provider_usage().is_none()
+    });
+    user.until("replacement quota", |user| {
+        user.conversation
+            .provider_usage()
+            .is_some_and(|usage| usage.windows[0].remaining_percent == Some(59.0))
+    });
+
+    let changed = user
+        .conversation
+        .set_option(OptionKind::Model, &"acme/small".into())
+        .unwrap();
+    user.act(changed);
+    user.until("old quota cleared", |user| {
+        user.conversation.provider_usage().is_none()
+    });
+}

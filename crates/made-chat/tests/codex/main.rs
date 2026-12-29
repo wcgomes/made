@@ -1953,3 +1953,135 @@ fn an_answer_tells_what_wrote_it_and_a_tool_alone_no_speed() {
     assert_eq!(made[0].written, None);
     assert_eq!(made[1].written.unwrap().0, 12);
 }
+
+#[test]
+fn provider_usage_reads_without_inference_and_clears_on_account_change() {
+    let mut chat = Chat::new();
+    let requested = chat.expect("account/rateLimits/read");
+    assert_eq!(
+        requested["params"],
+        json!({"threadId":THREAD,"excludeResetCreditDetails":true})
+    );
+    chat.answer(
+        &requested,
+        json!({
+            "accountId": "private-account-marker",
+            "rateLimits": {
+                "limitId": "codex", "planType": "plus",
+                "primary": {"usedPercent": 25, "windowDurationMins": 300},
+                "secondary": {"usedPercent": 75, "windowDurationMins": 10080},
+                "private": "private-provider-payload"
+            }
+        }),
+    );
+    chat.until(|conversation| conversation.provider_usage().is_some());
+    let usage = chat.conversation.provider_usage().unwrap();
+    assert_eq!(usage.plan.as_deref(), Some("ChatGPT Plus"));
+    assert_eq!(usage.windows[0].remaining_percent, Some(75.0));
+    let serialized = serde_json::to_string(&Event::ProviderUsage(Some(usage.clone()))).unwrap();
+    assert!(!serialized.contains("private-"));
+
+    chat.peer.say(&json!({
+        "method": "account/rateLimits/updated",
+        "params": {"rateLimits": {
+            "limitId": "codex", "primary": {"usedPercent": 45, "windowDurationMins": 300}
+        }}
+    }));
+    chat.until(|conversation| {
+        conversation
+            .provider_usage()
+            .is_some_and(|usage| usage.windows[0].remaining_percent == Some(55.0))
+    });
+
+    chat.peer.say(&json!({
+        "method": "account/updated",
+        "params": {"authMode": "apikey", "planType": null}
+    }));
+    chat.until(|conversation| {
+        conversation.provider_usage().is_some_and(|usage| {
+            usage.billing == Some(UsageBilling::Api) && usage.windows.is_empty()
+        })
+    });
+}
+
+#[test]
+fn a_late_usage_read_cannot_publish_after_model_change() {
+    let mut chat = Chat::new();
+    let requested = chat.expect("account/rateLimits/read");
+    chat.say(
+        "thread/settings/updated",
+        json!({ "threadSettings": {"model": "small-1"} }),
+    );
+    chat.answer(
+        &requested,
+        json!({"rateLimitsByLimitId":{"extra":{
+            "normalModelSlug":"small-1",
+            "primary":{"usedPercent":99,"windowDurationMins":300}
+        }}}),
+    );
+    chat.say(
+        "thread/name/updated",
+        json!({"threadName":"After model change"}),
+    );
+    chat.until(|conversation| {
+        conversation
+            .title()
+            .is_some_and(|title| title.as_str() == "After model change")
+    });
+    assert!(chat.conversation.provider_usage().is_none());
+}
+
+#[test]
+fn failed_initial_usage_read_leaves_notifications_enabled() {
+    let mut chat = Chat::new();
+    let requested = chat.expect("account/rateLimits/read");
+    chat.refuse(&requested, "Temporarily unavailable");
+    chat.peer.say(&json!({
+        "method":"account/rateLimits/updated",
+        "params":{"rateLimits":{"primary":{"usedPercent":50,"windowDurationMins":300}}}
+    }));
+    chat.until(|conversation| {
+        conversation
+            .provider_usage()
+            .is_some_and(|usage| !usage.stale && usage.windows[0].remaining_percent == Some(50.0))
+    });
+}
+
+#[test]
+fn a_gateway_quota_uses_only_the_loaded_threads_spend_limit() {
+    let mut chat = Chat::start(|_| {});
+    chat.greet();
+    let opened = chat.expect("thread/start");
+    let mut settings = settings();
+    settings["modelProvider"] = "gateway".into();
+    settings["thread"] = json!({ "id": THREAD, "status": {"type":"idle"} });
+    chat.answer(&opened, settings);
+    chat.lists();
+    chat.idle(Outcome::None);
+
+    let limits = chat.expect("account/rateLimits/read");
+    assert_eq!(limits["params"]["threadId"], THREAD);
+    chat.answer(
+        &limits,
+        json!({"rateLimitsByLimitId":{
+            "codex":{"primary":{"usedPercent":99}},
+            "gateway":{
+                "limitName":"Team Gateway",
+                "individualLimit":{
+                    "unit":"usd",
+                    "limit":"25",
+                    "used":"10",
+                    "remainingPercent":60,
+                    "resetsAt":1900000000
+                }
+            }
+        }}),
+    );
+    chat.until(|conversation| conversation.provider_usage().is_some());
+    let usage = chat.conversation.provider_usage().unwrap();
+    assert_eq!(usage.provider, "Team Gateway");
+    assert_eq!(usage.windows.len(), 1);
+    assert_eq!(usage.windows[0].remaining_percent, Some(60.0));
+    assert_eq!(usage.windows[0].label, "Spend limit");
+    assert!(usage.plan.is_none());
+}

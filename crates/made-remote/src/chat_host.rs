@@ -181,6 +181,7 @@ impl Role {
             | Event::Commands(_)
             | Event::Servers(_)
             | Event::Context(_)
+            | Event::ProviderUsage(_)
             | Event::Cost(_)
             | Event::Compacting(_)
             | Event::Suggestion(_)

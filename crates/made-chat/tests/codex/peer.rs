@@ -262,19 +262,28 @@ impl Chat {
     /// The next message that Codex received. The question about the servers
     /// comes beside the others and is kept aside.
     pub fn hear(&mut self) -> Value {
+        self.hear_asking_for(None)
+    }
+
+    fn hear_asking_for(&mut self, method: Option<&str>) -> Value {
         loop {
             let message = self.peer.hear().expect("the connection ended");
-            if message["method"] != "mcpServerStatus/list" {
-                return message;
+            match message["method"].as_str() {
+                Some("mcpServerStatus/list") if method != Some("mcpServerStatus/list") => {
+                    self.servers = Some(message);
+                }
+                Some("account/rateLimits/read") if method != Some("account/rateLimits/read") => {
+                    self.refuse(&message, "Usage unavailable");
+                }
+                _ => return message,
             }
-            self.servers = Some(message);
         }
     }
 
     /// The next message, which is a request for `method`.
     #[track_caller]
     pub fn expect(&mut self, method: &str) -> Value {
-        let message = self.hear();
+        let message = self.hear_asking_for(Some(method));
         assert_eq!(message["method"], method);
         message
     }

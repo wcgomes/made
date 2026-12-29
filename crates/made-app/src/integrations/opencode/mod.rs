@@ -138,7 +138,11 @@ fn open_chat(
         instruction(DESKTOP_ENTRY, desktop_instruction),
     ];
     let instructions = instructions.into_iter().flatten().collect();
-    made_chat::opencode::open_instructed(open, instructions, events, waker)
+    let plugin = made_platform::host_platform()
+        .app_paths()
+        .ok()
+        .map(|paths| paths.plugin_dir);
+    made_chat::opencode::open_with_usage(open, instructions, plugin, events, waker)
 }
 
 /// The skill `name` in the plugin package of this build, if it has it.

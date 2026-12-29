@@ -535,6 +535,27 @@ fn events() -> Vec<Event> {
                 input: 3,
             }),
         })),
+        Event::ProviderUsage(None),
+        Event::ProviderUsage(Some(ProviderUsage {
+            provider: "OpenAI".into(),
+            plan: Some("ChatGPT Plus".into()),
+            windows: vec![UsageWindow {
+                id: "primary".into(),
+                label: "5 hours".into(),
+                duration_minutes: Some(300),
+                remaining_percent: Some(0.0),
+                resets_at: Some(1_900_000_000),
+            }],
+            balance: Some(UsageBalance {
+                amount: "12.50".into(),
+                unit: "credits".into(),
+                kind: UsageBilling::ExtraCredits,
+            }),
+            billing: Some(UsageBilling::ExtraCredits),
+            fallback_enabled: Some(true),
+            triggered_windows: vec!["primary".into()],
+            stale: false,
+        })),
         Event::Cost(Cost {
             millionths: 1,
             estimate: true,
@@ -695,6 +716,7 @@ fn event_number(event: &Event) -> usize {
         Event::Servers(_) => 20,
         Event::ServerRefused { .. } => 21,
         Event::Context(_) => 22,
+        Event::ProviderUsage(_) => 33,
         Event::Cost(_) => 23,
         Event::Compacting(_) => 24,
         Event::Suggestion(_) => 25,
@@ -742,12 +764,15 @@ fn assert_all(numbers: impl Iterator<Item = usize>, count: usize) {
 
 #[test]
 fn every_event_arrives_as_it_was_sent() {
-    assert_all(events().iter().map(event_number), 33);
+    assert_all(events().iter().map(event_number), 34);
     for event in events() {
         let arrived = there_and_back(&event);
         // The lengths of everything, and with items and requests all of it.
         assert_eq!(format!("{arrived:?}"), format!("{event:?}"));
         match (&event, &arrived) {
+            (Event::ProviderUsage(sent), Event::ProviderUsage(received)) => {
+                assert_eq!(sent, received)
+            }
             (Event::Item(sent), Event::Item(item)) => {
                 assert!(sent.kind == item.kind && sent.at == item.at);
                 assert!(sent.state == item.state && sent.made == item.made);
@@ -828,4 +853,17 @@ fn what_no_connection_says_is_refused() {
     };
     assert!(limits(vec!["image/png".to_owned(); 1000]).is_err());
     assert!(limits(vec!["x".repeat(1000)]).is_err());
+}
+
+#[test]
+fn reopening_a_conversation_discards_the_prior_connections_billing() {
+    let mut chat = Conversation::new();
+    let usage = events()
+        .into_iter()
+        .find(|event| matches!(event, Event::ProviderUsage(Some(_))))
+        .unwrap();
+    assert!(chat.apply(usage).context);
+    assert!(chat.provider_usage().is_some());
+    assert!(chat.reopen().context);
+    assert!(chat.provider_usage().is_none());
 }

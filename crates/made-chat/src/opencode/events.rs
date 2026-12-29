@@ -55,6 +55,19 @@ impl Worker {
             self.server_changed(event);
             return Ok(());
         }
+        if matches!(
+            kind,
+            "integration.updated"
+                | "credential.updated"
+                | "credential.switched"
+                | "provider.updated"
+                | "model.updated"
+                | "config.updated"
+        ) && str_of(&event["location"], "directory").is_none_or(|place| place == self.place)
+        {
+            self.clear_provider_usage();
+            self.refresh_provider_usage();
+        }
         if kind.ends_with(".updated") && !kind.starts_with("session.") {
             return self.take_update(kind, event);
         }
@@ -489,6 +502,7 @@ impl Worker {
         if self.session.as_deref() == Some(session) {
             self.outcome = outcome;
             self.activity(Activity::Idle(outcome));
+            self.refresh_provider_usage();
         }
         Ok(())
     }

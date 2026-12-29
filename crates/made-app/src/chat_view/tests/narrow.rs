@@ -569,3 +569,100 @@ fn the_keyboard_brings_the_parts_of_an_open_task_on_screen() {
     }
     assert!(found >= 2);
 }
+
+#[test]
+fn provider_usage_stays_in_the_compact_toolbar_and_its_details_fit() {
+    use made_chat::{
+        AgentOption, OptionKind, OptionValue, ProviderUsage, UsageBilling, UsageWindow,
+    };
+
+    let mut bench = Bench::with(vec![user("u", "Do it")]);
+    bench.size = egui::vec2(360.0, 442.0);
+    let long_model = OptionValue::new(
+        "model",
+        "A very long provider name and an even longer model name",
+    );
+    bench.say(Event::Options(vec![
+        AgentOption::new(
+            OptionKind::Permission,
+            Some("ask".into()),
+            vec![OptionValue::new("ask", "Ask before sensitive changes")],
+        ),
+        AgentOption::new(OptionKind::Model, Some("model".into()), vec![long_model]),
+        AgentOption::new(
+            OptionKind::Effort,
+            Some("high".into()),
+            vec![OptionValue::new("high", "High")],
+        ),
+    ]));
+    bench.say(super::pictures::context(false));
+    let window = |id: &str, label: &str, minutes, percent| UsageWindow {
+        id: id.into(),
+        label: label.into(),
+        duration_minutes: Some(minutes),
+        resets_at: Some(1_800_000_000),
+        remaining_percent: Some(percent),
+    };
+    bench.say(Event::ProviderUsage(Some(ProviderUsage {
+        provider: "OpenAI".into(),
+        plan: Some("ChatGPT Plus".into()),
+        windows: vec![
+            window("month", "Monthly", 43_200, 73.0),
+            window("week", "Weekly", 10_080, 42.0),
+            window("short", "5 hours", 300, 0.0),
+        ],
+        balance: None,
+        billing: Some(UsageBilling::ExtraCredits),
+        fallback_enabled: Some(true),
+        triggered_windows: vec!["short".into()],
+        stale: false,
+    })));
+    bench.say(Event::Activity(Activity::Working));
+    bench.frames(3);
+    bench.enter();
+    bench.write("Keep going");
+    bench.frames(3);
+    let row = [
+        "Add images or files",
+        "Model:",
+        "30% of the context",
+        "Provider usage",
+        "Stop the answer",
+        "Send when the answer ends",
+    ];
+    let axis = bench.place(row[0]).y;
+    for name in row {
+        assert!((bench.place(name).y - axis).abs() < 2.0, "{name}");
+    }
+    for pair in row.windows(2) {
+        assert!(
+            bench.control(pair[0]).unwrap().rect.right()
+                <= bench.control(pair[1]).unwrap().rect.left(),
+            "{pair:?}"
+        );
+    }
+    assert!(!bench.has("ChatGPT Plus"));
+    let usage = bench.place("Provider usage");
+    bench.frame(vec![egui::Event::PointerMoved(usage)]);
+    bench.wait(1.0);
+    bench.frames(3);
+    assert!(bench.has("Provider usage"));
+    bench.press("Provider usage");
+    assert!(bench.has("ChatGPT Plus"));
+    assert!(bench.has("Monthly"));
+    assert!(bench.has("Extra usage credits"));
+    assert!(bench.at("ChatGPT Plus").left() >= 0.0);
+    assert!(bench.at("Monthly").right() <= bench.size.x);
+
+    bench.key(Key::Escape);
+    bench.frame(vec![egui::Event::PointerGone]);
+    assert!(!bench.has("ChatGPT Plus"));
+    let id = bench.view.field_id().with("usage");
+    bench.ctx.memory_mut(|memory| memory.request_focus(id));
+    bench.frames(3);
+    assert_eq!(bench.focused_name(), "Provider usage");
+    assert!(bench.has("Provider usage"));
+    bench.key(Key::Enter);
+    bench.frames(3);
+    assert!(bench.has("ChatGPT Plus"));
+}

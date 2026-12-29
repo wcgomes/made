@@ -52,6 +52,7 @@ mod rewind;
 mod servers;
 mod task;
 mod text;
+mod usage;
 mod watch;
 pub mod wire;
 
@@ -90,3 +91,4 @@ pub use text::{
     ChoiceId, CommandId, ConversationId, FilePath, ItemId, OptionId, PointId, ProviderId,
     QuestionId, RequestId, ServerId, TaskId, Text, ValueId,
 };
+pub use usage::{ProviderUsage, UsageBalance, UsageBilling, UsageWindow};

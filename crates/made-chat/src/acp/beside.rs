@@ -54,17 +54,37 @@ impl Beside {
     /// Runs the program with `arguments`; what it says answers the request
     /// `id`. One that `changes` something is not ended with the conversation.
     pub(super) fn run(&self, id: u64, arguments: Vec<String>, changes: bool) {
+        self.run_with(id, &arguments, changes, None);
+    }
+
+    pub(super) fn usage(&self, id: u64, no_update: (&str, &str)) {
+        self.run_with(id, &["usage", "--json"], false, Some(no_update));
+    }
+
+    fn run_with(
+        &self,
+        id: u64,
+        arguments: &[impl AsRef<std::ffi::OsStr>],
+        changes: bool,
+        usage: Option<(&str, &str)>,
+    ) {
         let mut command = Command::new(&self.program);
         command.args(arguments);
         command.envs(self.environment.iter().map(|(name, value)| (name, value)));
+        if let Some((name, value)) = usage {
+            command.env(name, value);
+        }
         if let Some(folder) = &self.folder {
             command.current_dir(folder);
         }
+        let quiet = usage.is_some();
         let (inputs, over) = (self.inputs.clone(), self.over.clone());
         let answer = move |said: Result<String, String>| {
             let answer = match said {
                 Ok(text) => json!({ "id": id, "result": text }),
-                Err(words) => json!({ "id": id, "error": { "message": words } }),
+                Err(words) => {
+                    json!({ "id": id, "error": { "message": if quiet { String::new() } else { words } } })
+                }
             };
             let line = Message::Whole(answer.to_string().into_bytes());
             let _ = inputs.send(Input::Message(line));

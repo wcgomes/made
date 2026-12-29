@@ -12,7 +12,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use made_platform::{HostPlatform, Platform as _};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::http::{Client, Endpoint, HttpError, Sockets};
 use crate::{ChatError, Open, Reason};
@@ -41,6 +41,7 @@ pub(super) struct Finder {
     folder: PathBuf,
     state: Option<PathBuf>,
     config: Option<PathBuf>,
+    usage_plugin: Option<PathBuf>,
 }
 
 enum Found {
@@ -76,6 +77,7 @@ impl Finder {
             folder: open.folder.clone(),
             state: folder("XDG_STATE_HOME", &[".local", "state"]),
             config: folder("XDG_CONFIG_HOME", &[".config"]),
+            usage_plugin: None,
         }
     }
 
@@ -85,6 +87,12 @@ impl Finder {
             Found::Ready(service) => Ok(Some(service)),
             Found::Silent | Found::None => Ok(None),
         }
+    }
+
+    pub(super) fn with_usage_plugin(mut self, path: Option<PathBuf>) -> Self {
+        self.usage_plugin =
+            path.filter(|path| path.is_absolute() && path.join("index.ts").is_file());
+        self
     }
 
     /// The running service, or a new one. Ends early when the connection does.
@@ -168,6 +176,19 @@ impl Finder {
             return Err(too_old(&installed));
         }
         let mut command = self.command(&["serve", "--service"]);
+        if let Some(plugin) = &self.usage_plugin {
+            let name = "OPENCODE_CONFIG_CONTENT";
+            let configured = self
+                .environment
+                .iter()
+                .rev()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+                .or_else(|| std::env::var_os(name));
+            if let Some(config) = usage_config(configured.as_deref(), plugin) {
+                command.env(name, config);
+            }
+        }
         command.stdout(Stdio::null());
         let child = command.spawn().map_err(|_| Reason::NotStarted)?;
         Ok(Started(Some(child)))
@@ -215,6 +236,36 @@ impl Finder {
         made_platform::hide_console_window(&mut command);
         command
     }
+}
+
+/// Appends the bundled plugin to an inline config without changing other
+/// settings. An unreadable override stays authoritative.
+fn usage_config(configured: Option<&std::ffi::OsStr>, plugin: &Path) -> Option<String> {
+    let plugin = plugin.to_str()?;
+    let mut config = match configured {
+        Some(config) if !config.is_empty() => serde_json::from_str(config.to_str()?).ok()?,
+        _ => json!({}),
+    };
+    let fields = config.as_object_mut()?;
+    let key = if fields.contains_key("plugin") && !fields.contains_key("plugins") {
+        "plugin"
+    } else {
+        "plugins"
+    };
+    let plugins = fields
+        .entry(key)
+        .or_insert_with(|| json!([]))
+        .as_array_mut()?;
+    if !plugins.iter().any(|entry| {
+        entry == plugin
+            || entry
+                .as_array()
+                .and_then(|entry| entry.first())
+                .is_some_and(|entry| entry == plugin)
+    }) {
+        plugins.push(json!(plugin));
+    }
+    Some(config.to_string())
 }
 
 /// A service that was started here and may not answer yet.
@@ -284,6 +335,28 @@ fn is_enough(version: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_plugin_preserves_custom_inline_configuration() {
+        use std::ffi::OsStr;
+
+        let package = Path::new("/app/plugins/opencode-made");
+        let config =
+            OsStr::new(r#"{"plugins":[["user-plugin",{"enabled":true}]],"model":"go/model"}"#);
+        let get = |configured| {
+            let composed = usage_config(Some(configured), package).unwrap();
+            serde_json::from_str::<Value>(&composed).unwrap()
+        };
+        let composed = get(config);
+        assert_eq!(
+            composed["plugins"][0],
+            json!(["user-plugin", {"enabled":true}])
+        );
+        assert_eq!(composed["plugins"][1], "/app/plugins/opencode-made");
+        assert_eq!(composed["model"], "go/model");
+        assert_eq!(get(OsStr::new(&composed.to_string())), composed);
+        assert!(usage_config(Some(OsStr::new("bad config")), package).is_none());
+    }
 
     #[test]
     fn versions_from_the_tested_one_on_are_enough() {

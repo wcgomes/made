@@ -1,6 +1,7 @@
 //! The connection to Claude Code, against a program that says what the test
 //! wants. No content here comes from a real conversation.
 
+mod provider_usage;
 mod rewind;
 mod servers;
 

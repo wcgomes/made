@@ -31,3 +31,7 @@ declare module "@opencode/plugin" {
 declare module "solid-js" {
   export function createEffect(fn: () => void): void;
 }
+
+declare module "@opencode/plugin/rpc" {
+  export const Rpc: { define<T extends object>(definition: T): T };
+}
