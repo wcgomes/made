@@ -21,6 +21,8 @@ use crate::protocol::RemotePath;
 /// changes with every change to what they hold, `made-chat`'s events and
 /// actions included: the chat opens only where both sides have the same.
 pub const VERSION: u32 = 1;
+/// Most files of one [`Question::Looks`].
+pub const MAX_LOOKS: usize = 128;
 
 /// Most bytes of one event or action, images included.
 const MAX_CONTENT: usize = 256 * 1024 * 1024;
@@ -140,6 +142,12 @@ pub enum Question {
     },
     /// The files below a folder that answer what was typed after an `@`.
     Files { folder: RemotePath, query: Text },
+    /// What became of files that the conversation names. Only what is below
+    /// `root` is looked at, at most [`MAX_LOOKS`] of them.
+    Looks {
+        root: RemotePath,
+        paths: Vec<RemotePath>,
+    },
     /// Not a question alone: change the program in the tab's terminal. It is
     /// answered when that is done, and is done once however often it is asked.
     Change(ChildChange),
@@ -169,6 +177,8 @@ pub enum ChildChange {
 pub enum Answer {
     Place(Place),
     Files(Vec<String>),
+    /// In the order in which they were asked for.
+    Looks(Vec<FileSeen>),
     /// The permission mode in which the program ended, where its agent records
     /// that. An error when it did not start.
     Changed(Result<Option<ValueId>, ()>),
@@ -180,9 +190,25 @@ impl std::fmt::Debug for Answer {
         match self {
             Self::Place(_) => f.write_str("Place"),
             Self::Files(files) => write!(f, "Files(<{}>)", files.len()),
+            Self::Looks(files) => write!(f, "Looks(<{}>)", files.len()),
             Self::Changed(changed) => write!(f, "Changed({})", changed.is_ok()),
         }
     }
+}
+
+/// What the server tells of a file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileSeen {
+    Here {
+        /// Where it is once links are followed.
+        path: RemotePath,
+        size: u64,
+        /// When it was written, in milliseconds since 1970.
+        modified: Option<u64>,
+    },
+    Gone,
+    /// Outside of the root, or no regular file.
+    Refused,
 }
 
 /// A folder on the server, and a conversation in it.
@@ -227,7 +253,7 @@ impl Travels for Spec {
     }
 }
 
-fn data<'a>(images: Vec<&'a mut Image>) -> impl Iterator<Item = &'a mut Arc<[u8]>> {
+fn data(images: Vec<&mut Image>) -> impl Iterator<Item = &mut Arc<[u8]>> {
     images
         .into_iter()
         .filter_map(|image| match &mut image.source {

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use made_chat::{
     Action, Activity, ChatError, Connection, Conversation, Event, ItemId, Open, Reason, ValueId,
@@ -20,11 +20,13 @@ use made_chat::{
 use crate::chat_agents::ChatAgent;
 use crate::chat_files::FolderFiles;
 use crate::chat_link::{
-    Answer, Arriving, ChildChange, HostLink, Packed, Place, Question, Spec, ToHost, ToPanel,
+    Answer, Arriving, ChildChange, FileSeen, HostLink, Packed, Place, Question, Spec, ToHost,
+    ToPanel, MAX_LOOKS,
 };
 use crate::filesystem::{native, remote};
 use crate::folder_trust::Coverage;
 use crate::protocol::RemotePath;
+use made_explorer::paths::{PathError, PathGuard};
 use made_terminal::Wake;
 
 /// Bytes of events that wait for Made. The largest one does not count: a
@@ -715,6 +717,10 @@ impl Inner {
                 let id = conversation.as_ref().map(|id| id.as_str());
                 Answer::Place(self.place(&folder, id))
             }
+            Question::Looks { root, paths } => {
+                let refused = || vec![FileSeen::Refused; paths.len().min(MAX_LOOKS)];
+                Answer::Looks(Self::looks(&root, &paths).unwrap_or_else(refused))
+            }
             Question::Files { folder, query } => {
                 let Ok(folder) = native(&folder) else {
                     return Answer::Files(Vec::new());
@@ -732,6 +738,29 @@ impl Inner {
                 )
             }
         }
+    }
+
+    fn looks(root: &RemotePath, paths: &[RemotePath]) -> Option<Vec<FileSeen>> {
+        let guard = PathGuard::new(native(root).ok()?).ok()?;
+        let look = |path: &RemotePath| {
+            let found = match native(path).map(|path| guard.resolve_existing(path)) {
+                Ok(Ok(found)) => found,
+                Ok(Err(PathError::NotFound { .. })) => return FileSeen::Gone,
+                _ => return FileSeen::Refused,
+            };
+            let known = std::fs::metadata(&found).ok().filter(|it| it.is_file());
+            let Some((known, path)) = known.zip(remote(&found).ok()) else {
+                return FileSeen::Refused;
+            };
+            let written = known.modified().ok();
+            let written = written.and_then(|at| at.duration_since(UNIX_EPOCH).ok());
+            FileSeen::Here {
+                path,
+                size: known.len(),
+                modified: written.and_then(|at| u64::try_from(at.as_millis()).ok()),
+            }
+        };
+        Some(paths.iter().take(MAX_LOOKS).map(look).collect())
     }
 
     fn place(&self, asked: &RemotePath, conversation: Option<&str>) -> Place {

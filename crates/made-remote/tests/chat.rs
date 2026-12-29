@@ -430,13 +430,16 @@ fn an_agent_that_cannot_start_and_a_lost_session_are_told_as_the_end() {
     chat.connection.close(Duration::from_secs(60));
 }
 
+fn path(path: &std::path::Path) -> RemotePath {
+    RemotePath::new(path.to_str().unwrap()).unwrap()
+}
+
 #[test]
 fn the_server_tells_about_its_folders_and_files() {
     let mut tab = Tab::new(FakeAgent::silent());
     let folder = std::fs::canonicalize(tab.folder.path()).unwrap();
     std::fs::create_dir_all(folder.join("app/.git")).unwrap();
     std::fs::write(folder.join("app/view.rs"), "").unwrap();
-    let path = |path: &std::path::Path| RemotePath::new(path.to_str().unwrap()).unwrap();
     let place = tab.panel.ask(Question::Place {
         folder: path(&folder.join("app")),
         conversation: None,
@@ -460,6 +463,45 @@ fn the_server_tells_about_its_folders_and_files() {
     });
     let answer = files.recv_timeout(Duration::from_secs(10)).unwrap();
     assert_eq!(answer, chat_link::Answer::Files(vec!["view.rs".to_owned()]));
+}
+
+/// The panel learns of a file only what is below the folder it names, as with
+/// every other file of the server.
+#[test]
+fn files_are_looked_at_below_a_folder_alone() {
+    let outer = tempfile::tempdir().unwrap();
+    let outer = std::fs::canonicalize(outer.path()).unwrap();
+    let root = outer.join("root");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("page.html"), "four").unwrap();
+    std::fs::write(outer.join("secret"), "secret").unwrap();
+    let mut tab = Tab::new(FakeAgent::silent());
+    let looks = tab.panel.ask(Question::Looks {
+        root: path(&root),
+        paths: vec![
+            path(&root.join("page.html")),
+            path(&root.join("nothing")),
+            path(&outer.join("secret")),
+            path(&root),
+        ],
+    });
+    tab.connect();
+    let answer = looks.recv_timeout(Duration::from_secs(10)).unwrap();
+    let chat_link::Answer::Looks(seen) = answer else {
+        panic!("another answer");
+    };
+    let chat_link::FileSeen::Here {
+        path: found,
+        size: 4,
+        modified: Some(_),
+    } = &seen[0]
+    else {
+        panic!("the page is not seen: {:?}", seen[0]);
+    };
+    assert_eq!(*found, path(&root.join("page.html")));
+    assert_eq!(seen[1], chat_link::FileSeen::Gone);
+    assert_eq!(seen[2], chat_link::FileSeen::Refused);
+    assert_eq!(seen[3], chat_link::FileSeen::Refused);
 }
 
 /// A server that is not one of Made's own cannot say anything twice or leave

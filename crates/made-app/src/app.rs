@@ -5055,7 +5055,11 @@ impl AppModel {
             }
             HostId::Ssh(_) => match screen.remote.as_mut().map(|session| &mut session.link) {
                 Some(RemoteLink::Browsing(connection)) => {
-                    connection.browse_mut().read_sessions(programs).is_ok()
+                    let chats = self.modes.on(authority_of(host)).begun();
+                    connection
+                        .browse_mut()
+                        .read_sessions_with_chats(programs, chats.into_iter().collect())
+                        .is_ok()
                 }
                 _ => false,
             },
@@ -7940,7 +7944,8 @@ mod tests {
         assert_eq!(
             request.operation,
             BrowseOperation::BrowseSessions {
-                programs: vec![SessionProgram::Claude]
+                programs: vec![SessionProgram::Claude],
+                chats: Vec::new(),
             }
         );
         fixture.server().reply(

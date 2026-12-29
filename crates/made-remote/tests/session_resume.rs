@@ -502,6 +502,7 @@ fn the_server_lists_its_sessions_and_sends_no_conversation() {
     let mut grant = Grant::open(&host);
     grant.send(BrowseOperation::BrowseSessions {
         programs: vec![SessionProgram::Claude],
+        chats: Vec::new(),
     });
     let mut list = Vec::new();
     let mut complete = false;
@@ -538,6 +539,7 @@ fn a_stalled_store_never_holds_up_browsing() {
     fs::write(store.join("state_5.sqlite-journal"), "x").unwrap();
     let sessions = || BrowseOperation::BrowseSessions {
         programs: vec![SessionProgram::Codex],
+        chats: Vec::new(),
     };
     let mut grant = Grant::open(&host);
     let reading = grant.send(sessions());

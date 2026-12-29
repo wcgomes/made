@@ -12,6 +12,8 @@ pub const MAX_PATH_BYTES: usize = 4096;
 pub const MAX_UPLOAD_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_PREVIEW_BYTES: u64 = made_explorer::preview::PREVIEW_SIZE_LIMIT;
 pub const MAX_IN_FLIGHT: usize = 16;
+/// Most conversations of the chat named in a read of the sessions.
+pub const MAX_SESSION_CHATS: usize = 500;
 pub const MAX_QUEUED_CHUNKS: usize = 256;
 pub const MAX_LIST_BATCH: usize = 128;
 pub const MAX_DIRECTORY_ENTRIES: usize = made_explorer::tree::MAX_DIR_ENTRIES;
@@ -2840,6 +2842,11 @@ pub enum BrowseOperation {
     /// Read the recent sessions of `programs` for this server's user.
     BrowseSessions {
         programs: Vec<SessionProgram>,
+        /// Those begun in Made's chat on this server, for a program that
+        /// records them like runs without an interface. Only a server whose
+        /// companion has the chat has any.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        chats: Vec<crate::sessions::Conversation>,
     },
     /// Ask which sessions of `program` are active for this server's user.
     BrowseActiveSessions {
@@ -2915,8 +2922,12 @@ impl BrowseOperation {
             {
                 return Err(ProtocolError::Limit);
             }
-            Self::BrowseSessions { programs }
+            Self::BrowseSessions { programs, chats }
                 if programs.is_empty()
+                    || chats.len() > MAX_SESSION_CHATS
+                    || !chats
+                        .iter()
+                        .all(|(_, id)| crate::sessions::valid_session_id(id))
                     || programs.len() > 5
                     || (1..programs.len()).any(|i| programs[..i].contains(&programs[i])) =>
             {

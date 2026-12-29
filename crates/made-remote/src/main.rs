@@ -22,7 +22,7 @@ use made_remote::{
 };
 use serde::Deserialize;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
     fs,
     io::{self, Read},
@@ -669,10 +669,11 @@ fn serve_browse(
             BrowseOperation::BrowseBranchList { path } => browse_branch_list(path),
             // At most one session read, one question to each program about
             // active ones and one deletion of the grant run.
-            BrowseOperation::BrowseSessions { programs } => {
+            BrowseOperation::BrowseSessions { programs, chats } => {
                 let programs = programs.clone();
+                let chats = chats.iter().cloned().collect();
                 match answer_beside(output, &request, &reading_sessions, move || {
-                    browse_sessions(&programs)
+                    browse_sessions(&programs, chats)
                 }) {
                     Ok(()) => continue,
                     Err(code) => browse_error(code),
@@ -982,8 +983,16 @@ fn browse_branch_list(path: &RemotePath) -> Vec<BrowseOperation> {
 
 /// The recent sessions of `programs`, as one chunked structured value. Only
 /// metadata leaves this server, and nothing is written or logged.
-fn browse_sessions(programs: &[SessionProgram]) -> Vec<BrowseOperation> {
-    browse_session_list(&sessions::read_sessions(programs, &Environment::current()))
+fn browse_sessions(
+    programs: &[SessionProgram],
+    chats: HashSet<sessions::Conversation>,
+) -> Vec<BrowseOperation> {
+    let environment = Environment::current();
+    browse_session_list(&sessions::read_sessions_with_chats(
+        programs,
+        &environment,
+        chats,
+    ))
 }
 
 /// Which sessions of `program` are active, asked as its launch on this server
@@ -1633,7 +1642,7 @@ fn stage() -> io::Result<()> {
     {
         return Err(fail());
     }
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     for file in &manifest.files {
         if !artifacts.contains(&file.name.as_str())
             || !seen.insert(&file.name)

@@ -180,6 +180,8 @@ impl Drop for ChatPanel {
         let mut state = self.inner.state();
         state.ended = true;
         state.greeted = false;
+        // Whoever waits for an answer learns that none comes.
+        state.asked.clear();
         if let Some(link) = state.link.take() {
             link.close();
         }

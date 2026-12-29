@@ -4890,8 +4890,25 @@ mod recent_sessions {
             2,
             BrowseOperation::BrowseSessions {
                 programs: vec![SessionProgram::Claude, SessionProgram::Codex],
+                chats: Vec::new(),
             },
         );
+        let named = browse(
+            &identity,
+            2,
+            BrowseOperation::BrowseSessions {
+                programs: vec![SessionProgram::Codex],
+                chats: vec![(SessionProgram::Codex, "a-1".to_owned())],
+            },
+        );
+        assert!(named.validate_request().is_ok());
+        let wire = serde_json::to_string(&named).unwrap();
+        assert_eq!(
+            serde_json::from_str::<BrowseEnvelope>(&wire).unwrap(),
+            named
+        );
+        // An older companion does not know the field.
+        assert!(!serde_json::to_string(&list).unwrap().contains("chats"));
         let check = browse(
             &identity,
             3,
@@ -4944,11 +4961,16 @@ mod recent_sessions {
             assert!(reply.validate_reply(&list).is_err());
         }
         for programs in [vec![], vec![SessionProgram::Claude, SessionProgram::Claude]] {
-            assert!(
-                browse(&identity, 4, BrowseOperation::BrowseSessions { programs })
-                    .validate_request()
-                    .is_err()
-            );
+            assert!(browse(
+                &identity,
+                4,
+                BrowseOperation::BrowseSessions {
+                    programs,
+                    chats: Vec::new()
+                }
+            )
+            .validate_request()
+            .is_err());
         }
     }
 
@@ -5005,6 +5027,7 @@ mod recent_sessions {
             2,
             BrowseOperation::BrowseSessions {
                 programs: vec![SessionProgram::Claude],
+                chats: Vec::new(),
             },
         );
         let part = |offset, size, done| {

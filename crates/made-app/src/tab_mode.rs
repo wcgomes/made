@@ -10,6 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use made_chat::{BranchOf, Connection, OptionKind, UserMessage, ValueId};
+use made_remote::protocol::AuthorityId;
 use made_remote::sessions::{records_chat_as_run, Conversation};
 
 use crate::folder_trust::{Coverage, TrustedFolder};
@@ -56,9 +57,16 @@ pub(crate) const CLOSED_BY: Duration = Duration::from_secs(5);
 /// A conversation as the agent names it.
 pub(crate) type Key = Conversation;
 
-/// Shared by the window and its tabs; clones are the same.
+/// Where a conversation or a folder is: this computer, or a saved server.
+pub(crate) type Host = Option<AuthorityId>;
+
+/// Shared by the window and its tabs; clones are the same. What it says of
+/// folders and conversations is about those of one host.
 #[derive(Clone)]
-pub struct TabModes(Arc<Shared>);
+pub struct TabModes {
+    shared: Arc<Shared>,
+    host: Host,
+}
 
 struct Shared {
     state: Mutex<State>,
@@ -70,22 +78,22 @@ struct Shared {
 
 struct State {
     mode: Option<TabMode>,
-    trusted: Vec<TrustedFolder>,
+    trusted: HashMap<Host, Vec<TrustedFolder>>,
     /// Begun in the chat since Made started, as far as the list needs them.
-    begun: HashSet<Key>,
+    begun: HashSet<(Host, Key)>,
     /// The originals of the branches that were made since Made started.
-    branches: HashMap<Key, BranchOf>,
+    branches: HashMap<(Host, Key), BranchOf>,
     /// Branches whose tab is about to open.
-    arriving: HashMap<Key, NewBranch>,
+    arriving: HashMap<(Host, Key), NewBranch>,
     /// The conversations each tab has open.
-    open: HashMap<String, Vec<Key>>,
+    open: HashMap<String, Vec<(Host, Key)>>,
     /// Those whose processes are still ending.
-    ending: Vec<Key>,
+    ending: Vec<(Host, Key)>,
     /// Connections whose processes are still ending.
     closing: usize,
     /// What the last chat with each agent showed about all of them: the
     /// version, or in fixed words why there can be none.
-    known: HashMap<&'static str, Result<String, String>>,
+    known: HashMap<(Host, &'static str), Result<String, String>>,
 }
 
 /// How the chat of a new branch begins.
@@ -116,7 +124,7 @@ impl Default for TabModes {
 impl TabModes {
     /// Agent tabs open in `mode` without a question, and nothing is stored.
     pub fn always(mode: TabMode) -> Self {
-        Self::new(Some(mode), Vec::new(), None)
+        Self::new(Some(mode), HashMap::new(), None)
     }
 
     /// What the user chose before, from `store`, which also keeps what the
@@ -125,18 +133,18 @@ impl TabModes {
         let mode = store.as_ref().and_then(PreferenceStore::tab_mode);
         let trusted = store
             .as_ref()
-            .map(PreferenceStore::trusted_folders)
+            .map(PreferenceStore::trusted_by_host)
             .unwrap_or_default();
         Self::new(mode, trusted, store)
     }
 
     fn new(
         mode: Option<TabMode>,
-        trusted: Vec<TrustedFolder>,
+        trusted: HashMap<Host, Vec<TrustedFolder>>,
         store: Option<PreferenceStore>,
     ) -> Self {
         use made_platform::Platform;
-        Self(Arc::new(Shared {
+        let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 mode,
                 trusted,
@@ -151,11 +159,23 @@ impl TabModes {
             closed: Condvar::new(),
             store,
             home: made_platform::host_platform().home_dir().ok(),
-        }))
+        });
+        Self { shared, host: None }
+    }
+
+    /// The same, about the conversations and folders of `host`.
+    pub(crate) fn on(&self, host: Host) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+            host,
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
-        self.0.state.lock().unwrap_or_else(PoisonError::into_inner)
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The mode in which the next agent tab opens; `None` asks the user.
@@ -166,7 +186,7 @@ impl TabModes {
     /// The user chose a mode. An error says that it holds only until Made ends.
     pub(crate) fn choose(&self, mode: TabMode) -> Result<(), String> {
         let changed = self.state().mode.replace(mode) != Some(mode);
-        match &self.0.store {
+        match &self.shared.store {
             Some(store) if changed => store.set_tab_mode(mode),
             _ => Ok(()),
         }
@@ -175,20 +195,30 @@ impl TabModes {
     /// What the user has to be asked before an agent runs in `folder` in the
     /// chat. `None` when an earlier answer covers it.
     pub(crate) fn untrusted(&self, folder: &Path) -> Result<Option<Coverage>, String> {
-        let coverage = Coverage::of(folder, self.0.home.as_deref())
+        let coverage = Coverage::of(folder, self.shared.home.as_deref())
             .ok_or_else(|| "The folder of this conversation cannot be read.".to_owned())?;
-        let covered = coverage.is_covered(&self.state().trusted);
-        Ok((!covered).then_some(coverage))
+        Ok(self.uncovered(coverage))
+    }
+
+    /// `coverage`, unless an earlier answer covers it.
+    pub(crate) fn uncovered(&self, coverage: Coverage) -> Option<Coverage> {
+        let state = self.state();
+        let trusted = state.trusted.get(&self.host);
+        let covered = trusted.is_some_and(|trusted| coverage.is_covered(trusted));
+        (!covered).then_some(coverage)
     }
 
     /// The user trusts what `coverage` covers. An error says that it holds
     /// only until Made ends.
     pub(crate) fn trust(&self, coverage: &Coverage) -> Result<(), String> {
         use crate::folder_trust::Reach;
-        self.state().trusted.push(coverage.answer.clone());
-        match &self.0.store {
+        let mut state = self.state();
+        let trusted = state.trusted.entry(self.host).or_default();
+        trusted.push(coverage.answer.clone());
+        drop(state);
+        match &self.shared.store {
             Some(store) if coverage.reach() != Reach::FolderAlone => {
-                store.add_trusted_folder(&coverage.answer)
+                store.add_trusted_folder_of(self.host, &coverage.answer)
             }
             _ => Ok(()),
         }
@@ -201,9 +231,9 @@ impl TabModes {
         if !records_chat_as_run(key.0) {
             return Ok(());
         }
-        let is_new = self.state().begun.insert(key.clone());
-        match &self.0.store {
-            Some(store) if is_new => store.add_chat_conversation(&key),
+        let is_new = self.state().begun.insert((self.host, key.clone()));
+        match &self.shared.store {
+            Some(store) if is_new => store.add_chat_conversation_of(self.host, &key),
             _ => Ok(()),
         }
     }
@@ -211,13 +241,12 @@ impl TabModes {
     /// The conversations of [`Self::note_begun`], also of earlier runs of
     /// Made. Reads a file.
     pub(crate) fn begun(&self) -> HashSet<Key> {
-        let mut begun = self.state().begun.clone();
-        let store = self.0.store.as_ref();
-        begun.extend(
-            store
-                .into_iter()
-                .flat_map(PreferenceStore::chat_conversations),
-        );
+        let state = self.state();
+        let of_host = state.begun.iter().filter(|(host, _)| *host == self.host);
+        let mut begun: HashSet<Key> = of_host.map(|(_, key)| key.clone()).collect();
+        drop(state);
+        let store = self.shared.store.iter();
+        begun.extend(store.flat_map(|store| store.chat_conversations_of(self.host)));
         begun
     }
 
@@ -225,49 +254,52 @@ impl TabModes {
     /// opens before it has a message. An error says that it holds only until
     /// Made ends.
     pub(crate) fn note_branch(&self, key: &Key, of: BranchOf) -> Result<(), String> {
-        let stored = match &self.0.store {
-            Some(store) => store.add_chat_branch(key, &of),
+        let stored = match &self.shared.store {
+            Some(store) => store.add_chat_branch(self.host, key, &of),
             None => Ok(()),
         };
-        self.state().branches.insert(key.clone(), of);
+        self.state().branches.insert((self.host, key.clone()), of);
         stored
     }
 
     /// The original of [`Self::note_branch`], also from an earlier run of
     /// Made. Reads a file.
     pub(crate) fn branch_of(&self, key: &Key) -> Option<BranchOf> {
-        if let Some(of) = self.state().branches.get(key) {
+        if let Some(of) = self.state().branches.get(&(self.host, key.clone())) {
             return Some(of.clone());
         }
-        let stored = self.0.store.as_ref()?.chat_branches();
+        let stored = self.shared.store.as_ref()?.chat_branches(self.host);
         let mut stored = stored.into_iter().rev();
         stored.find(|(known, _)| known == key).map(|(_, of)| of)
     }
 
     /// The next tab that opens `key` is the one of a new branch.
     pub(crate) fn expect_branch(&self, key: Key, branch: NewBranch) {
-        self.state().arriving.insert(key, branch);
+        self.state().arriving.insert((self.host, key), branch);
     }
 
     /// Whether `key` is a new branch, which opens in the chat.
     pub(crate) fn is_arriving(&self, key: &Key) -> bool {
-        self.state().arriving.contains_key(key)
+        self.state()
+            .arriving
+            .contains_key(&(self.host, key.clone()))
     }
 
     pub(crate) fn take_arriving(&self, key: &Key) -> Option<NewBranch> {
-        self.state().arriving.remove(key)
+        self.state().arriving.remove(&(self.host, key.clone()))
     }
 
     pub(crate) fn note_chat(&self, agent: &'static str, state: Result<String, String>) {
-        self.state().known.insert(agent, state);
+        self.state().known.insert((self.host, agent), state);
     }
 
-    pub(crate) fn known_chat(&self, agent: &str) -> Option<Result<String, String>> {
-        self.state().known.get(agent).cloned()
+    pub(crate) fn known_chat(&self, agent: &'static str) -> Option<Result<String, String>> {
+        self.state().known.get(&(self.host, agent)).cloned()
     }
 
     /// Records the conversations that `tab` has open.
     pub(crate) fn publish(&self, tab: &str, open: Vec<Key>) {
+        let open: Vec<_> = open.into_iter().map(|key| (self.host, key)).collect();
         let mut state = self.state();
         if open.is_empty() {
             state.open.remove(tab);
@@ -278,10 +310,10 @@ impl TabModes {
 
     /// Whether `tab` could open `key`.
     pub(crate) fn check(&self, tab: &str, key: &Key) -> Claim {
-        Self::check_in(&self.state(), tab, key)
+        Self::check_in(&self.state(), tab, &(self.host, key.clone()))
     }
 
-    fn check_in(state: &State, tab: &str, key: &Key) -> Claim {
+    fn check_in(state: &State, tab: &str, key: &(Host, Key)) -> Claim {
         let elsewhere = state
             .open
             .iter()
@@ -297,10 +329,11 @@ impl TabModes {
 
     /// Reserves `key` for `tab`, before its process starts.
     pub(crate) fn claim(&self, tab: &str, key: &Key) -> Claim {
+        let key = (self.host, key.clone());
         let mut state = self.state();
-        let claim = Self::check_in(&state, tab, key);
+        let claim = Self::check_in(&state, tab, &key);
         if claim == Claim::Free {
-            state.open.insert(tab.to_owned(), vec![key.clone()]);
+            state.open.insert(tab.to_owned(), vec![key]);
         }
         claim
     }
@@ -313,6 +346,7 @@ impl TabModes {
         wake: AppWake,
         end: impl FnOnce() + Send + 'static,
     ) -> Ended {
+        let key = key.map(|key| (self.host, key));
         {
             let mut state = self.state();
             state.closing += 1;
@@ -356,7 +390,7 @@ impl TabModes {
                 return false;
             }
             state = self
-                .0
+                .shared
                 .closed
                 .wait_timeout(state, left)
                 .unwrap_or_else(PoisonError::into_inner)
@@ -378,7 +412,7 @@ impl Ended {
 
 struct Ending {
     modes: TabModes,
-    key: Option<Key>,
+    key: Option<(Host, Key)>,
     wake: AppWake,
     ended: Ended,
 }
@@ -397,7 +431,7 @@ impl Drop for Ending {
         self.ended
             .0
             .store(true, std::sync::atomic::Ordering::Release);
-        self.modes.0.closed.notify_all();
+        self.modes.shared.closed.notify_all();
         self.wake.wake();
     }
 }
@@ -430,5 +464,47 @@ mod tests {
         drop(go);
         assert!(modes.await_ends(Instant::now() + CLOSED_BY));
         assert_eq!(modes.claim("two", &key("a")), Claim::Free);
+    }
+
+    #[test]
+    fn what_is_known_of_one_host_says_nothing_of_another() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = || Some(PreferenceStore::new(directory.path().join("preferences")));
+        let server = Some(AuthorityId([1; 16]));
+        let hosts = [None, server, Some(AuthorityId([2; 16]))];
+        let coverage = |folder: &str| Coverage {
+            shown: folder.into(),
+            answer: TrustedFolder {
+                path: folder.into(),
+                reach: crate::folder_trust::Reach::Folder,
+            },
+        };
+        let known = (SessionProgram::Claude, "a".to_owned());
+        let of = BranchOf {
+            conversation: "b".into(),
+            until: None,
+            name: None,
+        };
+        let modes = TabModes::stored(store());
+        let there = modes.on(server);
+        there.trust(&coverage("/srv/work")).unwrap();
+        there.note_begun(known.clone()).unwrap();
+        there.note_branch(&known, of.clone()).unwrap();
+        there.choose(TabMode::Chat).unwrap();
+        assert_eq!(there.claim("one", &known), Claim::Free);
+
+        // The same after a start of Made.
+        for modes in [modes, TabModes::stored(store())] {
+            assert_eq!(modes.next(), Some(TabMode::Chat), "one choice for all");
+            for host in hosts {
+                let on = modes.on(host);
+                let own = host == server;
+                assert_eq!(on.uncovered(coverage("/srv/work/src")).is_none(), own);
+                assert_eq!(on.begun().contains(&known), own);
+                assert_eq!(on.branch_of(&known).is_some(), own);
+            }
+        }
+        assert_eq!(there.check("two", &known), Claim::Elsewhere);
+        assert_eq!(there.on(None).check("two", &known), Claim::Free);
     }
 }
