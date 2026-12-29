@@ -24,7 +24,7 @@ use made_explorer::markup::links::{
 
 use super::changes::{self, Changed};
 use super::code::{self, Piece};
-use super::escape::{one_line, path, plain, readable, reveal, Shown};
+use super::escape::{one_line, path, plain, printed, readable, reveal, Ink, Printed, Shown};
 use super::files::{files_of, images_of, FileLook, Files, Thing};
 use super::images::{Images, Look};
 use super::kit::{self, Button, Kind, Notice};
@@ -34,6 +34,7 @@ use super::words::{self, Phrase};
 use super::{ChatIntent, TEXT_INTERVAL};
 use crate::browser::{page_kind, PageKind};
 use crate::diff_view::CellKind;
+use crate::explorer_view::ensure_preview_contrast;
 use crate::rendered_view::document::{Document, DocumentOutput};
 use crate::rendered_view::{LinkActivation, RenderedParams};
 use crate::theme::{self, paint_line_icon, LineIcon};
@@ -1407,15 +1408,52 @@ fn change_part(diff: &Diff, path: &Path) -> Option<Part> {
     Some(found)
 }
 
+/// Adds lines in the colors that the program gave them. One that cannot be
+/// read on the ground of the block is lifted.
+fn push_printed(block: &mut TextBlock, printed: Printed) {
+    let [r, g, b, _] = kit::CODE.to_array();
+    let own = [r, g, b];
+    let [r, g, b, _] = Style::code().color.to_array();
+    let usual = [r, g, b];
+    let rgb = |[r, g, b]: [u8; 3]| Color32::from_rgb(r, g, b);
+    let mut known = HashMap::new();
+    let (mut colors, mut grounds) = (Vec::new(), Vec::new());
+    for (range, ink) in printed.inks {
+        let (color, ground) = *known.entry(ink).or_insert_with(|| {
+            let (text, ground) = if ink.inverse {
+                (
+                    Some(ink.ground.unwrap_or(own)),
+                    Some(ink.text.unwrap_or(usual)),
+                )
+            } else {
+                (ink.text, ink.ground)
+            };
+            let text = match ground {
+                None => text.map(|text| ensure_preview_contrast(text, own)),
+                Some(_) => text,
+            };
+            (text.map(rgb), ground.map(rgb))
+        });
+        colors.extend(color.map(|color| (range.clone(), color)));
+        grounds.extend(ground.map(|ground| (range, ground)));
+    }
+    block.push_colored(&printed.text, colors, grounds);
+}
+
 /// Writes an output into its block, from the first line that may differ.
 pub(super) fn fill_output(block: &mut TextBlock, output: &Output) {
     if output.dropped() > 0 {
         block.truncate(0);
-        block.push(plain(output.head()).trim_end_matches('\n'));
+        let print = |block: &mut TextBlock, text: &str| {
+            let mut printed = printed(text, Ink::default());
+            printed.truncate(printed.text.trim_end_matches('\n').len());
+            push_printed(block, printed);
+        };
+        print(block, output.head());
         let gone = theme::format_bytes(output.dropped() as u64);
         let words = format!("… {gone} not kept …");
         block.push_line(CellKind::Hunk, [None, None], &words);
-        block.push(plain(output.tail()).trim_end_matches('\n'));
+        print(block, output.tail());
         return;
     }
     // Lines that are complete do not change while the output grows.
@@ -1427,11 +1465,13 @@ pub(super) fn fill_output(block: &mut TextBlock, output: &Output) {
     };
     let (done, start) = start.map_or((0, 0), |start| (done, start));
     block.truncate(done);
-    if output.tail().is_empty() {
-        block.push(&plain(&head[start..]));
+    let ink = Ink::default().after(&head[..start]);
+    let printed = if output.tail().is_empty() {
+        printed(&head[start..], ink)
     } else {
-        block.push(&plain(&format!("{}{}", &head[start..], output.tail())));
-    }
+        printed(&format!("{}{}", &head[start..], output.tail()), ink)
+    };
+    push_printed(block, printed);
     // An end of line begins no line of its own.
     if output.head().ends_with('\n') && output.tail().is_empty() || output.tail().ends_with('\n') {
         block.truncate(block.lines().saturating_sub(1).max(1));
@@ -1657,9 +1697,7 @@ impl Line<'_> {
         let words = &self.head.words;
         let indent = if self.head.steps { 36.0 } else { INDENT };
         let mut at = egui::pos2(rect.left() + indent, rect.center().y);
-        let running = self.head.state == ItemState::Running;
-        let strong = lit || (running && !words.object.is_empty());
-        let color = if strong {
+        let color = if lit {
             theme::TEXT_PRIMARY
         } else {
             theme::TEXT_TERTIARY
@@ -2816,14 +2854,36 @@ mod tests {
 
     #[test]
     fn a_growing_output_reads_as_if_it_had_come_at_once() {
-        let whole = "one\r\ntwo 10%\rtwo 90%\n\u{1b}[32mthree\u{1b}[0m\nfour";
+        // One color goes on over the end of a line.
+        let whole = "one\r\ntwo 10%\rtwo 90%\n\u{1b}[32mthree\nfo\u{1b}[0mur \u{1b}[7mfive";
         let mut output = Output::default();
         let mut block = TextBlock::new(Style::code());
         for piece in whole.split_inclusive(|_| true) {
             output.push(piece);
             fill_output(&mut block, &output);
         }
-        assert_eq!(block.text(), "one\ntwo 90%\nthree\nfour");
+        assert_eq!(block.text(), "one\ntwo 90%\nthree\nfour five");
+        let mut at_once = TextBlock::new(Style::code());
+        fill_output(&mut at_once, &output);
+        let colored = |block: &TextBlock| {
+            let (colors, grounds) = block.tones();
+            let of = |parts: &[(std::ops::Range<usize>, Color32)]| {
+                let letters = parts.iter().flat_map(|(part, color)| {
+                    let text = block.text()[part.clone()].chars();
+                    text.map(|letter| (letter, *color)).collect::<Vec<_>>()
+                });
+                letters
+                    .filter(|(letter, _)| *letter != '\n')
+                    .collect::<Vec<_>>()
+            };
+            (of(colors), of(grounds))
+        };
+        let (colors, grounds) = colored(&block);
+        assert_eq!((colors.clone(), grounds.clone()), colored(&at_once));
+        let written =
+            |parts: &[(char, Color32)]| parts.iter().map(|part| part.0).collect::<String>();
+        assert_eq!(written(&colors), "threefofive");
+        assert_eq!(written(&grounds), "five");
     }
 
     #[test]
