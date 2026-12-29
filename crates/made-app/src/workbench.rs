@@ -9,6 +9,7 @@
 mod chat;
 mod chat_ui;
 mod files;
+mod remote_chat;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -397,6 +398,15 @@ pub(crate) struct CommentImage {
     pub(crate) answer: ImageAnswer,
 }
 
+/// How a tab on a server opens.
+#[doc(hidden)]
+pub struct RemoteStart {
+    /// The stored session that it opens.
+    pub resume: Option<ResumeSession>,
+    pub modes: TabModes,
+    pub mode: TabMode,
+}
+
 struct RemoteTab {
     snapshot: crate::ssh_servers::ServerSnapshot,
     workspace: crate::remote_workspace::RemoteWorkspace,
@@ -504,6 +514,7 @@ struct RemoteTab {
     holding_input: bool,
     remote_target: Option<String>,
     comment_image: Option<CommentImage>,
+    chat: remote_chat::RemoteChat,
     upload: Option<PendingUpload>,
     next_upload: u64,
     /// Where the clean exit of this tab's TUI stands on the way to the remote
@@ -859,6 +870,7 @@ impl RemoteTab {
             holding_input: false,
             remote_target: None,
             comment_image: None,
+            chat: remote_chat::RemoteChat::default(),
             upload: None,
             next_upload: 1,
             shell_start: ShellStart::Idle,
@@ -1508,7 +1520,12 @@ impl Workbench {
         target: TerminalTarget,
         started_at: Instant,
     ) -> Result<Self, String> {
-        Self::start_remote_in(PRODUCT, snapshot, directory, target, None, started_at)
+        let start = RemoteStart {
+            resume: None,
+            modes: TabModes::default(),
+            mode: TabMode::Terminal,
+        };
+        Self::start_remote_in(PRODUCT, snapshot, directory, target, start, started_at)
     }
 
     /// [`Self::start_remote`] over a given integration list instead of the
@@ -1519,9 +1536,14 @@ impl Workbench {
         snapshot: crate::ssh_servers::ServerSnapshot,
         directory: made_remote::protocol::RemotePath,
         target: TerminalTarget,
-        resume: Option<ResumeSession>,
+        start: RemoteStart,
         started_at: Instant,
     ) -> Result<Self, String> {
+        let RemoteStart {
+            resume,
+            modes,
+            mode,
+        } = start;
         let wake = AppWake::new();
         let mut remote = RemoteTab::connecting(snapshot.clone(), directory)?;
         // BEGIN remote-path (AIA-02)
@@ -1553,7 +1575,8 @@ impl Workbench {
                 remote: Some(remote),
                 wake,
                 resume,
-                ..Origin::local()
+                modes,
+                mode,
             },
         ))
     }
@@ -1631,6 +1654,7 @@ impl Workbench {
             holding_input: false,
             remote_target: None,
             comment_image: None,
+            chat: remote_chat::RemoteChat::default(),
             upload: None,
             next_upload: 1,
             shell_start: ShellStart::Idle,
@@ -1670,10 +1694,7 @@ impl Workbench {
             modes,
             mode,
         } = origin;
-        let has_chat = match terminal_target {
-            TerminalTarget::Tui(tui) => tui.session_program().and(tui.chat()).is_some(),
-            _ => false,
-        };
+        let has_chat = chat::chat_of(integrations, terminal_target).is_some();
         let outside = resume.as_ref().is_some_and(ResumeSession::needs_interface);
         let mode = if has_chat && !outside {
             mode
@@ -1952,6 +1973,9 @@ impl Workbench {
                 LogLevel::Info,
                 "remote workspace opened without a host shell",
             );
+            if mode == TabMode::Chat {
+                workbench.start_chat();
+            }
             return workbench;
         }
         match mode {
@@ -6270,7 +6294,12 @@ impl Workbench {
         if let Some(terminal) = self.terminal.as_mut() {
             terminal.apply_clipboard_store(&self.platform, ctx, self.diag.log_mut());
         }
-        self.poll_integrations(Instant::now());
+        self.terminal_shown
+            .store(self.visible && self.terminal_on_screen(), Ordering::Relaxed);
+        if !self.is_outside_terminal() || self.modes.is_behind() {
+            self.poll_integrations(Instant::now());
+        }
+        self.tick_modes(ctx, Instant::now());
         self.poll_follow_up_shell(Instant::now());
         self.pump_remote_upload();
         let now = Instant::now();
@@ -6724,6 +6753,7 @@ impl Workbench {
         remote.update_approved = false;
         remote.update_failed = false;
         remote.update_target = None;
+        self.note_session_end(error.class);
     }
 
     fn retry_remote_probe(&mut self) {
@@ -6803,6 +6833,11 @@ impl Workbench {
         let directory = remote.workspace.launch_directory().clone();
         let (rows, cols) = remote_open_size(remote.session_open, self.terminal.as_ref());
         // BEGIN remote-path (AIA-02)
+        let for_chat = remote.opens_for_chat(self.modes.mode());
+        if !for_chat && remote.session_open == crate::remote_session::SessionOpen::New {
+            // This companion may have no chat.
+            self.modes.open_in_terminal();
+        }
         let launch = if remote.opencode {
             made_remote::protocol::LaunchTarget::OpenCode
         } else if remote.grok {
@@ -6829,6 +6864,7 @@ impl Workbench {
                 }),
             rows,
             cols,
+            for_chat,
         );
         debug_assert!(crate::remote_session::allow_before_attached(&operation));
         // Everything the client delivers arrives on its transport thread and
@@ -6950,6 +6986,14 @@ impl Workbench {
                             );
                             remote.workspace.set_watch_dirs(capabilities.watch_dirs);
                             remote.start_shell = Some(capabilities.start_shell);
+                            if self.terminal_target.agent().is_some() {
+                                Self::note_server_abilities(
+                                    remote,
+                                    capabilities,
+                                    &client,
+                                    &self.wake,
+                                );
+                            }
                             // A launch-bar program has no shell plan: a
                             // supervisor that reports one runs the shell
                             // a start request put in its place, whose
@@ -7440,6 +7484,7 @@ impl Workbench {
     /// directory into the remote root precedence. Nothing here reads host
     /// processes or host paths.
     fn sync_remote_claude(&mut self) {
+        let chat_root = self.is_outside_terminal().then(|| self.server_chat_root());
         let Some(remote) = self.remote.as_mut() else {
             return;
         };
@@ -7478,9 +7523,12 @@ impl Workbench {
                 let _ = client.request(made_remote::protocol::Operation::ClaudeTrigger, None);
             }
         }
-        let directory = state.remote_directory().and_then(|directory| {
-            made_remote::protocol::RemotePath::new(directory.into_bytes()).ok()
-        });
+        let directory = match chat_root {
+            Some(root) => root,
+            None => state.remote_directory().and_then(|directory| {
+                made_remote::protocol::RemotePath::new(directory.into_bytes()).ok()
+            }),
+        };
         let _ = remote.workspace.set_claude_root(directory);
     }
     // END remote-path
@@ -7554,6 +7602,7 @@ impl Workbench {
             remote.codex_state_request = None;
             remote.start_shell = None;
             // END remote-path
+            remote.chat.transport_lost();
             remote.deferred_shell_cwd = None;
             remote.holding_input = false;
             remote.upload = None;
@@ -7659,6 +7708,7 @@ impl Workbench {
                 if let Some(client) = remote.client.take() {
                     client.disconnect();
                 }
+                self.note_session_end(crate::remote_session::classify_error(code));
                 return;
             }
             _ => {
@@ -7677,13 +7727,12 @@ impl Workbench {
         // The companion attempt authenticated.
         remote.secret.authenticated();
         let attached = match open {
-            crate::remote_session::SessionOpen::New => remote
+            crate::remote_session::SessionOpen::New if !remote.attached_once => remote
                 .workspace
                 .mark_attached()
                 .and_then(|()| remote.workspace.begin_resnapshot()),
-            crate::remote_session::SessionOpen::Reattach => {
-                remote.workspace.reattach(epoch.unwrap_or(0))
-            }
+            // Also another session in the place of one that is gone.
+            _ => remote.workspace.reattach(epoch.unwrap_or(0)),
         };
         if attached.is_err() {
             remote.phase = RemotePhase::Failed;
@@ -7726,12 +7775,15 @@ impl Workbench {
         // A silent reattach keeps the pane of the lost attachment, its input
         // closed, so the last screen stays until the resnapshot replaces it.
         let kept = if silent { self.terminal.take() } else { None };
-        let mut pane = kept.unwrap_or_else(|| {
-            let (rows, cols) = remote_open_size(open, self.terminal.as_ref());
-            TerminalPane::open_remote(target, rows, cols)
-        });
-        pane.attach_remote_transport(Box::new(client.terminal_transport()));
-        self.terminal = Some(pane);
+        // The chat has no terminal, except the one that works behind it.
+        if !self.is_outside_terminal() || self.modes.is_behind() {
+            let mut pane = kept.unwrap_or_else(|| {
+                let (rows, cols) = remote_open_size(open, self.terminal.as_ref());
+                TerminalPane::open_remote(target, rows, cols)
+            });
+            pane.attach_remote_transport(Box::new(client.terminal_transport()));
+            self.terminal = Some(pane);
+        }
         // A new remote terminal waits for its own fresh emission.
         self.teardown_tab_states();
         self.terminal_error = None;
@@ -7755,16 +7807,18 @@ impl Workbench {
     /// start it leaves the exit banner with the reason.
     fn poll_follow_up_shell(&mut self, now: Instant) {
         // BEGIN remote-path (AIA-02)
-        let clean_tui_exit = matches!(
-            self.terminal_target,
-            TerminalTarget::RemoteOpenCode { .. }
-                | TerminalTarget::RemoteGrok { .. }
-                | TerminalTarget::RemoteClaude { .. }
-                | TerminalTarget::RemoteCodex { .. }
-        ) && self
-            .terminal
-            .as_ref()
-            .is_some_and(TerminalPane::exited_cleanly);
+        let clean_tui_exit = !self.is_outside_terminal()
+            && matches!(
+                self.terminal_target,
+                TerminalTarget::RemoteOpenCode { .. }
+                    | TerminalTarget::RemoteGrok { .. }
+                    | TerminalTarget::RemoteClaude { .. }
+                    | TerminalTarget::RemoteCodex { .. }
+            )
+            && self
+                .terminal
+                .as_ref()
+                .is_some_and(TerminalPane::exited_cleanly);
         // END remote-path
         let Some(remote) = self.remote.as_mut() else {
             return;
@@ -7939,6 +7993,8 @@ impl Workbench {
         self.teardown_tab_states();
         self.terminal_target = TerminalTarget::RemoteShell { authority };
         self.resume = None;
+        self.modes.leave_agent();
+        self.forget_server_chat();
         if let Some(remote) = self.remote.as_mut() {
             // Whichever answer told the tab, the terminal's child is a new one:
             // a reset can have discarded the `ShellStarted` that does this
@@ -7993,6 +8049,7 @@ impl Workbench {
     /// budget refills after `RECONNECT_REFILL` attached with the resnapshot
     /// applied, so a link that keeps dropping ends in the card.
     fn poll_reconnect(&mut self, now: Instant) {
+        let outside = self.is_outside_terminal();
         let Some(remote) = self.remote.as_mut() else {
             return;
         };
@@ -8000,7 +8057,9 @@ impl Workbench {
         if remote.closing {
             return;
         }
+        // In the chat the tab has no program that could have ended.
         let ended = lost.is_some()
+            && !(outside && self.terminal.is_none())
             && self.terminal.as_ref().is_none_or(|terminal| {
                 terminal.exit_status().is_some() || terminal.exit_banner_message().is_some()
             });
@@ -8272,6 +8331,14 @@ impl Workbench {
             if let Some(terminal) = self.terminal.as_mut() {
                 terminal.set_hidden(hidden);
                 let _ = terminal.pump(self.diag.log_mut());
+            } else if let Some(client) = self
+                .remote
+                .as_ref()
+                .and_then(|remote| remote.client.as_ref())
+            {
+                // What an ended program still said is for no terminal.
+                let mut transport = client.terminal_transport();
+                while transport.poll_output().is_some() {}
             }
         }
     }
@@ -15158,6 +15225,7 @@ mod tests {
                     None,
                     24,
                     80,
+                    false,
                 ),
                 None,
             )
@@ -15341,6 +15409,7 @@ mod tests {
                     None,
                     24,
                     80,
+                    false,
                 ),
                 None,
             )

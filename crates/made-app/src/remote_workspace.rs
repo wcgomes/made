@@ -3212,6 +3212,12 @@ impl RemoteWorkspace {
         Ok(())
     }
 
+    /// The session of the workspace is gone, and its next attachment opens
+    /// another one under `tab`.
+    pub fn renew_session(&mut self, tab: made_remote::protocol::TabCapability) {
+        self.identity.tab = tab;
+    }
+
     pub fn reattach(&mut self, epoch: u64) -> Result<(), ProtocolError> {
         if self.close_state != CloseState::Open
             || self.connection != ConnectionState::Disconnected

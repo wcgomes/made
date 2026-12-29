@@ -18,7 +18,7 @@
 use std::ffi::{OsStr, OsString};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
@@ -27,7 +27,7 @@ use eframe::egui;
 use made_chat::{
     Action, Activity, Branch, ChatError, Connection, Conversation, ConversationId, Event, Image,
     ImageSource, Open, OptionKind, Prompt, PromptId, QueuedState, Reason, TaskKind, TaskState,
-    ValueId, Wake,
+    ValueId, Wake, Waker,
 };
 use made_platform::{Clipboard, Platform};
 use made_remote::claude::SessionFolder;
@@ -39,8 +39,8 @@ use crate::chat_view::{ChatIntent, ChatView};
 use crate::diagnostics::{DiagnosticLog, LogLevel};
 use crate::folder_trust::{Coverage, Reach};
 use crate::integrations::{
-    contributed_environment, ChatDecl, ChatProcess, FollowKind, IntegrationRef, LaunchCtx,
-    PermissionScope, Presentation, SessionFolders, Slots, TabInit,
+    contributed_environment, ChatDecl, ChatProcess, FollowKind, IntegrationList, IntegrationRef,
+    LaunchCtx, PermissionScope, Presentation, SessionFolders, Slots, TabInit,
 };
 use crate::rendered_images::ImageService;
 use crate::sanitize::sanitize_display;
@@ -48,6 +48,7 @@ use crate::session_map::SessionActivity;
 use crate::tab_mode::{Claim, Ended, Key, NewBranch, TabMode, TabModes};
 use crate::terminal_view::TerminalPane;
 use crate::tui::{ResumeSession, TerminalTarget};
+use crate::wake::AppWake;
 
 /// Events of one frame; the rest comes in the next.
 const MAX_EVENTS: usize = 2_000;
@@ -69,15 +70,15 @@ const STOP_AGAIN: Duration = Duration::from_millis(400);
 
 /// A mode, and what a switch between both keeps.
 pub(crate) struct Modes {
-    shared: TabModes,
+    pub(super) shared: TabModes,
     mode: TabMode,
     /// The chat side. It stays, without a connection, while the terminal runs,
     /// for the text that the user has typed.
-    chat: Option<Box<Chat>>,
+    pub(super) chat: Option<Box<Chat>>,
     /// The terminal that ended, for as long as the chat has nothing to show.
     pub(super) still: Option<TerminalPane>,
     step: Option<Step>,
-    ask: Option<Ask>,
+    pub(super) ask: Option<Ask>,
     /// Why the terminal did not open after a switch.
     failure: Option<String>,
     /// Model, effort and permission mode that the chat had, for the program in
@@ -145,13 +146,13 @@ enum Step {
 }
 
 /// A question about the tab.
-enum Ask {
+pub(super) enum Ask {
     Trust { coverage: Coverage, then: Then },
 }
 
 /// What waits for the answer about a folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Then {
+pub(super) enum Then {
     Open,
     Send,
     Switch,
@@ -216,20 +217,20 @@ pub(crate) enum Content {
 }
 
 #[derive(Default)]
-struct Chat {
+pub(super) struct Chat {
     view: ChatView,
-    conversation: Conversation,
-    link: Link,
+    pub(super) conversation: Conversation,
+    pub(super) link: Link,
     /// The conversation to open; `None` begins one.
-    wanted: Option<String>,
+    pub(super) wanted: Option<String>,
     /// The agent has the conversation, so that it can be opened again.
     begun: bool,
     /// It is a branch that its agent makes with the first message.
-    unmade: bool,
+    pub(super) unmade: bool,
     /// Where the program runs.
-    folder: PathBuf,
+    pub(super) folder: PathBuf,
     /// For the next connection.
-    keep: Vec<(OptionKind, ValueId)>,
+    pub(super) keep: Vec<(OptionKind, ValueId)>,
     /// The user did not trust the folder of the messages that wait.
     declined: bool,
     followed: Option<(Option<String>, PathBuf)>,
@@ -247,10 +248,11 @@ struct Chat {
 }
 
 #[derive(Default)]
-enum Link {
+pub(super) enum Link {
     #[default]
     None,
-    /// An earlier process of the conversation is still ending.
+    /// An earlier process of the conversation is still ending, or the server
+    /// has to be asked first.
     Waiting,
     Open {
         connection: Box<dyn Connection>,
@@ -359,6 +361,55 @@ impl Chat {
     }
 }
 
+/// The agent of a tab with `target` and its chat, when it can have one.
+pub(super) fn chat_of(
+    integrations: IntegrationList,
+    target: TerminalTarget,
+) -> Option<(IntegrationRef, SessionProgram, ChatDecl)> {
+    let tui = match target {
+        TerminalTarget::Tui(tui) => tui,
+        // Named by its program: the server has it, not this computer.
+        _ => {
+            let agent = target.agent()?;
+            let mut all = integrations.iter();
+            *all.find(|entry| entry.session_program() == Some(agent))?
+        }
+    };
+    Some((tui, tui.session_program()?, tui.chat()?))
+}
+
+/// Whether the user means what the agent does at this moment, and not what it
+/// is to do next.
+fn needs_agent_now(intent: &ChatIntent) -> bool {
+    matches!(
+        intent,
+        ChatIntent::Stop
+            | ChatIntent::Answer { .. }
+            | ChatIntent::SetOption { .. }
+            | ChatIntent::StopTask(_)
+            | ChatIntent::SwitchServer { .. }
+            | ChatIntent::ReconnectServer(_)
+            | ChatIntent::TakeBack { .. }
+            | ChatIntent::TakeBackLast
+            | ChatIntent::Restore
+            | ChatIntent::Branch { .. }
+    )
+}
+
+/// What a connection wakes: the window, at the pace of text on screen for what
+/// is only that.
+pub(super) fn waker(wake: &AppWake, shown: &Arc<AtomicBool>) -> Waker {
+    let (wake, shown) = (wake.clone(), Arc::clone(shown));
+    Arc::new(move |why| match why {
+        Wake::Status => wake.wake(),
+        Wake::Content if shown.load(Ordering::Relaxed) => {
+            wake.wake_paced(crate::chat_view::TEXT_INTERVAL)
+        }
+        // A hidden tab takes it with its next frame.
+        Wake::Content => {}
+    })
+}
+
 /// Whether a value can stand after an option on a command line.
 fn is_plain_value(value: &ValueId) -> bool {
     let value = value.as_str();
@@ -392,6 +443,37 @@ impl Modes {
             stopping: None,
             branched: None,
         }
+    }
+
+    pub(super) fn mode(&self) -> TabMode {
+        self.mode
+    }
+
+    /// Model, effort and permission mode for the program in the terminal.
+    pub(super) fn carried(&self) -> impl Iterator<Item = &(OptionKind, ValueId)> {
+        self.carried.iter()
+    }
+
+    /// What the program in the terminal is told to go on with.
+    pub(super) fn unfinished(&self) -> Option<&str> {
+        self.unfinished.as_deref()
+    }
+
+    /// The terminal did not open after a switch.
+    pub(super) fn fail_terminal(&mut self, reason: String) {
+        self.opening = false;
+        self.carries = None;
+        self.step = None;
+        self.failure = Some(reason);
+    }
+
+    /// The tab cannot have the chat that it was to open with. What the user
+    /// chose for other tabs stays.
+    pub(super) fn open_in_terminal(&mut self) {
+        self.mode = TabMode::Terminal;
+        self.chat = None;
+        self.ask = None;
+        self.step = None;
     }
 
     /// The interface works behind the chat, and what it reports counts.
@@ -432,7 +514,7 @@ impl Modes {
 
 impl Workbench {
     /// Whether this tab shows its agent in the terminal or in the chat. A
-    /// shell and an SSH tab are always in terminal mode.
+    /// shell is always in terminal mode.
     pub fn mode(&self) -> TabMode {
         self.modes.mode
     }
@@ -443,15 +525,15 @@ impl Workbench {
     }
 
     /// The agent of this tab and its chat, when it can have one.
-    fn chat_entry(&self) -> Option<(IntegrationRef, SessionProgram, ChatDecl)> {
-        let TerminalTarget::Tui(tui) = self.terminal_target else {
-            return None;
-        };
-        Some((tui, tui.session_program()?, tui.chat()?))
+    pub(super) fn chat_entry(&self) -> Option<(IntegrationRef, SessionProgram, ChatDecl)> {
+        chat_of(self.integrations, self.terminal_target)
     }
 
     fn agent_label(&self) -> &'static str {
-        self.terminal_target.program_label()
+        let agent = self.chat_entry();
+        agent.map_or(self.terminal_target.program_label(), |(tui, ..)| {
+            tui.descriptor().label
+        })
     }
 
     /// The terminal does not run, so that nothing it or its channels said
@@ -500,7 +582,7 @@ impl Workbench {
 
     /// Take part in what the tabs of the window share.
     pub(crate) fn share_modes(&mut self, modes: &TabModes) {
-        self.modes.shared = modes.clone();
+        self.modes.shared = modes.on(self.remote_authority());
     }
 
     // ── Start ───────────────────────────────────────────────────────────────
@@ -553,8 +635,11 @@ impl Workbench {
     }
 
     /// Open the conversation again after its connection ended.
-    fn reopen_chat(&mut self) {
+    pub(super) fn reopen_chat(&mut self) {
         self.close_connection();
+        if self.chat_session_is_gone() {
+            self.begin_new_session();
+        }
         let Some((_, _, decl)) = self.chat_entry() else {
             return;
         };
@@ -573,6 +658,9 @@ impl Workbench {
 
     /// Where the agent runs: the folder of the tab, or of its session.
     fn chat_folder(&self) -> PathBuf {
+        if let Some(folder) = self.server_folder() {
+            return folder;
+        }
         let folder = self
             .plan
             .as_ref()
@@ -595,6 +683,9 @@ impl Workbench {
         let Some((tui, program, decl)) = self.chat_entry() else {
             return;
         };
+        if self.is_remote() {
+            return self.connect_server_chat(decl);
+        }
         let folder = match self.resume_folder() {
             Some(Ok(folder)) => {
                 self.terminal_cwd.clone_from(&folder);
@@ -655,16 +746,7 @@ impl Workbench {
             return self.fail_chat(ChatError::with_detail(Reason::NotStarted, detail));
         };
         let environment = self.chat_environment(tui, decl);
-        let wake = self.wake.clone();
-        let shown = Arc::clone(&self.terminal_shown);
-        let waker = Arc::new(move |why: Wake| match why {
-            Wake::Status => wake.wake(),
-            Wake::Content if shown.load(Ordering::Relaxed) => {
-                wake.wake_paced(crate::chat_view::TEXT_INTERVAL)
-            }
-            // A hidden tab takes it with its next frame.
-            Wake::Content => {}
-        });
+        let waker = waker(&self.wake, &self.terminal_shown);
         let Some(chat) = self.modes.chat.as_mut() else {
             return;
         };
@@ -697,7 +779,7 @@ impl Workbench {
         }
     }
 
-    fn fail_chat(&mut self, error: ChatError) {
+    pub(super) fn fail_chat(&mut self, error: ChatError) {
         self.note_chat_end(&error);
         if let Some(chat) = self.modes.chat.as_mut() {
             chat.fail(error);
@@ -742,6 +824,7 @@ impl Workbench {
         let active = self.take_chat_events(now);
         self.take_chat_changes();
         self.take_chat_files();
+        self.step_server_chat(now);
         self.step_modes(ctx, now);
         self.send_waiting_messages();
         self.forget_kept_name();
@@ -1081,6 +1164,9 @@ impl Workbench {
         if self.modes.behind {
             return state(true, None);
         }
+        if let Some(reason) = self.no_switch_on_server() {
+            return state(false, Some(reason));
+        }
         match self.switched_conversation() {
             Err(reason) => state(false, Some(reason)),
             Ok(_) if to == TabMode::Chat => {
@@ -1092,7 +1178,7 @@ impl Workbench {
 
     /// The conversation that a switch would open, `None` for a new one, or why
     /// there can be no switch.
-    fn switched_conversation(&self) -> Result<Option<String>, String> {
+    pub(super) fn switched_conversation(&self) -> Result<Option<String>, String> {
         let label = self.agent_label();
         let (_, program, _) = self.chat_entry().ok_or_else(String::new)?;
         let id = match self.modes.mode {
@@ -1147,7 +1233,14 @@ impl Workbench {
         };
         // The one that the tab was opened with is never given up.
         let own = self.resume.as_ref().map(|session| session.id.as_str());
-        Ok(session.filter(|id| own == Some(id.as_str()) || !(recorded.nothing)(id)))
+        let nothing = |id: &str| {
+            if self.is_remote() {
+                self.server_has_nothing_of(id)
+            } else {
+                (recorded.nothing)(id)
+            }
+        };
+        Ok(session.filter(|id| own == Some(id.as_str()) || !nothing(id)))
     }
 
     fn terminal_conversation(&self, program: SessionProgram) -> Result<Option<String>, String> {
@@ -1274,7 +1367,7 @@ impl Workbench {
     }
 
     /// What the interface behind the chat does.
-    fn activity_behind(&self) -> Option<SessionActivity> {
+    pub(super) fn activity_behind(&self) -> Option<SessionActivity> {
         let (tui, ..) = self.chat_entry()?;
         if !self.terminal.as_ref()?.is_running() {
             return None;
@@ -1430,16 +1523,20 @@ impl Workbench {
             return;
         }
         if self.modes.mode == TabMode::Terminal {
-            match self.modes.shared.untrusted(&self.chat_folder()) {
-                Ok(None) => {}
-                Ok(Some(coverage)) => {
+            if !self.knows_place(true) {
+                return;
+            }
+            match self.untrusted_folder(&self.chat_folder()) {
+                None => return,
+                Some(Ok(None)) => {}
+                Some(Ok(Some(coverage))) => {
                     self.modes.ask = Some(Ask::Trust {
                         coverage,
                         then: Then::Switch,
                     });
                     return;
                 }
-                Err(detail) => return self.set_notice(detail),
+                Some(Err(detail)) => return self.set_notice(detail),
             }
         }
         self.switch(true);
@@ -1460,7 +1557,11 @@ impl Workbench {
         let (Some(id), Some(_), Some(recorded)) = (session, decl.watch, decl.recorded) else {
             return false;
         };
-        let stored = (recorded.length)(&self.chat_folder(), id).is_some();
+        let stored = if self.is_remote() {
+            self.server_stores(id)
+        } else {
+            (recorded.length)(&self.chat_folder(), id).is_some()
+        };
         if !stored || !self.agent_works() {
             return false;
         }
@@ -1536,7 +1637,7 @@ impl Workbench {
 
     /// End this mode and open the other. `chosen` is false when the user only
     /// left a chat that did not open: later tabs open as before.
-    fn switch(&mut self, chosen: bool) {
+    pub(super) fn switch(&mut self, chosen: bool) {
         let to = self.modes.mode.other();
         self.modes.ask = None;
         if self.modes.behind {
@@ -1544,6 +1645,9 @@ impl Workbench {
                 self.remember_mode(to);
             }
             return self.show_what_is_behind();
+        }
+        if to == TabMode::Chat && !self.knows_place(chosen) {
+            return;
         }
         // It may have changed while a question was open.
         let session = match self.conversation_to_open() {
@@ -1609,6 +1713,9 @@ impl Workbench {
         permission: Arc<Mutex<Option<ValueId>>>,
     ) -> Option<Ended> {
         let (_, program, decl) = self.chat_entry()?;
+        if self.is_remote() {
+            return self.end_server_terminal(session, permission);
+        }
         let recorded = decl.recorded.zip(session.clone());
         let folder = self.chat_folder();
         let mut pane = self.terminal.take();
@@ -1645,13 +1752,13 @@ impl Workbench {
 
     /// Replace what the integrations keep of a terminal. The old states still
     /// have their channels open.
-    fn renew_tab_states(&mut self) -> Slots<Box<dyn crate::integrations::TabState>> {
+    pub(super) fn renew_tab_states(&mut self) -> Slots<Box<dyn crate::integrations::TabState>> {
         let fresh = Slots::from_list(self.integrations, |entry| {
             entry.new_tab_state(
                 self.terminal_target,
                 &TabInit {
                     paths: self.paths.as_ref(),
-                    remote: false,
+                    remote: self.remote.is_some(),
                 },
             )
         });
@@ -1786,7 +1893,7 @@ impl Workbench {
 
     /// Start the agent's interface on `session`, or on a new conversation.
     fn open_terminal(&mut self, session: Option<String>, now: Instant) {
-        let Some((_, program, _)) = self.chat_entry() else {
+        let Some((_, program, decl)) = self.chat_entry() else {
             return;
         };
         self.modes.still = None;
@@ -1799,9 +1906,13 @@ impl Workbench {
         self.terminal = None;
         self.terminal_error = None;
         drop(self.renew_tab_states());
-        self.start_integration();
-        self.start_terminal();
-        self.refresh_shell_capability();
+        if self.is_remote() {
+            self.start_server_terminal(decl);
+        } else {
+            self.start_integration();
+            self.start_terminal();
+            self.refresh_shell_capability();
+        }
         match self.terminal_error.clone() {
             Some(detail) => {
                 self.modes.step = None;
@@ -1817,12 +1928,14 @@ impl Workbench {
     /// Whether the new side has something to show.
     fn watch_arrival(&mut self, ctx: &egui::Context, now: Instant, since: Instant) {
         let arrived = match self.modes.mode {
+            // The start itself is on its way to the server.
+            TabMode::Terminal if self.server_program_starts() => false,
             TabMode::Terminal => {
                 let waited = now.saturating_duration_since(since);
-                let shows = self
-                    .terminal
-                    .as_ref()
-                    .is_none_or(|terminal| terminal.output_bytes() > 0 || !terminal.is_running());
+                let shows =
+                    self.terminal.as_ref().is_none_or(|terminal| {
+                        terminal.output_bytes() > 0 || !terminal.is_running()
+                    }) && !self.server_program_is_silent();
                 if !shows && waited < SILENT_START {
                     ctx.request_repaint_after(SILENT_START - waited);
                 }
@@ -1874,6 +1987,11 @@ impl Workbench {
         if self.works_behind() {
             self.modes.rests_since = None;
             self.show_behind(Activity::Working);
+            return;
+        }
+        if !self.hears_from_behind(now, REPORTS) {
+            self.modes.rests_since = None;
+            ctx.request_repaint_after(REPORTS);
             return;
         }
         let since = *self.modes.rests_since.get_or_insert(now);
@@ -2051,6 +2169,8 @@ impl Workbench {
     }
 
     fn ask_card(&self, ask: &Ask, label: &str) -> TabCard {
+        let Ask::Trust { coverage, .. } = ask;
+        let folder = sanitize_display(&coverage.shown.display().to_string(), 400);
         match ask {
             Ask::Trust { coverage, then } => TabCard {
                 title: match coverage.reach() {
@@ -2059,7 +2179,10 @@ impl Workbench {
                 }
                 .to_owned(),
                 lines: vec![
-                    sanitize_display(&coverage.shown.display().to_string(), 400),
+                    match self.is_remote() {
+                        true => format!("{} on {}", folder, self.server_name()),
+                        false => folder,
+                    },
                     match coverage.reach() {
                         Reach::Repository => "Your answer covers its linked worktrees too.",
                         Reach::Folder => {
@@ -2313,6 +2436,10 @@ impl Workbench {
             ChatIntent::FindFiles(query) => return self.find_chat_files(query),
             _ => {}
         }
+        // It would reach the agent later than the user means it.
+        if self.chat_away().is_some() && needs_agent_now(&intent) {
+            return self.set_notice(self.chat_away().unwrap_or_default());
+        }
         let Some(chat) = self.modes.chat.as_mut() else {
             return;
         };
@@ -2419,8 +2546,11 @@ impl Workbench {
         };
         let folder = chat.conversation.directory();
         let folder = folder.map_or(chat.folder.as_path(), |folder| folder.as_path());
-        match self.modes.shared.untrusted(folder) {
-            Ok(Some(coverage)) => {
+        let folder = folder.to_path_buf();
+        match self.untrusted_folder(&folder) {
+            // The message goes with the answer of the server.
+            None => false,
+            Some(Ok(Some(coverage))) => {
                 self.modes.ask = Some(Ask::Trust {
                     coverage,
                     then: Then::Send,
@@ -2428,12 +2558,12 @@ impl Workbench {
                 false
             }
             // Nothing can start in a folder that is gone.
-            Ok(None) | Err(_) => true,
+            Some(Ok(None) | Err(_)) => true,
         }
     }
 
     /// Where the names of files in the conversation start.
-    fn chat_directory(&self) -> Option<&Path> {
+    pub(super) fn chat_directory(&self) -> Option<&Path> {
         let chat = self.modes.chat.as_ref()?;
         let folder = chat.conversation.directory();
         Some(folder.map_or(chat.folder.as_path(), |folder| folder.as_path()))
@@ -2780,6 +2910,8 @@ impl Workbench {
     /// End the chat with its tab: the connection closes on a thread of its
     /// own, and the content leaves memory now.
     pub(super) fn shut_chat(&mut self) {
+        // The server ends the agent with the tab.
+        self.forget_server_chat();
         self.close_connection();
         self.modes.chat = None;
         self.modes.still = None;

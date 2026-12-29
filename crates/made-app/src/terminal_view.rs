@@ -1590,6 +1590,7 @@ impl TerminalPane {
         self.pending_input.clear();
         self.input_notice = None;
         self.still = true;
+        self.remote_transport = None;
         self.pty.take()
     }
 
