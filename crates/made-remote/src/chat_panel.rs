@@ -23,6 +23,10 @@ const CONFIRM_AFTER: u64 = 64;
 const CONFIRM_WITHIN: Duration = Duration::from_millis(100);
 /// How long the end of a connection may take beyond its limit.
 const CLOSE_GRACE: Duration = Duration::from_secs(3);
+/// Bytes of events that the window has not taken. Beyond the first a hidden
+/// tab takes them too; beyond the second the server sends without an end.
+const TAKE_NOW: usize = 16 * 1024 * 1024;
+const MAX_WAITING: usize = 64 * 1024 * 1024;
 
 /// The chat side of one SSH tab.
 pub struct ChatPanel {
@@ -48,8 +52,6 @@ struct State {
     closing: Vec<(u64, Duration)>,
     asked: HashMap<u64, (Question, Sender<Answer>)>,
     questions: u64,
-    /// See [`ChatPanel::take_behind`].
-    behind: bool,
     /// The tab is gone.
     ended: bool,
 }
@@ -65,6 +67,13 @@ struct Current {
     outlet: Outlet,
     waker: Waker,
     seen: u64,
+    /// The sizes of the events that the window has not taken.
+    waiting: VecDeque<usize>,
+    waiting_bytes: usize,
+    /// More happened than the server keeps.
+    behind: bool,
+    /// The agent worked since the conversation opened.
+    worked: bool,
     /// The actions that the server has not confirmed.
     actions: VecDeque<(u64, Arc<Packed>)>,
     numbered: u64,
@@ -112,7 +121,6 @@ impl ChatPanel {
     pub fn open(&self, spec: Spec, events: Sender<Event>, waker: Waker) -> Box<dyn Connection> {
         let mut state = self.inner.state();
         state.generation += 1;
-        state.behind = false;
         let generation = state.generation;
         state.current = Some(Current {
             generation,
@@ -123,6 +131,10 @@ impl ChatPanel {
             outlet: Outlet::new(events, Arc::clone(&waker)),
             waker,
             seen: 0,
+            waiting: VecDeque::new(),
+            waiting_bytes: 0,
+            behind: false,
+            worked: false,
             actions: VecDeque::new(),
             numbered: 0,
             sent: 0,
@@ -147,10 +159,17 @@ impl ChatPanel {
         Asker(Arc::downgrade(&self.inner))
     }
 
-    /// Whether the last connection ended because more had happened than the
-    /// server keeps. Told once; the conversation is to be opened again.
-    pub fn take_behind(&self) -> bool {
-        std::mem::take(&mut self.inner.state().behind)
+    /// Whether a part of the conversation is missing, because more happened
+    /// than the server keeps. It is to be opened again when the agent rests.
+    /// One that was too large while it only opened would be so again, so that
+    /// does not count before the agent has worked.
+    pub fn is_behind(&self) -> bool {
+        let state = self.inner.state();
+        let current = state.current.as_ref();
+        current.is_some_and(|current| {
+            // What the window has not taken could tell of new work.
+            current.behind && current.worked && current.waiting.is_empty()
+        })
     }
 
     /// The session on the server is gone, and the agent with it.
@@ -380,7 +399,9 @@ impl Inner {
     ) -> bool {
         // Read before the window has to wait for it.
         let mut event = None;
+        let mut size = 0;
         if let ToPanel::Event { content, .. } = &message {
+            size = content.size();
             event = arriving.finish::<Event>(content, data);
             if event.is_none() {
                 return false;
@@ -432,7 +453,10 @@ impl Inner {
                 }
             }
             ToPanel::Event {
-                generation, number, ..
+                generation,
+                number,
+                after,
+                ..
             } => {
                 let (Some(event), Some(current)) = (event, state.current(generation)) else {
                     // Of a connection that the user closed.
@@ -441,11 +465,17 @@ impl Inner {
                 if number <= current.seen {
                     return true;
                 }
-                if number != current.seen + 1 {
+                if after != current.seen || current.waiting_bytes > MAX_WAITING {
                     return false;
                 }
                 current.seen = number;
+                current.worked |= matches!(event, Event::Activity(Activity::Working));
+                current.waiting.push_back(size);
+                current.waiting_bytes += size;
                 current.outlet.send(event);
+                if current.waiting_bytes > TAKE_NOW {
+                    (current.waker)(Why::Status);
+                }
             }
             ToPanel::Taken { generation, number } => {
                 if let Some(current) = state.current(generation) {
@@ -453,11 +483,8 @@ impl Inner {
                 }
             }
             ToPanel::Behind { generation } => {
-                if state.current(generation).is_some() {
-                    state.behind = true;
-                    if let Some(current) = &state.current {
-                        current.end();
-                    }
+                if let Some(current) = state.current(generation) {
+                    current.behind = true;
                 }
             }
             ToPanel::Closed { generation } => {
@@ -528,6 +555,15 @@ impl Connection for RemoteConnection {
         state
             .current(self.generation)
             .is_some_and(|current| current.outlives)
+    }
+
+    fn took(&self, events: usize) {
+        let mut state = self.inner.state();
+        if let Some(current) = state.current(self.generation) {
+            let count = events.min(current.waiting.len());
+            let taken: usize = current.waiting.drain(..count).sum();
+            current.waiting_bytes -= taken;
+        }
     }
 
     /// Without a connection to the server it waits for one, or for the end of

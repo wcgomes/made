@@ -382,7 +382,7 @@ fn what_the_agent_refuses_comes_back_to_where_the_user_can_act() {
 }
 
 #[test]
-fn more_than_is_kept_opens_the_conversation_again() {
+fn one_large_event_is_kept_whole() {
     let mut tab = Tab::new(FakeAgent::silent());
     tab.connect();
     let mut chat = tab.open();
@@ -408,27 +408,10 @@ fn more_than_is_kept_opens_the_conversation_again() {
     tab.agent.say(long("small".to_owned(), 1));
     tab.connect();
     chat.until("both", |chat| chat.items(None).len() == 2);
-    assert!(!tab.panel.take_behind());
-
-    tab.lose_connection();
-    for index in 0..12 {
-        tab.agent.say(long(index.to_string(), 4 * 1024 * 1024));
-    }
-    std::thread::sleep(Duration::from_millis(500));
-    tab.connect();
-    chat.until("the end", |chat| {
-        matches!(chat.activity(), Activity::Ended(_))
+    let whole = chat.conversation.items(None).iter().all(|item| {
+        matches!(&item.kind, ItemKind::User(user) if user.images[0].source != ImageSource::Missing)
     });
-    assert!(tab.panel.take_behind() && !tab.panel.take_behind());
-    // The window opens it again, and the earlier agent has ended before.
-    chat.connection.close(Duration::from_secs(1));
-    let (sender, events) = mpsc::channel();
-    let connection = tab.panel.open(tab.spec(), sender, Arc::new(|_| {}));
-    wait("another agent", || tab.agent.opened().len() == 2);
-    tab.agent.say(Event::Title("again".into()));
-    let event = events.recv_timeout(Duration::from_secs(10)).unwrap();
-    assert!(matches!(event, Event::Title(_)));
-    drop(connection);
+    assert!(whole && !tab.panel.is_behind());
 }
 
 #[test]
@@ -621,6 +604,7 @@ fn an_event_out_of_order_ends_the_channel() {
         let message = ToPanel::Event {
             generation: 1,
             number,
+            after: number - 1,
             content: serde_json::from_value(content).unwrap(),
         };
         theirs.send_data(&message, &[text.as_bytes()])

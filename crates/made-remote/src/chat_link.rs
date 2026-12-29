@@ -80,7 +80,8 @@ pub enum ToPanel {
         taken: u64,
     },
     /// The agent was started, or reached. Whether it goes on working after the
-    /// connection is closed.
+    /// connection is closed, which some agents know only later: it is told
+    /// again when that changes and on each new channel.
     Opened {
         generation: u64,
         outlives: bool,
@@ -89,6 +90,9 @@ pub enum ToPanel {
     Event {
         generation: u64,
         number: u64,
+        /// The number of the one before it. It is lower by more than one after
+        /// events that are not kept any more.
+        after: u64,
         content: Content,
     },
     /// The actions up to this one are with the agent, or were refused with an
@@ -97,8 +101,9 @@ pub enum ToPanel {
         generation: u64,
         number: u64,
     },
-    /// More happened while the desktop was away than is kept: the conversation
-    /// has to be opened again.
+    /// More happened while the desktop was away than is kept, and a part of the
+    /// conversation is missing. The agent goes on, so the conversation is
+    /// opened again only when it is at rest.
     Behind {
         generation: u64,
     },
@@ -351,6 +356,21 @@ impl Packed {
         (content, self.text)
     }
 
+    pub(crate) fn image_size(&self) -> usize {
+        self.images.iter().map(|image| image.len()).sum()
+    }
+
+    /// The same without the bytes of its images, which are then missing.
+    pub(crate) fn without_images<T: Travels>(&self) -> Option<Self> {
+        let mut value: T = serde_json::from_slice(&self.text).ok()?;
+        for image in value.images() {
+            if matches!(image.source, ImageSource::Data { .. }) {
+                image.source = ImageSource::Missing;
+            }
+        }
+        Some(Self::new(value))
+    }
+
     pub(crate) fn size(&self) -> usize {
         self.text.len() + self.images.iter().map(|image| image.len()).sum::<usize>()
     }
@@ -466,6 +486,7 @@ mod tests {
                 packed.send(&host, &ToPanel::Part, |content| ToPanel::Event {
                     generation: 1,
                     number: 1,
+                    after: 0,
                     content
                 })
             );
