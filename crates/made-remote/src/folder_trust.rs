@@ -8,13 +8,18 @@
 //! Every comparison is between resolved paths. What a folder says of itself is
 //! never believed alone: a worktree belongs to a repository when each names
 //! the other.
+//!
+//! It is here because a folder is looked at where it is: for an SSH tab the
+//! companion does it, and the desktop compares the answer with what the user
+//! said about that server.
 
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// What an answer about a folder covers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reach {
     /// The repository whose git folder this is, with its linked worktrees.
     Repository,
@@ -25,7 +30,7 @@ pub enum Reach {
 }
 
 impl Reach {
-    pub(crate) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Repository => "repository",
             Self::Folder => "folder",
@@ -34,7 +39,7 @@ impl Reach {
     }
 
     /// The reach of a stored answer.
-    pub(crate) fn from_name(name: &str) -> Option<Self> {
+    pub fn from_name(name: &str) -> Option<Self> {
         [Self::Repository, Self::Folder]
             .into_iter()
             .find(|reach| reach.name() == name)
@@ -42,7 +47,7 @@ impl Reach {
 }
 
 /// A folder that the user trusts.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustedFolder {
     /// The git folder of a repository, otherwise the folder; resolved.
     pub path: PathBuf,
@@ -50,11 +55,11 @@ pub struct TrustedFolder {
 }
 
 /// What an answer about a folder would cover, before it is given.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Coverage {
     /// The folder that the question names.
     pub shown: PathBuf,
-    pub(crate) answer: TrustedFolder,
+    pub answer: TrustedFolder,
 }
 
 impl Coverage {
@@ -117,7 +122,7 @@ impl Coverage {
         }
     }
 
-    pub(crate) fn is_covered(&self, trusted: &[TrustedFolder]) -> bool {
+    pub fn is_covered(&self, trusted: &[TrustedFolder]) -> bool {
         trusted.iter().any(|trusted| self.is_covered_by(trusted))
     }
 }
