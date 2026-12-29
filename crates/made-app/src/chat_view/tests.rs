@@ -638,3 +638,21 @@ fn finish(&mut self) -> Option<Block> {
 | one block | 14 ms | 3 ms |
 
 See [the parser](src/parser.rs#L42) for the rest.";
+
+#[test]
+fn a_task_that_is_open_is_not_opened_again() {
+    let mut bench = Bench::with(vec![user("u1", "go")]);
+    let mut intents = Vec::new();
+    for task in ["one", "one", "two", "two", "one"] {
+        bench.view.open_task(task.into(), &mut intents);
+    }
+    let opened: Vec<_> = bench
+        .view
+        .tasks
+        .iter()
+        .map(|open| open.id.as_str())
+        .collect();
+    assert_eq!(opened, ["one"]);
+    // Each was opened once, and "two" was left on the way back.
+    assert_eq!(intents.len(), 3);
+}

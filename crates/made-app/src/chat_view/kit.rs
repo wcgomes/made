@@ -232,18 +232,31 @@ pub(super) fn progress(ui: &Ui, rect: Rect, done: usize, running: bool, all: usi
     }
 }
 
-/// The dot of what is at work. It pulses unless motion is off.
-pub(super) fn pulse(ui: &Ui, center: Pos2, color: Color32) {
+/// How bright the mark of what is at work is now, from 0 to 1. It stands still
+/// when motion is off.
+fn beat(ui: &Ui) -> f32 {
+    if super::motion(ui.ctx()) {
+        f32::from(crate::ui::busy_dot_color(ui).a()) / 255.0
+    } else {
+        1.0
+    }
+}
+
+/// The icon of what is at work.
+pub(super) fn pulsing_icon(ui: &Ui, center: Pos2, icon: LineIcon, color: Color32) {
     // One that nobody sees asks for no frames.
+    if ui.clip_rect().contains(center) {
+        let color = color.gamma_multiply(0.35 + 0.65 * beat(ui));
+        paint_line_icon(ui.painter(), center, 16.0, icon, color);
+    }
+}
+
+/// The dot of what is at work, where no icon tells what it does.
+pub(super) fn pulse(ui: &Ui, center: Pos2, color: Color32) {
     if !ui.clip_rect().contains(center) {
         return;
     }
-    let share = if super::motion(ui.ctx()) {
-        let busy = crate::ui::busy_dot_color(ui);
-        f32::from(busy.a()) / 255.0
-    } else {
-        1.0
-    };
+    let share = beat(ui);
     let halo = color.gamma_multiply(0.18 * share);
     ui.painter().circle_filled(center, 6.5, halo);
     ui.painter()

@@ -1613,7 +1613,7 @@ impl Line<'_> {
             let color = theme::TEXT_TERTIARY;
             paint_line_icon(ui.painter(), mark, 16.0, self.head.words.icon, color);
         } else if self.head.state == ItemState::Running {
-            kit::pulse(ui, mark, busy);
+            kit::pulsing_icon(ui, mark, self.head.words.icon, busy);
         } else {
             paint_state(ui, mark, self.head.state);
         }

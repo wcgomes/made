@@ -464,11 +464,7 @@ impl ChatView {
         }
         self.grant(wish, now, &mut intents);
         if let Some(task) = follow {
-            intents.push(ChatIntent::FollowTask {
-                task: task.clone(),
-                open: true,
-            });
-            self.tasks.push(OpenTask::new(task));
+            self.open_task(task, &mut intents);
             ui.ctx().request_repaint();
         }
         if intents
@@ -483,6 +479,22 @@ impl ChatView {
             ui.ctx().request_repaint();
         }
         intents
+    }
+
+    /// Shows a subagent or a command over what is shown now. One that is open
+    /// already comes to the front instead.
+    fn open_task(&mut self, task: TaskId, intents: &mut Vec<ChatIntent>) {
+        if let Some(at) = self.tasks.iter().position(|open| open.id == task) {
+            while self.tasks.len() > at + 1 {
+                self.go_back(intents);
+            }
+            return;
+        }
+        intents.push(ChatIntent::FollowTask {
+            task: task.clone(),
+            open: true,
+        });
+        self.tasks.push(OpenTask::new(task));
     }
 
     /// Does what the user wants from the panel of artifacts.
@@ -501,11 +513,7 @@ impl ChatView {
                 self.go_back(intents);
             }
             if let Some(task) = task {
-                intents.push(ChatIntent::FollowTask {
-                    task: task.clone(),
-                    open: true,
-                });
-                self.tasks.push(OpenTask::new(task));
+                self.open_task(task, intents);
             }
         }
         let thread = match self.tasks.last_mut() {
