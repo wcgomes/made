@@ -12,6 +12,8 @@ pub const MAX_PATH_BYTES: usize = 4096;
 pub const MAX_UPLOAD_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_PREVIEW_BYTES: u64 = made_explorer::preview::PREVIEW_SIZE_LIMIT;
 pub const MAX_IN_FLIGHT: usize = 16;
+/// Most conversations of the chat named in a read of the sessions.
+pub const MAX_SESSION_CHATS: usize = 500;
 pub const MAX_QUEUED_CHUNKS: usize = 256;
 pub const MAX_LIST_BATCH: usize = 128;
 pub const MAX_DIRECTORY_ENTRIES: usize = made_explorer::tree::MAX_DIR_ENTRIES;
@@ -436,6 +438,12 @@ pub struct Capabilities {
     /// of them without it.
     #[serde(default)]
     pub git_history: bool,
+    /// The form of the chat's channel that the supervisor has
+    /// (`crate::chat_link::VERSION`), 0 for none. Additive within major 1, like
+    /// the others. A client sends `ChatLink` and an `Open` for the chat only
+    /// when it has the same one.
+    #[serde(default)]
+    pub chat: u32,
 }
 impl Capabilities {
     /// A helper that claims nothing: a literal built on this names only what
@@ -464,6 +472,7 @@ impl Capabilities {
             link_resolve: false,
             sync: false,
             git_history: false,
+            chat: 0,
         }
     }
 }
@@ -1009,6 +1018,10 @@ pub enum Operation {
         resume: Option<SessionResume>,
         rows: u16,
         cols: u16,
+        /// The tab opens in the chat: nothing is started in its terminal.
+        /// Omitted from the wire when false, like `resume`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        chat: bool,
     },
     Attach {
         rows: u16,
@@ -1200,6 +1213,11 @@ pub enum Operation {
     /// direction: how many bytes the sender took, and the next ones. No reply.
     /// The client begins; the server's pieces ride the attach id.
     BrowserLink {
+        credit: u32,
+        data: Chunk,
+    },
+    /// The same for the channel of the chat (`crate::chat_link`).
+    ChatLink {
         credit: u32,
         data: Chunk,
     },
@@ -2061,6 +2079,7 @@ impl WireEnvelope {
             | TerminalResize { .. }
             | StartShell { .. }
             | BrowserLink { .. }
+            | ChatLink { .. }
             | UploadBegin { .. }
             | UploadChunk { .. }
             | UploadCommit { .. }
@@ -2823,6 +2842,11 @@ pub enum BrowseOperation {
     /// Read the recent sessions of `programs` for this server's user.
     BrowseSessions {
         programs: Vec<SessionProgram>,
+        /// Those begun in Made's chat on this server, for a program that
+        /// records them like runs without an interface. Only a server whose
+        /// companion has the chat has any.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        chats: Vec<crate::sessions::Conversation>,
     },
     /// Ask which sessions of `program` are active for this server's user.
     BrowseActiveSessions {
@@ -2898,8 +2922,12 @@ impl BrowseOperation {
             {
                 return Err(ProtocolError::Limit);
             }
-            Self::BrowseSessions { programs }
+            Self::BrowseSessions { programs, chats }
                 if programs.is_empty()
+                    || chats.len() > MAX_SESSION_CHATS
+                    || !chats
+                        .iter()
+                        .all(|(_, id)| crate::sessions::valid_session_id(id))
                     || programs.len() > 5
                     || (1..programs.len()).any(|i| programs[..i].contains(&programs[i])) =>
             {

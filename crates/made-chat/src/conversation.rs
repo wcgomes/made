@@ -349,10 +349,10 @@ impl Conversation {
 /// it is allowed now; the caller gives the action to
 /// [`Conversation::dispatch`].
 impl Conversation {
-    /// Gives an action to the connection. When it does not get there, the
-    /// message, request or option returns to where the user can act on it.
-    pub fn dispatch(&mut self, connection: &dyn Connection, action: Action) -> Change {
-        let refused: Option<Box<dyn FnOnce(ChatError) -> Event>> = match &action {
+    /// What a connection reports when the action did not reach the agent, for
+    /// one that learns it only after [`Connection::send`].
+    pub fn refusal(&self, action: &Action) -> Option<Box<dyn FnOnce(ChatError) -> Event>> {
+        match action {
             Action::Prompt { id, .. } | Action::PromptTask { id, .. } => {
                 let prompt = *id;
                 Some(Box::new(move |error| Event::PromptRefused {
@@ -417,7 +417,13 @@ impl Conversation {
             Action::Stop | Action::StopTask(_) | Action::Follow { .. } | Action::ListServers => {
                 None
             }
-        };
+        }
+    }
+
+    /// Gives an action to the connection. When it does not get there, the
+    /// message, request or option returns to where the user can act on it.
+    pub fn dispatch(&mut self, connection: &dyn Connection, action: Action) -> Change {
+        let refused = self.refusal(&action);
         if let Action::Prompt { id, prompt } | Action::PromptTask { id, prompt, .. } = &action {
             // The last gate before the model: a command of the agent's own
             // interface is not a message.

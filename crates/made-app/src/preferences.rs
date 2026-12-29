@@ -12,15 +12,17 @@
 //! reported once through [`UpdatePreference::diagnostic`]. A write keeps every
 //! other value of the file, also those that this version does not know.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use made_chat::BranchOf;
+use made_remote::protocol::AuthorityId;
 use made_remote::sessions::Conversation;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::folder_trust::{Reach, TrustedFolder};
-use crate::tab_mode::TabMode;
+use crate::tab_mode::{Host, TabMode};
 
 /// File name inside the private app-data directory.
 pub const PREFERENCES_FILE: &str = "preferences.json";
@@ -34,7 +36,13 @@ const SCHEMA: &str = "schema";
 const AUTOMATIC_CHECKS: &str = "automatic_update_checks";
 const TAB_MODE: &str = "agent_tab_mode";
 const TRUSTED: &str = "chat_trusted_folders";
+/// Apart from those of this computer, which an earlier version of Made reads.
+const TRUSTED_THERE: &str = "chat_trusted_folders_on_servers";
+const SERVER: &str = "server";
 const CHATS: &str = "chat_conversations";
+const CHATS_THERE: &str = "chat_conversations_on_servers";
+/// Most conversations kept of all servers.
+const MAX_CHATS_THERE: usize = 500;
 /// Most conversations kept, the latest: five times what the list shows.
 const MAX_CHATS: usize = 1000;
 const BRANCHES: &str = "chat_branches";
@@ -43,9 +51,19 @@ const MAX_BRANCHES: usize = 200;
 /// Where a branch comes from, for an agent that makes it only when it opens.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct StoredBranch {
+    /// Where it is, unless on this computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    server: Host,
     branch: Conversation,
     original: String,
     until: Option<String>,
+}
+
+/// A conversation on a server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StoredThere {
+    server: AuthorityId,
+    conversation: Conversation,
 }
 
 /// The loaded update preference.
@@ -61,6 +79,20 @@ pub struct UpdatePreference {
 #[derive(Debug, Clone)]
 pub struct PreferenceStore {
     directory: PathBuf,
+}
+
+/// What an entry of the trusted folders says. The path of a server is not one
+/// of this computer's form.
+fn trusted_entry(entry: &Value, there: bool) -> Option<(Host, TrustedFolder)> {
+    let path = PathBuf::from(entry.get("path")?.as_str()?);
+    let reach = Reach::from_name(entry.get("covers")?.as_str()?)?;
+    let (host, whole) = if there {
+        let server = serde_json::from_value(entry.get(SERVER)?.clone()).ok()?;
+        (Some(server), path.has_root())
+    } else {
+        (None, path.is_absolute())
+    };
+    whole.then_some((host, TrustedFolder { path, reach }))
 }
 
 impl PreferenceStore {
@@ -128,33 +160,53 @@ impl PreferenceStore {
         .map_err(|()| "the chosen mode could not be saved".to_owned())
     }
 
-    /// The folders that the user trusts in the chat. An entry that cannot be
-    /// read is left out, so that its folder is asked about again.
+    /// The folders that the user trusts in the chat on this computer. An entry
+    /// that cannot be read is left out, so that its folder is asked about again.
     pub fn trusted_folders(&self) -> Vec<TrustedFolder> {
-        let Ok(Some(document)) = self.read(PREFERENCES_FILE) else {
-            return Vec::new();
-        };
-        let Some(entries) = document.get(TRUSTED).and_then(Value::as_array) else {
-            return Vec::new();
-        };
-        entries
-            .iter()
-            .filter_map(|entry| {
-                let path = PathBuf::from(entry.get("path")?.as_str()?);
-                let reach = Reach::from_name(entry.get("covers")?.as_str()?)?;
-                path.is_absolute().then_some(TrustedFolder { path, reach })
-            })
-            .collect()
+        self.trusted_by_host().remove(&None).unwrap_or_default()
     }
 
-    /// Add a folder that the user trusts in the chat.
+    /// The same of every computer.
+    pub(crate) fn trusted_by_host(&self) -> HashMap<Host, Vec<TrustedFolder>> {
+        let mut trusted: HashMap<Host, Vec<TrustedFolder>> = HashMap::new();
+        let Ok(Some(document)) = self.read(PREFERENCES_FILE) else {
+            return trusted;
+        };
+        for list in [TRUSTED, TRUSTED_THERE] {
+            let entries = document.get(list).and_then(Value::as_array);
+            for entry in entries.into_iter().flatten() {
+                if let Some((host, folder)) = trusted_entry(entry, list == TRUSTED_THERE) {
+                    trusted.entry(host).or_default().push(folder);
+                }
+            }
+        }
+        trusted
+    }
+
+    /// Add a folder of this computer that the user trusts in the chat.
     pub fn add_trusted_folder(&self, folder: &TrustedFolder) -> Result<(), String> {
+        self.add_trusted_folder_of(None, folder)
+    }
+
+    pub(crate) fn add_trusted_folder_of(
+        &self,
+        host: Host,
+        folder: &TrustedFolder,
+    ) -> Result<(), String> {
         const FAILED: &str = "the trusted folder could not be saved";
         let path = folder.path.to_str().ok_or_else(|| FAILED.to_owned())?;
-        let entry = serde_json::json!({ "path": path, "covers": folder.reach.name() });
+        let mut entry = serde_json::json!({ "path": path, "covers": folder.reach.name() });
+        let list = match host {
+            None => TRUSTED,
+            Some(server) => {
+                let server = serde_json::to_value(server).map_err(|_| FAILED.to_owned())?;
+                entry[SERVER] = server;
+                TRUSTED_THERE
+            }
+        };
         self.change(PREFERENCES_FILE, |document| {
             let entries = document
-                .entry(TRUSTED)
+                .entry(list)
                 .or_insert_with(|| Value::Array(Vec::new()));
             if !entries.is_array() {
                 *entries = Value::Array(Vec::new());
@@ -171,34 +223,48 @@ impl PreferenceStore {
     /// The conversations begun in the chat that the session list has to be
     /// told about. An entry that cannot be read is left out.
     pub fn chat_conversations(&self) -> Vec<Conversation> {
-        let Ok(Some(document)) = self.read(CONVERSATIONS_FILE) else {
-            return Vec::new();
-        };
-        let entries = document.get(CHATS).and_then(Value::as_array);
-        let entries = entries.into_iter().flatten();
-        entries
-            .filter_map(|entry| serde_json::from_value(entry.clone()).ok())
-            .collect()
+        self.entries(CHATS)
     }
 
-    /// Add a conversation begun in the chat.
+    pub(crate) fn chat_conversations_of(&self, host: Host) -> Vec<Conversation> {
+        let Some(server) = host else {
+            return self.chat_conversations();
+        };
+        let mut kept: Vec<StoredThere> = self.entries(CHATS_THERE);
+        kept.retain(|known| known.server == server);
+        kept.into_iter().map(|known| known.conversation).collect()
+    }
+
+    /// Add a conversation of this computer begun in the chat.
     pub fn add_chat_conversation(&self, conversation: &Conversation) -> Result<(), String> {
-        const FAILED: &str = "the identifier of the conversation could not be saved";
-        let mut kept = self.chat_conversations();
-        kept.retain(|known| known != conversation);
-        kept.push(conversation.clone());
-        kept.drain(..kept.len().saturating_sub(MAX_CHATS));
-        let kept = serde_json::to_value(kept).map_err(|_| FAILED.to_owned())?;
-        self.change(CONVERSATIONS_FILE, |document| {
-            document.insert(CHATS.to_owned(), kept);
-        })
-        .map_err(|()| FAILED.to_owned())
+        self.add_chat_conversation_of(None, conversation)
+    }
+
+    pub(crate) fn add_chat_conversation_of(
+        &self,
+        host: Host,
+        conversation: &Conversation,
+    ) -> Result<(), String> {
+        let conversation = conversation.clone();
+        let added = match host {
+            None => self.add_entry(CHATS, conversation, MAX_CHATS, |a, b| a == b),
+            Some(server) => {
+                let there = StoredThere {
+                    server,
+                    conversation,
+                };
+                self.add_entry(CHATS_THERE, there, MAX_CHATS_THERE, |a, b| a == b)
+            }
+        };
+        added.map_err(|()| "the identifier of the conversation could not be saved".to_owned())
     }
 
     /// The original of each branch that was opened in a tab, latest last.
-    pub(crate) fn chat_branches(&self) -> Vec<(Conversation, BranchOf)> {
-        self.stored_branches()
+    pub(crate) fn chat_branches(&self, host: Host) -> Vec<(Conversation, BranchOf)> {
+        let stored: Vec<StoredBranch> = self.entries(BRANCHES);
+        stored
             .into_iter()
+            .filter(|stored| stored.server == host)
             .map(|stored| {
                 let of = BranchOf {
                     conversation: stored.original.into(),
@@ -211,37 +277,55 @@ impl PreferenceStore {
             .collect()
     }
 
-    fn stored_branches(&self) -> Vec<StoredBranch> {
+    /// Keep where `branch` comes from.
+    pub(crate) fn add_chat_branch(
+        &self,
+        host: Host,
+        branch: &Conversation,
+        of: &BranchOf,
+    ) -> Result<(), String> {
+        let stored = StoredBranch {
+            server: host,
+            branch: branch.clone(),
+            original: of.conversation.as_str().to_owned(),
+            until: of.until.as_ref().map(|until| until.to_string()),
+        };
+        let same =
+            |a: &StoredBranch, b: &StoredBranch| a.server == b.server && a.branch == b.branch;
+        self.add_entry(BRANCHES, stored, MAX_BRANCHES, same)
+            .map_err(|()| "the origin of the branch could not be saved".to_owned())
+    }
+
+    /// What `list` of the conversations holds. An entry that cannot be read is
+    /// left out.
+    fn entries<T: serde::de::DeserializeOwned>(&self, list: &str) -> Vec<T> {
         let Ok(Some(document)) = self.read(CONVERSATIONS_FILE) else {
             return Vec::new();
         };
-        let entries = document.get(BRANCHES).and_then(Value::as_array);
+        let entries = document.get(list).and_then(Value::as_array);
         let entries = entries.into_iter().flatten();
         entries
             .filter_map(|entry| serde_json::from_value(entry.clone()).ok())
             .collect()
     }
 
-    /// Keep where `branch` comes from.
-    pub(crate) fn add_chat_branch(
+    /// Put `entry` at the end of `list` in the place of the `same` one, and
+    /// keep the last `most`.
+    fn add_entry<T: Serialize + serde::de::DeserializeOwned>(
         &self,
-        branch: &Conversation,
-        of: &BranchOf,
-    ) -> Result<(), String> {
-        const FAILED: &str = "the origin of the branch could not be saved";
-        let mut kept = self.stored_branches();
-        kept.retain(|known| known.branch != *branch);
-        kept.push(StoredBranch {
-            branch: branch.clone(),
-            original: of.conversation.as_str().to_owned(),
-            until: of.until.as_ref().map(|until| until.to_string()),
-        });
-        kept.drain(..kept.len().saturating_sub(MAX_BRANCHES));
-        let kept = serde_json::to_value(kept).map_err(|_| FAILED.to_owned())?;
+        list: &str,
+        entry: T,
+        most: usize,
+        same: fn(&T, &T) -> bool,
+    ) -> Result<(), ()> {
+        let mut kept: Vec<T> = self.entries(list);
+        kept.retain(|known| !same(known, &entry));
+        kept.push(entry);
+        kept.drain(..kept.len().saturating_sub(most));
+        let kept = serde_json::to_value(kept).map_err(|_| ())?;
         self.change(CONVERSATIONS_FILE, |document| {
-            document.insert(BRANCHES.to_owned(), kept);
+            document.insert(list.to_owned(), kept);
         })
-        .map_err(|()| FAILED.to_owned())
     }
 
     /// The stored document, `None` when there is no file, or why it cannot be

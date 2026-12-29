@@ -706,6 +706,7 @@ fn attached_reader_survives_idle_reads_and_close_confirms_over_a_real_socket() {
             target: LaunchTarget::Shell,
             rows: 24,
             cols: 80,
+            chat: false,
         },
     );
     let supervisor = Supervisor::create(
@@ -921,6 +922,7 @@ mod live {
                     target: LaunchTarget::Shell,
                     rows: 24,
                     cols: 80,
+                    chat: false,
                 },
             );
             let env: Vec<(OsString, OsString)> = vec![
@@ -6803,6 +6805,7 @@ mod frontend_exit {
                 target: LaunchTarget::Shell,
                 rows: 24,
                 cols: 80,
+                chat: false,
             }
         } else {
             Operation::Attach { rows: 24, cols: 80 }
@@ -6851,6 +6854,7 @@ mod frontend_exit {
                 target: LaunchTarget::Shell,
                 rows: 24,
                 cols: 80,
+                chat: false,
             },
         );
         let env: Vec<(OsString, OsString)> = vec![

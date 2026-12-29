@@ -2,23 +2,27 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
+use crate::fixed::Words;
 use crate::Text;
 
 /// A fixed [`Reason`], with the agent's own words where it gave some.
 ///
 /// `Display` and `Debug` show the fixed words only, so an error may be logged.
 /// The view shows [`ChatError::detail`] as the agent's words.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatError {
     reason: Reason,
     detail: Option<Text>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reason {
     /// The installed agent is older than the connection needs.
     TooOld {
-        needed: &'static str,
+        #[serde(with = "crate::fixed::words")]
+        needed: Words,
         installed: Text,
     },
     SignedOut,

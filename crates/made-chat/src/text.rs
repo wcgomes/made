@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
 /// A time as the agents write it into stored conversations.
 pub(crate) fn moment(text: &str) -> Option<SystemTime> {
     let time = text.parse::<jiff::Timestamp>().ok()?;
@@ -14,7 +16,7 @@ pub(crate) fn moment(text: &str) -> Option<SystemTime> {
 }
 
 /// Text of a conversation. `Debug` prints its length only.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Text(String);
 
 impl Text {
@@ -89,6 +91,21 @@ impl From<&str> for FilePath {
     }
 }
 
+/// As text, which every path that an agent names is. What is not would be
+/// refused where it arrives, so it gets the replacement characters that the
+/// view shows for it.
+impl Serialize for FilePath {
+    fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_str(&self.0.to_string_lossy())
+    }
+}
+
+impl<'de> Deserialize<'de> for FilePath {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        String::deserialize(from).map(|path| Self(PathBuf::from(path)))
+    }
+}
+
 impl fmt::Debug for FilePath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "FilePath(<{} bytes>)", self.0.as_os_str().len())
@@ -118,6 +135,18 @@ macro_rules! identifier {
         impl From<String> for $name {
             fn from(id: String) -> Self {
                 Self(Arc::from(id))
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+                to.serialize_str(&self.0)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+                String::deserialize(from).map(Self::from)
             }
         }
 

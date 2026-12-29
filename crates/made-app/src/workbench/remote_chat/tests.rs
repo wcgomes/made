@@ -1,0 +1,715 @@
+//! The chat of a tab on a server over its real parts: the tab, the client, a
+//! loopback connection and a supervisor with a real terminal. The agent of the
+//! chat is scripted, and the one in the terminal is a shell script. Each test
+//! runs in a process with a home of its own.
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::os::unix::fs::PermissionsExt;
+use std::sync::mpsc::Receiver;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use made_chat::fake::FakeAgent;
+use made_chat::{
+    Action, Activity, Answer, AnswerText, Capabilities, Choice, Effect, Event, Item, ItemKind,
+    ItemState, Lasts, Opened, Outcome, Permission, Prompt, Request, RequestKind, Subject,
+};
+use made_platform::ssh::SshEvent;
+use made_remote::chat_agents::{ChatAgent, Recorded};
+use made_remote::protocol::{
+    ErrorCode, Identity, LaunchTarget, Operation, RemotePath, WireEnvelope,
+};
+use made_remote::sessions::SessionProgram;
+use made_remote::supervisor::{capability_bytes, ChildLaunch, Endpoint, Supervisor};
+
+use super::*;
+use crate::chat_view::ChatIntent;
+use crate::isolated_home::isolated;
+use crate::remote_session::SshFailureClass;
+use crate::ssh_servers::{ServerStorage, StorageError};
+use crate::tab_mode::TabModes;
+use crate::tui::{ResumeSession, TerminalTarget};
+use crate::wake::AppWake;
+use crate::workbench::chat::{Content, Reply};
+use crate::workbench::{attempt_identity, OpenRetry, Origin, RemoteTab, PRODUCT};
+
+/// Where these tests are, for the process of each.
+const HERE: &str = "workbench::remote_chat::tests";
+
+const LIMIT: Duration = Duration::from_secs(30);
+
+/// Stands in for the companion that starts the program of a terminal: it keeps
+/// the plan and what the program is told, and then shows what the test writes
+/// into `say`.
+const COMPANION: &str = r#"#!/bin/sh
+cd "$(dirname "$0")"
+{ tr -d '\n' < "$2"; echo; } >> plans
+shift 2
+echo "$*" >> told
+echo "The agent is here"
+while :; do cat say; done
+"#;
+const WORKS: &str = "\x1b]7501;state=working:app=claude-code\x07";
+const RESTS: &str = "\x1b]7501;state=clear:app=claude-code\x07";
+
+struct Socket {
+    stream: TcpStream,
+    received: Receiver<SshEvent>,
+}
+
+impl made_remote::client::ClientStream for Socket {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.stream.write_all(bytes)
+    }
+    fn poll(&mut self) -> Option<SshEvent> {
+        self.received.try_recv().ok()
+    }
+    fn detach(&mut self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+/// A server with one session, and the tab here that has it.
+struct Bench {
+    tab: Workbench,
+    ctx: eframe::egui::Context,
+    agent: FakeAgent,
+    temp: tempfile::TempDir,
+    folder: PathBuf,
+    /// The session: whose it is, where it listens and what runs it.
+    session: Option<(
+        TabCapability,
+        Endpoint,
+        thread::JoinHandle<Result<(), ErrorCode>>,
+    )>,
+}
+
+fn remote_path(path: &Path) -> RemotePath {
+    RemotePath::new(path.to_str().unwrap()).unwrap()
+}
+
+/// An agent like Claude Code on the server, whose chat is `agent`.
+fn scripted(agent: &FakeAgent) -> ChatAgent {
+    let (opens, watches) = (agent.clone(), agent.clone());
+    ChatAgent {
+        open: Arc::new(move |open, events, waker| opens.open(open, events, waker)),
+        watch: Some(Arc::new(move |open, events, waker| {
+            watches.open(open, events, waker)
+        })),
+        recorded: Some(Recorded {
+            length: |_, id| (id != "nothing").then_some(7),
+            nothing: |id| id == "nothing",
+            since: |_, _, _| Some("plan".to_owned()),
+            strictest: "default",
+        }),
+        ..ChatAgent::of(LaunchTarget::Claude).unwrap()
+    }
+}
+
+fn snapshot() -> crate::ssh_servers::ServerSnapshot {
+    struct Memory;
+    impl ServerStorage for Memory {
+        fn read(&mut self, _: usize) -> Result<Option<Vec<u8>>, StorageError> {
+            Ok(None)
+        }
+        fn replace(&mut self, _: &[u8]) -> Result<(), StorageError> {
+            Ok(())
+        }
+    }
+    let mut registry = crate::ssh_servers::ServerRegistry::load(Memory).unwrap();
+    let server = registry.add(crate::ssh_servers::ServerMetadata {
+        display_name: "workshop".to_owned(),
+        host: "example".to_owned(),
+        user: None,
+        port: None,
+        key_file: None,
+        initial_directory: None,
+    });
+    registry.snapshot(server.unwrap()).unwrap()
+}
+
+impl Bench {
+    /// A tab that opens in `mode`, on session `resume` when there is one.
+    fn new(mode: TabMode, resume: Option<&str>) -> Self {
+        Self::with(mode, resume, true)
+    }
+
+    /// Without `provisioned` the companion on the server may be any other one.
+    fn with(mode: TabMode, resume: Option<&str>, provisioned: bool) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = std::fs::canonicalize(temp.path()).unwrap().join("work");
+        std::fs::create_dir_all(&folder).unwrap();
+        let companion = temp.path().join("companion");
+        std::fs::write(&companion, COMPANION).unwrap();
+        std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let made = std::process::Command::new("/usr/bin/mkfifo")
+            .arg(temp.path().join("say"))
+            .status();
+        assert!(made.unwrap().success());
+        let snapshot = snapshot();
+        let authority = snapshot.server().id();
+        let mut remote = RemoteTab::connecting(snapshot, remote_path(&folder)).unwrap();
+        remote.claude = true;
+        let tab = Workbench::start_with(
+            PRODUCT,
+            None,
+            None,
+            PathBuf::new(),
+            TerminalTarget::RemoteClaude { authority },
+            Instant::now(),
+            Origin {
+                remote: Some(remote),
+                wake: AppWake::new(),
+                resume: resume.map(|id| ResumeSession {
+                    program: SessionProgram::Claude,
+                    id: id.to_owned(),
+                    attach: None,
+                }),
+                modes: TabModes::always(TabMode::Terminal).on(Some(authority)),
+                mode,
+            },
+        );
+        let mut bench = Self {
+            tab,
+            ctx: Default::default(),
+            agent: FakeAgent::silent(),
+            temp,
+            folder,
+            session: None,
+        };
+        bench.connect_as(provisioned);
+        bench
+    }
+
+    /// The attempt that is under way reaches the server.
+    fn connect(&mut self) {
+        self.connect_as(true);
+    }
+
+    fn connect_as(&mut self, provisioned: bool) {
+        let remote = self.tab.remote.as_mut().unwrap();
+        remote.probe = None;
+        remote.companion_provisioned = provisioned;
+        let (identity, root) = attempt_identity(remote);
+        let chat = remote.opens_for_chat(self.tab.modes.mode());
+        if self
+            .session
+            .as_ref()
+            .is_none_or(|(tab, ..)| *tab != identity.tab)
+        {
+            self.open_session(identity.clone(), chat);
+        }
+        let (_, endpoint, _) = self.session.as_ref().unwrap();
+        let mut stream = TcpStream::connect(endpoint.addr).unwrap();
+        stream.set_nodelay(true).unwrap();
+        stream
+            .write_all(&capability_bytes(&identity).unwrap())
+            .unwrap();
+        stream.write_all(&identity.authority.0).unwrap();
+        stream.write_all(&identity.epoch.to_be_bytes()).unwrap();
+        let mut reads = stream.try_clone().unwrap();
+        let (sender, received) = mpsc::channel();
+        thread::spawn(move || {
+            let mut buffer = [0; 16 * 1024];
+            while let Ok(count @ 1..) = reads.read(&mut buffer) {
+                let data = SshEvent::Data(buffer[..count].to_vec());
+                if sender.send(data).is_err() {
+                    break;
+                }
+            }
+        });
+        let stream = Socket { stream, received };
+        let client = made_remote::client::RemoteClient::new(stream, identity, root).unwrap();
+        self.tab.arm_remote_client(client);
+    }
+
+    /// What `made-remote connect` does with the first frame of a tab.
+    fn open_session(&mut self, identity: Identity, chat: bool) {
+        let runtime = self.temp.path().join(format!(
+            "remote/runtime/sha256-{:016x}",
+            u64::from(self.session.is_some())
+        ));
+        made_platform::ensure_private_directory(&runtime).unwrap();
+        let resumed = self.tab.resume.as_ref();
+        let resumed = resumed.map(|session| vec!["--resume".into(), session.id.clone().into()]);
+        let first = Operation::Open {
+            resume: None,
+            directory: remote_path(&self.folder),
+            target: LaunchTarget::Claude,
+            rows: 24,
+            cols: 80,
+            chat,
+        };
+        let program = PathBuf::from("/bin/agent");
+        let tab = identity.tab.clone();
+        let supervisor = Supervisor::create(
+            &WireEnvelope::new(identity, 1, first),
+            runtime.clone(),
+            self.temp.path(),
+            &self.temp.path().join("companion"),
+            ChildLaunch {
+                program: program.clone(),
+                args: resumed.unwrap_or_default(),
+                cwd: self.folder.clone(),
+                env: vec![
+                    ("HOME".into(), self.temp.path().into()),
+                    ("PATH".into(), "/usr/bin:/bin".into()),
+                    ("TERM".into(), "xterm-256color".into()),
+                ],
+            },
+            None,
+        )
+        .expect("a session");
+        let home = Some(self.temp.path().to_path_buf());
+        let supervisor = supervisor.with_chat(scripted(&self.agent), program, home);
+        let runner = thread::spawn(move || supervisor.run());
+        let limit = Instant::now() + LIMIT;
+        let endpoint = loop {
+            let bytes = std::fs::read(runtime.join("endpoint.json")).ok();
+            let read = bytes.and_then(|bytes| serde_json::from_slice(&bytes).ok());
+            if let Some(endpoint) = read {
+                break endpoint;
+            }
+            assert!(Instant::now() < limit, "the session does not listen");
+            thread::sleep(Duration::from_millis(5));
+        };
+        self.session = Some((tab, endpoint, runner));
+    }
+
+    /// The connection breaks, and the tab notices.
+    fn lose_connection(&mut self) {
+        let remote = self.tab.remote.as_ref().unwrap();
+        remote.client.as_ref().unwrap().disconnect();
+        self.until("the loss", |tab| !tab.chat_reaches_agent());
+        // The silent attempt that follows waits for the test.
+        self.until("an attempt", |tab| {
+            tab.remote.as_ref().unwrap().probe.is_some()
+        });
+    }
+
+    fn tick(&mut self) {
+        self.tab.tick(&self.ctx);
+    }
+
+    fn until(&mut self, what: &str, done: impl Fn(&Workbench) -> bool) {
+        let limit = Instant::now() + LIMIT;
+        loop {
+            self.tick();
+            if done(&self.tab) {
+                return;
+            }
+            assert!(
+                Instant::now() < limit,
+                "still waiting for {what}: {:?}, card {:?}, switch {:?}, notice {:?}",
+                self.tab.mode(),
+                self.tab.tab_card(),
+                self.tab.mode_switch(),
+                self.tab.notice(),
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn settle(&mut self) {
+        let end = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < end {
+            self.tick();
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The agent says that it opened conversation `id`.
+    fn agent_opens(&mut self, times: usize, id: &str) {
+        let agent = self.agent.clone();
+        self.until("the agent", |_| agent.opened().len() == times);
+        self.agent.say(Event::Opened(Opened {
+            conversation: Some(id.into()),
+            version: Some("1".into()),
+            capabilities: Capabilities::default(),
+        }));
+        self.agent
+            .say(Event::Activity(Activity::Idle(Outcome::None)));
+        self.until("the conversation", |tab| {
+            // Behind the chat the interface tells what is done.
+            let open = matches!(activity(tab), Activity::Idle(_) | Activity::Working);
+            open && tab.modes.is_settled()
+        });
+    }
+
+    fn trust(&mut self) {
+        self.until("the question", |tab| tab.tab_card().is_some());
+        let card = self.tab.tab_card().unwrap();
+        assert!(card.lines[0].ends_with(" on workshop"), "{:?}", card.lines);
+        self.tab.answer_card(Reply::Trust);
+    }
+
+    /// A tab in chat mode whose conversation is open and that is trusted.
+    fn chatting() -> Self {
+        let mut bench = Self::new(TabMode::Chat, None);
+        bench.trust();
+        bench.agent_opens(1, "c1");
+        bench
+    }
+
+    fn send(&mut self, text: &str) {
+        self.tab.carry_out(ChatIntent::Send(Prompt {
+            text: text.into(),
+            ..Prompt::default()
+        }));
+    }
+
+    fn agent_takes_message(&mut self) {
+        let agent = self.agent.clone();
+        self.until("the message", |_| !agent.taken().is_empty());
+        let Some(Action::Prompt { id, .. }) = agent.taken().pop() else {
+            panic!("something else was sent");
+        };
+        agent.say(Event::PromptAccepted(id));
+    }
+
+    /// The messages that reached the agent.
+    fn messages(&self) -> Vec<String> {
+        let taken = self.agent.taken().into_iter();
+        taken
+            .filter_map(|action| match action {
+                Action::Prompt { prompt, .. } => Some(prompt.text.as_str().to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn lines(&self, file: &str) -> Vec<String> {
+        let text = std::fs::read_to_string(self.temp.path().join(file)).unwrap_or_default();
+        text.lines().map(str::to_owned).collect()
+    }
+
+    /// The arguments of each start of the program in the terminal, and what
+    /// it was told with them.
+    fn started(&self) -> Vec<String> {
+        let plans = self.lines("plans").into_iter().zip(self.lines("told"));
+        plans
+            .map(|(plan, told)| {
+                let plan: ChildLaunch = serde_json::from_str(&plan).unwrap();
+                let arguments: Vec<_> = plan.args.iter().map(|it| it.to_string_lossy()).collect();
+                format!("{} {told}", arguments.join(" ")).trim().to_owned()
+            })
+            .collect()
+    }
+
+    /// The program in the terminal writes `text`.
+    fn program_says(&self, text: &str) {
+        std::fs::write(self.temp.path().join("say"), text).unwrap();
+    }
+
+    fn until_shown(&mut self, text: &str) {
+        self.until(text, |tab| {
+            let terminal = tab.terminal.as_ref();
+            terminal.is_some_and(|terminal| terminal.screen_text().contains(text))
+        });
+    }
+
+    /// Close the tab as the window does.
+    fn close(mut self) -> Duration {
+        let since = Instant::now();
+        let closing = self.tab.take_remote_close();
+        self.tab.shutdown();
+        if let Some(closing) = closing {
+            let _ = closing.recv_timeout(LIMIT);
+        }
+        if let Some((_, _, runner)) = self.session.take() {
+            runner.join().unwrap().unwrap();
+        }
+        since.elapsed()
+    }
+}
+
+fn activity(tab: &Workbench) -> Activity {
+    let conversation = tab.conversation();
+    conversation.map_or(Activity::Connecting, |it| it.activity().clone())
+}
+
+fn answer(id: &str) -> Event {
+    let kind = ItemKind::Answer(AnswerText::default());
+    Event::Item(Item::new(id, kind, ItemState::Running))
+}
+
+fn append(id: &str, text: &str) -> Event {
+    Event::Append {
+        id: id.into(),
+        text: text.into(),
+    }
+}
+
+fn permission() -> Event {
+    let kind = RequestKind::Permission(Permission {
+        subjects: vec![Subject::Command {
+            command: "make".into(),
+            directory: None,
+        }],
+        reason: None,
+        incomplete: None,
+        choices: vec![Choice::new("yes", Effect::Allow, Lasts::Once)],
+    });
+    Event::Request(Request::new("r", kind))
+}
+
+/// CV-20, `Conversation on a server` and `Trust per server`.
+#[test]
+fn a_tab_on_a_server_opens_in_the_chat_once_its_folder_is_trusted() {
+    if isolated(&format!(
+        "{HERE}::a_tab_on_a_server_opens_in_the_chat_once_its_folder_is_trusted"
+    )) {
+        return;
+    }
+    let mut bench = Bench::new(TabMode::Chat, None);
+    bench.until("the question", |tab| tab.tab_card().is_some());
+    bench.settle();
+    assert!(bench.agent.opened().is_empty() && bench.started().is_empty());
+    bench.trust();
+    bench.agent_opens(1, "c1");
+    assert_eq!(bench.agent.opened()[0].folder, bench.folder);
+    bench.send("Build it");
+    let agent = bench.agent.clone();
+    bench.until("the message", |_| !agent.taken().is_empty());
+    assert_eq!(bench.messages(), ["Build it"]);
+    bench.agent.say(Event::Activity(Activity::Working));
+    bench.agent.say(permission());
+    bench.until("the request", |tab| {
+        !tab.conversation().unwrap().requests().is_empty()
+    });
+    let ticket = bench.tab.conversation().unwrap().requests()[0].ticket();
+    bench.tab.carry_out(ChatIntent::Answer {
+        ticket,
+        answer: Answer::Choice {
+            choice: "yes".into(),
+            reason: None,
+        },
+    });
+    bench.until("the answer", |_| agent.taken().len() == 2);
+    assert!(bench.started().is_empty(), "no terminal for a chat");
+    assert_eq!(bench.tab.content(), Content::Chat { live: true });
+    bench.close();
+}
+
+/// CV-20, `Switch on a server`: the work of the chat goes to the terminal.
+#[test]
+fn a_switch_takes_the_conversation_to_the_terminal_and_back() {
+    if isolated(&format!(
+        "{HERE}::a_switch_takes_the_conversation_to_the_terminal_and_back"
+    )) {
+        return;
+    }
+    let mut bench = Bench::chatting();
+    bench.send("Build it");
+    bench.agent_takes_message();
+    bench.agent.say(Event::Activity(Activity::Working));
+    bench.until("the work", |tab| {
+        activity(tab) == Activity::Working && tab.resume.is_some()
+    });
+    bench.tab.request_switch();
+    bench.until("the terminal", |tab| tab.content() == Content::Terminal);
+    assert_eq!(bench.tab.mode(), TabMode::Terminal);
+    let started = bench.started();
+    assert_eq!(started.len(), 1);
+    let told = "--resume c1 Continue where you left off.";
+    assert!(started[0].starts_with(told), "{started:?}");
+    bench.until_shown("The agent is here");
+    assert!(bench.tab.tab_card().is_none());
+
+    // And back, without a question.
+    bench.until("the switch", |tab| {
+        tab.mode_switch().is_some_and(|switch| switch.enabled)
+    });
+    bench.tab.request_switch();
+    bench.agent_opens(2, "c1");
+    let opened = &bench.agent.opened()[1];
+    assert_eq!(opened.conversation.as_ref().unwrap().as_str(), "c1");
+    assert!(opened
+        .options
+        .contains(&(OptionKind::Permission, "plan".into())));
+    assert!(bench.tab.terminal.is_none() && bench.tab.modes.still.is_none());
+    assert_eq!(bench.started().len(), 1);
+    bench.close();
+}
+
+/// CV-20, `Switch on a server`: the work of the terminal goes on behind the
+/// chat, which has the conversation when it is done.
+#[test]
+fn the_terminal_works_on_behind_the_chat() {
+    if isolated(&format!("{HERE}::the_terminal_works_on_behind_the_chat")) {
+        return;
+    }
+    let mut bench = Bench::new(TabMode::Terminal, Some("c1"));
+    bench.until_shown("The agent is here");
+    assert_eq!(bench.started(), ["--resume c1"]);
+    bench.program_says(WORKS);
+    bench.until("the work", |tab| tab.agent_works());
+    bench.until("the switch", |tab| {
+        tab.mode_switch().is_some_and(|switch| switch.enabled)
+    });
+    bench.tab.request_switch();
+    // Trust is asked of this server, whatever is trusted here.
+    bench.trust();
+    bench.agent_opens(1, "c1");
+    assert!(bench.tab.modes.is_behind());
+    assert!(bench.tab.terminal.as_ref().unwrap().is_running());
+    bench.send("And then test it");
+
+    // A lost connection is no end of its work.
+    bench.lose_connection();
+    bench.settle();
+    bench.connect();
+    bench.until("the connection", Workbench::chat_reaches_agent);
+    bench.program_says(WORKS);
+    bench.settle();
+    assert!(bench.tab.modes.is_behind());
+
+    bench.program_says(RESTS);
+    bench.agent_opens(2, "c1");
+    assert!(!bench.tab.modes.is_behind() && bench.tab.terminal.is_none());
+    let agent = bench.agent.clone();
+    bench.until("the message", |_| !agent.taken().is_empty());
+    assert_eq!(bench.messages(), ["And then test it"]);
+    assert_eq!(bench.started().len(), 1);
+    bench.close();
+}
+
+/// CV-20, `Connection lost during an answer` and `Permission asked while
+/// disconnected`.
+#[test]
+fn a_lost_connection_leaves_the_conversation_and_its_agent() {
+    if isolated(&format!(
+        "{HERE}::a_lost_connection_leaves_the_conversation_and_its_agent"
+    )) {
+        return;
+    }
+    let mut bench = Bench::chatting();
+    bench.agent.say(Event::Activity(Activity::Working));
+    bench.agent.say(answer("a"));
+    bench.agent.say(append("a", "one "));
+    let text = |tab: &Workbench| {
+        let items = tab.conversation().unwrap().items(None);
+        let texts = items.iter().filter_map(|item| match &item.kind {
+            ItemKind::Answer(answer) => Some(answer.text.as_str().to_owned()),
+            _ => None,
+        });
+        texts.collect::<Vec<_>>()
+    };
+    bench.until("the answer", |tab| text(tab) == ["one "]);
+    bench.lose_connection();
+    assert!(bench.tab.chat_away().unwrap().contains("workshop"));
+    assert_eq!(text(&bench.tab), ["one "]);
+    assert_eq!(bench.tab.content(), Content::Chat { live: true });
+    let switch = bench.tab.mode_switch().unwrap();
+    assert!(!switch.enabled && switch.hint.unwrap().contains("not connected"));
+    // What needs the agent is refused, and what the user writes waits.
+    bench.tab.carry_out(ChatIntent::Stop);
+    bench.send("Then test it");
+    bench.agent.say(append("a", "two"));
+    bench.agent.say(permission());
+    bench.settle();
+    assert!(bench.agent.taken().is_empty());
+
+    bench.connect();
+    bench.until("the rest", |tab| {
+        text(tab) == ["one two"] && !tab.conversation().unwrap().requests().is_empty()
+    });
+    assert_eq!(bench.tab.chat_away(), None);
+    assert!(bench.agent.taken().is_empty(), "a refused stop stays one");
+    let ticket = bench.tab.conversation().unwrap().requests()[0].ticket();
+    bench.tab.carry_out(ChatIntent::Answer {
+        ticket,
+        answer: Answer::Choice {
+            choice: "yes".into(),
+            reason: None,
+        },
+    });
+    let agent = bench.agent.clone();
+    bench.until("the answer of the user", |_| agent.taken().len() == 1);
+    bench
+        .agent
+        .say(Event::Activity(Activity::Idle(Outcome::Completed)));
+    bench.until("the message", |_| agent.taken().len() == 2);
+    bench.settle();
+    assert_eq!(bench.messages(), ["Then test it"]);
+    assert_eq!(bench.agent.opened().len(), 1);
+    bench.close();
+}
+
+/// CV-20: the session on the server is gone.
+#[test]
+fn a_chat_whose_session_is_gone_opens_again_in_another_one() {
+    if isolated(&format!(
+        "{HERE}::a_chat_whose_session_is_gone_opens_again_in_another_one"
+    )) {
+        return;
+    }
+    let mut bench = Bench::chatting();
+    bench.send("Build it");
+    bench.agent_takes_message();
+    bench.until("the conversation", |tab| tab.resume.is_some());
+    bench.lose_connection();
+    let error = crate::ssh_servers::AttemptError {
+        class: SshFailureClass::SessionUnavailable,
+        detail: "The remote session is gone.".to_owned(),
+        fingerprint: None,
+    };
+    bench.tab.apply_attempt_error(error, OpenRetry::Companion);
+    bench.settle();
+    let Activity::Ended(error) = activity(&bench.tab) else {
+        panic!("the chat does not say that it ended");
+    };
+    assert!(error.detail().unwrap().contains("workshop"));
+    assert_eq!(bench.tab.chat_away(), None);
+
+    bench.tab.carry_out(ChatIntent::Reopen);
+    bench.until("another attempt", |tab| {
+        tab.remote.as_ref().unwrap().probe.is_some()
+    });
+    bench.connect();
+    bench.agent_opens(2, "c1");
+    let opened = &bench.agent.opened()[1];
+    assert_eq!(opened.conversation.as_ref().unwrap().as_str(), "c1");
+    assert!(bench.started().is_empty());
+    bench.close();
+}
+
+/// CV-20, `Older companion`.
+#[test]
+fn a_companion_without_a_chat_leaves_the_terminal() {
+    if isolated(&format!(
+        "{HERE}::a_companion_without_a_chat_leaves_the_terminal"
+    )) {
+        return;
+    }
+    let mut bench = Bench::with(TabMode::Chat, Some("c1"), false);
+    bench.until_shown("The agent is here");
+    assert_eq!(bench.tab.mode(), TabMode::Terminal);
+    bench.until("its abilities", |tab| {
+        tab.remote.as_ref().unwrap().chat.able.is_some()
+    });
+    bench.tab.remote.as_mut().unwrap().chat.able = Some(false);
+    let switch = bench.tab.mode_switch().unwrap();
+    let hint = switch.hint.unwrap();
+    assert!(!switch.enabled && hint.contains("workshop") && hint.contains("no chat"));
+    bench.tab.request_switch();
+    bench.settle();
+    assert_eq!(bench.tab.content(), Content::Terminal);
+    assert_eq!(bench.tab.modes.shared.next(), Some(TabMode::Terminal));
+    bench.close();
+}
+
+/// Shell tabs have no switch.
+#[test]
+fn a_shell_on_a_server_has_no_switch() {
+    if isolated(&format!("{HERE}::a_shell_on_a_server_has_no_switch")) {
+        return;
+    }
+    let mut bench = Bench::new(TabMode::Terminal, None);
+    let authority = bench.tab.remote_authority().unwrap();
+    assert!(bench.tab.mode_switch().is_some());
+    bench.tab.terminal_target = TerminalTarget::RemoteShell { authority };
+    assert_eq!(bench.tab.mode_switch(), None);
+    bench.close();
+}

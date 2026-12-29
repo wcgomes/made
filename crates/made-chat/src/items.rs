@@ -377,7 +377,7 @@ fn images(kind: &ItemKind) -> &[Image] {
     }
 }
 
-fn images_mut(kind: &mut ItemKind) -> &mut [Image] {
+pub(crate) fn images_mut(kind: &mut ItemKind) -> &mut [Image] {
     match kind {
         ItemKind::User(message) => &mut message.images,
         ItemKind::Answer(answer) => &mut answer.images,

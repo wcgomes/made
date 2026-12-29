@@ -264,6 +264,16 @@ impl AntigravityTracker {
         self.wake = Some(wake);
     }
 
+    /// Another program runs in the terminal, or none. Sessions of the old one
+    /// are not the new one's.
+    pub fn rebind(&mut self, root_pid: Option<u32>) {
+        self.root_pid = root_pid.unwrap_or(0);
+        if !self.sessions.is_empty() {
+            self.sessions.clear();
+            self.bump();
+        }
+    }
+
     pub fn reset_attachment(&mut self) {
         self.dirty = false;
     }

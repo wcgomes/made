@@ -38,6 +38,7 @@ mod conversation;
 mod error;
 mod event;
 pub mod fake;
+mod fixed;
 mod item;
 mod items;
 mod look;

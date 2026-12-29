@@ -29,7 +29,6 @@ pub mod explorer_file_ops;
 pub mod explorer_icons;
 pub mod explorer_view;
 pub mod file_view_label;
-pub mod folder_trust;
 pub mod git_discard_view;
 pub mod git_sync;
 pub mod git_sync_view;
@@ -92,6 +91,7 @@ pub use integration_status::{
     IntegrationReport, IntegrationState, IntegrationStatus, ReasonCode, ScopeBoundary,
     StatusChange, StatusReason, V1_SCOPE,
 };
+pub use made_remote::folder_trust;
 pub use metrics::{BudgetStatus, Metrics, PerformanceReport};
 pub use render::{CellMetrics, CellPoint, GridPalette, GridRenderer, PaintOptions, SelectionRange};
 pub use sanitize::{sanitize_copy_text, sanitize_display, sanitize_log_text, sanitize_text};

@@ -3212,6 +3212,12 @@ impl RemoteWorkspace {
         Ok(())
     }
 
+    /// The session of the workspace is gone, and its next attachment opens
+    /// another one under `tab`.
+    pub fn renew_session(&mut self, tab: made_remote::protocol::TabCapability) {
+        self.identity.tab = tab;
+    }
+
     pub fn reattach(&mut self, epoch: u64) -> Result<(), ProtocolError> {
         if self.close_state != CloseState::Open
             || self.connection != ConnectionState::Disconnected
@@ -5869,9 +5875,11 @@ use made_platform::ssh_askpass::{PromptAnswer, PromptRequest};
 use made_remote::protocol::{
     AuthorityId, BrowseEnvelope, BrowseFrameDecoder, BrowseGrant, BrowseIdentity, BrowseOperation,
     BrowseReplyProgress, DirectoryCheck, EntryKind, ResumeCheck, MAX_SESSIONS_WIRE_BYTES,
+    MAX_SESSION_CHATS,
 };
 use made_remote::sessions::{
-    ActiveList, DeletionStart, SessionDeletion, SessionList, SessionProgram, DELETE_DEADLINE,
+    ActiveList, Conversation, DeletionStart, SessionDeletion, SessionList, SessionProgram,
+    DELETE_DEADLINE,
 };
 use std::path::PathBuf;
 
@@ -6278,12 +6286,22 @@ impl RemoteBrowse {
     /// Read the recent sessions of `programs`. At most one read is
     /// unanswered: another request while it runs is dropped.
     pub fn read_sessions(&mut self, programs: Vec<SessionProgram>) -> Result<(), ProtocolError> {
+        self.read_sessions_with_chats(programs, Vec::new())
+    }
+
+    /// The same, also those of `chats`, which the user began in the chat.
+    pub fn read_sessions_with_chats(
+        &mut self,
+        programs: Vec<SessionProgram>,
+        mut chats: Vec<Conversation>,
+    ) -> Result<(), ProtocolError> {
+        chats.truncate(MAX_SESSION_CHATS);
         let is_read = |pending: &BrowsePending| matches!(pending.purpose, BrowsePurpose::Sessions);
         if self.pending.iter().any(is_read) || self.queued.iter().any(is_read) {
             return Ok(());
         }
         self.send(
-            BrowseOperation::BrowseSessions { programs },
+            BrowseOperation::BrowseSessions { programs, chats },
             BrowsePurpose::Sessions,
         )
         .map(|_| ())
