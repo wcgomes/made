@@ -5,7 +5,6 @@
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::os::unix::fs::PermissionsExt;
 use std::sync::mpsc::Receiver;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,6 +15,7 @@ use made_chat::{
     ItemState, Lasts, Opened, Outcome, Permission, Prompt, Request, RequestKind, Subject,
 };
 use made_platform::ssh::SshEvent;
+use made_platform::PlatformFamily;
 use made_remote::chat_agents::{ChatAgent, Recorded};
 use made_remote::protocol::{
     ErrorCode, Identity, LaunchTarget, Operation, RemotePath, WireEnvelope,
@@ -38,6 +38,12 @@ use crate::workbench::{attempt_identity, OpenRetry, Origin, RemoteTab, PRODUCT};
 const HERE: &str = "workbench::remote_chat::tests";
 
 const LIMIT: Duration = Duration::from_secs(30);
+
+/// Whether test `name` ran in a process of its own, or is not for this system:
+/// the server of these tests needs a shell and pipes with names.
+fn runs_elsewhere(name: &str) -> bool {
+    PlatformFamily::current() == PlatformFamily::Windows || isolated(&format!("{HERE}::{name}"))
+}
 
 /// Stands in for the companion that starts the program of a terminal: it keeps
 /// the plan and what the program is told, and then shows what the test writes
@@ -145,8 +151,10 @@ impl Bench {
         let folder = std::fs::canonicalize(temp.path()).unwrap().join("work");
         std::fs::create_dir_all(&folder).unwrap();
         let companion = temp.path().join("companion");
-        std::fs::write(&companion, COMPANION).unwrap();
-        std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut script = std::fs::File::create(&companion).unwrap();
+        made_platform::set_private_executable(&script).unwrap();
+        script.write_all(COMPANION.as_bytes()).unwrap();
+        drop(script);
         let made = std::process::Command::new("/usr/bin/mkfifo")
             .arg(temp.path().join("say"))
             .status();
@@ -465,9 +473,7 @@ fn permission() -> Event {
 /// CV-20, `Conversation on a server` and `Trust per server`.
 #[test]
 fn a_tab_on_a_server_opens_in_the_chat_once_its_folder_is_trusted() {
-    if isolated(&format!(
-        "{HERE}::a_tab_on_a_server_opens_in_the_chat_once_its_folder_is_trusted"
-    )) {
+    if runs_elsewhere("a_tab_on_a_server_opens_in_the_chat_once_its_folder_is_trusted") {
         return;
     }
     let mut bench = Bench::new(TabMode::Chat, None);
@@ -503,9 +509,7 @@ fn a_tab_on_a_server_opens_in_the_chat_once_its_folder_is_trusted() {
 /// CV-20, `Switch on a server`: the work of the chat goes to the terminal.
 #[test]
 fn a_switch_takes_the_conversation_to_the_terminal_and_back() {
-    if isolated(&format!(
-        "{HERE}::a_switch_takes_the_conversation_to_the_terminal_and_back"
-    )) {
+    if runs_elsewhere("a_switch_takes_the_conversation_to_the_terminal_and_back") {
         return;
     }
     let mut bench = Bench::chatting();
@@ -545,7 +549,7 @@ fn a_switch_takes_the_conversation_to_the_terminal_and_back() {
 /// chat, which has the conversation when it is done.
 #[test]
 fn the_terminal_works_on_behind_the_chat() {
-    if isolated(&format!("{HERE}::the_terminal_works_on_behind_the_chat")) {
+    if runs_elsewhere("the_terminal_works_on_behind_the_chat") {
         return;
     }
     let mut bench = Bench::new(TabMode::Terminal, Some("c1"));
@@ -587,9 +591,7 @@ fn the_terminal_works_on_behind_the_chat() {
 /// disconnected`.
 #[test]
 fn a_lost_connection_leaves_the_conversation_and_its_agent() {
-    if isolated(&format!(
-        "{HERE}::a_lost_connection_leaves_the_conversation_and_its_agent"
-    )) {
+    if runs_elsewhere("a_lost_connection_leaves_the_conversation_and_its_agent") {
         return;
     }
     let mut bench = Bench::chatting();
@@ -648,9 +650,7 @@ fn a_lost_connection_leaves_the_conversation_and_its_agent() {
 /// CV-20: the session on the server is gone.
 #[test]
 fn a_chat_whose_session_is_gone_opens_again_in_another_one() {
-    if isolated(&format!(
-        "{HERE}::a_chat_whose_session_is_gone_opens_again_in_another_one"
-    )) {
+    if runs_elsewhere("a_chat_whose_session_is_gone_opens_again_in_another_one") {
         return;
     }
     let mut bench = Bench::chatting();
@@ -686,9 +686,7 @@ fn a_chat_whose_session_is_gone_opens_again_in_another_one() {
 /// CV-20, `Older companion`.
 #[test]
 fn a_companion_without_a_chat_leaves_the_terminal() {
-    if isolated(&format!(
-        "{HERE}::a_companion_without_a_chat_leaves_the_terminal"
-    )) {
+    if runs_elsewhere("a_companion_without_a_chat_leaves_the_terminal") {
         return;
     }
     let mut bench = Bench::with(TabMode::Chat, Some("c1"), false);
@@ -711,7 +709,7 @@ fn a_companion_without_a_chat_leaves_the_terminal() {
 /// Shell tabs have no switch.
 #[test]
 fn a_shell_on_a_server_has_no_switch() {
-    if isolated(&format!("{HERE}::a_shell_on_a_server_has_no_switch")) {
+    if runs_elsewhere("a_shell_on_a_server_has_no_switch") {
         return;
     }
     let mut bench = Bench::new(TabMode::Terminal, None);
@@ -726,9 +724,7 @@ fn a_shell_on_a_server_has_no_switch() {
 /// only below the folder that Made shows there.
 #[test]
 fn the_files_of_the_chat_are_those_of_the_server() {
-    if isolated(&format!(
-        "{HERE}::the_files_of_the_chat_are_those_of_the_server"
-    )) {
+    if runs_elsewhere("the_files_of_the_chat_are_those_of_the_server") {
         return;
     }
     let mut bench = Bench::chatting();
@@ -819,9 +815,7 @@ fn the_files_of_the_chat_are_those_of_the_server() {
 /// itself, and the user can have it back from there.
 #[test]
 fn a_chat_that_lost_its_server_offers_to_connect_again() {
-    if isolated(&format!(
-        "{HERE}::a_chat_that_lost_its_server_offers_to_connect_again"
-    )) {
+    if runs_elsewhere("a_chat_that_lost_its_server_offers_to_connect_again") {
         return;
     }
     let mut bench = Bench::chatting();
@@ -847,4 +841,56 @@ fn a_chat_that_lost_its_server_offers_to_connect_again() {
     bench.until("the connection", Workbench::chat_reaches_agent);
     assert_eq!(bench.agent.opened().len(), 1);
     bench.close();
+}
+
+/// What the server knows of each agent is what its integration declares here.
+#[test]
+fn both_sides_know_the_same_of_each_agent() {
+    use crate::integrations::ChatProcess;
+    let targets = [
+        LaunchTarget::Antigravity,
+        LaunchTarget::Claude,
+        LaunchTarget::Codex,
+        LaunchTarget::Grok,
+        LaunchTarget::OpenCode,
+    ];
+    let agents = targets.map(|target| ChatAgent::of(target).unwrap());
+    for tui in PRODUCT {
+        let (program, decl) = (tui.session_program().unwrap(), tui.chat().unwrap());
+        let label = tui.descriptor().label;
+        let agent = agents.iter().find(|agent| agent.program == program);
+        let agent = agent.unwrap_or_else(|| panic!("{label} has no chat on a server"));
+        assert_eq!(agent.options, decl.options, "{label}");
+        assert_eq!(agent.prompt, decl.prompt, "{label}");
+        assert_eq!(agent.watch.is_some(), decl.watch.is_some(), "{label}");
+        let shared = decl.process == ChatProcess::Shared;
+        assert_eq!(agent.shared, shared, "{label}");
+        let strictest = agent.recorded.as_ref().map(|it| it.strictest);
+        assert_eq!(strictest, decl.recorded.map(|it| it.strictest), "{label}");
+    }
+}
+
+/// CV-20, `Closing`: a tab that keeps running keeps its connection, and one
+/// that is closed ends its agent.
+#[test]
+fn a_tab_that_keeps_running_stays_connected_until_it_is_closed() {
+    if runs_elsewhere("a_tab_that_keeps_running_stays_connected_until_it_is_closed") {
+        return;
+    }
+    let mut bench = Bench::chatting();
+    bench.agent.say(Event::Activity(Activity::Working));
+    bench.until("the work", Workbench::works);
+    bench.tab.leave_tab(true);
+    assert!(bench.tab.take_close_tab_ready() && bench.tab.keeps_running());
+    bench.tab.set_visible(false);
+    bench.settle();
+    assert!(bench.tab.chat_reaches_agent() && bench.tab.works());
+    bench
+        .agent
+        .say(Event::Activity(Activity::Idle(Outcome::Completed)));
+    bench.until("the end of the work", |tab| !tab.works());
+    let agent = bench.agent.clone();
+    assert!(agent.is_open());
+    assert!(bench.close() < Duration::from_secs(5));
+    assert!(!agent.is_open());
 }

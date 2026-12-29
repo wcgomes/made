@@ -93,6 +93,11 @@ impl FakeAgent {
         self.state().taken.clone()
     }
 
+    /// Whether a connection is open.
+    pub fn is_open(&self) -> bool {
+        self.state().outlet.is_some()
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(|error| error.into_inner())
     }
