@@ -668,3 +668,46 @@ fn some_files_do_not_go_back() {
     assert!(plain.join("pear.txt").exists() && rewound.files == Part::Unchanged);
     leave(user);
 }
+
+#[test]
+#[ignore = "talks to the installed OpenCode and a model"]
+fn a_subagent_takes_a_message_of_the_user() {
+    let program = PathBuf::from(std::env::var_os("MADE_OPENCODE").expect("MADE_OPENCODE"));
+    let folder = tempfile::tempdir().unwrap();
+    let folder = folder.path().canonicalize().unwrap();
+    let mut user = open(&program, &folder, None);
+    let _session = first(
+        &mut user,
+        &program,
+        "Start one subagent of the kind general with this prompt: Reply with the word: pear. \
+         Wait for it, then reply with: done",
+    );
+    let subagent = |task: &&Task| task.kind == TaskKind::Subagent;
+    let task = user.conversation.tasks().iter().find(subagent).cloned();
+    let task = task.expect("a subagent");
+    assert!(task.takes_messages);
+    user.act(Action::Follow {
+        task: task.id.clone(),
+        open: true,
+    });
+    user.until_within("its steps", LONG, |user| {
+        user.lines_of(Some(&task.id)).len() >= 2
+    });
+    let main = user.lines().len();
+    let prompt = Prompt {
+        text: "Now reply with only the word: MANGO".into(),
+        ..Prompt::default()
+    };
+    let action = user.conversation.tell(&task.id, prompt).unwrap();
+    user.act(action);
+    user.until_within("its answer", LONG, |user| {
+        let lines = user.lines_of(Some(&task.id));
+        let last = lines.last().cloned().unwrap_or_default();
+        last.starts_with("answer") && last.contains("MANGO")
+    });
+    assert_eq!(user.conversation.told(&task.id).count(), 0);
+    let sent = "user: Now reply with only the word: MANGO Done";
+    assert!(user.lines_of(Some(&task.id)).iter().any(|it| it == sent));
+    assert!(!user.lines()[..main].iter().any(|it| it == sent));
+    complete(&mut user);
+}
