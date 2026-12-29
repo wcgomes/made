@@ -2228,6 +2228,33 @@ fn the_closing_question_is_answered_with_the_keyboard() {
     assert_eq!(it.app.model.background_workspaces().count(), 1);
 }
 
+/// *Small question*.
+#[test]
+fn the_closing_question_is_small_and_has_no_ring_before_a_key() {
+    if isolated("the_closing_question_is_small_and_has_no_ring_before_a_key") {
+        return;
+    }
+    let mut it = Fixture::new(TabModes::always(TabMode::Chat));
+    let folder = it.folder("project");
+    let id = it.chat(&OWN, &folder);
+    it.begin_answer(id, "hello", "conversation-1");
+    it.app.model.close_workspace(id);
+    pump(&mut it, 400);
+    let card = made_app::close_question_ui::close_question_id("card");
+    let rect = it.app.ctx.memory(|memory| memory.area_rect(card)).unwrap();
+    assert!(rect.width() <= 240.0 && rect.height() <= 140.0, "{rect:?}");
+    let ring = |output: &egui::FullOutput| {
+        output.shapes.iter().any(|clipped| {
+            matches!(&clipped.shape, egui::Shape::Rect(shape)
+                if shape.stroke.color == made_app::theme::FOCUS && rect.contains_rect(shape.rect))
+        })
+    };
+    assert!(!ring(&it.app.render()));
+    it.app.render_events(vec![key(egui::Key::ArrowDown)]);
+    it.app.render();
+    assert!(ring(&it.app.render()), "a key moved the choice");
+}
+
 // ---- CV-16 ----
 
 /// *Branch*, and *The origin of a branch is kept*.

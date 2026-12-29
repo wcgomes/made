@@ -113,6 +113,8 @@ struct Bench {
     texts: Vec<Painted>,
     /// Makes the triangles of each frame, for what it costs.
     triangles: bool,
+    /// What was drawn, for a test that wants it.
+    drawing: Option<Vec<egui::epaint::ClippedShape>>,
     controls: Vec<Control>,
     focus: Option<accesskit::NodeId>,
     /// When the view asked for its next frame.
@@ -153,6 +155,7 @@ impl Bench {
             intents: Vec::new(),
             texts: Vec::new(),
             triangles: false,
+            drawing: None,
             controls: Vec::new(),
             focus: None,
             delay: Duration::MAX,
@@ -253,6 +256,9 @@ impl Bench {
     fn read(&mut self, mut output: egui::FullOutput) {
         output.textures_delta.clear();
         self.texts = texts(&output);
+        if let Some(drawing) = &mut self.drawing {
+            drawing.clone_from(&output.shapes);
+        }
         if self.triangles {
             let shapes = std::mem::take(&mut output.shapes);
             let _ = self.ctx.tessellate(shapes, output.pixels_per_point);
