@@ -1717,7 +1717,9 @@ fn the_marks_of_what_works_ask_for_few_frames() {
     // Four for a blink and fifteen for a glow, ten times.
     for (agents, commands, least, most) in [
         (1, 0, 40, 60),
-        (4, 0, 40, 180),
+        (4, 0, 40, 100),
+        (3, 2, 150, 240),
+        (4, 2, 150, 240),
         (20, 0, 40, 60),
         (0, 1, 150, 175),
         (20, 8, 150, 230),
@@ -1799,6 +1801,53 @@ fn what_ended_stays_listed_at_the_end_of_the_line() {
     bench.click(Pos2::new(300.0, 60.0));
     bench.settle_text();
     assert!(bench.control("All commands, 4").is_some());
+
+    // The keyboard goes from the pill to the button that takes its place.
+    let mut bench = Bench::with(vec![user("u", "Go")]);
+    bench.say(server("s", "npm run dev"));
+    bench.say(server("t", "cargo watch"));
+    subagent(&mut bench, "builder", |task| task.background = true);
+    end(&mut bench, "builder");
+    let field = bench.view.field_id();
+    bench.ctx.memory_mut(|memory| memory.request_focus(field));
+    bench.frames(2);
+    // From the end of the line to its beginning.
+    bench.key_with(Key::Tab, Modifiers::SHIFT);
+    assert_eq!(bench.focused_name(), "All subagents, 1");
+    bench.key_with(Key::Tab, Modifiers::SHIFT);
+    let name = bench.focused_name();
+    assert!(name.starts_with("Command: "), "{name}");
+    for index in 0..7 {
+        bench.say(server(&format!("more{index}"), &format!("watch {index}")));
+    }
+    bench.settle_text();
+    for _ in 0..40 {
+        if bench.focused_name().starts_with("9 commands") {
+            break;
+        }
+        bench.key(Key::Tab);
+    }
+    bench.key(Key::Enter);
+    bench.settle_text();
+    for id in ["s", "t"] {
+        end(&mut bench, id);
+    }
+    for index in 0..7 {
+        end(&mut bench, &format!("more{index}"));
+    }
+    assert!(bench.has("9 finished"));
+    bench.key(Key::Escape);
+    bench.frames(3);
+    assert_eq!(bench.focused_name(), "All commands, 9");
+
+    // Only what ended is called so.
+    let mut bench = Bench::with(vec![user("u", "Go")]);
+    subagent(&mut bench, "builder", |task| task.background = true);
+    subagent(&mut bench, "reviewer", |_| ());
+    bench.settle_text();
+    rest(&mut bench, "Subagent: builder");
+    end(&mut bench, "builder");
+    assert!(bench.has("1 finished") && bench.control("All ").is_none());
 }
 
 /// CV-09: a subagent blinks and a command goes between its color and green.

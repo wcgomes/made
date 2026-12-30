@@ -281,9 +281,9 @@ pub(super) fn working_icon(ui: &Ui, center: Pos2, icon: LineIcon, color: Color32
         return paint(icon, color);
     }
     let blinks = icon == LineIcon::Agent;
-    // Few places in time, so that many of them need few frames.
-    let turn = if blinks { which.value() % 4 } else { 0 };
-    let turn = turn as f64 * ROUND / 4.0;
+    // Two places in time, so that many of them need few frames.
+    let turn = if blinks { which.value() % 2 } else { 0 };
+    let turn = turn as f64 * ROUND / 2.0;
     // A frame that comes just before its time is taken for it.
     let time = ui.input(|input| input.time) + 0.002;
     let gone = (time + turn).rem_euclid(ROUND);

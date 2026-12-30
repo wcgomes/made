@@ -351,6 +351,9 @@ pub(super) struct Strip {
     listed: Option<bool>,
     /// It was only measured so far.
     fresh: bool,
+    /// The kind whose pill had the keyboard and gives way to the button at the
+    /// end.
+    handed: Option<usize>,
 }
 
 /// The open list of the tasks of one kind.
@@ -395,13 +398,15 @@ impl Default for Strip {
             seen: HashSet::new(),
             listed: None,
             fresh: false,
+            handed: None,
         }
     }
 }
 
 impl Strip {
     /// Draws one line: `now`, what failed, and a pill for each kind of task that
-    /// runs, or a button at the end for one that did, which open a panel. `opened` is the task in view.
+    /// runs, or a button at the end for one that did, which open a panel.
+    /// `opened` is the task in view.
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
@@ -478,14 +483,8 @@ impl Strip {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, PILLS), Sense::hover());
         let center = rect.top() + PILL / 2.0;
         let mut right = rect.right() - 4.0;
-        for group in at_end.iter().rev() {
-            let size = egui::vec2(END, PILL);
-            let place = Rect::from_min_size(egui::pos2(right - END, rect.top()), size);
-            let id = base.with(("ended", group.kind));
-            let (response, pressed) = show_ended(ui, place, id, group, cx);
-            self.show_panel(ui, base, &response, group, pressed, cx);
-            right = place.left() - CARD_GAP;
-        }
+        right -= at_end.len() as f32 * (END + CARD_GAP);
+        let mut end = right + CARD_GAP;
         let mut at = egui::pos2(rect.left() + 4.0, center);
         if let Some(now) = now {
             let news = if failed.is_empty() {
@@ -547,6 +546,17 @@ impl Strip {
             if let Some(whole) = whole {
                 self.show_panel(ui, base, &whole, group, opens, cx);
             }
+        }
+        for group in &at_end {
+            let size = egui::vec2(END, PILL);
+            let place = Rect::from_min_size(egui::pos2(end, rect.top()), size);
+            let id = base.with(("ended", group.kind));
+            let (response, pressed) = show_ended(ui, place, id, group, cx);
+            if self.handed.take_if(|kind| *kind == group.kind).is_some() {
+                response.request_focus();
+            }
+            self.show_panel(ui, base, &response, group, pressed, cx);
+            end = place.right() + CARD_GAP;
         }
         let kinds = groups.iter().chain(&at_end).map(|group| group.kind);
         let kinds: Vec<usize> = kinds.collect();
@@ -613,6 +623,10 @@ impl Strip {
             }
             if panel.is_some_and(|panel| panel.by_key) && ctx.memory(|it| it.focused().is_none()) {
                 pill.request_focus();
+                if group.running == 0 && !group.at_end {
+                    self.handed = Some(group.kind);
+                    ctx.request_repaint();
+                }
             }
             panel = None;
         }
@@ -1286,7 +1300,9 @@ fn show_many(
     let (count, whole) = if group.running > 0 {
         (group.running, counted(group.running, subagents))
     } else {
-        let count = group.tasks.len();
+        let ended = group.tasks.iter();
+        let ended = ended.filter(|task| task.state != TaskState::Running);
+        let count = ended.count();
         (count, format!("{count} finished"))
     };
     let color = theme::TEXT_PRIMARY;

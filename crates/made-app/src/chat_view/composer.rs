@@ -2256,7 +2256,7 @@ fn show_context(ui: &mut Ui, rect: Rect, id: Id, context: &ContextUse, cx: &mut 
             }
         });
     if !open {
-        response.on_hover_text(told);
+        response.on_hover_text("Context usage");
     }
 }
 
