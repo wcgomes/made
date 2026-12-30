@@ -700,11 +700,10 @@ impl RecentSessions {
         rows
     }
 
-    /// Whether an active row can show before the stored list is there. Claude
-    /// Code reports a name it made up, such as `made-43`, for a session that
-    /// nobody named, so only a tab knows the title of one until then.
+    /// Whether an active row can show before the stored list is there. Of a
+    /// program that makes up names, only a tab knows the title until then.
     fn has_title(&self, row: &mut SessionRow) -> bool {
-        if row.key.program != SessionProgram::Claude {
+        if !row.key.program.makes_up_names() {
             return true;
         }
         let tab = self.tabs.iter().find(|tab| tab.key == row.key);
