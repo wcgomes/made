@@ -945,7 +945,7 @@ impl AppModel {
         };
         match workbench.remote_authority() {
             Some(authority) => {
-                if workbench.remote_path_label().is_none() {
+                if workbench.remote_session_path_label().is_none() {
                     return Vec::new();
                 }
                 let Ok(registry) = self.ssh.as_ref() else {
@@ -993,8 +993,8 @@ impl AppModel {
         let workbench = self.workspace(id).expect("a tab with launch kinds exists");
         if let Some(authority) = workbench.remote_authority() {
             let directory = workbench
-                .remote_path_label()
-                .and_then(|path| made_remote::protocol::RemotePath::new(path.into_bytes()).ok())
+                .remote_workspace()
+                .map(|remote| remote.session_root().clone())
                 .ok_or_else(|| {
                     "This tab has no folder on the server. Nothing was started.".to_owned()
                 })?;
@@ -1010,7 +1010,8 @@ impl AppModel {
             return started;
         }
         let path = workbench
-            .explorer_root()
+            .session_root()
+            .or_else(|| workbench.explorer_root())
             .expect("a local tab with launch kinds has a root")
             .to_path_buf();
         match kind {
@@ -6404,14 +6405,24 @@ impl AppModel {
         };
         self.workspaces.iter().any(
             |(_, workbench)| match (host, workbench.remote_authority()) {
-                (HostId::Local, None) => workbench.explorer_root().is_some_and(inside),
+                (HostId::Local, None) => {
+                    workbench.session_root().is_some_and(inside)
+                        || workbench.explorer_root().is_some_and(inside)
+                }
                 (HostId::Ssh(id), Some(authority)) if id == authority => {
                     // Server paths are compared as text, never resolved here.
+                    // Protect both the session worktree and any currently peeked worktree.
                     workbench.remote_workspace().is_some_and(|remote| {
-                        std::iter::once(remote.root())
-                            .chain(remote.shell_cwd())
-                            .filter_map(crate::open_workspace::remote_key)
-                            .any(|at| at.starts_with(path))
+                        [
+                            Some(remote.root()),
+                            Some(remote.session_root()),
+                            remote.peek_root(),
+                            remote.shell_cwd(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .filter_map(crate::open_workspace::remote_key)
+                        .any(|at| at.starts_with(path))
                     })
                 }
                 _ => false,

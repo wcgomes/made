@@ -2295,6 +2295,27 @@ pub(crate) fn paint_icon(
     paint_icon_with(painter, rect, glyph, color, None, false, false);
 }
 
+/// Paint the three-ring `SourceControl` glyph tinted with per-change-type rings,
+/// matching the `REPOS` header button.
+pub(crate) fn paint_source_control_icon(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    color: Color32,
+    rings: SourceControlRings,
+    hovered: bool,
+    selected: bool,
+) {
+    paint_icon_with(
+        painter,
+        rect,
+        IconGlyph::SourceControl,
+        color,
+        Some(rings),
+        hovered,
+        selected,
+    );
+}
+
 fn paint_icon_with(
     painter: &egui::Painter,
     rect: egui::Rect,

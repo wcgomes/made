@@ -78,6 +78,7 @@ pub mod workbench;
 pub mod workspace;
 pub mod workspace_picker;
 pub mod worktree;
+pub mod worktree_section;
 
 pub use app::{native_options, AppModel, AppOptions, WorkspaceId};
 pub use cli::{CliAction, CliError, LaunchArgs};

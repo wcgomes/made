@@ -72,6 +72,7 @@ fn diagnostics_snapshot_and_copy_path_are_sanitized() {
         worktree_label: None,
         worktree_is_linked: false,
         worktree_reason: None,
+        viewed_worktree: None,
         plugin_version: Some("0.1.0\n\u{1b}[31m".to_owned()),
         opencode_version: Some("2.1.4\u{202e}".to_owned()),
         protocol_version: Some(1),

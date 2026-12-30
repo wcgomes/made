@@ -32,7 +32,7 @@ use made_platform::{
 use made_remote::sessions::SessionProgram;
 
 use crate::app::WorkspaceId;
-use crate::branch_switcher::BranchRequest;
+use crate::branch_switcher::{BranchRequest, BranchWorktreeHint};
 use crate::diagnostics::{
     Diagnostics, DiagnosticsSnapshot, LogEntry, LogLevel, WorkspaceDiagnostics, DEFAULT_LOG_FILE,
     MAX_LOG_FILE_BYTES,
@@ -63,15 +63,18 @@ use crate::tui::{ResumeSession, TerminalTarget};
 use crate::wake::AppWake;
 use crate::workspace::{fallback_terminal_cwd, LaunchPlan, WorkspaceError};
 use crate::worktree::{
-    BranchOps, DiscardKind, DiscardOps, DiscardQuestion, DiscardReply, GitDiffReads, GitGate,
-    GitHistoryReads, GitRunner, GitStatusRead, GitStatusSnapshot, MetadataStatus, SyncInfo,
-    WorktreeMetadata, DISCARD_PENDING_AFTER,
+    find_containing_worktree, worktree_contains_path, worktree_folder_name, BranchOps, DiscardKind,
+    DiscardOps, DiscardQuestion, DiscardReply, ExplorerWorktreeReads, ExplorerWorktreeUpdate,
+    GitDiffReads, GitGate, GitHistoryReads, GitRunner, GitStatusRead, GitStatusSnapshot,
+    MetadataStatus, SyncInfo, WorktreeMetadata, WorktreeSectionItem, DISCARD_PENDING_AFTER,
 };
+use crate::worktree_section::PeekInfo;
 use crate::{APP_NAME, APP_VERSION};
 pub(crate) use chat::Content;
 use chat::Modes;
 pub use chat::{CardPlace, ModeSwitch, Reply, TabCard};
 pub use chat_ui::tab_mode_action_id;
+use made_remote::git_worktree::same_worktree_path;
 
 /// Default application title.
 const BASE_TITLE: &str = APP_NAME;
@@ -88,6 +91,15 @@ const NOTICE_TTL: Duration = Duration::from_secs(8);
 /// deliberately much slower than terminal pumping: a deleted/renamed directory
 /// does not need 60 Hz polling to be reported honestly.
 const SHELL_ROOT_REVALIDATION_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Low-frequency periodic refresh cadence for sibling worktrees and change
+/// counts while an active focused local workspace shows `EXPLORER`.
+const LOCAL_WORKTREE_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Low-frequency periodic refresh cadence for sibling worktrees and change
+/// counts while an active focused SSH workspace shows `EXPLORER`.
+const REMOTE_WORKTREE_REFRESH_INTERVAL: Duration =
+    crate::remote_workspace::REMOTE_WORKTREE_REFRESH_INTERVAL;
 
 /// Builds the local `REPOS` header, preferring the branch from `sync` when the
 /// caller determined that the latest `git status` sync snapshot is newer than
@@ -190,6 +202,8 @@ enum RootSwitchOrigin {
     ShellCwd,
     /// Session-follow state created or restored the root.
     Session,
+    /// Explicit user worktree peek or return-to-session navigation.
+    WorktreePeek,
 }
 
 /// A shell-owned root observed unavailable by the background revalidator.
@@ -617,7 +631,7 @@ fn rearm_shell_start(remote: &mut RemoteTab, client: &made_remote::client::Remot
     if let ShellStart::Requested(_, since) = remote.shell_start {
         let request = client.request(
             made_remote::protocol::Operation::StartShell {
-                directory: remote.workspace.root().clone(),
+                directory: remote.workspace.session_root().clone(),
                 fallback: remote.workspace.launch_directory().clone(),
             },
             None,
@@ -1253,6 +1267,34 @@ pub struct Workbench {
     pub(crate) shell_cwd_error: Option<String>,
     pub(crate) explorer: Option<ExplorerPane>,
     pub(crate) worktree: WorktreeState,
+    /// Latest worktree metadata observed while viewing the session root, kept
+    /// so Diagnostics and workspace tab tooltips stay anchored to the session
+    /// while peeking a sibling worktree.
+    session_worktree_metadata: Option<WorktreeMetadata>,
+    /// Last applied session root (shell cwd, active agent session, connected
+    /// view, or launch folder), tracked independently of any peek override.
+    tracked_session_root: Option<PathBuf>,
+    /// Last `SessionFollowCoordinator` generation applied to this workbench.
+    last_session_generation: RootGeneration,
+    /// Monotonic generation of the currently displayed explorer root (advances
+    /// on both session-root switches and worktree peeks/returns).
+    viewed_generation: RootGeneration,
+    /// Active viewed-worktree override (`Some` while peeking a sibling worktree).
+    peek_root: Option<PathBuf>,
+    /// Off-thread bounded worktree list and per-worktree change count reader.
+    explorer_worktrees: ExplorerWorktreeReads,
+    /// Latest non-bare worktree list for the active local repository.
+    explorer_worktree_items: Vec<WorktreeSectionItem>,
+    /// Immediate worktree-list refresh requested.
+    explorer_worktrees_due: bool,
+    /// Timestamp of the last accepted local worktree refresh (for the 5s cadence).
+    explorer_worktrees_last_refresh: Option<Instant>,
+    /// Edge-detection state for worktree refresh triggers.
+    explorer_worktrees_was_visible: bool,
+    explorer_worktrees_was_git_open: bool,
+    explorer_worktrees_was_section_open: bool,
+    explorer_worktrees_was_branch_open: bool,
+    explorer_worktrees_last_status_serial: u64,
     worktree_worker: WorktreeWorker,
     pending_worktree: PendingWorktreeRequest,
     /// When the last applied `worktree.metadata` read was submitted.
@@ -1391,6 +1433,21 @@ pub struct Workbench {
     /// Undo in the remote git view.
     remote_discards: crate::discard_support::RemoteDiscards,
     remote_explorer_cache: crate::explorer_view::RemoteExplorerCache,
+    /// Per-workspace UI state for the remote `WORKTREES` section.
+    remote_worktree_section: crate::worktree_section::WorktreeSection,
+    /// Immediate remote worktree refresh requested.
+    remote_worktrees_due: bool,
+    /// Timestamp of the last remote worktree refresh (for the 10s cadence).
+    remote_worktrees_last_refresh: Option<Instant>,
+    /// Edge-detection state for remote worktree refresh triggers.
+    remote_worktrees_was_visible: bool,
+    remote_worktrees_was_git_open: bool,
+    remote_worktrees_was_section_open: bool,
+    remote_worktrees_was_branch_open: bool,
+    remote_worktrees_was_connected: bool,
+    remote_worktrees_last_git_reads: u64,
+    remote_worktrees_was_branch_writing: bool,
+    remote_worktrees_was_git_root_known: bool,
     pub(crate) remote_preview_focus_pending: bool,
     /// The pane's URL request endpoint, launch token and confirmation card.
     url_open: crate::url_open::PaneUrlOpen,
@@ -1798,6 +1855,23 @@ impl Workbench {
             shell_cwd_error: None,
             explorer: None,
             worktree: WorktreeState::default(),
+            session_worktree_metadata: None,
+            tracked_session_root: None,
+            last_session_generation: RootGeneration::INITIAL,
+            viewed_generation: RootGeneration::INITIAL,
+            peek_root: None,
+            explorer_worktrees: ExplorerWorktreeReads::with_wake(
+                GitRunner::from_env(),
+                wake.clone(),
+            ),
+            explorer_worktree_items: Vec::new(),
+            explorer_worktrees_due: false,
+            explorer_worktrees_last_refresh: None,
+            explorer_worktrees_was_visible: false,
+            explorer_worktrees_was_git_open: false,
+            explorer_worktrees_was_section_open: true,
+            explorer_worktrees_was_branch_open: false,
+            explorer_worktrees_last_status_serial: 0,
             worktree_worker: WorktreeWorker::start(wake.clone()),
             pending_worktree: PendingWorktreeRequest::default(),
             worktree_completed_at: None,
@@ -1891,6 +1965,17 @@ impl Workbench {
             remote_branch_generation: 0,
             remote_discards: crate::discard_support::RemoteDiscards::default(),
             remote_explorer_cache: crate::explorer_view::RemoteExplorerCache::default(),
+            remote_worktree_section: crate::worktree_section::WorktreeSection::default(),
+            remote_worktrees_due: false,
+            remote_worktrees_last_refresh: None,
+            remote_worktrees_was_visible: false,
+            remote_worktrees_was_git_open: false,
+            remote_worktrees_was_section_open: true,
+            remote_worktrees_was_branch_open: false,
+            remote_worktrees_was_connected: false,
+            remote_worktrees_last_git_reads: 0,
+            remote_worktrees_was_branch_writing: false,
+            remote_worktrees_was_git_root_known: false,
             remote_preview_focus_pending: false,
             url_open: crate::url_open::PaneUrlOpen::default(),
             browser: crate::browser::PaneBrowser::default(),
@@ -2008,7 +2093,12 @@ impl Workbench {
                 .as_ref()
                 .map(SessionFollowCoordinator::generation)
                 .unwrap_or(RootGeneration::INITIAL);
-            workbench.explorer = Some(local_explorer(&root, generation, workbench.wake.clone()));
+            workbench.tracked_session_root = Some(root.clone());
+            workbench.last_session_generation = generation;
+            workbench.viewed_generation = generation;
+            let mut explorer = local_explorer(&root, generation, workbench.wake.clone());
+            explorer.set_session_root(Some(root.clone()));
+            workbench.explorer = Some(explorer);
             workbench.request_worktree(root, generation);
         }
         workbench
@@ -2051,7 +2141,12 @@ impl Workbench {
                     follow.leave_stand_in()
                 });
                 if let Some(outcome) = back.filter(|outcome| outcome.root_switched) {
-                    self.switch_root(outcome.root, outcome.generation, RootSwitchOrigin::Session);
+                    self.apply_session_root_outcome(
+                        outcome.root,
+                        outcome.generation,
+                        outcome.root_switched,
+                        RootSwitchOrigin::Session,
+                    );
                 }
                 return Some(Ok(folder));
             }
@@ -2078,7 +2173,7 @@ impl Workbench {
                 .then(|| follow.generation())
         });
         if let Some(generation) = moved {
-            self.switch_root(folder, generation, RootSwitchOrigin::Session);
+            self.apply_session_root_outcome(folder, generation, true, RootSwitchOrigin::Session);
         }
         Some(Ok(home))
     }
@@ -2321,7 +2416,7 @@ impl Workbench {
             |plan| plan.terminal_cwd().to_path_buf(),
         );
         let cwd = self
-            .explorer_root()
+            .session_root()
             .filter(|root| usable_directory(root))
             .map_or(launch_folder, Path::to_path_buf);
         self.diag.log_mut().record(
@@ -2345,9 +2440,12 @@ impl Workbench {
                 .unwrap_or_else(|| follow.follow_directory(tui, None))
         });
         if let Some(outcome) = released {
-            if outcome.root_switched || self.explorer_generation_mismatch(outcome.generation) {
-                self.switch_root(outcome.root, outcome.generation, RootSwitchOrigin::Session);
-            }
+            self.apply_session_root_outcome(
+                outcome.root,
+                outcome.generation,
+                outcome.root_switched,
+                RootSwitchOrigin::Session,
+            );
         }
 
         let (contributions, composed) = self.prepare_launches();
@@ -2446,15 +2544,12 @@ impl Workbench {
             for step in io.follow.into_steps() {
                 match step {
                     FollowStep::Outcome(outcome) => {
-                        if outcome.root_switched
-                            || self.explorer_generation_mismatch(outcome.generation)
-                        {
-                            self.switch_root(
-                                outcome.root,
-                                outcome.generation,
-                                RootSwitchOrigin::Session,
-                            );
-                        }
+                        self.apply_session_root_outcome(
+                            outcome.root,
+                            outcome.generation,
+                            outcome.root_switched,
+                            RootSwitchOrigin::Session,
+                        );
                     }
                     FollowStep::Activity => self.last_activity = now,
                 }
@@ -2467,13 +2562,12 @@ impl Workbench {
                 .as_mut()
                 .map(|follow| follow.follow_directory(entry, directory.as_deref()));
             if let Some(outcome) = outcome.as_ref() {
-                if outcome.root_switched || self.explorer_generation_mismatch(outcome.generation) {
-                    self.switch_root(
-                        outcome.root.clone(),
-                        outcome.generation,
-                        RootSwitchOrigin::Session,
-                    );
-                }
+                self.apply_session_root_outcome(
+                    outcome.root.clone(),
+                    outcome.generation,
+                    outcome.root_switched,
+                    RootSwitchOrigin::Session,
+                );
             }
             if let Some(state) = self.tab_states.get_mut(index) {
                 state.on_follow_outcome(outcome.as_ref());
@@ -2632,12 +2726,213 @@ impl Workbench {
         }
     }
 
-    /// Active explorer root.
+    /// Active explorer root (the peeked worktree while peeking, otherwise the
+    /// owning session root).
     pub fn explorer_root(&self) -> Option<&Path> {
+        self.peek_root.as_deref().or_else(|| self.session_root())
+    }
+
+    /// Owning session root (shell cwd, active agent session, connected view,
+    /// or launch folder), unaffected by any active worktree peek.
+    pub fn session_root(&self) -> Option<&Path> {
         self.follow
             .as_ref()
             .map(SessionFollowCoordinator::current_root)
+            .or(self.tracked_session_root.as_deref())
             .or_else(|| self.plan.as_ref().map(|plan| plan.explorer_root.as_path()))
+    }
+
+    /// Active viewed-worktree override (`Some` while peeking outside the session).
+    pub fn peek_root(&self) -> Option<&Path> {
+        self.peek_root.as_deref()
+    }
+
+    /// Worktree metadata for the owning session root, preserved while peeking a
+    /// sibling worktree.
+    pub fn session_worktree_metadata(&self) -> Option<&WorktreeMetadata> {
+        if self.peek_root.is_some() {
+            self.session_worktree_metadata.as_ref()
+        } else {
+            self.worktree()
+        }
+    }
+
+    /// Switch the right-side explorer (`EXPLORER` and `REPOS`) to inspect the
+    /// worktree at `worktree_path` without moving the terminal or session root.
+    /// Picking the worktree that contains the session root clears any peek and
+    /// restores the exact session root (including any subdirectory).
+    pub fn peek_worktree(&mut self, worktree_path: PathBuf) {
+        if self.remote.is_some() {
+            return;
+        }
+        let Some(session) = self.session_root().map(Path::to_path_buf) else {
+            return;
+        };
+        if worktree_contains_path(&worktree_path, &session) {
+            if self.peek_root.is_some() {
+                self.return_to_session_worktree();
+            }
+            return;
+        }
+        if self
+            .peek_root
+            .as_deref()
+            .is_some_and(|current| same_worktree_path(current, &worktree_path))
+        {
+            return;
+        }
+        if self.peek_root.is_none() {
+            if let Some(meta) = self.worktree.metadata.clone() {
+                self.session_worktree_metadata = Some(meta);
+            }
+        }
+        self.peek_root = Some(worktree_path.clone());
+        self.viewed_generation = self.viewed_generation.next();
+        let generation = self.viewed_generation;
+        self.shell_root_unavailable = None;
+        self.switch_root(worktree_path, generation, RootSwitchOrigin::WorktreePeek);
+        if let Some(explorer) = self.explorer.as_mut() {
+            explorer.set_worktree_notice(None);
+        }
+        self.sync_worktree_ui_state();
+        self.explorer_worktrees_due = true;
+    }
+
+    /// Clear any active viewed-worktree override and restore the exact session
+    /// root (including any subdirectory) in both `EXPLORER` and `REPOS`.
+    pub fn return_to_session_worktree(&mut self) {
+        if self.remote.is_some() || self.peek_root.is_none() {
+            return;
+        }
+        self.return_to_session_with_notice(None);
+    }
+
+    fn return_from_removed_peek(&mut self, removed_folder: String) {
+        if self.remote.is_some() || self.peek_root.is_none() {
+            return;
+        }
+        let notice = format!("Worktree {removed_folder} was removed — returned to session.");
+        self.return_to_session_with_notice(Some(notice));
+    }
+
+    fn return_to_session_with_notice(&mut self, notice: Option<String>) {
+        let Some(session) = self.session_root().map(Path::to_path_buf) else {
+            self.peek_root = None;
+            return;
+        };
+        self.peek_root = None;
+        self.viewed_generation = self.viewed_generation.next();
+        let generation = self.viewed_generation;
+        self.shell_root_unavailable = None;
+        if usable_directory(&session) {
+            self.switch_root(session, generation, RootSwitchOrigin::WorktreePeek);
+        } else {
+            // Rebuild the explorer bound to `session` (rather than keeping the
+            // old peeked worktree's cached tree) so later recovery reloads
+            // `session` instead of the old peeked worktree.
+            let retained = self
+                .explorer
+                .as_mut()
+                .and_then(ExplorerPane::detach_retained);
+            if retained.is_none() {
+                self.close_preview();
+                self.clear_preview_instrumentation();
+            }
+            let history = self.explorer.as_mut().map(ExplorerPane::detach_history);
+            let worktrees = self
+                .explorer
+                .as_mut()
+                .map(ExplorerPane::detach_worktree_section);
+            let mut explorer = local_explorer(&session, generation, self.wake.clone());
+            if let Some(history) = history {
+                explorer.adopt_history(history);
+            }
+            if let Some(worktrees) = worktrees {
+                explorer.adopt_worktree_section(worktrees);
+            }
+            if let Some(retained) = retained {
+                explorer.adopt_retained(retained);
+                explorer.set_preview_hidden(self.left_surface != LeftSurface::Preview);
+            }
+            explorer.set_session_root(Some(session.clone()));
+            explorer.mark_root_unavailable(format!("{} is no longer available", session.display()));
+            self.explorer = Some(explorer);
+            self.explorer_worktree_items.clear();
+            self.request_worktree(session, generation);
+        }
+        if let Some(explorer) = self.explorer.as_mut() {
+            explorer.set_worktree_notice(notice);
+        }
+        self.sync_worktree_ui_state();
+        self.explorer_worktrees_due = true;
+    }
+
+    fn build_peek_info(&self) -> Option<PeekInfo> {
+        let peek = self.peek_root.as_deref()?;
+        let session = self.session_root()?;
+        let session_wt = find_containing_worktree(&self.explorer_worktree_items, session)
+            .and_then(|idx| self.explorer_worktree_items.get(idx));
+        let session_worktree_folder = session_wt
+            .map(|wt| wt.folder.clone())
+            .or_else(|| {
+                self.session_worktree_metadata
+                    .as_ref()
+                    .and_then(|meta| meta.toplevel.as_deref())
+                    .map(worktree_folder_name)
+            })
+            .unwrap_or_else(|| worktree_folder_name(session));
+        let session_is_subdirectory = session_wt
+            .map(|wt| !same_worktree_path(&wt.path, session))
+            .or_else(|| {
+                self.session_worktree_metadata
+                    .as_ref()
+                    .and_then(|meta| meta.toplevel.as_deref())
+                    .map(|top| !same_worktree_path(top, session))
+            })
+            .unwrap_or(false);
+        Some(PeekInfo {
+            viewed_folder: worktree_folder_name(peek),
+            session_worktree_folder,
+            session_root_name: worktree_folder_name(session),
+            session_root_path: session.to_path_buf(),
+            session_is_subdirectory,
+        })
+    }
+
+    fn sync_worktree_ui_state(&mut self) {
+        let session = self.session_root().map(Path::to_path_buf);
+        let viewed = self.explorer_root().map(Path::to_path_buf);
+        let peek_info = self.build_peek_info();
+        let mut hints = std::collections::HashMap::new();
+        if let Some(viewed_root) = viewed.as_deref() {
+            for item in &self.explorer_worktree_items {
+                if item.missing || item.detached {
+                    continue;
+                }
+                let Some(branch) = item.head.as_deref() else {
+                    continue;
+                };
+                if worktree_contains_path(&item.path, viewed_root) {
+                    continue;
+                }
+                let is_session = session
+                    .as_deref()
+                    .is_some_and(|session_root| worktree_contains_path(&item.path, session_root));
+                hints.insert(
+                    branch.to_owned(),
+                    BranchWorktreeHint {
+                        path: item.path.clone(),
+                        folder: item.folder.clone(),
+                        is_session,
+                    },
+                );
+            }
+        }
+        if let Some(explorer) = self.explorer.as_mut() {
+            explorer.set_session_root(session);
+            explorer.set_peek_info(peek_info);
+            explorer.set_branch_worktree_hints(hints);
+        }
     }
 
     /// Integration state.
@@ -3476,24 +3771,42 @@ impl Workbench {
             return shell();
         }
         match &self.remote {
-            Some(remote) => remote.workspace.root().to_utf8().ok().map(str::to_owned),
-            None => self.explorer_root().map(|root| root.display().to_string()),
+            Some(remote) => remote
+                .workspace
+                .session_root()
+                .to_utf8()
+                .ok()
+                .map(str::to_owned),
+            None => self.session_root().map(|root| root.display().to_string()),
         }
         .unwrap_or_else(shell)
     }
 
     /// The branch checked out in `folder`, or the commit of a detached HEAD,
-    /// when the explorer shows that folder and knows it.
+    /// when the workspace's session folder matches `folder` and its head is known.
     pub(crate) fn branch_of(&self, folder: &str) -> Option<String> {
         if self.tab_folder(true) != folder {
             return None;
         }
         let (branch, commit) = match &self.remote {
             Some(remote) => {
-                let git = remote.workspace.projection().git_view.as_ref()?;
+                let git = remote.workspace.session_git_view()?;
                 (git.branch.clone(), git.commit.clone())
             }
-            None => self.explorer.as_ref()?.head(),
+            None => {
+                if self.peek_root.is_some() {
+                    let meta = self.session_worktree_metadata.as_ref()?;
+                    if !meta.is_known() || !meta.is_worktree {
+                        return None;
+                    }
+                    (
+                        (!meta.detached).then(|| meta.branch.clone()).flatten(),
+                        meta.detached.then(|| meta.commit_abbrev.clone()).flatten(),
+                    )
+                } else {
+                    self.explorer.as_ref()?.head()
+                }
+            }
         };
         branch.or_else(|| commit.map(|commit| format!("Detached at {commit}")))
     }
@@ -3922,15 +4235,27 @@ impl Workbench {
         self.remote.as_ref()?.workspace.missing_launch()
     }
 
-    /// The remote shell's current directory, or the remote root before the
-    /// shell reports one.
+    /// The remote shell's current directory, or the remote session root before
+    /// the shell reports one.
     pub fn remote_cwd_label(&self) -> Option<String> {
         let remote = self.remote.as_ref()?;
         let cwd = remote
             .workspace
             .shell_cwd()
-            .unwrap_or_else(|| remote.workspace.root());
+            .unwrap_or_else(|| remote.workspace.session_root());
         cwd.to_utf8().ok().map(str::to_owned)
+    }
+
+    /// The remote owning session root as display text (unaffected by worktree peeks).
+    pub fn remote_session_path_label(&self) -> Option<String> {
+        self.remote.as_ref().and_then(|remote| {
+            remote
+                .workspace
+                .session_root()
+                .to_utf8()
+                .ok()
+                .map(str::to_owned)
+        })
     }
 
     pub fn remote_path_label(&self) -> Option<String> {
@@ -4577,9 +4902,15 @@ impl Workbench {
         scope: egui::Id,
         native_backdrop: bool,
     ) -> Vec<crate::explorer_view::RemoteExplorerAction> {
+        self.sync_remote_worktree_ui();
+        let peek_info = self.build_remote_peek_info();
         let Some(remote) = self.remote.as_ref() else {
             return Vec::new();
         };
+        let session_display = PathBuf::from(crate::explorer_view::remote_path_text(
+            remote.workspace.session_root(),
+        ));
+        let worktree_notice = remote.workspace.worktree_notice().map(str::to_owned);
         // A helper that cannot run file operations (or has not said yet) says
         // so in the menu, in words that name no program.
         self.remote_file_ops.set_unavailable(
@@ -4622,8 +4953,261 @@ impl Workbench {
                     ops: &mut self.remote_file_ops,
                     loses_unsaved: &loses_unsaved,
                 }),
+                worktrees: Some(&mut self.remote_worktree_section),
+                peek: peek_info.as_ref(),
+                worktree_notice: worktree_notice.as_deref(),
+                session_root: Some(session_display.as_path()),
             },
         )
+    }
+
+    fn build_remote_peek_info(&self) -> Option<PeekInfo> {
+        let remote = self.remote.as_ref()?;
+        let peek = remote.workspace.peek_root()?;
+        let session = remote.workspace.session_root();
+        let session_wt = remote
+            .workspace
+            .worktrees()
+            .iter()
+            .filter(|wt| session.is_within(&wt.remote_path))
+            .max_by_key(|wt| wt.remote_path.as_bytes().len());
+        let folder_of = |path: &made_remote::protocol::RemotePath| {
+            let text = crate::explorer_view::remote_path_text(path);
+            text.rsplit('/')
+                .find(|part| !part.is_empty())
+                .unwrap_or(&text)
+                .to_owned()
+        };
+        let session_worktree_folder = session_wt
+            .map(|wt| wt.item.folder.clone())
+            .or_else(|| {
+                remote
+                    .workspace
+                    .session_git_view()
+                    .and_then(|git| git.toplevel.as_ref())
+                    .map(folder_of)
+            })
+            .unwrap_or_else(|| folder_of(session));
+        let session_is_subdirectory = session_wt
+            .map(|wt| wt.remote_path != *session)
+            .or_else(|| {
+                remote
+                    .workspace
+                    .session_git_view()
+                    .and_then(|git| git.toplevel.as_ref())
+                    .map(|top| top != session)
+            })
+            .unwrap_or(false);
+        Some(PeekInfo {
+            viewed_folder: folder_of(peek),
+            session_worktree_folder,
+            session_root_name: folder_of(session),
+            session_root_path: PathBuf::from(crate::explorer_view::remote_path_text(session)),
+            session_is_subdirectory,
+        })
+    }
+
+    fn sync_remote_worktree_ui(&mut self) {
+        let Some(remote) = self.remote.as_ref() else {
+            return;
+        };
+        let items = remote.workspace.worktree_section_items();
+        let failed = remote.workspace.worktrees_failed().map(str::to_owned);
+        if items.is_empty() && failed.is_none() {
+            if !self.remote_worktree_section.items().is_empty()
+                || self.remote_worktree_section.failure().is_some()
+            {
+                self.remote_worktree_section.clear_list();
+            }
+        } else {
+            if self.remote_worktree_section.items() != items.as_slice() {
+                self.remote_worktree_section.set_items(items);
+            }
+            match failed {
+                Some(reason) => self.remote_worktree_section.set_failed(reason),
+                None => self.remote_worktree_section.clear_failed(),
+            }
+        }
+        let viewed = remote.workspace.root();
+        let session = remote.workspace.session_root();
+        let mut hints = std::collections::HashMap::new();
+        for wt in remote.workspace.worktrees() {
+            if wt.item.missing || wt.item.detached {
+                continue;
+            }
+            let Some(branch) = wt.item.head.as_deref() else {
+                continue;
+            };
+            if viewed.is_within(&wt.remote_path) {
+                continue;
+            }
+            let is_session = session.is_within(&wt.remote_path);
+            hints.insert(
+                branch.to_owned(),
+                BranchWorktreeHint {
+                    path: wt.item.path.clone(),
+                    folder: wt.item.folder.clone(),
+                    is_session,
+                },
+            );
+        }
+        self.remote_branches.set_worktree_hints(hints);
+    }
+
+    /// Switch the viewed remote root to a listed non-missing worktree (or
+    /// return to the exact remote `session_root` when choosing the session's
+    /// worktree).
+    pub fn peek_remote_worktree(&mut self, path: made_remote::protocol::RemotePath) -> bool {
+        let switched = match self.remote.as_mut() {
+            Some(remote) => matches!(remote.workspace.peek_worktree(path), Ok(Some(_))),
+            None => false,
+        };
+        if switched {
+            self.remote_worktrees_due = true;
+            self.sync_remote_worktree_ui();
+        }
+        switched
+    }
+
+    fn peek_remote_worktree_display(&mut self, display: &Path) {
+        let resolved = self
+            .remote
+            .as_ref()
+            .and_then(|remote| remote.workspace.remote_worktree_path(display));
+        if let Some(path) = resolved {
+            self.peek_remote_worktree(path);
+        }
+    }
+
+    /// Clear any active remote worktree peek and restore the exact tracked
+    /// remote `session_root` (including any subdirectory).
+    pub fn return_to_remote_session(&mut self) -> bool {
+        let switched = match self.remote.as_mut() {
+            Some(remote) => matches!(remote.workspace.return_to_session(), Ok(Some(_))),
+            None => false,
+        };
+        if switched {
+            self.remote_worktrees_due = true;
+            self.sync_remote_worktree_ui();
+        }
+        switched
+    }
+
+    /// Schedule bounded remote worktree list and sibling change count reads on
+    /// the active focused tab (`10s` cadence while `EXPLORER` shows in a git
+    /// repo, paused while hidden/unfocused, `30s` backoff on failure).
+    fn pump_remote_worktrees(&mut self, ctx: &egui::Context, now: Instant) -> bool {
+        if self.remote.is_none() {
+            return false;
+        }
+        self.sync_remote_worktree_ui();
+
+        let (connected, git_open, git_root_known, git_reads, branch_writing, retry_after) = {
+            let Some(remote) = self.remote.as_ref() else {
+                return false;
+            };
+            let connected = remote.workspace.connection()
+                == crate::remote_workspace::ConnectionState::Connected
+                && remote.attach_request.is_none()
+                && remote.workspace.projection().root_state
+                    == crate::remote_workspace::Freshness::Current;
+            let git_open =
+                remote.workspace.projection().mode == crate::remote_workspace::ExplorerMode::Git;
+            let git_root_known = remote.workspace.projection().git_root_known;
+            let git_reads = remote.workspace.git_reads();
+            let branch_writing = remote.workspace.branch_writing();
+            let retry_after = remote.workspace.worktrees_retry_after();
+            (
+                connected,
+                git_open,
+                git_root_known,
+                git_reads,
+                branch_writing,
+                retry_after,
+            )
+        };
+        let section_open = self.remote_worktree_section.is_open();
+        let branch_open = self.remote_branches.is_open();
+
+        let was_visible = self.remote_worktrees_was_visible;
+        let was_git_open = self.remote_worktrees_was_git_open;
+        let was_section_open = self.remote_worktrees_was_section_open;
+        let was_branch_open = self.remote_worktrees_was_branch_open;
+        let was_connected = self.remote_worktrees_was_connected;
+        let last_git_reads = self.remote_worktrees_last_git_reads;
+        let was_branch_writing = self.remote_worktrees_was_branch_writing;
+        let was_git_root_known = self.remote_worktrees_was_git_root_known;
+
+        self.remote_worktrees_was_visible = self.visible;
+        self.remote_worktrees_was_git_open = git_open;
+        self.remote_worktrees_was_section_open = section_open;
+        self.remote_worktrees_was_branch_open = branch_open;
+        self.remote_worktrees_was_connected = connected;
+        self.remote_worktrees_last_git_reads = git_reads;
+        self.remote_worktrees_was_branch_writing = branch_writing;
+        self.remote_worktrees_was_git_root_known = git_root_known;
+
+        let window_focused = ctx.input(|input| input.viewport().focused != Some(false));
+        let active_focused = self.visible && window_focused;
+        if !active_focused {
+            if !was_visible && self.visible {
+                self.remote_worktrees_due = true;
+            }
+            return false;
+        }
+        if !connected || !git_root_known {
+            return false;
+        }
+
+        let immediate = self.remote_worktrees_due
+            || !was_visible
+            || !was_connected
+            || !was_git_root_known
+            || (was_git_open && !git_open)
+            || (!was_section_open && section_open)
+            || (!was_branch_open && branch_open)
+            || git_reads != last_git_reads
+            || (was_branch_writing && !branch_writing);
+
+        let periodic_due = if !git_open {
+            match self.remote_worktrees_last_refresh {
+                None => true,
+                Some(last) => {
+                    let elapsed = now.saturating_duration_since(last);
+                    if elapsed >= REMOTE_WORKTREE_REFRESH_INTERVAL {
+                        true
+                    } else {
+                        ctx.request_repaint_after(REMOTE_WORKTREE_REFRESH_INTERVAL - elapsed);
+                        false
+                    }
+                }
+            }
+        } else {
+            false
+        };
+
+        if immediate || periodic_due {
+            let started = self
+                .remote
+                .as_mut()
+                .is_some_and(|remote| remote.workspace.refresh_worktrees(now));
+            if started {
+                self.remote_worktrees_last_refresh = Some(now);
+                self.remote_worktrees_due = false;
+                if !git_open {
+                    ctx.request_repaint_after(REMOTE_WORKTREE_REFRESH_INTERVAL);
+                }
+                ctx.request_repaint();
+                return true;
+            }
+            self.remote_worktrees_due = false;
+            if !git_open {
+                if let Some(until) = retry_after.filter(|until| *until > now) {
+                    ctx.request_repaint_after(until.saturating_duration_since(now));
+                }
+            }
+        }
+        false
     }
 
     /// Whether the open remote file outlives the preview of it: it was kept
@@ -5498,6 +6082,10 @@ impl Workbench {
         use crate::worktree::BranchReply;
         use made_explorer::root_switch::RootGeneration;
         use made_remote::git_branch::{BranchListRead, BranchOutcome};
+        if let Some(jump_path) = self.remote_branches.take_worktree_jump() {
+            self.peek_remote_worktree_display(&jump_path);
+            return;
+        }
         let Some(remote) = self.remote.as_mut() else {
             return;
         };
@@ -5704,6 +6292,13 @@ impl Workbench {
         // that arrived with the change.
         let root = remote.workspace.root_moves();
         self.remote_diff.take_if(|diff| diff.root != root);
+        if self.left_surface == LeftSurface::Preview
+            && self.remote_file.is_none()
+            && self.remote_diff.is_none()
+            && remote.workspace.projection().preview.is_none()
+        {
+            self.set_left_surface(LeftSurface::Terminal);
+        }
         let mut outcomes = Vec::new();
         for result in &results {
             if let Some(diff) = self.remote_diff.as_mut() {
@@ -6119,6 +6714,19 @@ impl Workbench {
                         crate::diff_view::CommitFileMode::Changes,
                     ));
                 }
+                crate::explorer_view::RemoteExplorerAction::PickWorktree(pick) => {
+                    if let Some(path) = remote.workspace.remote_worktree_path(pick.path()) {
+                        let _ = remote.workspace.peek_worktree(path);
+                        self.remote_worktrees_due = true;
+                    }
+                }
+                crate::explorer_view::RemoteExplorerAction::ReturnToSession => {
+                    let _ = remote.workspace.return_to_session();
+                    self.remote_worktrees_due = true;
+                }
+                crate::explorer_view::RemoteExplorerAction::DismissWorktreeNotice => {
+                    remote.workspace.dismiss_worktree_notice();
+                }
                 crate::explorer_view::RemoteExplorerAction::RetryRoot
                     if remote.workspace.projection().root_gone =>
                 {
@@ -6336,6 +6944,7 @@ impl Workbench {
         self.process_remote_file();
         self.sync_remote_discards(Instant::now());
         self.sync_remote_branches();
+        self.pump_remote_worktrees(ctx, Instant::now());
         self.pump_remote_sync(ctx, Instant::now());
         self.sync_remote_sessions();
         // BEGIN remote-path (AIA-02)
@@ -7919,7 +8528,7 @@ impl Workbench {
                 {
                     return;
                 }
-                let directory = remote.workspace.root().clone();
+                let directory = remote.workspace.session_root().clone();
                 let fallback = remote.workspace.launch_directory().clone();
                 let request = remote.client.as_ref().map(|client| {
                     client.request(
@@ -8758,15 +9367,13 @@ impl Workbench {
                             self.integration.set_terminal_cwd(validated);
                             self.terminal_cwd = validated.to_path_buf();
                         }
-                        if outcome.root_switched
-                            || self.explorer_generation_mismatch(outcome.generation)
-                        {
+                        if self.apply_session_root_outcome(
+                            outcome.root,
+                            outcome.generation,
+                            outcome.root_switched,
+                            RootSwitchOrigin::ShellCwd,
+                        ) {
                             self.instrumentation.cwd_root_started_at = Some(cwd_observed_at);
-                            self.switch_root(
-                                outcome.root,
-                                outcome.generation,
-                                RootSwitchOrigin::ShellCwd,
-                            );
                             // Completed by the first pass that actually
                             // paints the explorer, using the end-of-pass
                             // timestamp. Recorded in `finalize_paint_metrics`.
@@ -8890,6 +9497,9 @@ impl Workbench {
         if self.pump_branches(now) {
             active = true;
         }
+        if self.pump_explorer_worktrees(ctx, now) {
+            active = true;
+        }
         if self.pump_sync(ctx, now) {
             active = true;
         }
@@ -8968,8 +9578,27 @@ impl Workbench {
             return;
         };
 
+        if let Some(peek) = self.peek_root.clone() {
+            if result.generation == self.viewed_generation
+                && result.path == peek
+                && result.result.is_err()
+            {
+                let folder = worktree_folder_name(&peek);
+                self.diag.log_mut().record(
+                    LogLevel::Warn,
+                    format!(
+                        "peeked worktree at {} disappeared; returning to session root",
+                        peek.display()
+                    ),
+                );
+                self.return_from_removed_peek(folder);
+                self.last_activity = now;
+            }
+            return;
+        }
+
         let shell_authoritative = self.follow.as_ref().is_some_and(|follow| {
-            !follow.is_agent_owned() && follow.generation() == result.generation
+            !follow.is_agent_owned() && self.viewed_generation == result.generation
         });
         if !shell_authoritative || self.explorer_root() != Some(result.path.as_path()) {
             return;
@@ -9030,15 +9659,21 @@ impl Workbench {
     fn sync_shell_root_watch(&mut self) {
         let wanted = if self.shutdown_done {
             None
+        } else if let Some(peek) = self.peek_root.as_ref() {
+            Some((
+                peek.clone(),
+                self.viewed_generation,
+                self.shell_root_check_interval,
+            ))
         } else {
             self.follow
                 .as_ref()
                 .filter(|follow| !follow.is_agent_owned())
                 .zip(self.explorer_root())
-                .map(|(follow, root)| {
+                .map(|(_, root)| {
                     (
                         root.to_path_buf(),
-                        follow.generation(),
+                        self.viewed_generation,
                         self.shell_root_check_interval,
                     )
                 })
@@ -9104,14 +9739,15 @@ impl Workbench {
                 .as_mut()
                 .and_then(|follow| follow.apply_bridge_event(&event));
             if let Some(outcome) = outcome {
-                if outcome.root_switched || self.explorer_generation_mismatch(outcome.generation) {
-                    self.switch_root(
-                        outcome.root.clone(),
-                        outcome.generation,
-                        RootSwitchOrigin::Session,
-                    );
-                }
-                if matches!(outcome.update, SessionFollowUpdate::NoActiveSession) {
+                let switched = self.apply_session_root_outcome(
+                    outcome.root.clone(),
+                    outcome.generation,
+                    outcome.root_switched,
+                    RootSwitchOrigin::Session,
+                );
+                if matches!(outcome.update, SessionFollowUpdate::NoActiveSession)
+                    && (switched || self.peek_root.is_none())
+                {
                     self.settle_no_active_root(&outcome.root);
                 }
             }
@@ -9278,19 +9914,22 @@ impl Workbench {
                         .with_session(active.session_id.clone()),
                     );
                 }
-                if outcome.root_switched || self.explorer_generation_mismatch(outcome.generation) {
-                    self.switch_root(
-                        outcome.root.clone(),
-                        outcome.generation,
-                        RootSwitchOrigin::Session,
-                    );
+                if self.apply_session_root_outcome(
+                    outcome.root.clone(),
+                    outcome.generation,
+                    outcome.root_switched,
+                    RootSwitchOrigin::Session,
+                ) {
+                    // Switched to new session root (and cleared any peek).
                 } else if active_changed {
                     // The explorer root did not change; the session map/active
                     // identity updated in this frame.
                     self.metrics.record_session_switch(received_at.elapsed());
                     // The branch may have changed under the same worktree root;
                     // refresh the read-only header metadata.
-                    self.request_worktree(outcome.root.clone(), outcome.generation);
+                    if let Some(root) = self.explorer_root().map(Path::to_path_buf) {
+                        self.request_worktree(root, self.viewed_generation);
+                    }
                 }
             }
             SessionFollowUpdate::ViewDirectory => {
@@ -9299,17 +9938,17 @@ impl Workbench {
                     explorer.clear_root_unavailable();
                 }
                 self.integration.note_root(&outcome.root);
-                if outcome.root_switched || self.explorer_generation_mismatch(outcome.generation) {
+                if self.apply_session_root_outcome(
+                    outcome.root.clone(),
+                    outcome.generation,
+                    outcome.root_switched,
+                    RootSwitchOrigin::Session,
+                ) {
                     let view = self
                         .follow
                         .as_ref()
                         .and_then(SessionFollowCoordinator::view_directory)
                         .map(|view| view.directory().display().to_string());
-                    self.switch_root(
-                        outcome.root.clone(),
-                        outcome.generation,
-                        RootSwitchOrigin::Session,
-                    );
                     if let Some(view) = view {
                         self.diag.log_mut().push(LogEntry::new(
                             LogLevel::Info,
@@ -9326,25 +9965,34 @@ impl Workbench {
                         directory.display()
                     ),
                 ));
-                if outcome.root_switched || self.explorer_generation_mismatch(outcome.generation) {
-                    self.switch_root(
-                        outcome.root.clone(),
-                        outcome.generation,
-                        RootSwitchOrigin::Session,
-                    );
-                }
+                let switched = self.apply_session_root_outcome(
+                    outcome.root.clone(),
+                    outcome.generation,
+                    outcome.root_switched,
+                    RootSwitchOrigin::Session,
+                );
                 // A reported but unusable view directory falls back to the
                 // shell root without presenting an unavailable-root tree.
-                self.settle_no_active_root(&outcome.root);
+                if switched || self.peek_root.is_none() {
+                    self.settle_no_active_root(&outcome.root);
+                }
             }
             SessionFollowUpdate::ActiveDirectoryUnavailable {
                 session_id, detail, ..
             } => {
+                let was_peeking = self.peek_root.take().is_some();
+                self.tracked_session_root = Some(outcome.root.clone());
+                self.last_session_generation = outcome.generation;
+                if outcome.generation > self.viewed_generation {
+                    self.viewed_generation = outcome.generation;
+                } else if was_peeking {
+                    self.viewed_generation = self.viewed_generation.next();
+                }
                 self.integration
                     .note_active_directory_unavailable(session_id.clone(), detail.clone());
                 self.present_unavailable_root(
                     outcome.root.clone(),
-                    outcome.generation,
+                    self.viewed_generation,
                     detail.clone(),
                 );
                 self.diag.log_mut().push(
@@ -9356,17 +10004,64 @@ impl Workbench {
                 );
             }
             SessionFollowUpdate::NoActiveSession => {
-                if outcome.root_switched || self.explorer_generation_mismatch(outcome.generation) {
-                    self.switch_root(
-                        outcome.root.clone(),
-                        outcome.generation,
-                        RootSwitchOrigin::Session,
-                    );
+                let switched = self.apply_session_root_outcome(
+                    outcome.root.clone(),
+                    outcome.generation,
+                    outcome.root_switched,
+                    RootSwitchOrigin::Session,
+                );
+                if switched || self.peek_root.is_none() {
+                    self.settle_no_active_root(&outcome.root);
                 }
-                self.settle_no_active_root(&outcome.root);
             }
             _ => {}
         }
+    }
+
+    fn apply_session_root_outcome(
+        &mut self,
+        outcome_root: PathBuf,
+        outcome_generation: RootGeneration,
+        root_switched: bool,
+        origin: RootSwitchOrigin,
+    ) -> bool {
+        let same_as_prev_session = self
+            .tracked_session_root
+            .as_deref()
+            .is_some_and(|prev| same_worktree_path(prev, &outcome_root));
+        if self.peek_root.is_some() {
+            if same_as_prev_session {
+                self.last_session_generation = outcome_generation;
+                return false;
+            }
+            self.peek_root = None;
+            self.tracked_session_root = Some(outcome_root.clone());
+            self.last_session_generation = outcome_generation;
+            self.viewed_generation = if outcome_generation > self.viewed_generation {
+                outcome_generation
+            } else {
+                self.viewed_generation.next()
+            };
+            self.switch_root(outcome_root, self.viewed_generation, origin);
+            self.sync_worktree_ui_state();
+            return true;
+        }
+        if root_switched
+            || self.last_session_generation != outcome_generation
+            || self.explorer_generation_mismatch(self.viewed_generation)
+        {
+            self.tracked_session_root = Some(outcome_root.clone());
+            self.last_session_generation = outcome_generation;
+            self.viewed_generation = if outcome_generation > self.viewed_generation {
+                outcome_generation
+            } else {
+                self.viewed_generation.next()
+            };
+            self.switch_root(outcome_root, self.viewed_generation, origin);
+            self.sync_worktree_ui_state();
+            return true;
+        }
+        false
     }
 
     fn explorer_generation_mismatch(&self, generation: RootGeneration) -> bool {
@@ -9434,16 +10129,25 @@ impl Workbench {
                 .as_mut()
                 .and_then(ExplorerPane::detach_retained);
             let history = self.explorer.as_mut().map(ExplorerPane::detach_history);
+            let worktrees = self
+                .explorer
+                .as_mut()
+                .map(ExplorerPane::detach_worktree_section);
             let mut explorer = local_explorer(&root, generation, self.wake.clone());
             if let Some(history) = history {
                 explorer.adopt_history(history);
+            }
+            if let Some(worktrees) = worktrees {
+                explorer.adopt_worktree_section(worktrees);
             }
             if let Some(retained) = retained {
                 explorer.adopt_retained(retained);
                 explorer.set_preview_hidden(self.left_surface != LeftSurface::Preview);
             }
+            explorer.set_session_root(self.session_root().map(Path::to_path_buf));
             explorer.mark_root_unavailable(detail);
             self.explorer = Some(explorer);
+            self.explorer_worktree_items.clear();
             self.request_worktree(root, generation);
             self.diag.log_mut().record(
                 LogLevel::Info,
@@ -9525,8 +10229,20 @@ impl Workbench {
             return;
         };
         let history = explorer.detach_history();
+        let worktrees = explorer.detach_worktree_section();
         *explorer = local_explorer(&root, generation, wake);
         explorer.adopt_history(history);
+        explorer.adopt_worktree_section(worktrees);
+        if origin == RootSwitchOrigin::WorktreePeek {
+            if !self.explorer_worktree_items.is_empty() {
+                explorer
+                    .worktree_section_mut()
+                    .set_items(self.explorer_worktree_items.clone());
+            }
+        } else {
+            self.explorer_worktree_items.clear();
+            self.explorer_worktrees_last_refresh = None;
+        }
         if let Some(retained) = retained {
             explorer.adopt_retained(retained);
             explorer.set_preview_hidden(self.left_surface != LeftSurface::Preview);
@@ -9540,6 +10256,7 @@ impl Workbench {
                 generation
             ),
         );
+        self.sync_worktree_ui_state();
         self.request_worktree(root, generation);
         self.last_activity = Instant::now();
     }
@@ -9570,16 +10287,19 @@ impl Workbench {
         let mut changed = false;
         while let Some(result) = self.worktree_worker.try_recv() {
             let current = self
-                .follow
+                .explorer
                 .as_ref()
-                .map(SessionFollowCoordinator::generation)
-                .unwrap_or(self.worktree.generation);
+                .map(ExplorerPane::generation)
+                .unwrap_or(self.viewed_generation);
             if result.generation != current {
                 continue;
             }
             self.worktree.generation = result.generation;
             self.worktree.loading = false;
             self.worktree.metadata = Some(result.metadata.clone());
+            if self.peek_root.is_none() {
+                self.session_worktree_metadata = Some(result.metadata.clone());
+            }
             self.worktree_completed_at = Some(
                 self.worktree_completed_at
                     .map_or(result.started_at, |prev| prev.max(result.started_at)),
@@ -9588,6 +10308,15 @@ impl Workbench {
             let status = result.metadata.status;
             match status {
                 MetadataStatus::Known => {
+                    if result.metadata.is_worktree {
+                        self.explorer_worktrees_due = true;
+                    } else {
+                        self.explorer_worktree_items.clear();
+                        if let Some(explorer) = self.explorer.as_mut() {
+                            explorer.worktree_section_mut().clear_list();
+                            explorer.set_branch_worktree_hints(std::collections::HashMap::new());
+                        }
+                    }
                     self.diag.log_mut().record(
                         LogLevel::Info,
                         format!("worktree metadata: {}", result.metadata.header_label()),
@@ -9893,10 +10622,168 @@ impl Workbench {
                 let generation = self.worktree.generation;
                 self.request_worktree(root, generation);
             }
+            self.explorer_worktrees_due = true;
             self.note_git_fs_activity(now, true);
             active = true;
         }
         self.branch_writing = writing;
+        active
+    }
+
+    /// Handle local worktree peek/return intents, apply background
+    /// `ExplorerWorktreeReads` replies, and schedule bounded refreshes on the
+    /// active focused tab (`5s` cadence while `EXPLORER` shows in a git repo).
+    fn pump_explorer_worktrees(&mut self, ctx: &egui::Context, now: Instant) -> bool {
+        if self.remote.is_some() {
+            return false;
+        }
+        let mut active = false;
+
+        // 1. Drain explicit user navigation intents from the explorer card.
+        let (return_clicked, pick, branch_jump) = match self.explorer.as_mut() {
+            Some(explorer) => (
+                explorer.take_return_to_session(),
+                explorer.take_worktree_pick(),
+                explorer.take_branch_worktree_jump(),
+            ),
+            None => (false, None, None),
+        };
+        if return_clicked {
+            self.return_to_session_worktree();
+            active = true;
+        } else if let Some(pick) = pick {
+            self.peek_worktree(pick.0);
+            active = true;
+        } else if let Some(jump_path) = branch_jump {
+            self.peek_worktree(jump_path);
+            active = true;
+        }
+
+        // 2. Poll off-thread worktree list and per-worktree change count updates.
+        let Some((root, generation, git_open, section_open, branch_open)) =
+            self.explorer.as_ref().and_then(|explorer| {
+                Some((
+                    explorer.root()?.to_path_buf(),
+                    explorer.generation(),
+                    explorer.is_source_control_open(),
+                    explorer.worktree_section().is_open(),
+                    explorer.branch_switcher().is_open(),
+                ))
+            })
+        else {
+            return active;
+        };
+        let gate = GitGate {
+            generation,
+            epoch: 0,
+        };
+        let mut list_updated = false;
+        let mut removed_peek: Option<String> = None;
+        for update in self.explorer_worktrees.poll_at(gate, now) {
+            active = true;
+            match update {
+                ExplorerWorktreeUpdate::List { worktrees, .. } => {
+                    self.explorer_worktree_items = worktrees.clone();
+                    if let Some(explorer) = self.explorer.as_mut() {
+                        explorer.worktree_section_mut().set_items(worktrees);
+                    }
+                    list_updated = true;
+                    if let Some(peek) = self.peek_root.as_deref() {
+                        let still_present = self
+                            .explorer_worktree_items
+                            .iter()
+                            .any(|item| !item.missing && item.matches_path(peek));
+                        if !still_present {
+                            removed_peek = Some(worktree_folder_name(peek));
+                        }
+                    }
+                }
+                ExplorerWorktreeUpdate::Counts { path, counts, .. } => {
+                    if let Some(item) = self
+                        .explorer_worktree_items
+                        .iter_mut()
+                        .find(|item| item.matches_path(&path))
+                    {
+                        item.counts = counts;
+                    }
+                    if let Some(explorer) = self.explorer.as_mut() {
+                        explorer.worktree_section_mut().apply_counts(&path, counts);
+                    }
+                }
+                ExplorerWorktreeUpdate::ListFailed { reason, .. } => {
+                    if let Some(explorer) = self.explorer.as_mut() {
+                        explorer.worktree_section_mut().set_failed(reason);
+                    }
+                }
+            }
+        }
+        if let Some(folder) = removed_peek {
+            self.return_from_removed_peek(folder);
+            return true;
+        }
+        if list_updated {
+            self.sync_worktree_ui_state();
+        }
+
+        // 3. Evaluate triggers only on the active focused workspace.
+        let was_visible = self.explorer_worktrees_was_visible;
+        let was_git_open = self.explorer_worktrees_was_git_open;
+        let was_section_open = self.explorer_worktrees_was_section_open;
+        let was_branch_open = self.explorer_worktrees_was_branch_open;
+        let last_status_serial = self.explorer_worktrees_last_status_serial;
+
+        self.explorer_worktrees_was_visible = self.visible;
+        self.explorer_worktrees_was_git_open = git_open;
+        self.explorer_worktrees_was_section_open = section_open;
+        self.explorer_worktrees_was_branch_open = branch_open;
+        self.explorer_worktrees_last_status_serial = self.git_status.serial;
+
+        let window_focused = ctx.input(|input| input.viewport().focused != Some(false));
+        let active_focused = self.visible && window_focused;
+        if !active_focused {
+            self.explorer_worktrees.watch(None);
+            if !was_visible && self.visible {
+                self.explorer_worktrees_due = true;
+            }
+            return active;
+        }
+        if !self.is_git_repo() {
+            self.explorer_worktrees.watch(None);
+            return active;
+        }
+
+        // Background 5s periodic watch while active, focused, and showing
+        // `EXPLORER`: discovers new sibling worktrees and live edits off-thread
+        // and wakes the UI ONLY when the snapshot actually changes (zero idle
+        // repaints when nothing changed).
+        if !git_open {
+            self.explorer_worktrees.watch(Some((
+                gate,
+                root.clone(),
+                LOCAL_WORKTREE_REFRESH_INTERVAL,
+            )));
+        } else {
+            self.explorer_worktrees.watch(None);
+        }
+
+        let immediate = self.explorer_worktrees_due
+            || !was_visible
+            || (was_git_open && !git_open)
+            || (!was_section_open && section_open)
+            || (!was_branch_open && branch_open)
+            || self.git_status.serial != last_status_serial;
+
+        if immediate {
+            if self.explorer_worktrees.request_at(gate, root, now) {
+                self.explorer_worktrees_last_refresh = Some(now);
+                self.explorer_worktrees_due = false;
+                active = true;
+            } else {
+                // Already in flight for this gate or in 30s failure backoff
+                // (the background watch sleeps until backoff expires).
+                self.explorer_worktrees_due = false;
+            }
+        }
         active
     }
 
@@ -10458,7 +11345,7 @@ impl Workbench {
                 .remote
                 .as_ref()
                 .map(|remote| remote.snapshot.server().metadata().display_name.clone()),
-            remote_root: self.remote_path_label(),
+            remote_root: self.remote_session_path_label(),
             ssh_transport: self.remote.as_ref().map(|remote| {
                 match remote.workspace.connection() {
                     crate::remote_workspace::ConnectionState::Connected => "connected",
@@ -10497,9 +11384,15 @@ impl Workbench {
         let mut snapshot = self.diag.snapshot(
             &self.integration,
             self.active_session(),
-            self.explorer_root(),
-            self.worktree(),
+            self.session_root(),
+            self.session_worktree_metadata(),
         );
+        snapshot.viewed_worktree = self.peek_root.clone().or_else(|| {
+            self.remote
+                .as_ref()
+                .and_then(|remote| remote.workspace.peek_root())
+                .map(|peek| PathBuf::from(crate::explorer_view::remote_path_text(peek)))
+        });
         snapshot.attach_workspace(self.workspace_diagnostics_context());
         // A refused focus request is the reason until the channel connects.
         if let (Some(reason), false) = (&self.focus_unavailable, self.is_connected()) {
@@ -11175,6 +12068,8 @@ fn operation_name(operation: &made_remote::protocol::Operation) -> &'static str 
         Operation::GitChanged => "GitChanged",
         Operation::Rescan { .. } => "Rescan",
         Operation::GitRead { .. } => "GitRead",
+        Operation::WorktreeCountsRead => "WorktreeCountsRead",
+        Operation::WorktreeCountsResult { .. } => "WorktreeCountsResult",
         Operation::SessionState => "SessionState",
         Operation::Heartbeat => "Heartbeat",
         Operation::Cancel { .. } => "Cancel",
@@ -14444,6 +15339,20 @@ mod tests {
             shell_cwd_error: None,
             explorer: None,
             worktree: WorktreeState::default(),
+            session_worktree_metadata: None,
+            tracked_session_root: None,
+            last_session_generation: RootGeneration::INITIAL,
+            viewed_generation: RootGeneration::INITIAL,
+            peek_root: None,
+            explorer_worktrees: ExplorerWorktreeReads::new(GitRunner::from_env()),
+            explorer_worktree_items: Vec::new(),
+            explorer_worktrees_due: false,
+            explorer_worktrees_last_refresh: None,
+            explorer_worktrees_was_visible: false,
+            explorer_worktrees_was_git_open: false,
+            explorer_worktrees_was_section_open: true,
+            explorer_worktrees_was_branch_open: false,
+            explorer_worktrees_last_status_serial: 0,
             worktree_worker: WorktreeWorker::start(AppWake::new()),
             pending_worktree: PendingWorktreeRequest::default(),
             worktree_completed_at: None,
@@ -14532,6 +15441,17 @@ mod tests {
             remote_branch_generation: 0,
             remote_discards: crate::discard_support::RemoteDiscards::default(),
             remote_explorer_cache: crate::explorer_view::RemoteExplorerCache::default(),
+            remote_worktree_section: crate::worktree_section::WorktreeSection::default(),
+            remote_worktrees_due: false,
+            remote_worktrees_last_refresh: None,
+            remote_worktrees_was_visible: false,
+            remote_worktrees_was_git_open: false,
+            remote_worktrees_was_section_open: true,
+            remote_worktrees_was_branch_open: false,
+            remote_worktrees_was_connected: false,
+            remote_worktrees_last_git_reads: 0,
+            remote_worktrees_was_branch_writing: false,
+            remote_worktrees_was_git_root_known: false,
             remote_preview_focus_pending: false,
             url_open: crate::url_open::PaneUrlOpen::default(),
             browser: crate::browser::PaneBrowser::default(),
@@ -31203,6 +32123,1010 @@ mod tests {
                 "fresher overlapping worktree result must win over older git status sync"
             );
             assert!(!workbench.worktree_refresh_pending);
+        }
+
+        fn run_git_ok(dir: &Path, args: &[&str]) {
+            let status = std::process::Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Made Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Made Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed in {}", dir.display());
+        }
+
+        fn init_two_worktree_repo() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let main_dir = tmp.path().join("made");
+            let sub_dir = main_dir.join("crates").join("sub");
+            std::fs::create_dir_all(&sub_dir).expect("mkdir sub");
+            std::fs::write(main_dir.join("README.md"), "hello\n").expect("write readme");
+            std::fs::write(sub_dir.join("lib.rs"), "pub fn x() {}\n").expect("write lib");
+            run_git_ok(&main_dir, &["init", "-b", "main"]);
+            run_git_ok(&main_dir, &["add", "."]);
+            run_git_ok(&main_dir, &["commit", "-m", "initial"]);
+
+            let sibling_dir = tmp.path().join("subagent-auth");
+            run_git_ok(
+                &main_dir,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    "feat/subagent-auth",
+                    sibling_dir.to_str().unwrap(),
+                ],
+            );
+            std::fs::write(sibling_dir.join("auth.rs"), "pub fn auth() {}\n").expect("write auth");
+
+            let c_main = std::fs::canonicalize(&main_dir).unwrap_or(main_dir);
+            let c_sub = std::fs::canonicalize(&sub_dir).unwrap_or(sub_dir);
+            let c_sibling = std::fs::canonicalize(&sibling_dir).unwrap_or(sibling_dir);
+            (tmp, c_main, c_sub, c_sibling)
+        }
+
+        fn local_test_workbench(root: &Path) -> Workbench {
+            let plan = LaunchPlan::for_session(root).expect("launch plan");
+            let follow = SessionFollowCoordinator::new(root, root).expect("follow");
+            let generation = follow.generation();
+            let mut wb = idle_workbench(TerminalTarget::Shell, None);
+            wb.plan = Some(plan);
+            wb.follow = Some(follow);
+            wb.tracked_session_root = Some(root.to_path_buf());
+            wb.last_session_generation = generation;
+            wb.viewed_generation = generation;
+            let mut explorer = local_explorer(root, generation, wb.wake.clone());
+            explorer.set_session_root(Some(root.to_path_buf()));
+            wb.explorer = Some(explorer);
+            wb.visible = true;
+            // Drive initial worktree metadata synchronously so tests don't race the worker.
+            let meta = crate::worktree::read_metadata(root);
+            wb.worktree.metadata = Some(meta.clone());
+            wb.session_worktree_metadata = Some(meta);
+            wb.worktree.generation = generation;
+            wb
+        }
+
+        #[test]
+        fn worktree_peek_switches_explorer_preserves_session_identity_and_subdirectory() {
+            let (_tmp, main_dir, sub_dir, sibling_dir) = init_two_worktree_repo();
+            let mut wb = local_test_workbench(&sub_dir);
+            let ctx = egui::Context::default();
+
+            // Wait for off-thread worktree discovery to populate `WORKTREES`.
+            wb.explorer_worktrees_due = true;
+            let start = Instant::now();
+            while wb.explorer_worktree_items.len() < 2 && start.elapsed() < Duration::from_secs(5) {
+                wb.pump_explorer_worktrees(&ctx, Instant::now());
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            assert_eq!(wb.explorer_worktree_items.len(), 2);
+            assert!(wb.peek_root().is_none());
+            assert_eq!(wb.session_root(), Some(sub_dir.as_path()));
+            assert_eq!(wb.explorer_root(), Some(sub_dir.as_path()));
+
+            // Peek the sibling worktree.
+            wb.peek_worktree(sibling_dir.clone());
+            assert_eq!(wb.peek_root(), Some(sibling_dir.as_path()));
+            assert_eq!(wb.explorer_root(), Some(sibling_dir.as_path()));
+            assert_eq!(wb.session_root(), Some(sub_dir.as_path()));
+
+            // Peek strip context reflects subdirectory session root.
+            let peek = wb
+                .explorer
+                .as_ref()
+                .and_then(ExplorerPane::peek_info)
+                .expect("peek strip must be configured");
+            assert_eq!(peek.viewed_folder, "subagent-auth");
+            assert_eq!(peek.session_worktree_folder, "made");
+            assert_eq!(peek.session_root_name, "sub");
+            assert!(peek.session_is_subdirectory);
+
+            // Tab identity & Diagnostics remain anchored to session root while exposing viewed worktree.
+            assert_eq!(wb.tab_folder(true), sub_dir.display().to_string());
+            assert_eq!(
+                wb.branch_of(&sub_dir.display().to_string()).as_deref(),
+                Some("main")
+            );
+            let diag = wb.diagnostics_snapshot();
+            assert_eq!(diag.active_root.as_deref(), Some(sub_dir.as_path()));
+            assert_eq!(diag.worktree_branch.as_deref(), Some("main"));
+            assert_eq!(diag.viewed_worktree.as_deref(), Some(sibling_dir.as_path()));
+            assert!(diag.to_text().contains("viewed worktree:"));
+
+            // Picking the session's containing worktree (`main_dir`) restores the exact subdirectory `sub_dir`.
+            wb.peek_worktree(main_dir);
+            assert!(wb.peek_root().is_none());
+            assert_eq!(wb.explorer_root(), Some(sub_dir.as_path()));
+            assert!(wb.explorer.as_ref().unwrap().peek_info().is_none());
+            assert!(wb.diagnostics_snapshot().viewed_worktree.is_none());
+        }
+
+        #[test]
+        fn worktree_peek_clears_clean_preview_and_preserves_unsaved_edits() {
+            let (_tmp, main_dir, _sub_dir, sibling_dir) = init_two_worktree_repo();
+            let mut wb = local_test_workbench(&main_dir);
+
+            // Open clean file in `main`, confirm it clears on peek.
+            let readme = main_dir.join("README.md");
+            wb.explorer.as_mut().unwrap().open_preview(readme);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while wb.explorer.as_ref().unwrap().preview_document().is_none()
+                && Instant::now() < deadline
+            {
+                wb.explorer.as_mut().unwrap().tick(wb.diag.log_mut());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(wb.explorer.as_ref().unwrap().preview_document().is_some());
+            wb.peek_worktree(sibling_dir.clone());
+            assert!(
+                wb.explorer.as_ref().unwrap().preview_document().is_none(),
+                "clean preview must clear when peeking another worktree"
+            );
+
+            // Open file in `sibling_dir`, mark dirty, return to session: dirty file stays open.
+            let auth = sibling_dir.join("auth.rs");
+            wb.explorer.as_mut().unwrap().open_preview(auth.clone());
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while wb.explorer.as_ref().unwrap().preview_document().is_none()
+                && Instant::now() < deadline
+            {
+                wb.explorer.as_mut().unwrap().tick(wb.diag.log_mut());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(wb
+                .explorer
+                .as_mut()
+                .unwrap()
+                .edit_text_for_test("pub fn edited() {}\n"));
+            assert!(wb.explorer.as_ref().unwrap().has_unsaved_edits());
+
+            wb.return_to_session_worktree();
+            assert!(wb.peek_root().is_none());
+            assert_eq!(wb.explorer_root(), Some(main_dir.as_path()));
+            assert!(
+                wb.explorer.as_ref().unwrap().has_unsaved_edits(),
+                "dirty document must survive return to session worktree"
+            );
+        }
+
+        #[test]
+        fn session_root_change_clears_peek_while_same_root_heartbeat_preserves_it() {
+            let (_tmp, main_dir, _sub_dir, sibling_dir) = init_two_worktree_repo();
+            let other_dir = tempfile::tempdir().expect("other dir");
+            let c_other = std::fs::canonicalize(other_dir.path())
+                .unwrap_or_else(|_| other_dir.path().to_path_buf());
+            let mut wb = local_test_workbench(&main_dir);
+            wb.peek_worktree(sibling_dir.clone());
+            assert_eq!(wb.peek_root(), Some(sibling_dir.as_path()));
+
+            // Same session root heartbeat or disconnect fallback preserves peek.
+            let next_gen = wb.last_session_generation.next();
+            assert!(!wb.apply_session_root_outcome(
+                main_dir.clone(),
+                next_gen,
+                true,
+                RootSwitchOrigin::Session,
+            ));
+            assert_eq!(wb.peek_root(), Some(sibling_dir.as_path()));
+
+            // Distinct session root change (via real shell-cwd follow) clears peek and follows new folder.
+            let outcome = wb
+                .follow
+                .as_mut()
+                .unwrap()
+                .follow_shell_cwd(&c_other)
+                .expect("valid shell cwd");
+            assert!(wb.apply_session_root_outcome(
+                outcome.root,
+                outcome.generation,
+                outcome.root_switched,
+                RootSwitchOrigin::ShellCwd,
+            ));
+            assert!(wb.peek_root().is_none());
+            assert_eq!(wb.session_root(), Some(c_other.as_path()));
+            assert_eq!(wb.explorer_root(), Some(c_other.as_path()));
+            assert_eq!(
+                wb.explorer.as_ref().and_then(ExplorerPane::root),
+                Some(c_other.as_path())
+            );
+        }
+
+        #[test]
+        fn deleted_peeked_worktree_auto_returns_with_notice_and_deleted_session_marks_unavailable()
+        {
+            let (_tmp, main_dir, _sub_dir, sibling_dir) = init_two_worktree_repo();
+            let mut wb = local_test_workbench(&main_dir);
+            wb.peek_worktree(sibling_dir.clone());
+
+            // Simulate subagent removing the peeked worktree on disk.
+            std::fs::remove_dir_all(&sibling_dir).expect("remove sibling");
+            wb.return_from_removed_peek("subagent-auth".to_owned());
+            assert!(wb.peek_root().is_none());
+            assert_eq!(wb.explorer_root(), Some(main_dir.as_path()));
+            assert_eq!(
+                wb.explorer.as_ref().unwrap().worktree_notice(),
+                Some("Worktree subagent-auth was removed — returned to session.")
+            );
+
+            // Returning when the session root itself disappeared clears peek and marks unavailable.
+            let tmp2 = tempfile::tempdir().expect("tmp2");
+            let temp_session = tmp2.path().join("gone-session");
+            let temp_peek = tmp2.path().join("alive-peek");
+            std::fs::create_dir_all(&temp_session).expect("mkdir session");
+            std::fs::create_dir_all(&temp_peek).expect("mkdir peek");
+            let mut wb2 = local_test_workbench(&temp_session);
+            wb2.peek_worktree(temp_peek);
+            std::fs::remove_dir_all(&temp_session).expect("remove session");
+            wb2.return_to_session_worktree();
+            assert!(wb2.peek_root().is_none());
+            assert!(wb2.explorer.as_ref().unwrap().peek_info().is_none());
+            assert!(wb2.explorer.as_ref().unwrap().root_unavailable().is_some());
+        }
+
+        #[test]
+        fn hidden_workspace_does_not_poll_worktrees() {
+            let (_tmp, main_dir, _sub_dir, _sibling_dir) = init_two_worktree_repo();
+            let mut wb = local_test_workbench(&main_dir);
+            let ctx = egui::Context::default();
+
+            wb.visible = false;
+            wb.explorer_worktrees_due = true;
+            wb.explorer_worktrees_last_refresh = None;
+            let now = Instant::now();
+            wb.pump_explorer_worktrees(&ctx, now);
+            wb.pump_explorer_worktrees(&ctx, now + Duration::from_secs(10));
+            assert!(
+                wb.explorer_worktrees_last_refresh.is_none(),
+                "hidden workspace must not schedule worktree refreshes"
+            );
+
+            // Becoming visible triggers an immediate refresh.
+            wb.visible = true;
+            wb.pump_explorer_worktrees(&ctx, now + Duration::from_secs(11));
+            assert!(
+                wb.explorer_worktrees_last_refresh.is_some(),
+                "workspace becoming active must refresh worktrees"
+            );
+        }
+    }
+
+    mod remote_worktree_view {
+        use super::*;
+        use crate::remote_workspace::{
+            ConnectionState, ExplorerMode, Freshness, RemoteFeatures, RemoteWorkspace,
+        };
+        use made_remote::protocol::{
+            Capabilities, Chunk, ErrorCode, GitRead, Identity, Operation, PreviewKind, RemotePath,
+            RemoteTarget, RootResolution, TabCapability, WireEnvelope, WorktreeCountEntry,
+        };
+
+        struct MemStorage;
+        impl crate::ssh_servers::ServerStorage for MemStorage {
+            fn read(
+                &mut self,
+                _limit: usize,
+            ) -> Result<Option<Vec<u8>>, crate::ssh_servers::StorageError> {
+                Ok(None)
+            }
+            fn replace(&mut self, _: &[u8]) -> Result<(), crate::ssh_servers::StorageError> {
+                Ok(())
+            }
+        }
+
+        const TWO_WORKTREES_PORCELAIN: &str = "\
+worktree /srv/made
+HEAD 1111111111111111111111111111111111111111
+branch refs/heads/main
+
+worktree /srv/wt/subagent-auth
+HEAD 2222222222222222222222222222222222222222
+branch refs/heads/feat/subagent-auth
+";
+
+        fn remote_workbench_at(root: &str, git_worktrees: bool) -> Workbench {
+            let mut registry = crate::ssh_servers::ServerRegistry::load(MemStorage).unwrap();
+            let authority = registry
+                .add(crate::ssh_servers::ServerMetadata {
+                    display_name: "lab".to_owned(),
+                    host: "lab.invalid".to_owned(),
+                    user: None,
+                    port: None,
+                    key_file: None,
+                    initial_directory: None,
+                })
+                .unwrap();
+            let snapshot = registry.snapshot(authority).unwrap();
+            let identity = Identity {
+                authority,
+                tab: TabCapability::random().unwrap(),
+                epoch: 1,
+                generation: 1,
+            };
+            let mut ws = RemoteWorkspace::new(identity, RemotePath::new(root).unwrap()).unwrap();
+            ws.mark_attached().unwrap();
+            let mut caps = Capabilities::new(RemoteTarget::LinuxX64, crate::APP_VERSION);
+            caps.editing = true;
+            caps.git_diff = true;
+            caps.git_branches = true;
+            caps.git_worktrees = git_worktrees;
+            ws.set_features(RemoteFeatures::from_capabilities(&caps));
+            let mut wb = Workbench::bind_remote_model(
+                snapshot,
+                ws,
+                TerminalTarget::RemoteShell { authority },
+                "SSH attached.",
+            );
+            wb.visible = true;
+            wb
+        }
+
+        fn drive_remote_git_snapshot(
+            wb: &mut Workbench,
+            toplevel: &str,
+            branch: &str,
+            porcelain: &str,
+            status: &[u8],
+            counts: Option<Vec<WorktreeCountEntry>>,
+        ) {
+            let ws = wb.remote_workspace_mut().unwrap();
+            let mut cmds = Vec::new();
+            while let Some(cmd) = ws.next_command() {
+                cmds.push(cmd);
+            }
+            for cmd in cmds {
+                let op = match &cmd.operation {
+                    Operation::RootValidate { path } => {
+                        ws.accept_root(RootResolution {
+                            identity: cmd.identity.clone(),
+                            request_id: cmd.request_id,
+                            generation: cmd.identity.generation,
+                            result: Ok(path.clone()),
+                        })
+                        .unwrap();
+                        continue;
+                    }
+                    Operation::RootSelect { path } => {
+                        ws.accept_root(RootResolution {
+                            identity: cmd.identity.clone(),
+                            request_id: cmd.request_id,
+                            generation: cmd.identity.generation + 1,
+                            result: Ok(path.clone()),
+                        })
+                        .unwrap();
+                        continue;
+                    }
+                    Operation::GitRead { command } => {
+                        let bytes: Vec<u8> = match command {
+                            GitRead::ShowToplevel => format!("{toplevel}\n").into_bytes(),
+                            GitRead::Branch => format!("{branch}\n").into_bytes(),
+                            GitRead::GitDir => format!("{toplevel}/.git\n").into_bytes(),
+                            GitRead::CommonDir => "/srv/made/.git\n".as_bytes().to_vec(),
+                            GitRead::WorktreeList => porcelain.as_bytes().to_vec(),
+                            GitRead::CommitId => b"abc12345\n".to_vec(),
+                            GitRead::CommitSubject => b"commit msg\n".to_vec(),
+                            GitRead::Status => status.to_vec(),
+                        };
+                        Operation::GitResult {
+                            command: *command,
+                            offset: 0,
+                            data: Chunk::new(bytes).unwrap(),
+                            done: true,
+                        }
+                    }
+                    Operation::List { path } => Operation::Listed {
+                        path: path.clone(),
+                        entries: Vec::new(),
+                        truncated: false,
+                        done: true,
+                    },
+                    Operation::Watch { path } | Operation::WatchDir { path } => {
+                        Operation::Changed { path: path.clone() }
+                    }
+                    Operation::SessionState => Operation::SessionSnapshot {
+                        snapshot: made_bridge::state::SessionSnapshot {
+                            revision: 1,
+                            active_session_id: None,
+                            tabs_enabled: false,
+                            view_directory: None,
+                            sessions: Vec::new(),
+                        },
+                    },
+                    Operation::GrokState => Operation::Error {
+                        code: ErrorCode::Unavailable,
+                    },
+                    Operation::RetainRoot { .. } | Operation::ReleaseRoot => Operation::Ack,
+                    Operation::WorktreeCountsRead => {
+                        if let Some(entries) = counts.clone() {
+                            Operation::WorktreeCountsResult {
+                                entries,
+                                truncated: false,
+                            }
+                        } else {
+                            continue;
+                        }
+                    }
+                    _ => continue,
+                };
+                let _ = ws.accept(WireEnvelope::new(cmd.identity.clone(), cmd.request_id, op));
+            }
+        }
+
+        #[test]
+        fn remote_worktree_peek_branch_jump_dirty_retention_and_diagnostics() {
+            if crate::isolated_home::isolated(
+                "workbench::tests::remote_worktree_view::remote_worktree_peek_branch_jump_dirty_retention_and_diagnostics",
+            ) {
+                return;
+            }
+            let mut wb = remote_workbench_at("/srv/made/crates/made-app", true);
+            wb.remote_workspace_mut()
+                .unwrap()
+                .begin_resnapshot()
+                .unwrap();
+            let counts = vec![
+                WorktreeCountEntry {
+                    path: RemotePath::new("/srv/made").unwrap(),
+                    counts: Some(made_remote::git::ChangeCounts::default()),
+                },
+                WorktreeCountEntry {
+                    path: RemotePath::new("/srv/wt/subagent-auth").unwrap(),
+                    counts: Some(made_remote::git::ChangeCounts {
+                        conflicted: 0,
+                        staged: 1,
+                        modified: 2,
+                        untracked: 0,
+                    }),
+                },
+            ];
+            // Step 1: complete RootValidate -> enqueues snapshot.
+            drive_remote_git_snapshot(
+                &mut wb,
+                "/srv/made",
+                "main",
+                TWO_WORKTREES_PORCELAIN,
+                b"",
+                Some(counts.clone()),
+            );
+            // Step 2: complete snapshot GitReads -> enqueues WorktreeCountsRead.
+            drive_remote_git_snapshot(
+                &mut wb,
+                "/srv/made",
+                "main",
+                TWO_WORKTREES_PORCELAIN,
+                b"",
+                Some(counts.clone()),
+            );
+            // Step 3: complete WorktreeCountsRead.
+            drive_remote_git_snapshot(
+                &mut wb,
+                "/srv/made",
+                "main",
+                TWO_WORKTREES_PORCELAIN,
+                b"",
+                Some(counts.clone()),
+            );
+
+            wb.sync_remote_worktree_ui();
+            assert_eq!(wb.remote_worktree_section.items().len(), 2);
+
+            // Open clean remote file + diff, then peek sibling worktree: clean file & diff clear.
+            let clean_path = RemotePath::new("/srv/made/crates/made-app/lib.rs").unwrap();
+            let mut clean_file = crate::remote_file_view::RemoteFileView::new(clean_path);
+            let version = made_remote::protocol::FileVersionWire::from_version(
+                &made_explorer::save::FileVersion::of_contents(b"fn a() {}\n", None),
+            );
+            clean_file.apply_document(PreviewKind::Text, Some(version), true, "fn a() {}\n");
+            wb.remote_file = Some(clean_file);
+            wb.remote_file_root = Some(wb.remote_workspace().unwrap().owning_root());
+            wb.set_left_surface(LeftSurface::Preview);
+
+            let sibling = RemotePath::new("/srv/wt/subagent-auth").unwrap();
+            assert!(wb.peek_remote_worktree(sibling.clone()));
+            drive_remote_git_snapshot(
+                &mut wb,
+                "/srv/wt/subagent-auth",
+                "feat/subagent-auth",
+                TWO_WORKTREES_PORCELAIN,
+                b"",
+                Some(counts.clone()),
+            );
+            drive_remote_git_snapshot(
+                &mut wb,
+                "/srv/wt/subagent-auth",
+                "feat/subagent-auth",
+                TWO_WORKTREES_PORCELAIN,
+                b"",
+                Some(counts.clone()),
+            );
+            wb.process_remote_file();
+
+            assert!(
+                wb.remote_file.is_none(),
+                "clean remote file must clear on worktree peek"
+            );
+            assert_eq!(wb.left_surface(), LeftSurface::Terminal);
+            assert_eq!(wb.remote_workspace().unwrap().root(), &sibling);
+            assert_eq!(
+                wb.remote_workspace().unwrap().session_root(),
+                &RemotePath::new("/srv/made/crates/made-app").unwrap()
+            );
+
+            // Tab identity & Diagnostics stay anchored to remote session_root while exposing viewed_worktree.
+            assert_eq!(wb.tab_folder(true), "/srv/made/crates/made-app");
+            assert_eq!(
+                wb.branch_of("/srv/made/crates/made-app").as_deref(),
+                Some("main")
+            );
+            let diag = wb.diagnostics_snapshot();
+            assert_eq!(
+                diag.remote_root.as_deref(),
+                Some("/srv/made/crates/made-app")
+            );
+            assert_eq!(
+                diag.viewed_worktree.as_deref(),
+                Some(Path::new("/srv/wt/subagent-auth"))
+            );
+            assert!(diag
+                .to_text()
+                .contains("viewed worktree: /srv/wt/subagent-auth"));
+
+            // Peek strip reports subdirectory session root accurately.
+            let peek = wb.build_remote_peek_info().expect("remote peek info");
+            assert_eq!(peek.viewed_folder, "subagent-auth");
+            assert_eq!(peek.session_worktree_folder, "made");
+            assert_eq!(peek.session_root_name, "made-app");
+            assert!(peek.session_is_subdirectory);
+
+            // Open dirty file in sibling, then return to session via ReturnToSession:
+            // dirty file survives via RetainRoot while exact subdirectory session_root is restored.
+            let dirty_path = RemotePath::new("/srv/wt/subagent-auth/auth.rs").unwrap();
+            let mut dirty_file = crate::remote_file_view::RemoteFileView::new(dirty_path);
+            let version2 = made_remote::protocol::FileVersionWire::from_version(
+                &made_explorer::save::FileVersion::of_contents(b"pub fn auth() {}\n", None),
+            );
+            dirty_file.apply_document(
+                PreviewKind::Text,
+                Some(version2),
+                true,
+                "pub fn auth() {}\n",
+            );
+            {
+                let editor = dirty_file.editor_mut().unwrap();
+                editor.document_mut().text_mut().push_str("// edited\n");
+                editor.note_document_changed();
+            }
+            wb.remote_file = Some(dirty_file);
+            wb.remote_file_root = Some(wb.remote_workspace().unwrap().owning_root());
+            wb.set_left_surface(LeftSurface::Preview);
+            wb.process_remote_file();
+            assert!(wb.has_unsaved_edits());
+
+            let ctx = egui::Context::default();
+            wb.apply_remote_actions(
+                &ctx,
+                vec![crate::explorer_view::RemoteExplorerAction::ReturnToSession],
+            );
+            // Verify RetainRoot is emitted before RootSelect for dirty document protection.
+            let mut saw_retain = false;
+            let mut saw_return_select = false;
+            let ws = wb.remote_workspace_mut().unwrap();
+            let mut cmds = Vec::new();
+            while let Some(cmd) = ws.next_command() {
+                if matches!(cmd.operation, Operation::RetainRoot { .. }) {
+                    saw_retain = true;
+                }
+                if cmd.operation
+                    == (Operation::RootSelect {
+                        path: RemotePath::new("/srv/made/crates/made-app").unwrap(),
+                    })
+                {
+                    saw_return_select = true;
+                }
+                cmds.push(cmd);
+            }
+            assert!(
+                saw_retain,
+                "dirty remote file must declare RetainRoot before switching"
+            );
+            assert!(
+                saw_return_select,
+                "ReturnToSession must select exact subdirectory session_root"
+            );
+            for cmd in cmds {
+                if let Operation::RootSelect { path } = &cmd.operation {
+                    ws.accept_root(RootResolution {
+                        identity: cmd.identity.clone(),
+                        request_id: cmd.request_id,
+                        generation: cmd.identity.generation + 1,
+                        result: Ok(path.clone()),
+                    })
+                    .unwrap();
+                } else if matches!(cmd.operation, Operation::RetainRoot { .. }) {
+                    ws.accept(WireEnvelope::new(
+                        cmd.identity.clone(),
+                        cmd.request_id,
+                        Operation::Ack,
+                    ))
+                    .unwrap();
+                }
+            }
+            wb.process_remote_file();
+            assert!(
+                wb.has_unsaved_edits(),
+                "dirty remote file must survive return to session"
+            );
+            assert!(wb.remote_workspace().unwrap().peek_root().is_none());
+            assert_eq!(
+                wb.remote_workspace().unwrap().root(),
+                &RemotePath::new("/srv/made/crates/made-app").unwrap()
+            );
+            assert!(wb.diagnostics_snapshot().viewed_worktree.is_none());
+        }
+
+        #[test]
+        fn hidden_remote_tab_does_not_poll_and_active_refreshes_on_10s_cadence() {
+            if crate::isolated_home::isolated(
+                "workbench::tests::remote_worktree_view::hidden_remote_tab_does_not_poll_and_active_refreshes_on_10s_cadence",
+            ) {
+                return;
+            }
+            let mut wb = remote_workbench_at("/srv/made", true);
+            wb.remote_workspace_mut()
+                .unwrap()
+                .begin_resnapshot()
+                .unwrap();
+            drive_remote_git_snapshot(
+                &mut wb,
+                "/srv/made",
+                "main",
+                TWO_WORKTREES_PORCELAIN,
+                b"",
+                Some(Vec::new()),
+            );
+            drive_remote_git_snapshot(
+                &mut wb,
+                "/srv/made",
+                "main",
+                TWO_WORKTREES_PORCELAIN,
+                b"",
+                Some(Vec::new()),
+            );
+            drive_remote_git_snapshot(
+                &mut wb,
+                "/srv/made",
+                "main",
+                TWO_WORKTREES_PORCELAIN,
+                b"",
+                Some(Vec::new()),
+            );
+            while wb.remote_workspace_mut().unwrap().next_command().is_some() {}
+
+            let ctx = egui::Context::default();
+            let t0 = Instant::now();
+
+            // Hidden tab does not poll even past 10s cadence.
+            wb.visible = false;
+            assert!(!wb.pump_remote_worktrees(&ctx, t0));
+            assert!(!wb.pump_remote_worktrees(&ctx, t0 + Duration::from_secs(15)));
+            assert!(
+                wb.remote_workspace_mut().unwrap().next_command().is_none(),
+                "hidden remote tab must not poll worktrees"
+            );
+
+            // Becoming visible triggers an immediate refresh.
+            wb.visible = true;
+            assert!(wb.pump_remote_worktrees(&ctx, t0 + Duration::from_secs(16)));
+            let cmd = wb
+                .remote_workspace_mut()
+                .unwrap()
+                .next_command()
+                .expect("visible remote tab refreshes worktrees");
+            assert_eq!(
+                cmd.operation,
+                Operation::GitRead {
+                    command: GitRead::WorktreeList
+                }
+            );
+            // Answer the list & counts so in-flight clears.
+            let ws = wb.remote_workspace_mut().unwrap();
+            ws.accept(WireEnvelope::new(
+                cmd.identity.clone(),
+                cmd.request_id,
+                Operation::GitResult {
+                    command: GitRead::WorktreeList,
+                    offset: 0,
+                    data: Chunk::new(TWO_WORKTREES_PORCELAIN.as_bytes().to_vec()).unwrap(),
+                    done: true,
+                },
+            ))
+            .unwrap();
+            if let Some(counts_cmd) = ws.next_command() {
+                ws.accept(WireEnvelope::new(
+                    counts_cmd.identity.clone(),
+                    counts_cmd.request_id,
+                    Operation::WorktreeCountsResult {
+                        entries: Vec::new(),
+                        truncated: false,
+                    },
+                ))
+                .unwrap();
+            }
+
+            // At +5s (local cadence): must NOT refresh yet on SSH (10s cadence).
+            assert!(
+                !wb.pump_remote_worktrees(&ctx, t0 + Duration::from_secs(21)),
+                "SSH cadence is 10s, not 5s"
+            );
+            // At +10s: must refresh.
+            assert!(
+                wb.pump_remote_worktrees(&ctx, t0 + Duration::from_secs(26)),
+                "active focused SSH EXPLORER must refresh on 10s cadence"
+            );
+        }
+
+        #[test]
+        fn remote_explorer_ui_renders_worktrees_section_and_peek_strip() {
+            if crate::isolated_home::isolated(
+                "workbench::tests::remote_worktree_view::remote_explorer_ui_renders_worktrees_section_and_peek_strip",
+            ) {
+                return;
+            }
+            let mut wb = remote_workbench_at("/srv/made", true);
+            wb.remote_workspace_mut()
+                .unwrap()
+                .begin_resnapshot()
+                .unwrap();
+            let counts = vec![
+                WorktreeCountEntry {
+                    path: RemotePath::new("/srv/made").unwrap(),
+                    counts: Some(made_remote::git::ChangeCounts::default()),
+                },
+                WorktreeCountEntry {
+                    path: RemotePath::new("/srv/wt/subagent-auth").unwrap(),
+                    counts: Some(made_remote::git::ChangeCounts {
+                        conflicted: 0,
+                        staged: 0,
+                        modified: 3,
+                        untracked: 0,
+                    }),
+                },
+            ];
+            drive_remote_git_snapshot(
+                &mut wb,
+                "/srv/made",
+                "main",
+                TWO_WORKTREES_PORCELAIN,
+                b"",
+                Some(counts.clone()),
+            );
+            drive_remote_git_snapshot(
+                &mut wb,
+                "/srv/made",
+                "main",
+                TWO_WORKTREES_PORCELAIN,
+                b"",
+                Some(counts.clone()),
+            );
+            drive_remote_git_snapshot(
+                &mut wb,
+                "/srv/made",
+                "main",
+                TWO_WORKTREES_PORCELAIN,
+                b"",
+                Some(counts.clone()),
+            );
+
+            // Peek sibling so both WORKTREES section and peek strip render.
+            let sibling = RemotePath::new("/srv/wt/subagent-auth").unwrap();
+            assert!(wb.peek_remote_worktree(sibling.clone()));
+            drive_remote_git_snapshot(
+                &mut wb,
+                "/srv/wt/subagent-auth",
+                "feat/subagent-auth",
+                TWO_WORKTREES_PORCELAIN,
+                b"",
+                Some(counts.clone()),
+            );
+            drive_remote_git_snapshot(
+                &mut wb,
+                "/srv/wt/subagent-auth",
+                "feat/subagent-auth",
+                TWO_WORKTREES_PORCELAIN,
+                b"",
+                Some(counts.clone()),
+            );
+            drive_remote_git_snapshot(
+                &mut wb,
+                "/srv/wt/subagent-auth",
+                "feat/subagent-auth",
+                TWO_WORKTREES_PORCELAIN,
+                b"",
+                Some(counts),
+            );
+
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            let layout = crate::theme::Layout::for_window(900.0, 620.0);
+            let root = wb.remote_workspace().unwrap().root().clone();
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(320.0, 560.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| {
+                let _ = wb.remote_explorer_ui(
+                    ui,
+                    &root,
+                    &layout,
+                    egui::Id::unique("remote-wt-ui"),
+                    false,
+                );
+            });
+            output.textures_delta.clear();
+            fn collect_text(shape: &egui::Shape, out: &mut String) {
+                match shape {
+                    egui::Shape::Text(text) => {
+                        out.push_str(&text.galley.job.text);
+                        out.push('\n');
+                    }
+                    egui::Shape::Vec(shapes) => {
+                        for s in shapes {
+                            collect_text(s, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut text = String::new();
+            for clipped in &output.shapes {
+                collect_text(&clipped.shape, &mut text);
+            }
+            assert!(
+                text.contains("WORKTREES"),
+                "WORKTREES section must render: {text}"
+            );
+            assert!(text.contains("(2)"), "WORKTREES count must render: {text}");
+            assert!(
+                text.contains("Outside session (made)"),
+                "EXPLORER peek strip must render: {text}"
+            );
+            assert!(text.contains("subagent-auth"), "{text}");
+
+            // Switch to REPOS: WORKTREES must be omitted while peek strip stays with REPOS copy.
+            wb.remote_workspace_mut()
+                .unwrap()
+                .set_mode(ExplorerMode::Git);
+            let raw2 = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(320.0, 560.0),
+                )),
+                ..Default::default()
+            };
+            let mut output2 = ctx.run_ui(raw2, |ui| {
+                let _ = wb.remote_explorer_ui(
+                    ui,
+                    &root,
+                    &layout,
+                    egui::Id::unique("remote-wt-ui"),
+                    false,
+                );
+            });
+            output2.textures_delta.clear();
+            let mut text2 = String::new();
+            for clipped in &output2.shapes {
+                collect_text(&clipped.shape, &mut text2);
+            }
+            assert!(
+                !text2.contains("WORKTREES"),
+                "WORKTREES section must NOT render in REPOS: {text2}"
+            );
+            assert!(
+                text2.contains("Outside session (made)"),
+                "REPOS peek strip must render: {text2}"
+            );
+            // Check BranchSwitcher worktree hints were populated for `main` (in session worktree)
+            // and activating `main` via BranchSwitcher jumps back to session_root without running git switch.
+            wb.remote_branches.open();
+            wb.remote_branches
+                .apply_reply(crate::worktree::BranchReply::List {
+                    generation: RootGeneration::new(2),
+                    epoch: 1,
+                    read: made_remote::git_branch::BranchListRead::Ready(
+                        made_remote::git_branch::BranchList {
+                            current: Some("feat/subagent-auth".to_owned()),
+                            locals: vec![
+                                made_remote::git_branch::LocalBranch {
+                                    name: "feat/subagent-auth".to_owned(),
+                                    upstream: None,
+                                },
+                                made_remote::git_branch::LocalBranch {
+                                    name: "main".to_owned(),
+                                    upstream: None,
+                                },
+                            ],
+                            remotes: Vec::new(),
+                        },
+                    ),
+                });
+            let main_hint = wb
+                .remote_branches
+                .worktree_hint(&crate::branch_switcher::RowKey::Local("main".to_owned()))
+                .expect("main checked out in session worktree must carry hint");
+            assert!(main_hint.is_session);
+            assert_eq!(main_hint.folder, "made");
+            // Press ArrowDown (moves to `main`) then Enter in the popup to trigger worktree jump.
+            let ids = crate::branch_switcher::BranchIds::new(egui::Id::unique("remote-wt-jump"));
+            let anchor = egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(140.0, 24.0));
+            for events in [
+                vec![],
+                vec![],
+                vec![egui::Event::Key {
+                    key: egui::Key::ArrowDown,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                vec![],
+                vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ] {
+                let mut popup_out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(400.0, 400.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        wb.remote_branches.popup_ui(ui.ctx(), &ids, anchor, 240.0);
+                    },
+                );
+                popup_out.textures_delta.clear();
+            }
+            assert!(!wb.remote_branches.is_open(), "jump closes branch switcher");
+            wb.sync_remote_branches();
+            // Verify RootSelect back to `/srv/made` was enqueued and NO BranchWriteStart was sent.
+            let mut saw_root_select = false;
+            while let Some(cmd) = wb.remote_workspace_mut().unwrap().next_command() {
+                assert!(
+                    !matches!(cmd.operation, Operation::BranchWriteStart { .. }),
+                    "branch worktree jump must NOT run git switch"
+                );
+                if cmd.operation
+                    == (Operation::RootSelect {
+                        path: RemotePath::new("/srv/made").unwrap(),
+                    })
+                {
+                    saw_root_select = true;
+                }
+            }
+            assert!(
+                saw_root_select,
+                "branch worktree jump must select session worktree"
+            );
+            assert_eq!(
+                wb.remote_workspace().unwrap().connection(),
+                ConnectionState::Connected
+            );
+            assert_eq!(
+                wb.remote_workspace().unwrap().projection().root_state,
+                Freshness::Loading
+            );
         }
     }
 }

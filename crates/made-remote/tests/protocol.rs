@@ -1931,6 +1931,7 @@ fn capability_flags_for_the_new_operations_default_to_false_for_an_older_compani
     assert!(!legacy.git_branches);
     assert!(!legacy.git_branch_delete);
     assert!(!legacy.git_history);
+    assert!(!legacy.git_worktrees);
     assert!(!legacy.git_discard);
     // The protocol stays at major 1: the additions are not a new version.
     assert_eq!(PROTOCOL_MAJOR, 1);
@@ -3753,6 +3754,7 @@ mod rendered_documents {
             git_branch_delete: false,
             git_discard: false,
             git_history: false,
+            git_worktrees: false,
             document_image: false,
             link_resolve: false,
             outside_read: false,
@@ -5085,6 +5087,218 @@ mod recent_sessions {
         }
         assert!(endless.accept(&part(offset, 1, true)).is_err());
     }
+}
+
+#[test]
+fn worktree_counts_capability_and_wire_roundtrip() {
+    use made_remote::git::ChangeCounts;
+
+    // Older helpers omit `git_worktrees`, which must default to false.
+    let legacy: Capabilities = serde_json::from_str(
+        r#"{"target":"LinuxX64","tmux":false,"opencode":false,"shell_cwd":true,"helper_version":"0.9.0","git_history":true}"#,
+    )
+    .unwrap();
+    assert!(!legacy.git_worktrees);
+    assert!(!Capabilities::new(RemoteTarget::LinuxX64, "1.0.0").git_worktrees);
+
+    let advertised = Capabilities {
+        git_worktrees: true,
+        ..Capabilities::new(RemoteTarget::MacosArm64, "1.0.0")
+    };
+    let wire_caps = serde_json::to_string(&advertised).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Capabilities>(&wire_caps).unwrap(),
+        advertised
+    );
+
+    // WorktreeCountsRead takes no path operand: injecting any field fails decode.
+    assert!(serde_json::from_str::<Operation>(
+        r#"{"op":"WorktreeCountsRead","data":{"path":"/etc"}}"#
+    )
+    .is_err());
+
+    let root = path("/root");
+    let read = request(Operation::WorktreeCountsRead);
+    read.validate_request(&root, None).unwrap();
+
+    let entries = vec![
+        WorktreeCountEntry {
+            path: path("/root"),
+            counts: Some(ChangeCounts {
+                conflicted: 1,
+                staged: 2,
+                modified: 3,
+                untracked: 4,
+            }),
+        },
+        WorktreeCountEntry {
+            path: path("/worktrees/clean"),
+            counts: Some(ChangeCounts::default()),
+        },
+        WorktreeCountEntry {
+            path: path("/worktrees/failed"),
+            counts: None,
+        },
+    ];
+    for truncated in [false, true] {
+        let reply = response(
+            &read,
+            Operation::WorktreeCountsResult {
+                entries: entries.clone(),
+                truncated,
+            },
+        );
+        assert_eq!(
+            reply.validate_request(&root, None),
+            Err(ProtocolError::UnexpectedResponse)
+        );
+        reply.validate_reply(&read).unwrap();
+        assert_eq!(
+            response(&read, Operation::Ack).validate_reply(&read),
+            Err(ProtocolError::UnexpectedResponse)
+        );
+        assert_eq!(
+            reply.validate_reply(&WireEnvelope::new(
+                read.identity.clone(),
+                read.request_id,
+                Operation::BranchRead,
+            )),
+            Err(ProtocolError::UnexpectedResponse)
+        );
+
+        let encoded = encode(&reply).unwrap();
+        let mut decoder = FrameDecoder::new();
+        let (consumed, decoded) = decoder.push(&encoded).unwrap();
+        assert_eq!(consumed, encoded.len());
+        assert_eq!(decoded.as_ref(), Some(&reply));
+        decoder.finish().unwrap();
+
+        let mut progress = ReplyProgress::new(read.clone()).unwrap();
+        progress.accept(&reply).unwrap();
+        progress.finish().unwrap();
+        assert_eq!(progress.accept(&reply), Err(ProtocolError::Transfer));
+    }
+}
+
+#[test]
+fn worktree_counts_result_enforces_entry_cap_uniqueness_and_frame_budget() {
+    use made_remote::git::ChangeCounts;
+
+    assert_eq!(MAX_WORKTREE_COUNTS, 64);
+    assert_eq!(WORKTREE_COUNTS_BUDGET, std::time::Duration::from_secs(7));
+    assert!(WORKTREE_COUNTS_BUDGET < RPC_BOUND);
+
+    let read = request(Operation::WorktreeCountsRead);
+    let make_entries = |count: usize| -> Vec<WorktreeCountEntry> {
+        (0..count)
+            .map(|i| WorktreeCountEntry {
+                path: path(&format!("/worktrees/wt-{i}")),
+                counts: Some(ChangeCounts {
+                    conflicted: 0,
+                    staged: i,
+                    modified: 1,
+                    untracked: 0,
+                }),
+            })
+            .collect()
+    };
+
+    // Exactly MAX_WORKTREE_COUNTS entries validate; one more is rejected.
+    response(
+        &read,
+        Operation::WorktreeCountsResult {
+            entries: make_entries(MAX_WORKTREE_COUNTS),
+            truncated: false,
+        },
+    )
+    .validate()
+    .unwrap();
+    assert_eq!(
+        response(
+            &read,
+            Operation::WorktreeCountsResult {
+                entries: make_entries(MAX_WORKTREE_COUNTS + 1),
+                truncated: true,
+            },
+        )
+        .validate(),
+        Err(ProtocolError::Limit)
+    );
+
+    // Duplicate worktree paths are rejected.
+    let dup = WorktreeCountEntry {
+        path: path("/worktrees/same"),
+        counts: Some(ChangeCounts::default()),
+    };
+    assert_eq!(
+        response(
+            &read,
+            Operation::WorktreeCountsResult {
+                entries: vec![dup.clone(), dup],
+                truncated: false,
+            },
+        )
+        .validate(),
+        Err(ProtocolError::Path)
+    );
+
+    // Frame-size guard: 64 entries with long valid RemotePaths (~3500 bytes each)
+    // exceed MAX_FRAME_BYTES (256 KiB) when serialized as JSON u8 arrays.
+    let segment = "a".repeat(200);
+    let long_entries: Vec<WorktreeCountEntry> = (0..MAX_WORKTREE_COUNTS)
+        .map(|i| {
+            let mut full = String::new();
+            for _ in 0..17 {
+                full.push('/');
+                full.push_str(&segment);
+            }
+            full.push_str(&format!("/wt-{i:02}"));
+            WorktreeCountEntry {
+                path: path(&full),
+                counts: Some(ChangeCounts {
+                    conflicted: 0,
+                    staged: 1,
+                    modified: 2,
+                    untracked: 3,
+                }),
+            }
+        })
+        .collect();
+    let unguarded = response(
+        &read,
+        Operation::WorktreeCountsResult {
+            entries: long_entries.clone(),
+            truncated: false,
+        },
+    );
+    assert_eq!(encode(&unguarded), Err(ProtocolError::Limit));
+
+    let mut budget = WorktreeCountsFrameBudget::new(MAX_WORKTREE_COUNTS_PAYLOAD_BYTES);
+    let mut kept = Vec::new();
+    let mut truncated = false;
+    for entry in long_entries {
+        if budget.try_push(&entry) {
+            kept.push(entry);
+        } else {
+            truncated = true;
+            break;
+        }
+    }
+    assert!(truncated, "long paths must trigger frame-size truncation");
+    assert!(!kept.is_empty() && kept.len() < MAX_WORKTREE_COUNTS);
+    let guarded = response(
+        &read,
+        Operation::WorktreeCountsResult {
+            entries: kept,
+            truncated,
+        },
+    );
+    let encoded = encode(&guarded).unwrap();
+    assert!(encoded.len() - 4 <= MAX_FRAME_BYTES);
+    let mut decoder = FrameDecoder::new();
+    let (consumed, decoded) = decoder.push(&encoded).unwrap();
+    assert_eq!(consumed, encoded.len());
+    assert_eq!(decoded.as_ref(), Some(&guarded));
 }
 
 #[test]

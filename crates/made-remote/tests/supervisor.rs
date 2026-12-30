@@ -1870,6 +1870,7 @@ mod editing {
         assert!(capabilities.git_diff && capabilities.git_branches);
         assert!(capabilities.git_branch_delete);
         assert!(capabilities.git_history);
+        assert!(capabilities.git_worktrees);
         assert!(capabilities.git_discard);
         assert_eq!(capabilities.helper_version, env!("CARGO_PKG_VERSION"));
         // Served for the current generation.
@@ -1927,6 +1928,8 @@ mod editing {
                 },
             ),
             (&foreign_epoch, Operation::BranchRead),
+            (&stale, Operation::WorktreeCountsRead),
+            (&foreign_tab, Operation::WorktreeCountsRead),
         ]
         .into_iter()
         .enumerate()
@@ -2996,6 +2999,436 @@ mod editing {
         };
         assert_eq!(branches.current.as_deref(), Some("unmerged"));
         assert_eq!(head(&workspace), "unmerged");
+        session.close(stream);
+    }
+
+    #[test]
+    fn worktree_counts_read_returns_exact_counts_and_confines_strictly_to_current_repo_worktrees() {
+        if crate::isolated_home::isolated(
+            "editing::worktree_counts_read_returns_exact_counts_and_confines_strictly_to_current_repo_worktrees",
+        ) {
+            return;
+        }
+        use made_remote::git::ChangeCounts;
+
+        let sibling_root = tempfile::tempdir().unwrap();
+        let sibling_base = fs::canonicalize(sibling_root.path()).unwrap();
+        let wt_dirty = sibling_base.join("wt-dirty");
+        let wt_clean = sibling_base.join("wt-clean");
+        let wt_missing = sibling_base.join("wt-missing");
+        let unrelated_repo = sibling_base.join("unrelated-repo");
+        fs::create_dir_all(&unrelated_repo).unwrap();
+        git(&unrelated_repo, &["init", "-q", "-b", "main"]);
+        fs::write(unrelated_repo.join("secret.txt"), "secret\n").unwrap();
+        git(&unrelated_repo, &["add", "-A"]);
+        git(&unrelated_repo, &["commit", "-q", "-m", "init"]);
+        fs::write(unrelated_repo.join("dirty.txt"), "leaked\n").unwrap();
+
+        let (session, mut stream) = live::Session::start_custom(
+            &["--noprofile", "--norc"],
+            false,
+            |_| {},
+            &[],
+            |workspace| {
+                git(workspace, &["init", "-q", "-b", "main"]);
+                fs::write(workspace.join("a.txt"), "one\n").unwrap();
+                fs::write(workspace.join("b.txt"), "two\n").unwrap();
+                git(workspace, &["add", "-A"]);
+                git(workspace, &["commit", "-q", "-m", "first"]);
+
+                // Linked dirty worktree: 2 untracked.
+                git(
+                    workspace,
+                    &[
+                        "worktree",
+                        "add",
+                        "-q",
+                        "-b",
+                        "wt-dirty",
+                        wt_dirty.to_str().unwrap(),
+                    ],
+                );
+                fs::write(wt_dirty.join("u1.txt"), "1\n").unwrap();
+                fs::write(wt_dirty.join("u2.txt"), "2\n").unwrap();
+
+                // Linked clean worktree.
+                git(
+                    workspace,
+                    &[
+                        "worktree",
+                        "add",
+                        "-q",
+                        "-b",
+                        "wt-clean",
+                        wt_clean.to_str().unwrap(),
+                    ],
+                );
+
+                // Linked missing worktree (directory deleted after creation).
+                git(
+                    workspace,
+                    &[
+                        "worktree",
+                        "add",
+                        "-q",
+                        "-b",
+                        "wt-missing",
+                        wt_missing.to_str().unwrap(),
+                    ],
+                );
+                fs::remove_dir_all(&wt_missing).unwrap();
+
+                // Main worktree: 1 staged, 1 modified, 1 untracked.
+                fs::write(workspace.join("staged.txt"), "staged\n").unwrap();
+                git(workspace, &["add", "staged.txt"]);
+                fs::write(workspace.join("a.txt"), "modified\n").unwrap();
+                fs::write(workspace.join("untracked.txt"), "new\n").unwrap();
+
+                // Install hooks after setup so any hook execution during
+                // WorktreeCountsRead would create the marker file.
+                let marker = marker_for(workspace);
+                let hooks = workspace.join(".git/hooks");
+                for hook in [
+                    "post-checkout",
+                    "reference-transaction",
+                    "post-index-change",
+                ] {
+                    let path = hooks.join(hook);
+                    fs::write(&path, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+                }
+                git(
+                    workspace,
+                    &[
+                        "config",
+                        "hook.mark.command",
+                        &format!("touch '{}'", marker.display()),
+                    ],
+                );
+                git(
+                    workspace,
+                    &[
+                        "config",
+                        "--add",
+                        "hook.mark.event",
+                        "reference-transaction",
+                    ],
+                );
+
+                // Hostile spoofed worktree metadata pointing at an unrelated repo.
+                let spoof = workspace.join(".git/worktrees/spoof");
+                fs::create_dir_all(&spoof).unwrap();
+                fs::write(
+                    spoof.join("gitdir"),
+                    format!("{}\n", unrelated_repo.join(".git").display()),
+                )
+                .unwrap();
+                fs::write(spoof.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+                fs::write(spoof.join("commondir"), "../..\n").unwrap();
+            },
+            None,
+        );
+
+        let reply = session.ask(&mut stream, 2, Operation::WorktreeCountsRead);
+        let [Operation::WorktreeCountsResult { entries, truncated }] = reply.as_slice() else {
+            panic!("expected WorktreeCountsResult, got {reply:?}");
+        };
+        assert!(!truncated);
+
+        let main_path = RemotePath::new(
+            made_platform::remote_path_bytes(&fs::canonicalize(&session.workspace).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        let dirty_path = RemotePath::new(
+            made_platform::remote_path_bytes(&fs::canonicalize(&wt_dirty).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let clean_path = RemotePath::new(
+            made_platform::remote_path_bytes(&fs::canonicalize(&wt_clean).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let unrelated_path = RemotePath::new(
+            made_platform::remote_path_bytes(&fs::canonicalize(&unrelated_repo).unwrap()).unwrap(),
+        )
+        .unwrap();
+
+        let by_path: std::collections::HashMap<&RemotePath, Option<ChangeCounts>> = entries
+            .iter()
+            .map(|entry| (&entry.path, entry.counts))
+            .collect();
+        assert_eq!(
+            by_path.len(),
+            3,
+            "only resolved current-repo worktrees: {entries:?}"
+        );
+        assert_eq!(
+            by_path.get(&main_path).copied().flatten(),
+            Some(ChangeCounts {
+                conflicted: 0,
+                staged: 1,
+                modified: 1,
+                untracked: 1,
+            })
+        );
+        assert_eq!(
+            by_path.get(&dirty_path).copied().flatten(),
+            Some(ChangeCounts {
+                conflicted: 0,
+                staged: 0,
+                modified: 0,
+                untracked: 2,
+            })
+        );
+        assert_eq!(
+            by_path.get(&clean_path).copied().flatten(),
+            Some(ChangeCounts::default())
+        );
+        assert!(!by_path.contains_key(&unrelated_path));
+        // Repository hooks must never execute during read-only worktree counts.
+        assert!(!marker_for(&session.workspace).exists());
+        session.close(stream);
+
+        // Non-git root returns Unavailable cleanly.
+        let (plain, mut plain_stream) = live::Session::start_custom(
+            &["--noprofile", "--norc"],
+            false,
+            |_| {},
+            &[],
+            |workspace| fs::write(workspace.join("plain.txt"), "hello\n").unwrap(),
+            None,
+        );
+        let err = plain.ask(&mut plain_stream, 2, Operation::WorktreeCountsRead);
+        assert_eq!(
+            err,
+            vec![Operation::Error {
+                code: ErrorCode::Unavailable
+            }]
+        );
+        plain.close(plain_stream);
+    }
+
+    #[test]
+    fn worktree_counts_read_caps_at_max_worktree_counts_and_sets_truncated() {
+        if crate::isolated_home::isolated(
+            "editing::worktree_counts_read_caps_at_max_worktree_counts_and_sets_truncated",
+        ) {
+            return;
+        }
+        let sibling_root = tempfile::tempdir().unwrap();
+        let sibling_base = fs::canonicalize(sibling_root.path()).unwrap();
+        let (session, mut stream) = live::Session::start_custom(
+            &["--noprofile", "--norc"],
+            false,
+            |_| {},
+            &[],
+            |workspace| {
+                git(workspace, &["init", "-q", "-b", "main"]);
+                fs::write(workspace.join("a.txt"), "one\n").unwrap();
+                git(workspace, &["add", "-A"]);
+                git(workspace, &["commit", "-q", "-m", "first"]);
+                // Main + 65 linked = 66 non-bare worktrees (> MAX_WORKTREE_COUNTS = 64).
+                for i in 0..(MAX_WORKTREE_COUNTS + 1) {
+                    let wt = sibling_base.join(format!("wt-{i:03}"));
+                    git(
+                        workspace,
+                        &["worktree", "add", "-q", "--detach", wt.to_str().unwrap()],
+                    );
+                }
+            },
+            None,
+        );
+
+        let reply = session.ask(&mut stream, 2, Operation::WorktreeCountsRead);
+        let [Operation::WorktreeCountsResult { entries, truncated }] = reply.as_slice() else {
+            panic!("expected WorktreeCountsResult, got {reply:?}");
+        };
+        assert_eq!(entries.len(), MAX_WORKTREE_COUNTS);
+        assert!(truncated);
+        session.close(stream);
+    }
+
+    #[test]
+    fn worktree_counts_read_stops_before_frame_size_limit_and_sets_truncated() {
+        if crate::isolated_home::isolated(
+            "editing::worktree_counts_read_stops_before_frame_size_limit_and_sets_truncated",
+        ) {
+            return;
+        }
+        let sibling_root = tempfile::tempdir().unwrap();
+        let sibling_base = fs::canonicalize(sibling_root.path()).unwrap();
+        let mut wt_paths = Vec::new();
+        for i in 0..4 {
+            wt_paths.push(sibling_base.join(format!("frame-guard-worktree-{i}")));
+        }
+
+        // Compute an exact payload cap that fits two entries (main + wt 0) and
+        // rejects the third, verifying the supervisor stops before exceeding
+        // the frame budget and marks `truncated = true`.
+        let sample_entry_bytes = serde_json::to_vec(&WorktreeCountEntry {
+            path: RemotePath::new(made_platform::remote_path_bytes(&wt_paths[0]).unwrap()).unwrap(),
+            counts: Some(made_remote::git::ChangeCounts {
+                conflicted: usize::MAX,
+                staged: usize::MAX,
+                modified: usize::MAX,
+                untracked: usize::MAX,
+            }),
+        })
+        .unwrap()
+        .len();
+        let cap_for_two = sample_entry_bytes * 2 + 128;
+
+        let (session, mut stream) = live::Session::start_tuned(
+            &["--noprofile", "--norc"],
+            false,
+            |_| {},
+            &[],
+            |workspace| {
+                git(workspace, &["init", "-q", "-b", "main"]);
+                fs::write(workspace.join("a.txt"), "one\n").unwrap();
+                git(workspace, &["add", "-A"]);
+                git(workspace, &["commit", "-q", "-m", "first"]);
+                for wt in &wt_paths {
+                    git(
+                        workspace,
+                        &["worktree", "add", "-q", "--detach", wt.to_str().unwrap()],
+                    );
+                }
+            },
+            |supervisor| {
+                supervisor.with_worktree_counts_limits(WORKTREE_COUNTS_BUDGET, cap_for_two)
+            },
+        );
+
+        let reply = session.ask(&mut stream, 2, Operation::WorktreeCountsRead);
+        let [Operation::WorktreeCountsResult { entries, truncated }] = reply.as_slice() else {
+            panic!("expected WorktreeCountsResult, got {reply:?}");
+        };
+        assert!(*truncated);
+        assert!(
+            !entries.is_empty() && entries.len() < 5,
+            "expected partial prefix under frame guard, got {}",
+            entries.len()
+        );
+        session.close(stream);
+    }
+
+    #[test]
+    fn worktree_counts_read_stops_at_wall_clock_budget_with_partial_truncated_result() {
+        if crate::isolated_home::isolated(
+            "editing::worktree_counts_read_stops_at_wall_clock_budget_with_partial_truncated_result",
+        ) {
+            return;
+        }
+        let sibling_root = tempfile::tempdir().unwrap();
+        let sibling_base = fs::canonicalize(sibling_root.path()).unwrap();
+        let runner = slow_git(sibling_root.path(), "*' status '*", 1);
+        let (session, mut stream) = live::Session::start_tuned(
+            &["--noprofile", "--norc"],
+            false,
+            |_| {},
+            &[],
+            |workspace| {
+                git(workspace, &["init", "-q", "-b", "main"]);
+                fs::write(workspace.join("a.txt"), "one\n").unwrap();
+                git(workspace, &["add", "-A"]);
+                git(workspace, &["commit", "-q", "-m", "first"]);
+                for i in 0..4 {
+                    let wt = sibling_base.join(format!("slow-wt-{i}"));
+                    git(
+                        workspace,
+                        &["worktree", "add", "-q", "--detach", wt.to_str().unwrap()],
+                    );
+                }
+            },
+            |supervisor| {
+                supervisor
+                    .with_git_runner(runner)
+                    .with_worktree_counts_limits(
+                        Duration::from_millis(2_400),
+                        MAX_WORKTREE_COUNTS_PAYLOAD_BYTES,
+                    )
+            },
+        );
+
+        let began = Instant::now();
+        let reply = session.ask(&mut stream, 2, Operation::WorktreeCountsRead);
+        let elapsed = began.elapsed();
+        let [Operation::WorktreeCountsResult { entries, truncated }] = reply.as_slice() else {
+            panic!("expected WorktreeCountsResult, got {reply:?}");
+        };
+        assert!(
+            *truncated,
+            "exhausted budget must return partial truncated result"
+        );
+        assert!(
+            !entries.is_empty() && entries.len() < 5,
+            "expected partial completion within budget, got {} entries",
+            entries.len()
+        );
+        assert!(
+            elapsed < RPC_BOUND,
+            "budgeted read took {elapsed:?}, must finish well inside RPC_BOUND"
+        );
+        session.close(stream);
+    }
+
+    #[test]
+    fn slow_worktree_counts_read_runs_off_dispatch_loop_and_never_stalls_terminal_or_rpcs() {
+        if crate::isolated_home::isolated(
+            "editing::slow_worktree_counts_read_runs_off_dispatch_loop_and_never_stalls_terminal_or_rpcs",
+        ) {
+            return;
+        }
+        let base = tempfile::tempdir().unwrap();
+        let wt = fs::canonicalize(base.path()).unwrap().join("linked-wt");
+        let runner = slow_git(base.path(), "*' status '*", 3);
+        let (session, mut stream) = live::Session::start_custom(
+            &["--noprofile", "--norc"],
+            false,
+            |_| {},
+            &[],
+            |workspace| {
+                repository_with_hooks(workspace, &marker_for(workspace));
+                git(
+                    workspace,
+                    &["worktree", "add", "-q", "--detach", wt.to_str().unwrap()],
+                );
+            },
+            Some(runner),
+        );
+
+        let began = Instant::now();
+        session.request(&mut stream, 2, Operation::WorktreeCountsRead);
+
+        // While WorktreeCountsRead is running on its worker thread, both
+        // Heartbeat and TerminalInput are answered without waiting for git.
+        let heartbeat = session.ask(&mut stream, 3, Operation::Heartbeat);
+        assert_eq!(heartbeat, vec![Operation::Ack]);
+        let input = session.ask(
+            &mut stream,
+            4,
+            Operation::TerminalInput {
+                data: Chunk::new(b"echo WORKTREE_UNBLOCKED\n".to_vec()).unwrap(),
+            },
+        );
+        assert_eq!(input, vec![Operation::Ack]);
+        assert!(
+            began.elapsed() < Duration::from_millis(2_000),
+            "terminal/heartbeat waited {:?} behind WorktreeCountsRead",
+            began.elapsed()
+        );
+
+        // The offloaded WorktreeCountsRead still finishes cleanly.
+        let frames = live::reply_to(&mut stream, 2);
+        assert!(
+            matches!(
+                frames.as_slice(),
+                [Operation::WorktreeCountsResult { entries, .. }] if !entries.is_empty()
+            ),
+            "unexpected WorktreeCountsRead reply: {frames:?}"
+        );
+        assert!(began.elapsed() >= Duration::from_secs(3));
         session.close(stream);
     }
 }

@@ -9621,6 +9621,7 @@ mod discard_on_a_server {
                 link_resolve: true,
                 outside_read: true,
                 sync: false,
+                git_worktrees: true,
             });
             if !self.ws.resnapshot_pending() {
                 self.ws.begin_resnapshot().unwrap();

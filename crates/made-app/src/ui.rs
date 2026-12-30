@@ -8185,6 +8185,8 @@ impl Workbench {
             view.reason.hash(&mut hasher);
         }
         self.explorer_root().hash(&mut hasher);
+        self.session_root().hash(&mut hasher);
+        self.peek_root().hash(&mut hasher);
         if let Some(worktree) = self.worktree() {
             worktree.status.label().hash(&mut hasher);
             worktree.branch.hash(&mut hasher);
@@ -8654,6 +8656,9 @@ impl Workbench {
                         }
                         if let Some(reason) = &snapshot.worktree_reason {
                             worktree_rows.push(("Reason", reason.clone()));
+                        }
+                        if let Some(viewed) = &snapshot.viewed_worktree {
+                            worktree_rows.push(("Viewed worktree", viewed.display().to_string()));
                         }
                         diagnostics_rows(ui, "made-diag-worktree", &worktree_rows);
 

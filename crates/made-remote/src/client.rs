@@ -962,6 +962,14 @@ impl RemoteClient {
         fire(kick);
         Ok(id)
     }
+
+    /// Request bounded whole-working-tree change counts for non-bare worktrees
+    /// listed by the current root's repository (`Operation::WorktreeCountsRead`).
+    /// Callers MUST only invoke this when the server advertised
+    /// `Capabilities::git_worktrees`.
+    pub fn read_worktree_counts(&self) -> Result<u64, ProtocolError> {
+        self.request(Operation::WorktreeCountsRead, None)
+    }
     /// Like [`Self::request`], but the single reply goes to the returned
     /// handle: it is never queued for the UI and never wakes it. For work the
     /// UI shows nothing of until it ends, such as an automatic fetch, whose
@@ -2391,6 +2399,50 @@ mod tests {
         assert!(matches!(
             state.replies.pop_front().map(|frame| frame.operation),
             Some(Operation::OpenUrlRequest { .. })
+        ));
+    }
+
+    #[test]
+    fn read_worktree_counts_sends_request_and_accepts_reply() {
+        let root = RemotePath::new(b"/project".to_vec()).unwrap();
+        let client = RemoteClient::new(NullStream, identity(), root.clone()).unwrap();
+        let id = client.read_worktree_counts().unwrap();
+        {
+            let mut state = client.state.lock().unwrap();
+            let sent = state
+                .control
+                .iter()
+                .find(|frame| frame.request_id == id)
+                .map(|frame| frame.operation.clone());
+            assert_eq!(sent, Some(Operation::WorktreeCountsRead));
+            let identity = state.identity.clone();
+            state
+                .receive(WireEnvelope::new(
+                    identity,
+                    id,
+                    Operation::WorktreeCountsResult {
+                        entries: vec![WorktreeCountEntry {
+                            path: root.clone(),
+                            counts: Some(crate::git::ChangeCounts {
+                                conflicted: 0,
+                                staged: 1,
+                                modified: 2,
+                                untracked: 3,
+                            }),
+                        }],
+                        truncated: false,
+                    },
+                ))
+                .unwrap();
+        }
+        let reply = client.poll_reply().unwrap();
+        assert_eq!(reply.request_id, id);
+        assert!(matches!(
+            reply.operation,
+            Operation::WorktreeCountsResult {
+                ref entries,
+                truncated: false
+            } if entries.len() == 1 && entries[0].path == root
         ));
     }
 }

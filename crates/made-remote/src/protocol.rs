@@ -33,6 +33,16 @@ pub const MAX_BRANCH_WIRE_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_SESSIONS_WIRE_BYTES: u64 = 4 * 1024 * 1024;
 /// Largest serialized commit list or list of one commit's files.
 pub const MAX_HISTORY_WIRE_BYTES: u64 = 8 * 1024 * 1024;
+/// Most sibling worktrees whose whole-working-tree change counts one
+/// `WorktreeCountsRead` returns.
+pub const MAX_WORKTREE_COUNTS: usize = 64;
+/// Total wall-clock budget for reading sibling worktree change counts on the
+/// server, keeping the reply safely inside the 10-second [`RPC_BOUND`].
+pub const WORKTREE_COUNTS_BUDGET: std::time::Duration = std::time::Duration::from_secs(7);
+/// Serialized JSON byte budget reserved for the `entries` array inside
+/// [`Operation::WorktreeCountsResult`], leaving headroom below
+/// [`MAX_FRAME_BYTES`] for the [`WireEnvelope`] wrapper.
+pub const MAX_WORKTREE_COUNTS_PAYLOAD_BYTES: usize = MAX_FRAME_BYTES - 16 * 1024;
 /// Longest branch name or git message a frame may carry, in bytes.
 pub const MAX_WIRE_TEXT_BYTES: usize = 4096;
 /// Nonterminal RPC bound of SSH-09: every request of the editing, media, file
@@ -447,6 +457,12 @@ pub struct Capabilities {
     /// of them without it.
     #[serde(default)]
     pub git_history: bool,
+    /// Reading bounded whole-working-tree change counts for sibling worktrees
+    /// (`WorktreeCountsRead`). Additive within major 1: a companion that
+    /// predates it omits the field, which reads as false, and is never sent
+    /// `WorktreeCountsRead`.
+    #[serde(default)]
+    pub git_worktrees: bool,
     /// The form of the chat's channel that the supervisor has
     /// (`crate::chat_link::VERSION`), 0 for none. Additive within major 1, like
     /// the others. A client sends `ChatLink` and an `Open` for the chat only
@@ -483,6 +499,7 @@ impl Capabilities {
             tui_roots: Vec::new(),
             sync: false,
             git_history: false,
+            git_worktrees: false,
             chat: 0,
         }
     }
@@ -1011,6 +1028,57 @@ pub struct SessionResume {
     pub attach: Option<String>,
 }
 
+/// One worktree's whole-working-tree change counts reported by the server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorktreeCountEntry {
+    pub path: RemotePath,
+    pub counts: Option<crate::git::ChangeCounts>,
+}
+
+/// Incremental serialized-size guard for [`Operation::WorktreeCountsResult`].
+/// Stops adding entries before the serialized frame nears [`MAX_FRAME_BYTES`].
+#[derive(Debug, Clone, Copy)]
+pub struct WorktreeCountsFrameBudget {
+    used_bytes: usize,
+    max_payload_bytes: usize,
+}
+
+impl WorktreeCountsFrameBudget {
+    pub const fn new(max_payload_bytes: usize) -> Self {
+        Self {
+            used_bytes: 0,
+            max_payload_bytes,
+        }
+    }
+
+    fn entry_wire_bytes(entry: &WorktreeCountEntry) -> Option<usize> {
+        serde_json::to_vec(entry)
+            .ok()
+            .and_then(|bytes| bytes.len().checked_add(1))
+    }
+
+    /// Whether `entry` would fit within the remaining frame budget.
+    pub fn can_fit(&self, entry: &WorktreeCountEntry) -> bool {
+        Self::entry_wire_bytes(entry)
+            .and_then(|size| self.used_bytes.checked_add(size))
+            .is_some_and(|total| total <= self.max_payload_bytes)
+    }
+
+    /// Account for `entry` if it fits; returns `false` without advancing when
+    /// adding it would exceed the remaining frame budget.
+    pub fn try_push(&mut self, entry: &WorktreeCountEntry) -> bool {
+        let Some(total) = Self::entry_wire_bytes(entry)
+            .and_then(|size| self.used_bytes.checked_add(size))
+            .filter(|total| *total <= self.max_payload_bytes)
+        else {
+            return false;
+        };
+        self.used_bytes = total;
+        true
+    }
+}
+
 /// Closed verbs and their replies. Content-bearing Debug is deliberately opaque.
 /// Each streamed result keeps the request id, identity and an explicit final bit.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1414,6 +1482,15 @@ pub enum Operation {
         data: Chunk,
         done: bool,
     },
+    /// Read bounded whole-working-tree change counts for resolved non-bare
+    /// worktrees listed by the current root's repository. Takes no path
+    /// operand: paths come exclusively from the current root's worktree list.
+    WorktreeCountsRead,
+    /// Bounded whole-working-tree change counts for listed non-bare worktrees.
+    WorktreeCountsResult {
+        entries: Vec<WorktreeCountEntry>,
+        truncated: bool,
+    },
     /// Start a branch write. Acknowledged at once; git runs to completion on
     /// the server whatever the connection does, and the client asks for the
     /// result with `BranchWriteStatus`.
@@ -1801,6 +1878,17 @@ impl Operation {
             } if *limit > crate::git_history::MAX_HISTORY_COMMITS => {
                 return Err(ProtocolError::Limit);
             }
+            Self::WorktreeCountsResult { entries, .. } => {
+                if entries.len() > MAX_WORKTREE_COUNTS {
+                    return Err(ProtocolError::Limit);
+                }
+                let mut seen = std::collections::HashSet::new();
+                for entry in entries {
+                    if !seen.insert(&entry.path) {
+                        return Err(ProtocolError::Path);
+                    }
+                }
+            }
             Self::BranchWriteStart { write } if !branch_write_bounded(write) => {
                 return Err(ProtocolError::Limit);
             }
@@ -2106,6 +2194,7 @@ impl WireEnvelope {
             | WriteQuery
             | BranchRead
             | HistoryRead { .. }
+            | WorktreeCountsRead
             | BranchWriteStart { .. }
             | BranchWriteStatus { .. }
             | SyncStart { .. }
@@ -2240,6 +2329,7 @@ impl WireEnvelope {
             | (DiffRead { .. }, DiffResult { .. })
             | (BranchRead, BranchListResult { .. })
             | (HistoryRead { .. }, HistoryResult { .. })
+            | (WorktreeCountsRead, WorktreeCountsResult { .. })
             | (BranchWriteStart { .. }, BranchWriteStarted { .. }) => true,
             (BranchWriteStatus { write_id: a }, BranchWriteState { write_id: b, .. }) => a == b,
             (SyncStart { .. }, SyncStarted { .. }) => true,
@@ -2441,6 +2531,7 @@ impl ReplyProgress {
                 | DiffRead { .. }
                 | BranchRead
                 | HistoryRead { .. }
+                | WorktreeCountsRead
                 | BranchWriteStart { .. }
                 | BranchWriteStatus { .. }
                 | SyncStart { .. }
