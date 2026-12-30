@@ -26,6 +26,12 @@ publish = false
 # A frame draws the whole window, many times a second while an agent works:
 # optimizing across crates makes one about 5% cheaper and the program smaller,
 # for a release build that takes longer.
+# Debug builds of Made with optimized libraries: most of the time of the suite
+# went to text layout and pictures in code without any optimization. Made's own
+# crates stay as they were, and so do the checks for overflow and `debug_assert`.
+[profile.dev.package."*"]
+opt-level = 2
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
