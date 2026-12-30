@@ -1913,6 +1913,57 @@ fn the_list_and_the_open_subagent_tell_what_is_in_the_background() {
         bench.settle_text();
         assert_eq!(word(&bench), background, "{name}");
     }
+
+    // With little room the model gives way to the word, and a long title to
+    // the mark.
+    let mut bench = Bench::with(vec![user("u", "Go")]);
+    bench.size.x = 480.0;
+    subagent(&mut bench, "builder", |task| {
+        task.background = true;
+        task.model = Some("Sonnet 5.6".into());
+        task.effort = Some("high".into());
+    });
+    bench.settle_text();
+    bench.press("Subagent: builder");
+    bench.settle_text();
+    assert!(word(&bench));
+
+    let marks = |background: bool| {
+        let mut bench = Bench::with(vec![user("u", "Go")]);
+        bench.size.x = 420.0;
+        let title = "Find every caller of the parser in all of the crates and list them";
+        let mut task = Task::new("long", TaskKind::Subagent, title);
+        task.background = background;
+        task.can_stop = true;
+        bench.say(Event::Task(task));
+        bench.settle_text();
+        rest(&mut bench, "Subagent: Find");
+        bench.settle_text();
+        bench.drawing = Some(Vec::new());
+        bench.frame(Vec::new());
+        let rows = bench.controls.iter().filter(|control| {
+            control.name.starts_with("Subagent: Find") && control.rect.width() > 300.0
+        });
+        let row = rows
+            .map(|control| control.rect)
+            .min_by(|a, b| a.height().total_cmp(&b.height()));
+        let row = row.unwrap();
+        let mut texts = bench.texts.iter();
+        let title = texts.find(|it| it.text.starts_with("Find") && row.contains_rect(it.rect));
+        let title = title.unwrap().rect;
+        let after = Rect::from_x_y_ranges(title.right()..=title.right() + 24.0, row.y_range());
+        let drawn = bench.drawing.take().unwrap().into_iter();
+        let shapes = drawn.map(|clipped| clipped.shape.visual_bounding_rect());
+        shapes
+            .filter(|bounds| bounds.is_positive() && after.contains_rect(*bounds))
+            .count()
+    };
+    assert!(
+        marks(true) > marks(false),
+        "{} {}",
+        marks(true),
+        marks(false)
+    );
 }
 
 /// CV-09: a subagent blinks and a command goes between its color and green.

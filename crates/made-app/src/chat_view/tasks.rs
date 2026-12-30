@@ -33,6 +33,9 @@ const DOES: f32 = 110.0;
 /// Sample of the widest duration the column holds, so a counter growing from
 /// seconds to minutes or hours never moves the model beside it.
 const COUNT_SAMPLE: &str = "99 h 59 min";
+/// Room for the mark of what is in the background, and for it with its word.
+const MARK: f32 = 22.0;
+const BADGE: f32 = 105.0;
 /// How long the pointer rests before the panel opens, and how long it may be
 /// away before that closes.
 const REST: f64 = 0.25;
@@ -180,8 +183,7 @@ fn activity(task: &Task, cx: &Cx<'_>) -> Option<String> {
 /// Paints the mark and the name of a task with what is known of it, from
 /// `left` on.
 fn paint_name(ui: &Ui, left: egui::Pos2, task: &Task, room: f32) {
-    let badge = if is_in_background(task) { 22.0 } else { 0.0 };
-    let end = paint_words(ui, left, task, room - badge);
+    let end = paint_words(ui, left, task, room);
     paint_badge(ui, end, task, left.x + room);
 }
 
@@ -204,7 +206,15 @@ fn paint_words(ui: &Ui, left: egui::Pos2, task: &Task, room: f32) -> egui::Pos2 
     }
     // The name comes first where there is little room.
     let color = color(task);
-    at.x = kit::text(ui, at, &title(task), kit::bold(14.0), color, room);
+    let background = is_in_background(task);
+    let least = if background { MARK } else { 0.0 };
+    at.x = kit::text(ui, at, &title(task), kit::bold(14.0), color, room - least);
+    // What says that it is in the background comes before its model.
+    let end = match end - at.x {
+        _ if !background => end,
+        left if left > BADGE => end - BADGE,
+        _ => end - MARK,
+    };
     let told: Vec<String> = [model(task), effort(task)].into_iter().flatten().collect();
     if !told.is_empty() && end - at.x > 50.0 {
         at.x += 9.0;
@@ -239,7 +249,7 @@ fn paint_badge(ui: &Ui, mut at: egui::Pos2, task: &Task, end: f32) {
     }
     at.x += 9.0;
     let color = theme::TEXT_SECONDARY;
-    if end - at.x <= 95.0 {
+    if end - at.x <= BADGE - 9.0 {
         // Without room for the word.
         let mark = egui::pos2(at.x + 6.0, at.y);
         paint_line_icon(ui.painter(), mark, 13.0, LineIcon::Layers, color);
@@ -859,8 +869,10 @@ impl Panel {
             TaskKind::Subagent => (kit::bold(13.0), color(task)),
             TaskKind::Command(_) => (kit::mono(12.5), theme::TEXT_PRIMARY),
         };
-        at.x = kit::text(ui, at, &title(task), font, tone, end - at.x) + 9.0;
-        if is_in_background(task) && end - at.x > 14.0 {
+        let background = is_in_background(task);
+        let least = if background { MARK } else { 0.0 };
+        at.x = kit::text(ui, at, &title(task), font, tone, end - at.x - least) + 9.0;
+        if background {
             let mark = egui::pos2(at.x + 6.0, center);
             let color = theme::TEXT_SECONDARY;
             paint_line_icon(ui.painter(), mark, 13.0, LineIcon::Layers, color);
