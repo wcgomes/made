@@ -1329,7 +1329,7 @@ struct ExplorerCardView<'a> {
     peek: Option<&'a PeekInfo>,
     /// Dismissible `WARNING_TINT` notice shown after a peeked worktree is removed.
     worktree_notice: Option<&'a str>,
-    /// Workspace's owning session root (for the `session` badge in `WORKTREES`).
+    /// Workspace's owning session root (for the mark of its row in `WORKTREES`).
     session_root: Option<&'a Path>,
     /// Currently viewed root (for the active row highlight in `WORKTREES`).
     viewed_root: Option<&'a Path>,
@@ -1691,7 +1691,7 @@ impl ExplorerPane {
         WorktreeSectionIds::new(self.ui_scope)
     }
 
-    /// Record the workspace's owning session root so the `session` badge tracks it
+    /// Record the workspace's owning session root so the mark of its row tracks it
     /// even while viewing another worktree or a subdirectory.
     pub fn set_session_root(&mut self, root: Option<PathBuf>) {
         self.session_root = root;
@@ -7731,7 +7731,7 @@ pub struct RemoteExplorerExtras<'a> {
     pub peek: Option<&'a PeekInfo>,
     /// Dismissible `WARNING_TINT` notice when a peeked remote worktree disappeared.
     pub worktree_notice: Option<&'a str>,
-    /// Remote session root display path (for the `session` badge in `WORKTREES`).
+    /// Remote session root display path (for the mark of its row in `WORKTREES`).
     pub session_root: Option<&'a Path>,
 }
 
@@ -10324,12 +10324,11 @@ mod tests {
         let _ = render(&mut pane, moved.clone());
         let _ = render(&mut pane, moved);
         let both_tip = render(&mut pane, Vec::new());
+        let told = output_text(&both_tip);
         assert!(
-            text_positions(&both_tip)
-                .iter()
-                .any(|(text, _)| text == "Untracked (1)"),
-            "two-section tooltip: {}",
-            output_text(&both_tip)
+            told.trim_end()
+                .ends_with("\nSource Control\nChanges (2)\nUntracked (1)"),
+            "two-section tooltip: {told}"
         );
         let folders_center = git_center - egui::vec2(28.0, 0.0);
         let folders_moved = vec![egui::Event::PointerMoved(folders_center)];
@@ -10365,19 +10364,10 @@ mod tests {
         let _ = render(&mut pane, moved.clone());
         let _ = render(&mut pane, moved);
         let clean_tip = render(&mut pane, Vec::new());
+        let told = output_text(&clean_tip);
         assert!(
-            text_positions(&clean_tip)
-                .iter()
-                .any(|(text, _)| text == "Source Control"),
-            "a clean tree tooltip is only the name: {}",
-            output_text(&clean_tip)
-        );
-        assert!(
-            !text_positions(&clean_tip)
-                .iter()
-                .any(|(text, _)| text.starts_with("Source Control -")),
-            "a clean tree tooltip has no count: {}",
-            output_text(&clean_tip)
+            told.trim_end().ends_with("\nSource Control"),
+            "a clean tree tooltip is only the name: {told}"
         );
     }
 
@@ -12353,6 +12343,28 @@ mod tests {
                 "remote source control must not paint {forbidden:?}: {text:?}"
             );
         }
+
+        let git = projection.git_view.as_mut().unwrap();
+        let changes = git.groups[0].clone();
+        for title in [
+            crate::worktree::GROUP_UNTRACKED,
+            crate::worktree::GROUP_STAGED,
+        ] {
+            let mut group = changes.clone();
+            group.title = title;
+            git.groups.push(group);
+        }
+        git.sync = Some(crate::worktree::SyncInfo {
+            branch: Some("main".to_owned()),
+            upstream: Some("origin/main".to_owned()),
+            upstream_present: true,
+            ahead: 2,
+            ..Default::default()
+        });
+        let tooltip = remote_source_control_tooltip(projection.git_view.as_ref());
+        let sections = [("Staged Changes", 1), ("Changes", 1), ("Untracked", 1)];
+        assert_eq!(tooltip.sections, sections);
+        assert_eq!(tooltip.sync, ["2 to push"]);
     }
 
     #[test]

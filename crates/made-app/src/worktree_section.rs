@@ -1803,6 +1803,53 @@ mod tests {
     }
 
     #[test]
+    fn the_session_row_is_told_by_color_and_name_while_another_is_viewed() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        ctx.enable_accesskit();
+        let ids = WorktreeSectionIds::new(egui::Id::unique("wt-session"));
+        let mut section = WorktreeSection::default();
+        let auth = Some("feat/auth");
+        section.set_items(vec![
+            make_item("/work/made", Some("main"), false, true, false, clean()),
+            make_item("/work/wt/auth", auth, false, false, false, clean()),
+            make_item("/work/wt/tests", auth, false, false, false, clean()),
+        ]);
+        let (output, _, _) = run_section(
+            &ctx,
+            egui::vec2(360.0, 500.0),
+            Vec::new(),
+            &mut section,
+            &ids,
+            Some(Path::new("/work/wt/auth")),
+            Some(Path::new("/work/made")),
+        );
+        let name = |index| {
+            let update = output.platform_output.accesskit_update.as_ref().unwrap();
+            let id = ids.row(index).accesskit_id();
+            let node = update.nodes.iter().find(|(node, _)| *node == id);
+            node.unwrap().1.label().unwrap().to_owned()
+        };
+        assert_eq!(
+            [name(0), name(1), name(2)],
+            ["made", "auth, current session", "tests"]
+        );
+        // The dots of the linked-worktree mark have its color.
+        let texts = collect_texts(&output);
+        let color = |folder: &str| {
+            let (_, at) = texts.iter().find(|(text, _)| text == folder).unwrap();
+            let circles = collect_circles(&output);
+            let mut circles = circles.into_iter();
+            let beside = |center: egui::Pos2| {
+                center.x < at.x && (at.y - 4.0..at.y + ROW_HEIGHT - 4.0).contains(&center.y)
+            };
+            circles.find(|circle| beside(circle.0)).unwrap().2
+        };
+        assert_eq!(color("auth"), theme::ACCENT);
+        assert_eq!(color("tests"), theme::TEXT_TERTIARY);
+    }
+
+    #[test]
     fn row_tooltips_tell_path_branch_session_and_changes() {
         let session = PathBuf::from("/work/made/crates");
         let viewed = PathBuf::from("/work/wt/auth");
