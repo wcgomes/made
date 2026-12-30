@@ -143,7 +143,7 @@ impl TaskRunner {
                     // Any command would start a browser that just closed.
                     lock(&self.shared.page).dialog = None;
                     if let Task::Scheme(look) = task {
-                        lock(&self.shared.scheme).settle(look, false, Instant::now());
+                        self.settle_scheme(look, false);
                     }
                     continue;
                 }
@@ -172,12 +172,21 @@ impl TaskRunner {
                     lock(&self.shared.sizing).settle((*width, *height));
                 }
                 if let Task::Scheme(look) = task {
-                    let done = result.is_ok();
-                    lock(&self.shared.scheme).settle(look, done, Instant::now());
+                    self.settle_scheme(look, result.is_ok());
                 }
                 self.finish(&task, result);
             }
         }
+    }
+
+    fn settle_scheme(&self, look: SystemTheme, done: bool) {
+        let shown = {
+            let page = lock(&self.shared.page);
+            let shown = page.tabs.iter().find(|tab| tab.active);
+            shown.map(|tab| tab.id.clone())
+        };
+        let mut scheme = lock(&self.shared.scheme);
+        scheme.settle(look, done, shown.as_deref(), Instant::now());
     }
 
     pub(super) fn run_task(&self, task: &Task) -> Result<String, String> {
@@ -298,6 +307,8 @@ impl TaskRunner {
                     self.launcher.failed.store(false, Ordering::Release);
                 }
             }
+            // A question that nobody reported may be what kept it.
+            Task::Scheme(_) if result.is_err() => self.look_for_dialog(),
             Task::AnswerDialog(_) | Task::DismissDialog => {
                 lock(&self.shared.page).dialog = None;
                 // One dialog may follow another.

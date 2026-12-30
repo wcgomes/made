@@ -872,12 +872,16 @@ impl PaneBrowser {
             let mut scheme = lock(&pretend.scheme);
             let look = scheme.update(&tab.id, SystemTheme::Light, system, now);
             if let Ok(Some(look)) = look {
-                scheme.settle(look, true, now);
+                scheme.settle(look, true, Some(&tab.id), now);
                 lock(&pretend.looks).push(look);
             }
             return look.err();
         }
         let browser = self.browser()?;
+        if !browser.launcher.is_reachable() {
+            // The panel is drawn again when it is.
+            return None;
+        }
         let start = browser.launcher.scheme();
         let look = lock(&browser.shared.scheme).update(&tab.id, start, system, now);
         if let Ok(Some(look)) = look {
@@ -1683,6 +1687,8 @@ mod tests {
         until("the refusal", || {
             lock(&browser.shared.scheme).has_failed().then_some(())
         });
+        // Which finds the question that nobody reported.
+        until("the question again", || pane.page().dialog.map(|_| ()));
         pane.dismiss_dialog();
         shows(other);
         assert_eq!(browser.launcher.process(), process);

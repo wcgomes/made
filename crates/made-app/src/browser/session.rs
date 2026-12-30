@@ -63,6 +63,14 @@ impl Launcher {
         }
     }
 
+    /// Whether its commands reach it now.
+    pub(super) fn is_reachable(&self) -> bool {
+        match &self.place {
+            Place::Local(_) => true,
+            Place::Server(browser) => browser.is_connected(),
+        }
+    }
+
     /// The CLI's background process, which another one can replace.
     pub(super) fn process(&self) -> Option<u32> {
         match &self.place {

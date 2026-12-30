@@ -27,7 +27,8 @@ pub(super) const fn word(scheme: SystemTheme) -> &'static str {
     }
 }
 
-/// How long to wait before a look that could not be given is given again.
+/// How long to wait before a look that could not be given is given again. Each
+/// failure doubles it: nothing may be left that changes the answer.
 const RETRY: Duration = Duration::from_secs(2);
 
 /// Decides which tab must be told what. A tab that has what Made wants is left
@@ -43,8 +44,8 @@ pub(crate) struct Scheme {
     told: bool,
     /// What a tab is being told.
     asked: Option<(String, SystemTheme)>,
-    /// When the last one failed.
-    failed: Option<Instant>,
+    /// When the last one failed, and how many did since one was given.
+    failed: Option<(Instant, u32)>,
 }
 
 impl Scheme {
@@ -82,9 +83,12 @@ impl Scheme {
         if has == Some(wanted) || self.asked.is_some() {
             return Ok(None);
         }
-        let since = self.failed.map(|at| now.saturating_duration_since(at));
-        if let Some(wait) = since.and_then(|since| RETRY.checked_sub(since)) {
-            return Err(wait);
+        if let Some((at, times)) = self.failed {
+            let wait = RETRY * (1 << (times - 1).min(16));
+            let since = now.saturating_duration_since(at);
+            if let Some(wait) = wait.checked_sub(since).filter(|wait| !wait.is_zero()) {
+                return Err(wait);
+            }
         }
         self.told = true;
         self.asked = Some((tab.to_owned(), wanted));
@@ -97,14 +101,23 @@ impl Scheme {
     }
 
     /// The page was told `look`, or could not be: a question of the page or a
-    /// lost connection stands in the way.
-    pub(super) fn settle(&mut self, look: SystemTheme, done: bool, now: Instant) {
+    /// lost connection stands in the way. `shown` is the tab on screen now: the
+    /// look went to that one when the tab changed meanwhile, and the one that
+    /// was meant is told when it shows again.
+    pub(super) fn settle(
+        &mut self,
+        look: SystemTheme,
+        done: bool,
+        shown: Option<&str>,
+        now: Instant,
+    ) {
         // Another browser or choice may have taken its place.
         let Some((tab, look)) = self.asked.take_if(|(_, asked)| *asked == look) else {
             return;
         };
-        self.failed = (!done).then_some(now);
-        if done {
+        let times = self.failed.map_or(1, |(_, times)| times.saturating_add(1));
+        self.failed = (!done).then_some((now, times));
+        if done && shown == Some(tab.as_str()) {
             self.given.insert(tab, look);
         }
     }
@@ -156,7 +169,7 @@ mod tests {
         let now = Instant::now();
         let look = scheme.update(tab, Dark, system, now).unwrap();
         if let Some(look) = look {
-            scheme.settle(look, true, now);
+            scheme.settle(look, true, Some(tab), now);
         }
         look
     }
@@ -196,15 +209,30 @@ mod tests {
             Ok(None),
             "asked twice"
         );
-        scheme.settle(Light, false, now);
+        scheme.settle(Light, false, Some("t1"), now);
         assert_eq!(scheme.update("t1", Dark, None, now), Err(RETRY));
-        let later = now + RETRY + Duration::from_millis(1);
+        let later = now + RETRY;
+        assert_eq!(scheme.update("t1", Dark, None, later), Ok(Some(Light)));
+        // Less and less often while nothing helps.
+        scheme.settle(Light, false, Some("t1"), later);
+        assert_eq!(scheme.update("t1", Dark, None, later), Err(RETRY * 2));
+        let later = later + RETRY * 2;
         assert_eq!(scheme.update("t1", Dark, None, later), Ok(Some(Light)));
         // The answer to an earlier choice does not count for this one.
         scheme.choose(SchemeChoice::Fixed(Dark));
-        scheme.settle(Light, true, later);
+        scheme.settle(Light, true, Some("t1"), later);
         assert_eq!(scheme.update("t1", Dark, None, later), Ok(Some(Dark)));
-        scheme.settle(Dark, true, later);
+        scheme.settle(Dark, true, Some("t1"), later);
         assert_eq!(scheme.update("t1", Dark, None, later), Ok(None));
+    }
+
+    #[test]
+    fn a_look_that_went_to_another_tab_does_not_count() {
+        let now = Instant::now();
+        let mut scheme = Scheme::default();
+        scheme.choose(SchemeChoice::Fixed(Light));
+        assert_eq!(scheme.update("t1", Dark, None, now), Ok(Some(Light)));
+        scheme.settle(Light, true, Some("t2"), now);
+        assert_eq!(scheme.update("t1", Dark, None, now), Ok(Some(Light)));
     }
 }
