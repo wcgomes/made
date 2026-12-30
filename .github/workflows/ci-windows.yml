@@ -1,8 +1,8 @@
-name: Windows native smoke
+name: Windows app
 
+# All that needs the app itself on Windows, with one build. The suite runs
+# beside it in ci.yml.
 on:
-  push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -10,52 +10,85 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-smoke-${{ github.workflow }}-${{ github.ref }}
+  group: windows-app-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
-  RUST_BACKTRACE: "1"
+  RUST_BACKTRACE: 1
+  TARGET: x86_64-pc-windows-msvc
 
 jobs:
-  windows-native:
-    name: Windows x64 build, ConPTY, and app smoke
+  windows:
+    name: Windows app, browser, desktop and askpass
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - name: Check out the repository
         uses: actions/checkout@v7
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ env.TARGET }}
 
-      - name: Cache Cargo
+      # Filled on main by the `cache` job of ci.yml.
+      - name: Restore the Cargo cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: windows-x64
+          shared-key: workspace
+          save-if: false
 
-      - name: Build the workspace
-        run: cargo build --workspace --locked
+      - name: Build the workspace and the tests
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --workspace --locked --target "$TARGET"
+          cargo test -p made-app --lib --locked --target "$TARGET" --no-run
+
+      - name: Stage the browser, the desktop tool and the plugin packages
+        id: stage
+        shell: bash
+        run: CARGO_TARGET_DIR="$PWD/target/$TARGET" bash scripts/stage-browser.sh debug
 
       - name: Run Windows platform contract tests
-        run: cargo test -p made-platform --test contract --locked
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: cargo test -p made-platform --test contract --locked --target "$TARGET"
 
       - name: Run PTY/ConPTY contract tests
-        run: cargo test -p made-terminal --test pty --locked
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: cargo test -p made-terminal --test pty --locked --target "$TARGET"
 
       - name: Run the native Grok hook tests
-        run: cargo test -p made-grok-hook -p made-hook-common --locked
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: cargo test -p made-grok-hook -p made-hook-common --locked --target "$TARGET"
 
       - name: Run the native Claude Code hook tests
-        run: cargo test -p made-claude-hook --locked
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: cargo test -p made-claude-hook --locked --target "$TARGET"
 
       - name: Run the native Antigravity hook tests
-        run: cargo test -p made-antigravity-hook --locked
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: cargo test -p made-antigravity-hook --locked --target "$TARGET"
 
       - name: Run the native Codex hook tests
-        run: cargo test -p made-codex-hook --locked
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: cargo test -p made-codex-hook --locked --target "$TARGET"
+
+      - name: Run the packaged hooks with Python removed from PATH
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: bash .github/scripts/test-packaged-hooks.sh "target/$TARGET/debug/plugins"
 
       - name: Install Node.js 24
+        if: ${{ !cancelled() }}
         uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -64,6 +97,7 @@ jobs:
       # runner. This step attempts it and records the result; the summary step
       # below states plainly when the TUI was not validated.
       - name: Try native OpenCode v2
+        if: ${{ !cancelled() }}
         id: opencode
         continue-on-error: true
         shell: pwsh
@@ -101,14 +135,71 @@ jobs:
       # The hidden `--smoke-test` entry point is owned by the app UI task. This
       # workflow invokes it; it does not implement the mode.
       - name: Run the app smoke test
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path logs | Out-Null
-          & .\target\debug\made-app.exe --smoke-test 2>&1 |
+          & .\target\$env:TARGET\debug\made-app.exe --smoke-test 2>&1 |
             Tee-Object -FilePath logs\windows-smoke.log
           if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
           }
+
+      # The ignored tests that drive the pinned agent-browser with a real Chrome:
+      # the one of the runner image, and the Chrome for Testing that one of them
+      # downloads into the build folder. agent-browser turns Chrome's sandbox off
+      # when CI is set. Users have the sandbox, so CI is unset. A renamed test
+      # would match nothing and pass, so the number is checked.
+      - name: Run the live browser tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        env:
+          TESTS: live_browser_is_shared live_agent_waits live_command_finds live_unused_browser live_page_names live_page_size live_narrow_page
+        run: |
+          set -euo pipefail
+          unset CI
+          mkdir -p logs
+          read -r -a tests <<< "$TESTS"
+          cargo test -p made-app --lib --locked --target "$TARGET" -- --ignored --test-threads=1 --nocapture "${tests[@]}" \
+            2>&1 | tee logs/live-browser.log
+          grep -q "test result: ok\. ${#tests[@]} passed" logs/live-browser.log
+
+      # A renamed test would match nothing and pass, so the number is checked.
+      - name: Write the script that runs the live desktop tests
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/live.sh" <<'SCRIPT'
+          set -euo pipefail
+          mkdir -p logs
+          cargo test -p made-app --lib --locked --target "$TARGET" -- --ignored --test-threads=1 --nocapture "$@" 2>&1 | tee logs/live-desktop.log
+          grep -q "test result: ok\. $# passed" logs/live-desktop.log
+          if [ -e "$HOME/.agent-desktop" ]; then
+            echo "the tool used its default folder" >&2
+            exit 1
+          fi
+          processes() {
+            if [ "$RUNNER_OS" = Windows ]; then tasklist; else ps -A -o comm=; fi
+          }
+          for _ in $(seq 1 10); do
+            left="$(processes | grep -i '^agent-desktop' || true)"
+            [ -n "$left" ] || exit 0
+            sleep 1
+          done
+          echo "the tool outlived its command: $left" >&2
+          exit 1
+          SCRIPT
+
+      - name: Run the live desktop tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 15
+        shell: bash
+        run: bash "$RUNNER_TEMP/live.sh" live_desktop_editor_is_written_and_closed
+
+      - name: Build the native askpass
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: bash .github/scripts/stage-askpass.sh
 
       - name: Record native OpenCode TUI validation status
         if: always()

@@ -1,0 +1,349 @@
+name: Linux app
+
+# All that needs the app itself on Linux, with one build. The suite runs beside
+# it in ci.yml, and the companions with the SSH smoke in ci-ssh-remote.yml.
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-app-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  TARGET: x86_64-unknown-linux-gnu
+
+jobs:
+  linux:
+    name: Linux app, browser and desktop
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ env.TARGET }}
+
+      - name: Install the build dependencies, a small desktop and software rendering
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            at-spi2-core \
+            dbus \
+            libegl1 \
+            libegl1-mesa-dev \
+            libgl1 \
+            libgl1-mesa-dev \
+            libvulkan-dev \
+            libvulkan1 \
+            libwayland-client0 \
+            libwayland-dev \
+            libx11-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-0 \
+            mesa-vulkan-drivers \
+            mousepad \
+            openbox \
+            vulkan-tools \
+            weston \
+            x11-utils \
+            xauth \
+            xvfb
+
+      # Filled on main by the `cache` job of ci.yml.
+      - name: Restore the Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: workspace
+          save-if: false
+
+      - name: Build the workspace and the tests
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --workspace --locked --target "$TARGET"
+          cargo test -p made-app --lib --locked --target "$TARGET" --no-run
+
+      - name: Stage the browser, the desktop tool and the plugin packages
+        id: stage
+        shell: bash
+        run: CARGO_TARGET_DIR="$PWD/target/$TARGET" bash scripts/stage-browser.sh debug
+
+      - name: Run the packaged hooks with Python removed from PATH
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: bash .github/scripts/test-packaged-hooks.sh "target/$TARGET/debug/plugins"
+
+      # As Ubuntu is installed: only programs with an AppArmor profile, like an
+      # installed Chrome, get the user namespaces that Chrome's sandbox needs. A
+      # downloaded Chrome cannot start there. First, before a test downloads one.
+      - name: Restrict unprivileged user namespaces
+        if: ${{ !cancelled() }}
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
+
+      # agent-browser turns Chrome's sandbox off when CI is set. Users have the
+      # sandbox, so these steps run without the variable.
+      - name: Check that the restriction stops a downloaded Chrome
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset CI
+          home="$(mktemp -d)"
+          export HOME="$home" AGENT_BROWSER_SOCKET_DIR="$home/run"
+          "target/$TARGET/debug/browser/agent-browser" install
+          if "target/$TARGET/debug/browser/agent-browser" open about:blank > "$home/log" 2>&1; then
+            "target/$TARGET/debug/browser/agent-browser" close
+            echo "a downloaded Chrome started despite the restriction" >&2
+            exit 1
+          fi
+          cat "$home/log"
+          grep -Eiq 'no usable sandbox|suid sandbox' "$home/log"
+
+      # The ignored tests that drive the pinned agent-browser with a real Chrome:
+      # the one of the runner image, and the Chrome for Testing that one of them
+      # downloads into the build folder. agent-browser turns Chrome's sandbox off
+      # when CI is set. Users have the sandbox, so CI is unset. A renamed test
+      # would match nothing and pass, so the number is checked.
+      - name: Run the live browser tests with the restriction
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        env:
+          TESTS: live_agent_waits live_command_finds
+        run: |
+          set -euo pipefail
+          unset CI
+          mkdir -p logs
+          read -r -a tests <<< "$TESTS"
+          cargo test -p made-app --lib --locked --target "$TARGET" -- --ignored --test-threads=1 --nocapture "${tests[@]}" \
+            2>&1 | tee logs/live-browser-restricted.log
+          grep -q "test result: ok\. ${#tests[@]} passed" logs/live-browser-restricted.log
+
+      - name: Lift the restriction
+        if: ${{ !cancelled() }}
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Run the live browser tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        env:
+          TESTS: live_browser_is_shared live_agent_waits live_command_finds live_unused_browser live_page_names live_page_size live_narrow_page live_browser_keeps live_agent_command a_page_of_a_server
+        run: |
+          set -euo pipefail
+          unset CI
+          mkdir -p logs
+          read -r -a tests <<< "$TESTS"
+          cargo test -p made-app --lib --locked --target "$TARGET" -- --ignored --test-threads=1 --nocapture "${tests[@]}" \
+            2>&1 | tee logs/live-browser.log
+          grep -q "test result: ok\. ${#tests[@]} passed" logs/live-browser.log
+
+      # A renamed test would match nothing and pass, so the number is checked.
+      - name: Write the script that runs the live desktop tests
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/live.sh" <<'SCRIPT'
+          set -euo pipefail
+          mkdir -p logs
+          cargo test -p made-app --lib --locked --target "$TARGET" -- --ignored --test-threads=1 --nocapture "$@" 2>&1 | tee logs/live-desktop.log
+          grep -q "test result: ok\. $# passed" logs/live-desktop.log
+          if [ -e "$HOME/.agent-desktop" ]; then
+            echo "the tool used its default folder" >&2
+            exit 1
+          fi
+          processes() {
+            if [ "$RUNNER_OS" = Windows ]; then tasklist; else ps -A -o comm=; fi
+          }
+          for _ in $(seq 1 10); do
+            left="$(processes | grep -i '^agent-desktop' || true)"
+            [ -n "$left" ] || exit 0
+            sleep 1
+          done
+          echo "the tool outlived its command: $left" >&2
+          exit 1
+          SCRIPT
+
+      # The tool finds and closes windows through the window manager.
+      - name: Run the live desktop tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset WAYLAND_DISPLAY
+          XDG_RUNTIME_DIR="$(mktemp -d)"
+          export XDG_RUNTIME_DIR
+          xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- bash -c '
+            set -euo pipefail
+            openbox > openbox.log 2>&1 &
+            for _ in $(seq 1 100); do
+              managed="$(xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null || true)"
+              [[ "$managed" != *"window id"* ]] || break
+              sleep 0.1
+            done
+            if [[ "$managed" != *"window id"* ]]; then
+              cat openbox.log >&2
+              exit 1
+            fi
+            bash "$RUNNER_TEMP/live.sh" live_desktop_editor_is_written_and_closed live_desktop_switch_on_stays_idle
+          '
+
+      # Other packages need at-spi2-core, so it stays installed: this bus starts
+      # no service, as if the package were not there.
+      - name: Run the live desktop test without the accessibility service
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset WAYLAND_DISPLAY
+          XDG_RUNTIME_DIR="$(mktemp -d)"
+          export XDG_RUNTIME_DIR
+          cat > "$RUNNER_TEMP/bus.conf" <<'CONF'
+          <!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+           "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+          <busconfig>
+            <type>session</type>
+            <listen>unix:tmpdir=/tmp</listen>
+            <auth>EXTERNAL</auth>
+            <policy context="default">
+              <allow send_destination="*" eavesdrop="true"/>
+              <allow eavesdrop="true"/>
+              <allow own="*"/>
+            </policy>
+          </busconfig>
+          CONF
+          xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session --config-file="$RUNNER_TEMP/bus.conf" -- \
+            bash "$RUNNER_TEMP/live.sh" live_desktop_missing_service_is_named
+
+      # After the live tests, which run without it.
+      - name: Select a software rendering backend
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p logs
+          icd=""
+          for candidate in /usr/share/vulkan/icd.d/lvp_icd.*.json; do
+            if [ -f "$candidate" ]; then
+              icd="$candidate"
+              break
+            fi
+          done
+          if [ -n "$icd" ]; then
+            echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"
+            echo "VK_ICD_FILENAMES=$icd" >> "$GITHUB_ENV"
+            echo "WGPU_BACKEND=vulkan" >> "$GITHUB_ENV"
+          else
+            echo "LIBGL_ALWAYS_SOFTWARE=1" >> "$GITHUB_ENV"
+            echo "WGPU_BACKEND=gl" >> "$GITHUB_ENV"
+            echo "::warning title=Software Vulkan unavailable::Falling back to the software GL backend."
+          fi
+
+      # The hidden `--smoke-test` entry point is owned by the app UI task. This
+      # workflow invokes it; it does not implement the mode.
+      - name: Run the app smoke test under Xvfb
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        env:
+          WINIT_UNIX_BACKEND: x11
+        run: |
+          set -o pipefail
+          unset WAYLAND_DISPLAY
+          timeout 180s xvfb-run -a -s "-screen 0 1280x800x24" \
+            "./target/$TARGET/debug/made-app" --smoke-test 2>&1 | tee logs/x11-smoke.log
+
+      # The hidden `--smoke-test` entry point is owned by the app UI task. This
+      # workflow invokes it; it does not implement the mode.
+      - name: Run the app smoke test under headless Weston
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        env:
+          WINIT_UNIX_BACKEND: wayland
+        run: |
+          set -euo pipefail
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          chmod 700 "$XDG_RUNTIME_DIR"
+          export XDG_SESSION_TYPE=wayland
+          unset DISPLAY
+
+          weston \
+            --backend=headless-backend.so \
+            --socket=wayland-made \
+            --idle-time=0 \
+            --no-config \
+            --width=1280 \
+            --height=800 \
+            --log="$PWD/logs/weston.log" &
+          weston_pid=$!
+          cleanup() {
+            kill "$weston_pid" 2>/dev/null || true
+            wait "$weston_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          for _ in $(seq 1 100); do
+            if [ -S "$XDG_RUNTIME_DIR/wayland-made" ]; then
+              break
+            fi
+            sleep 0.1
+          done
+          if [ ! -S "$XDG_RUNTIME_DIR/wayland-made" ]; then
+            echo "Weston did not create the wayland-made socket; see logs/weston.log." | tee logs/wayland-smoke.log
+            exit 1
+          fi
+
+          WAYLAND_DISPLAY=wayland-made \
+            timeout 180s "./target/$TARGET/debug/made-app" --smoke-test 2>&1 | tee logs/wayland-smoke.log
+
+      - name: Record X11 validation scope
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## Linux X11 smoke"
+            echo ""
+            echo "This job runs the hidden app \`--smoke-test\` entry point under \`xvfb-run\` with"
+            echo "software rendering when the runner provides the prerequisites. The job result is"
+            echo "shown above; the summary does not claim the smoke step passed."
+            echo ""
+            echo "**Manual validation required:** this headless runner does not validate a real X11"
+            echo "window manager, mouse reporting, IME composition, clipboard integration, or the"
+            echo "OpenCode v2 TUI rendering. Record those checks in the Phase 4 platform validation"
+            echo "results; do not claim them from this job."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Record Wayland validation scope
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## Linux Wayland smoke"
+            echo ""
+            echo "This job runs the hidden app \`--smoke-test\` entry point against a headless Weston"
+            echo "compositor with software rendering when the runner provides the prerequisites. The"
+            echo "job result is shown above; the summary does not claim the smoke step passed."
+            echo ""
+            echo "**Manual validation required:** a headless compositor does not validate real input"
+            echo "handling, IME composition, clipboard behavior, or the OpenCode v2 TUI. Repeat those"
+            echo "checks in a real Wayland session and record the results in the Phase 4 platform"
+            echo "validation results; do not claim them from this job."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: made-linux-smoke-logs
+          path: logs/
+          if-no-files-found: warn
+          retention-days: 14

@@ -1,8 +1,8 @@
 name: Development artifacts
 
+# By hand, for who wants a development package: the workflows of each system
+# test the same hooks and tools on every pull request.
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -62,10 +62,12 @@ jobs:
             libgl1-mesa-dev \
             libvulkan-dev
 
-      - name: Cache Cargo
+      # Filled on main by the `cache` job of ci.yml.
+      - name: Restore the Cargo cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: artifacts-${{ matrix.target }}
+          shared-key: workspace
+          save-if: false
 
       - name: Build the workspace
         run: cargo build --workspace --locked --target ${{ matrix.target }}
@@ -187,67 +189,11 @@ jobs:
             --desktop-target "$TARGET"
           find "dist/made-development-${TARGET}" -type f -print | sort
 
-      # The packaged-layout test: the staged hook, from the desktop package,
-      # run as Grok runs it (one event, stdin left open) with every PATH entry
-      # that provides python or python3 removed. The test binary is built
-      # first with the full PATH because linking needs the system toolchain.
-      - name: Run the packaged Grok hook with Python removed from PATH
+      - name: Run the packaged hooks with Python removed from PATH
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-          EXE: ${{ matrix.exe }}
-        run: |
-          set -euo pipefail
-          cargo test -p made-grok-hook --test packaged --locked --target "$TARGET" --no-run
-          hook="$PWD/dist/made-development-${TARGET}/plugins/grok-made/hooks/bin/made-grok-status${EXE}"
-          test -x "$hook"
-          clean=""
-          IFS=':' read -r -a entries <<< "$PATH"
-          for entry in "${entries[@]}"; do
-            [ -n "$entry" ] || continue
-            if [ -e "$entry/python" ] || [ -e "$entry/python3" ] \
-              || [ -e "$entry/python.exe" ] || [ -e "$entry/python3.exe" ]; then
-              echo "removing from PATH: $entry"
-              continue
-            fi
-            clean="${clean:+$clean:}$entry"
-          done
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            hook="$(cygpath -w "$hook")"
-          fi
-          PATH="$clean" "$BASH" -c 'command -v python python3 >/dev/null 2>&1 && { echo "python is still on PATH" >&2; exit 1; }; exit 0'
-          MADE_PACKAGED_HOOK="$hook" PATH="$clean" \
-            cargo test -p made-grok-hook --test packaged --locked --target "$TARGET" -- --nocapture
-
-      # The same packaged-layout test for the Claude Code hook: the staged
-      # hook, from the desktop package, run with python removed from PATH.
-      - name: Run the packaged Claude Code hook with Python removed from PATH
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-          EXE: ${{ matrix.exe }}
-        run: |
-          set -euo pipefail
-          cargo test -p made-claude-hook --test packaged --locked --target "$TARGET" --no-run
-          hook="$PWD/dist/made-development-${TARGET}/plugins/claude-code-made/bin/made-claude-status${EXE}"
-          test -x "$hook"
-          clean=""
-          IFS=':' read -r -a entries <<< "$PATH"
-          for entry in "${entries[@]}"; do
-            [ -n "$entry" ] || continue
-            if [ -e "$entry/python" ] || [ -e "$entry/python3" ] \
-              || [ -e "$entry/python.exe" ] || [ -e "$entry/python3.exe" ]; then
-              echo "removing from PATH: $entry"
-              continue
-            fi
-            clean="${clean:+$clean:}$entry"
-          done
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            hook="$(cygpath -w "$hook")"
-          fi
-          PATH="$clean" "$BASH" -c 'command -v python python3 >/dev/null 2>&1 && { echo "python is still on PATH" >&2; exit 1; }; exit 0'
-          MADE_PACKAGED_HOOK="$hook" PATH="$clean" \
-            cargo test -p made-claude-hook --test packaged --locked --target "$TARGET" -- --nocapture
+        run: bash .github/scripts/test-packaged-hooks.sh "dist/made-development-${TARGET}/plugins"
 
       - name: Upload the development artifact
         uses: actions/upload-artifact@v7

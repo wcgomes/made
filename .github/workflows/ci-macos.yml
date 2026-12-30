@@ -1,8 +1,9 @@
-name: macOS smoke
+name: macOS app
 
+# All that needs the app itself or a release build on macOS, on one machine:
+# few are free, and GitHub cancels a job that gets none within about 15 minutes.
+# The suite runs beside it in ci.yml.
 on:
-  push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -10,26 +11,21 @@ permissions:
   contents: read
 
 concurrency:
-  group: macos-smoke-${{ github.workflow }}-${{ github.ref }}
+  group: macos-app-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # As in a release, for the companion; the cache is made with it too.
+  MACOSX_DEPLOYMENT_TARGET: "12.0"
+  TARGET: aarch64-apple-darwin
 
 jobs:
-  macos-native:
-    name: macOS ${{ matrix.arch }} build and app smoke
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-15
-            arch: arm64
-            target: aarch64-apple-darwin
-            artifact: made-macos-arm64
+  macos:
+    name: macOS app, browser, desktop and companion
+    runs-on: macos-15
+    timeout-minutes: 90
     steps:
       - name: Check out the repository
         uses: actions/checkout@v7
@@ -37,32 +33,55 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ env.TARGET }}
 
-      - name: Cache Cargo
+      # Filled on main by the `cache` job of ci.yml.
+      - name: Restore the Cargo cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          shared-key: workspace
+          save-if: false
 
-      - name: Build the workspace
-        run: cargo build --workspace --locked --target ${{ matrix.target }}
+      - name: Build the workspace and the tests
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --workspace --locked --target "$TARGET"
+          cargo test -p made-app --lib --locked --target "$TARGET" --no-run
+
+      - name: Stage the browser, the desktop tool and the plugin packages
+        id: stage
+        shell: bash
+        run: CARGO_TARGET_DIR="$PWD/target/$TARGET" bash scripts/stage-browser.sh debug
 
       - name: Run the platform contract tests
-        run: cargo test -p made-platform --test contract --test pty_exec --locked --target ${{ matrix.target }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: cargo test -p made-platform --test contract --test pty_exec --locked --target "$TARGET"
 
       - name: Run the native Grok hook tests
-        run: cargo test -p made-grok-hook -p made-hook-common --locked --target ${{ matrix.target }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: cargo test -p made-grok-hook -p made-hook-common --locked --target "$TARGET"
 
       - name: Run the native Claude Code hook tests
-        run: cargo test -p made-claude-hook --locked --target ${{ matrix.target }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: cargo test -p made-claude-hook --locked --target "$TARGET"
 
       - name: Run the native Antigravity hook tests
-        run: cargo test -p made-antigravity-hook --locked --target ${{ matrix.target }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: cargo test -p made-antigravity-hook --locked --target "$TARGET"
 
       - name: Run the native Codex hook tests
-        run: cargo test -p made-codex-hook --locked --target ${{ matrix.target }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: cargo test -p made-codex-hook --locked --target "$TARGET"
+
+      - name: Run the packaged hooks with Python removed from PATH
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: bash .github/scripts/test-packaged-hooks.sh "target/$TARGET/debug/plugins"
 
       - name: Install Node.js 24
+        if: ${{ !cancelled() }}
         uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -71,6 +90,7 @@ jobs:
       # runner. This step attempts it and records the result; the summary step
       # below states plainly when the TUI was not validated.
       - name: Try native OpenCode v2
+        if: ${{ !cancelled() }}
         id: opencode
         continue-on-error: true
         shell: bash
@@ -102,32 +122,55 @@ jobs:
       # The hidden `--smoke-test` entry point is owned by the app UI task. This
       # workflow invokes it; it does not implement the mode.
       - name: Run the app smoke test
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
         run: |
           set -o pipefail
           mkdir -p logs
-          ./target/${{ matrix.target }}/debug/made-app --smoke-test 2>&1 |
+          ./target/$TARGET/debug/made-app --smoke-test 2>&1 |
             tee logs/macos-smoke.log
 
-      # As in ci-browser.yml, but here, with the same build: macOS machines are
-      # few, and a job that gets none in time is cancelled.
+      # The ignored tests that drive the pinned agent-browser with a real Chrome:
+      # the one of the runner image, and the Chrome for Testing that one of them
+      # downloads into the build folder. agent-browser turns Chrome's sandbox off
+      # when CI is set. Users have the sandbox, so CI is unset. A renamed test
+      # would match nothing and pass, so the number is checked.
       - name: Run the live browser tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
         env:
-          TARGET: ${{ matrix.target }}
-          TESTS: live_browser_is_shared live_agent_waits live_command_finds live_unused_browser live_browser_keeps live_agent_command live_page_names live_page_size live_narrow_page a_page_of_a_server
+          TESTS: live_browser_is_shared live_agent_waits live_command_finds live_unused_browser live_page_names live_page_size live_narrow_page live_browser_keeps live_agent_command a_page_of_a_server
         run: |
           set -euo pipefail
-          # agent-browser turns Chrome's sandbox off when it is set.
           unset CI
           mkdir -p logs
-          CARGO_TARGET_DIR="$PWD/target/$TARGET" bash scripts/stage-browser.sh debug
           read -r -a tests <<< "$TESTS"
           cargo test -p made-app --lib --locked --target "$TARGET" -- --ignored --test-threads=1 --nocapture "${tests[@]}" \
             2>&1 | tee logs/live-browser.log
-          # A renamed test would match nothing and pass.
           grep -q "test result: ok\. ${#tests[@]} passed" logs/live-browser.log
+
+      # Nobody can give a runner's process the permission, so only its lack is
+      # tested. The runner image allows some programs, bash among them, to
+      # control the computer. Without the service that answers for them, nobody
+      # is allowed.
+      - name: Run the live desktop test without the permission
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          profile='(version 1)(allow default)(deny mach-lookup (global-name "com.apple.tccd") (global-name "com.apple.tccd.system"))'
+          sandbox-exec -p "$profile" \
+            cargo test -p made-app --lib --locked --target "$TARGET" -- --ignored --test-threads=1 --nocapture live_desktop_denied_permission_is_told \
+            2>&1 | tee logs/live-desktop.log
+          grep -q "test result: ok\. 1 passed" logs/live-desktop.log
+
+      # Last, because it changes the flags of the C compiler. Releases build it in
+      # ci-ssh-remote.yml.
+      - name: Build and test the headless companion
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 30
+        run: bash .github/scripts/build-macos-companion.sh
 
       - name: Record native OpenCode TUI validation status
         if: always()
@@ -135,7 +178,6 @@ jobs:
         env:
           OPENCODE_INSTALLED: ${{ steps.opencode.outputs.installed }}
           OPENCODE_VERSION: ${{ steps.opencode.outputs.version }}
-          TARGET: ${{ matrix.target }}
         run: |
           mkdir -p logs
           {
@@ -163,7 +205,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.artifact }}-smoke-logs
+          name: made-macos-arm64-smoke-logs
           path: logs/
           if-no-files-found: warn
           retention-days: 14
