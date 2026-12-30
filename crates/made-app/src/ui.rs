@@ -384,7 +384,7 @@ fn host_tooltip_ui(ui: &mut Ui, host: &crate::app::ScreenHost) {
 }
 
 /// The changes behind the pills, on one line in their colors.
-fn changes_tooltip_line(ui: &mut Ui, pills: &[(made_remote::git::PillKind, usize)]) {
+pub(crate) fn changes_tooltip_line(ui: &mut Ui, pills: &[(made_remote::git::PillKind, usize)]) {
     if pills.is_empty() {
         return;
     }

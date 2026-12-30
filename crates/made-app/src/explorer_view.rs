@@ -73,6 +73,7 @@ use crate::rendered_view::{DocMode, LinkActivation, MarkupKind, RenderedParams, 
 use crate::sanitize::sanitize_display;
 use crate::tab_mode::TabModes;
 use crate::theme;
+use crate::tooltip;
 use crate::unsaved::{Choice, Effect, Intent, Notice, NoticeAction, SaveOutcome, UnsavedEdits};
 use crate::wake::AppWake;
 use crate::worktree::{
@@ -1305,7 +1306,7 @@ struct ExplorerCardView<'a> {
     show_icon: bool,
     root_name: Option<(String, String)>,
     git_header: Option<&'a GitHeader>,
-    source_control_tooltip: String,
+    source_control_tooltip: SourceControlTooltip,
     source_control_rings: theme::SourceControlRings,
     /// The sync carets of the source-control icon.
     sync_carets: theme::SyncCarets,
@@ -5702,7 +5703,7 @@ fn explorer_header_icons_ui(
     git_open: bool,
     scope: egui::Id,
     native_backdrop: bool,
-    source_control_tooltip: &str,
+    source_control_tooltip: &SourceControlTooltip,
     marks: theme::SourceControlMarks,
 ) -> Option<ExplorerViewKind> {
     let extent = 24.0;
@@ -5740,15 +5741,13 @@ fn explorer_header_icons_ui(
     let git = theme::source_control_action(
         &mut git_ui,
         scope.with("source-control"),
-        source_control_tooltip,
+        SOURCE_CONTROL,
         git_open,
         extent,
         gap,
         marks,
     );
-    // The tooltip may include a count. The accessible name does not.
-    git.response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Source Control"));
+    source_control_tooltip.attach(git.response);
     // The active icon does not switch. The other icon switches only the body.
     if folders.activated && git_open {
         return Some(ExplorerViewKind::Files);
@@ -6988,34 +6987,75 @@ pub(crate) fn quiet_line(text: &str) -> RichText {
         .color(theme::TEXT_TERTIARY)
 }
 
-fn source_control_tooltip(status: Option<&GitStatusSnapshot>) -> String {
-    let Some(status) = status else {
-        return "Source Control".to_owned();
-    };
-    const ORDER: [&str; 4] = [
-        crate::worktree::GROUP_MERGE,
-        crate::worktree::GROUP_STAGED,
-        crate::worktree::GROUP_CHANGES,
-        crate::worktree::GROUP_UNTRACKED,
-    ];
-    let mut parts = Vec::new();
-    for title in ORDER {
-        let count: usize = status
-            .groups
-            .iter()
-            .filter(|group| group.title == title)
-            .map(|group| group.rows.len())
-            .sum();
-        if count > 0 {
-            parts.push(format!("{title} ({count})"));
+const SOURCE_CONTROL: &str = "Source Control";
+
+/// What the tooltip of the source-control icon tells below its name.
+struct SourceControlTooltip {
+    /// Titles and row counts of the sections with changes, in section order.
+    sections: Vec<(&'static str, usize)>,
+    /// `{ahead} to push` and `{behind} to pull`.
+    sync: Vec<String>,
+}
+
+impl SourceControlTooltip {
+    /// `count` gives the rows of the sections with a title.
+    fn new(count: impl Fn(&str) -> usize, sync: Vec<String>) -> Self {
+        let titles = [
+            crate::worktree::GROUP_MERGE,
+            crate::worktree::GROUP_STAGED,
+            crate::worktree::GROUP_CHANGES,
+            crate::worktree::GROUP_UNTRACKED,
+        ];
+        let sections = titles.map(|title| (title, count(title)));
+        Self {
+            sections: sections.into_iter().filter(|(_, n)| *n > 0).collect(),
+            sync,
         }
     }
-    parts.extend(git_sync_view::tooltip_parts(status));
-    if parts.is_empty() {
-        "Source Control".to_owned()
-    } else {
-        format!("Source Control - {}", parts.join(" · "))
+
+    fn attach(&self, response: egui::Response) {
+        if self.sections.is_empty() && self.sync.is_empty() {
+            response.on_hover_text(SOURCE_CONTROL);
+        } else {
+            response.on_hover_ui(|ui| self.show(ui));
+        }
     }
+
+    fn show(&self, ui: &mut Ui) {
+        tooltip::begin(ui);
+        tooltip::title(ui, SOURCE_CONTROL, |ui, icon| {
+            let glyph = theme::IconGlyph::SourceControl;
+            theme::paint_icon(ui.painter(), icon, glyph, theme::TEXT_SECONDARY);
+        });
+        for (title, count) in &self.sections {
+            let color = match *title {
+                crate::worktree::GROUP_MERGE => theme::ERROR,
+                crate::worktree::GROUP_STAGED => theme::INFO,
+                crate::worktree::GROUP_CHANGES => theme::WARNING,
+                _ => theme::SUCCESS,
+            };
+            tooltip::text(ui, &format!("{title} ({count})"), color, |ui, icon| {
+                ui.painter().circle_filled(icon.center(), 3.0, color);
+            });
+        }
+        if !self.sync.is_empty() {
+            let sync = self.sync.join(" · ");
+            tooltip::text(ui, &sync, theme::TEXT_SECONDARY, |ui, icon| {
+                let glyph = theme::IconGlyph::Refresh;
+                theme::paint_icon(ui.painter(), icon, glyph, theme::TEXT_SECONDARY);
+            });
+        }
+    }
+}
+
+fn source_control_tooltip(status: Option<&GitStatusSnapshot>) -> SourceControlTooltip {
+    let count = |title: &str| {
+        let groups = status.into_iter().flat_map(|status| &status.groups);
+        let groups = groups.filter(|group| group.title == title);
+        groups.map(|group| group.rows.len()).sum()
+    };
+    let sync = status.and_then(|status| status.sync.as_ref());
+    SourceControlTooltip::new(count, git_sync_view::tooltip_parts_of(sync))
 }
 
 fn source_control_rings(status: Option<&GitStatusSnapshot>) -> theme::SourceControlRings {
@@ -8409,33 +8449,16 @@ fn remote_git_body(
     }
 }
 
-fn remote_source_control_tooltip(git: Option<&crate::remote_workspace::RemoteGitView>) -> String {
-    let Some(git) = git else {
-        return "Source Control".to_owned();
+fn remote_source_control_tooltip(
+    git: Option<&crate::remote_workspace::RemoteGitView>,
+) -> SourceControlTooltip {
+    let count = |title: &str| {
+        let groups = git.into_iter().flat_map(|git| &git.groups);
+        let groups = groups.filter(|group| group.title == title);
+        groups.map(|group| group.rows.len()).sum()
     };
-    let mut parts = Vec::new();
-    for title in [
-        crate::worktree::GROUP_MERGE,
-        crate::worktree::GROUP_STAGED,
-        crate::worktree::GROUP_CHANGES,
-        crate::worktree::GROUP_UNTRACKED,
-    ] {
-        let count: usize = git
-            .groups
-            .iter()
-            .filter(|group| group.title == title)
-            .map(|group| group.rows.len())
-            .sum();
-        if count > 0 {
-            parts.push(format!("{title} ({count})"));
-        }
-    }
-    parts.extend(git_sync_view::tooltip_parts_of(git.sync.as_ref()));
-    if parts.is_empty() {
-        "Source Control".to_owned()
-    } else {
-        format!("Source Control - {}", parts.join(" · "))
-    }
+    let sync = git.and_then(|git| git.sync.as_ref());
+    SourceControlTooltip::new(count, git_sync_view::tooltip_parts_of(sync))
 }
 
 fn remote_source_control_rings(
@@ -10091,7 +10114,7 @@ mod tests {
             output_text(&explorer_tip)
         );
         assert!(
-            has_label(&git_tip, "Source Control - Changes (1)"),
+            has_label(&git_tip, "Source Control") && has_label(&git_tip, "Changes (1)"),
             "source-control tooltip: {}",
             output_text(&git_tip)
         );
@@ -10115,7 +10138,7 @@ mod tests {
         assert!(!selected_at(&git, folders_center));
         let git_tip = hover_at(&mut render, &mut pane, git_center);
         let explorer_tip = hover_at(&mut render, &mut pane, folders_center);
-        assert!(has_label(&git_tip, "Source Control - Changes (1)"));
+        assert!(has_label(&git_tip, "Source Control") && has_label(&git_tip, "Changes (1)"));
         assert!(
             has_label(&explorer_tip, "Explorer"),
             "names do not swap when the git view is open"
@@ -10264,7 +10287,7 @@ mod tests {
         assert!(
             text_positions(&tip)
                 .iter()
-                .any(|(text, _)| text == "Source Control - Changes (2)"),
+                .any(|(text, _)| text == "Changes (2)"),
             "one-section tooltip: {}",
             output_text(&tip)
         );
@@ -10304,7 +10327,7 @@ mod tests {
         assert!(
             text_positions(&both_tip)
                 .iter()
-                .any(|(text, _)| { text == "Source Control - Changes (2) · Untracked (1)" }),
+                .any(|(text, _)| text == "Untracked (1)"),
             "two-section tooltip: {}",
             output_text(&both_tip)
         );
