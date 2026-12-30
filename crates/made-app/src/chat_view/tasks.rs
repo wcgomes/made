@@ -424,6 +424,7 @@ impl Strip {
         // The pill of an open panel stays until that is closed.
         let kept = self.panel.as_ref().filter(|panel| !panel.at_end);
         let kept = kept.map(|panel| panel.kind);
+        let listed = self.panel.as_ref().map(|panel| panel.kind).or(self.wanted);
         let pinned = self.panel.as_ref().filter(|panel| panel.pinned);
         let pinned = pinned.map(|panel| panel.kind);
         let mut failed: Vec<&Task> = Vec::new();
@@ -457,7 +458,12 @@ impl Strip {
         });
         let groups: Vec<Group<'_>> = groups
             .into_iter()
-            .filter(|group| !group.tasks.is_empty())
+            .filter(|group| {
+                // The button is for what is over: not while one works in the
+                // conversation, unless its list is open.
+                let works = group.tasks.first().map(|it| it.state == TaskState::Running);
+                works.is_some_and(|works| !(group.at_end && works) || listed == Some(group.kind))
+            })
             .collect();
         let (at_end, groups): (Vec<_>, Vec<_>) = groups.into_iter().partition(|it| it.at_end);
         if now.is_none() {
@@ -1304,7 +1310,7 @@ fn show_many(
     (response, pressed)
 }
 
-/// Draws the button for a kind of which nothing runs beside the conversation.
+/// Draws the button for a kind of which nothing runs.
 /// Returns whether it was pressed.
 fn show_ended(ui: &Ui, rect: Rect, id: Id, group: &Group<'_>, cx: &mut Cx<'_>) -> (Response, bool) {
     let subagents = group.kind == 0;

@@ -1765,6 +1765,21 @@ fn what_ended_stays_listed_at_the_end_of_the_line() {
     bench.settle_text();
     assert!(bench.control("Back to the conversation").is_some());
 
+    // While another one works, also in the conversation, only the icon of the
+    // commands stays.
+    let mut bench = Bench::with(vec![user("u", "Go")]);
+    bench.say(server("s", "npm run dev"));
+    subagent(&mut bench, "builder", |task| task.background = true);
+    end(&mut bench, "s");
+    end(&mut bench, "builder");
+    assert!(bench.control("All subagents, 1").is_some());
+    subagent(&mut bench, "reviewer", |_| ());
+    bench.settle_text();
+    assert!(bench.control("All subagents").is_none());
+    assert!(bench.control("All commands, 1").is_some());
+    end(&mut bench, "reviewer");
+    assert!(bench.control("All subagents, 2").is_some());
+
     // A list that is open when the last one ends stays where it is.
     let mut bench = Bench::with(vec![user("u", "Go")]);
     for id in ["s", "t", "v", "w"] {
