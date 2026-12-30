@@ -269,19 +269,19 @@ jobs:
           retention-days: 7
 
   smoke:
-    name: Installed smoke (${{ matrix.channel }} ${{ matrix.form }} on ${{ matrix.os }})
+    name: Installed smoke (${{ matrix.channel }} on ${{ matrix.os }})
     needs: build
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: windows-2025, channel: win-x64, form: setup }
-          - { os: macos-15, channel: osx-arm64, form: pkg }
-          - { os: macos-15, channel: osx-arm64, form: zip }
-          - { os: ubuntu-22.04, channel: linux-x64, form: appimage }
-          - { os: ubuntu-24.04, channel: linux-x64, form: appimage }
+          - { os: windows-2025, channel: win-x64, forms: setup }
+          # One after the other: each install replaces the app of the one before.
+          - { os: macos-15, channel: osx-arm64, forms: pkg zip }
+          - { os: ubuntu-22.04, channel: linux-x64, forms: appimage }
+          - { os: ubuntu-24.04, channel: linux-x64, forms: appimage }
     steps:
       - name: Check out the tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -302,10 +302,18 @@ jobs:
 
       - name: Install per-user and smoke-test the installed layout
         shell: bash
+        env:
+          FORMS: ${{ matrix.forms }}
         run: |
           set -euo pipefail
           if command -v python3 >/dev/null 2>&1; then py=python3; else py=python; fi
-          "$py" .github/scripts/smoke-installed.py --form "${{ matrix.form }}" --assets assets --version "${GITHUB_REF_NAME#v}"
+          failed=""
+          for form in $FORMS; do
+            echo "::group::$form"
+            "$py" .github/scripts/smoke-installed.py --form "$form" --assets assets --version "${GITHUB_REF_NAME#v}" || failed="$failed $form"
+            echo "::endgroup::"
+          done
+          if [ -n "$failed" ]; then echo "failed:$failed" >&2; exit 1; fi
 
   publish:
     name: Publish the release

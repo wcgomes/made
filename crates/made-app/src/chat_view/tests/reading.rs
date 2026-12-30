@@ -51,7 +51,7 @@ fn every_kind_of_item_shows_in_order() {
         "I look for it",
         "src/main.rs",
         "It begins",
-        "Write a test for empty input",
+        "Tasks \u{b7} 1 of 3",
         "The answer was cut off",
         "Not shown: hologram",
         "Thanks",
@@ -558,12 +558,12 @@ fn a_background_command_shows_its_output_and_stops_where_it_can() {
     bench.press("Back to the conversation");
     assert!(bench.control("Subagent: Find the callers").is_some());
     assert!(bench.control("Command: Development server").is_none());
-    bench.press("1 finished");
+    bench.press("All commands, 1");
     bench.settle_text();
     assert!(bench.has("npm run dev") && bench.has("stopped"));
     bench.press("Command: Development server");
     bench.settle_text();
-    assert!(bench.has("listening on 8080") && bench.control("1 finished").is_some());
+    assert!(bench.has("listening on 8080") && bench.control("All commands, 1").is_some());
 }
 
 #[test]
@@ -740,7 +740,7 @@ fn subagent(bench: &mut Bench, id: &str, change: impl FnOnce(&mut Task)) {
 }
 
 #[test]
-fn what_the_agent_waits_for_stands_in_the_conversation_and_the_rest_above_the_field() {
+fn what_works_stands_above_the_field_and_what_the_agent_waits_for_in_the_conversation_too() {
     let mut bench = Bench::with(vec![user("u", "Go")]);
     subagent(&mut bench, "explorer", |task| {
         task.model = Some("Haiku".into());
@@ -754,10 +754,24 @@ fn what_the_agent_waits_for_stands_in_the_conversation_and_the_rest_above_the_fi
     bench.frames(3);
     let field = bench.control("Attach").or(bench.control("Add")).unwrap();
     let field = field.rect.top();
-    let explorer = bench.control("Subagent: explorer").unwrap().rect;
-    let builder = bench.control("Subagent: builder").unwrap().rect;
+    let places = |bench: &Bench, of: &str| -> Vec<Rect> {
+        let known = bench.controls.iter();
+        let known = known.filter(|it| it.role != accesskit::Role::Label && it.name.starts_with(of));
+        let mut places: Vec<Rect> = known.map(|it| it.rect).collect();
+        places.sort_by(|a, b| a.top().total_cmp(&b.top()));
+        places
+    };
+    let explorer = places(&bench, "Subagent: explorer");
+    let [card, explorer] = explorer[..] else {
+        panic!("{explorer:?}")
+    };
+    let builder = places(&bench, "Subagent: builder");
+    let [builder] = builder[..] else {
+        panic!("{builder:?}")
+    };
     let command = bench.control("Command: npm run dev").unwrap().rect;
-    assert!(explorer.height() > 50.0 && explorer.bottom() < builder.top());
+    assert!(card.height() > 50.0 && card.bottom() < builder.top());
+    assert_eq!(explorer.top(), builder.top());
     assert!(builder.bottom() < field && command.top() == builder.top());
     assert!(bench.has("Started in the background:"));
     // Nothing is said of a model or an effort that the agent did not tell.
@@ -767,6 +781,7 @@ fn what_the_agent_waits_for_stands_in_the_conversation_and_the_rest_above_the_fi
     let builder = name(&bench, "Subagent: builder");
     assert!(builder.starts_with("Subagent: builder, Work of builder, "));
     assert!(!builder.contains("Haiku") && !builder.to_lowercase().contains("effort"));
+    assert!(builder.contains("in the background") && !explorer.contains("in the background"));
     // Done, it stands where it was started.
     subagent(&mut bench, "builder", |task| {
         task.background = true;
@@ -799,33 +814,185 @@ fn steps(states: &[StepState]) -> Item {
 }
 
 #[test]
-fn the_step_at_work_stays_in_sight_while_the_agent_works() {
+fn the_step_at_work_stays_in_sight_until_no_step_is_left() {
     use StepState::{Done, Dropped, Open, Running};
     let mut bench = Bench::with(vec![
         user("u", "Go"),
         steps(&[Done, Running, Open, Dropped]),
     ]);
     bench.say(Event::Activity(Activity::Working));
-    bench.frames(3);
-    let pill = "Step at work";
-    assert!(bench.has("1 of 3") && bench.control(pill).is_none());
+    bench.settle_text();
+    let control = bench.control("Task at work").unwrap();
+    assert!(control.name.contains("Part 1, 1 of 3 done"));
     for item in long(20) {
         bench.say(Event::Item(item));
     }
-    bench.settle();
-    let control = bench.control(pill).unwrap();
-    assert!(control.name.contains("Part 1, 1 of 3 done"));
-    bench.press(pill);
-    bench.settle();
-    // It leads there, and is not needed there.
-    assert!(bench.has("Tasks") && bench.has("Part 0") && bench.control(pill).is_none());
-    bench.key(Key::End);
-    bench.view.thread.scroll(Scroll::End);
-    bench.settle();
-    assert!(bench.control(pill).is_some());
+    bench.settle_text();
+    assert!(bench.control("Task at work").is_some());
+    // The agent stopped, and the step is still to do.
     bench.say(Event::Activity(Activity::Idle(Outcome::Completed)));
     bench.settle();
-    assert!(bench.control(pill).is_none(), "nobody works");
+    assert!(bench.control("Task at work").is_none());
+    let control = bench.control("Task to do").unwrap();
+    assert!(control.name.contains("Part 1, 1 of 3 done"));
+    bench.say(Event::Item(steps(&[Done, Done, Done, Dropped])));
+    bench.settle();
+    assert!(bench.control("Task ").is_none(), "nothing is left");
+}
+
+#[test]
+fn the_step_at_work_opens_the_list_and_leaves_the_conversation_where_it_is() {
+    use StepState::{Done, Open, Running};
+    let mut items = vec![user("u", "Go"), steps(&[Done, Running, Open])];
+    items.extend(long(20));
+    let mut bench = Bench::with(items);
+    bench.say(Event::Activity(Activity::Working));
+    bench.settle_text();
+    let pill = "Task at work";
+    assert!(!bench.has("Part 0") && bench.view.thread.is_following());
+    bench.press(pill);
+    bench.settle_text();
+    assert!(bench.has("Part 0") && bench.has("Part 2"));
+    assert!(bench.view.thread.is_following(), "the conversation moved");
+    // It is as new as the list of the agent.
+    bench.say(Event::Item(steps(&[Done, Done, Running, Open])));
+    bench.settle_text();
+    assert!(bench.has("Part 3") && bench.control(pill).unwrap().name.contains("2 of 4"));
+    bench.press(pill);
+    bench.settle_text();
+    assert!(!bench.has("Part 0"), "a second press closes it");
+    bench.press(pill);
+    bench.settle_text();
+    assert!(bench.has("Part 0"));
+    bench.say(Event::Item(steps(&[Done; 4])));
+    bench.settle_text();
+    assert!(!bench.has("Part 0") && bench.control(pill).is_none());
+    // Nor does it come back by itself with the next list.
+    bench.say(Event::Item(steps(&[Done, Running])));
+    bench.settle_text();
+    assert!(!bench.has("Part 0") && bench.control(pill).is_some());
+}
+
+#[test]
+fn the_keyboard_opens_and_closes_the_list_of_steps() {
+    let mut bench = Bench::with(vec![
+        user("u", "Go"),
+        steps(&[StepState::Done, StepState::Running]),
+    ]);
+    bench.say(Event::Activity(Activity::Working));
+    bench.settle_text();
+    for _ in 0..30 {
+        if bench.focused_name().starts_with("Task at work") {
+            break;
+        }
+        bench.key(Key::Tab);
+    }
+    assert!(bench.focused_name().starts_with("Task at work"));
+    bench.key(Key::Enter);
+    bench.settle_text();
+    assert!(bench.has("Part 0"));
+    bench.key(Key::Escape);
+    bench.settle_text();
+    assert!(!bench.has("Part 0"));
+    assert!(bench.focused_name().starts_with("Task at work"));
+    assert_eq!(*bench.chat.activity(), Activity::Working);
+}
+
+#[test]
+fn a_long_list_of_steps_opens_at_the_one_at_work_and_scrolls() {
+    let mut states = vec![StepState::Done; 40];
+    states.push(StepState::Running);
+    states.extend([StepState::Open; 20]);
+    let mut bench = Bench::with(vec![user("u", "Go"), steps(&states)]);
+    bench.say(Event::Activity(Activity::Working));
+    bench.settle_text();
+    bench.press("Task at work");
+    bench.settle_text();
+    let seen = |bench: &Bench, name: &str| {
+        let screen = Rect::from_min_size(Pos2::ZERO, bench.size);
+        let mut rows = bench.controls.iter();
+        rows.any(|row| row.name == name && screen.contains_rect(row.rect))
+    };
+    assert!(seen(&bench, "Part 40, at work") && !seen(&bench, "Part 0, done"));
+    assert!(bench.has("40 of 61"), "how far it is stays in sight");
+    let list = bench.control("Tasks").unwrap().rect;
+    bench.wheel(list.center(), 9000.0);
+    bench.settle_text();
+    assert!(seen(&bench, "Part 0, done"));
+}
+
+#[test]
+fn a_list_that_the_agent_emptied_brings_back_no_older_one() {
+    use StepState::{Done, Open, Running};
+    let named = |id: &str, states: &[StepState]| {
+        let mut item = steps(states);
+        item.id = id.into();
+        item
+    };
+    let mut bench = Bench::with(vec![
+        named("old", &[Done, Open]),
+        user("u", "Go"),
+        named("new", &[Done, Running]),
+    ]);
+    // The call that renews a list begins without one.
+    let mut begun = named("next", &[]);
+    begun.state = ItemState::Running;
+    bench.say(Event::Item(begun));
+    bench.settle();
+    assert!(bench.control("Task to do: Part 1, 1 of 2").is_some());
+    bench.say(Event::Item(named("new", &[])));
+    bench.settle();
+    assert!(bench.control("Task ").is_none());
+    bench.say(Event::Item(answer("a", "That is all.", ItemState::Done)));
+    bench.settle();
+    assert!(bench.control("Task ").is_none());
+}
+
+#[test]
+fn a_list_that_the_mouse_closed_does_not_take_the_keys() {
+    let mut bench = Bench::with(vec![user("u", "Go"), steps(&[StepState::Open])]);
+    bench.enter();
+    bench.press("Task to do");
+    bench.settle();
+    assert!(bench.has("0 of 1") && bench.control("Tasks").is_some());
+    bench.click(Pos2::new(5.0, 5.0));
+    bench.settle();
+    assert!(!bench.focused_name().starts_with("Task to do"));
+}
+
+#[test]
+fn a_second_press_closes_the_list_of_steps_in_a_low_chat() {
+    for height in [230.0, 250.0, 270.0, 300.0, 480.0] {
+        let states = [StepState::Done, StepState::Open, StepState::Open];
+        let mut bench = Bench::with(vec![user("u", "Go"), steps(&states)]);
+        bench.size = egui::vec2(420.0, height);
+        bench.settle();
+        let row = "Part 1, to do";
+        let is_open = |bench: &Bench| bench.controls.iter().any(|it| it.name == row);
+        bench.press("Task to do");
+        bench.settle();
+        assert!(is_open(&bench), "{height}");
+        bench.press("Task to do");
+        bench.settle();
+        assert!(!is_open(&bench), "{height}");
+    }
+}
+
+#[test]
+fn steps_are_one_line_of_the_conversation_that_opens() {
+    use StepState::{Done, Dropped, Open, Running};
+    let mut bench = Bench::with(vec![user("u", "Go"), steps(&[Done, Running, Open])]);
+    let line = "Tasks \u{b7} 1 of 3";
+    assert!(bench.has(line) && !bench.has("Part 0"));
+    bench.press(line);
+    bench.settle();
+    assert!(bench.has("Part 0") && bench.has("Part 2"));
+    // It stays open while the agent changes it.
+    bench.say(Event::Item(steps(&[Done, Done, Running])));
+    bench.settle();
+    assert!(bench.has("Tasks \u{b7} 2 of 3") && bench.has("Part 0"));
+    let bench = Bench::with(vec![user("u", "Go"), steps(&[Dropped, Dropped])]);
+    assert!(bench.has("Tasks dropped") && !bench.has("Part 0"));
 }
 
 #[test]
@@ -1412,8 +1579,8 @@ fn step_failure_and_tasks_fit_in_a_narrow_window() {
             }
             bench.settle_text();
             let case = format!("{width} {failures}");
-            assert!(bench.control("Step at work").is_some(), "{case}");
-            let line = bench.control("Step at work").unwrap().rect.center().y;
+            assert!(bench.control("Task at work").is_some(), "{case}");
+            let line = bench.control("Task at work").unwrap().rect.center().y;
             let on_line = |control: &&Control| (control.rect.center().y - line).abs() < 1.0;
             let mut pills: Vec<Rect> = bench
                 .controls
@@ -1534,6 +1701,299 @@ fn the_line_says_what_the_agent_does_now() {
         "Hello",
     );
     assert!(!bench.has("Summarizing") && !bench.has("Working…"));
+}
+
+/// They may run for hours beside a chat in which nothing else happens (RE-01).
+#[test]
+fn the_marks_of_what_works_ask_for_few_frames() {
+    let frames = |agents: usize, commands: usize| {
+        let mut bench = Bench::with(vec![user("u", "Go")]);
+        for index in 0..agents {
+            subagent(&mut bench, &format!("a{index}"), |task| {
+                task.background = true
+            });
+        }
+        for index in 0..commands {
+            bench.say(server(&format!("c{index}"), "npm run dev"));
+        }
+        bench.settle_text();
+        // As the window: each frame when it was asked for, and no other.
+        let (end, step) = (bench.time + 40.0, bench.step);
+        let mut frames = 0;
+        while bench.time < end {
+            assert!(bench.delay < Duration::from_secs(5), "it goes on");
+            bench.step = bench.delay.as_secs_f64().max(0.001);
+            bench.frame(Vec::new());
+            frames += 1;
+        }
+        bench.step = step;
+        frames
+    };
+    // Four for a blink and fifteen for a glow, ten times.
+    for (agents, commands, least, most) in [
+        (1, 0, 40, 60),
+        (4, 0, 40, 100),
+        (3, 2, 150, 240),
+        (4, 2, 150, 240),
+        (20, 0, 40, 60),
+        (0, 1, 150, 175),
+        (20, 8, 150, 230),
+    ] {
+        let frames = frames(agents, commands);
+        let what = format!("{agents} and {commands}: {frames}");
+        assert!((least..=most).contains(&frames), "{what}");
+    }
+}
+
+/// CV-09, *All that worked*.
+#[test]
+fn what_ended_stays_listed_at_the_end_of_the_line() {
+    let mut bench = Bench::with(vec![user("u", "Go")]);
+    bench.settle_text();
+    assert!(bench.control("All ").is_none());
+    let end = |bench: &mut Bench, id: &str| {
+        let mut task = bench.chat.task(&id.into()).unwrap().clone();
+        task.state = made_chat::TaskState::Done;
+        task.ended = Some(std::time::SystemTime::now());
+        bench.say(Event::Task(task));
+        bench.settle_text();
+    };
+    // One in the background and one that its agent waited for.
+    subagent(&mut bench, "builder", |task| task.background = true);
+    subagent(&mut bench, "reviewer", |_| ());
+    bench.say(server("s", "npm run dev"));
+    bench.settle_text();
+    assert!(bench.control("All ").is_none());
+    end(&mut bench, "reviewer");
+    assert!(bench.control("All ").is_none(), "the pills have the lists");
+    end(&mut bench, "builder");
+    let button = bench.control("All subagents, 2").unwrap().rect;
+    let pill = bench.control("Command: npm run dev").unwrap().rect;
+    assert!(button.left() > pill.right() && button.width() < 40.0);
+    assert!((button.center().y - pill.center().y).abs() < 1.0);
+    end(&mut bench, "s");
+    let commands = bench.control("All commands, 1").unwrap().rect;
+    assert!(commands.left() > bench.control("All subagents, 2").unwrap().rect.right());
+
+    bench.press("All subagents, 2");
+    bench.settle_text();
+    assert!(bench.control("Subagent: builder").is_some());
+    bench.press("Subagent: reviewer");
+    bench.settle_text();
+    assert!(bench.control("Back to the conversation").is_some());
+
+    // While another one works, also in the conversation, only the icon of the
+    // commands stays.
+    let mut bench = Bench::with(vec![user("u", "Go")]);
+    bench.say(server("s", "npm run dev"));
+    subagent(&mut bench, "builder", |task| task.background = true);
+    end(&mut bench, "s");
+    end(&mut bench, "builder");
+    assert!(bench.control("All subagents, 1").is_some());
+    subagent(&mut bench, "reviewer", |_| ());
+    bench.settle_text();
+    assert!(bench.control("All subagents").is_none());
+    assert!(bench.control("All commands, 1").is_some());
+    end(&mut bench, "reviewer");
+    assert!(bench.control("All subagents, 2").is_some());
+
+    // A list that is open when the last one ends stays where it is.
+    let mut bench = Bench::with(vec![user("u", "Go")]);
+    for id in ["s", "t", "v", "w"] {
+        bench.say(server(id, &format!("npm run {id}")));
+    }
+    bench.size.x = 420.0;
+    bench.settle_text();
+    bench.press("4 commands");
+    bench.settle_text();
+    let row = bench.control("Command: npm run s").unwrap().rect;
+    for id in ["s", "t", "v", "w"] {
+        end(&mut bench, id);
+    }
+    let left = bench.control("Command: npm run s").unwrap().rect.left();
+    assert_eq!(left, row.left());
+    assert!(bench.control("All ").is_none());
+    bench.click(Pos2::new(300.0, 60.0));
+    bench.settle_text();
+    assert!(bench.control("All commands, 4").is_some());
+
+    // The keyboard goes from the pill to the button that takes its place.
+    let mut bench = Bench::with(vec![user("u", "Go")]);
+    bench.say(server("s", "npm run dev"));
+    bench.say(server("t", "cargo watch"));
+    subagent(&mut bench, "builder", |task| task.background = true);
+    end(&mut bench, "builder");
+    let field = bench.view.field_id();
+    bench.ctx.memory_mut(|memory| memory.request_focus(field));
+    bench.frames(2);
+    // From the end of the line to its beginning.
+    bench.key_with(Key::Tab, Modifiers::SHIFT);
+    assert_eq!(bench.focused_name(), "All subagents, 1");
+    bench.key_with(Key::Tab, Modifiers::SHIFT);
+    let name = bench.focused_name();
+    assert!(name.starts_with("Command: "), "{name}");
+    for index in 0..7 {
+        bench.say(server(&format!("more{index}"), &format!("watch {index}")));
+    }
+    bench.settle_text();
+    for _ in 0..40 {
+        if bench.focused_name().starts_with("9 commands") {
+            break;
+        }
+        bench.key(Key::Tab);
+    }
+    bench.key(Key::Enter);
+    bench.settle_text();
+    for id in ["s", "t"] {
+        end(&mut bench, id);
+    }
+    for index in 0..7 {
+        end(&mut bench, &format!("more{index}"));
+    }
+    assert!(bench.has("9 finished"));
+    bench.key(Key::Escape);
+    bench.frames(3);
+    assert_eq!(bench.focused_name(), "All commands, 9");
+
+    // One that its agent waits for keeps the pill as well.
+    let mut bench = Bench::with(vec![user("u", "Go")]);
+    subagent(&mut bench, "builder", |task| task.background = true);
+    subagent(&mut bench, "reviewer", |_| ());
+    bench.settle_text();
+    rest(&mut bench, "Subagent: builder");
+    end(&mut bench, "builder");
+    assert!(!bench.has("1 finished") && bench.control("All ").is_none());
+    end(&mut bench, "reviewer");
+    assert!(bench.has("2 finished") && bench.control("All ").is_none());
+}
+
+/// CV-09, *Who works*: a mark without words in the list, and the word where the
+/// subagent is open.
+#[test]
+fn the_list_and_the_open_subagent_tell_what_is_in_the_background() {
+    let mut bench = Bench::with(vec![user("u", "Go")]);
+    subagent(&mut bench, "builder", |task| task.background = true);
+    subagent(&mut bench, "explorer", |_| ());
+    bench.settle_text();
+    rest(&mut bench, "Subagent: builder");
+    bench.settle_text();
+    let word = |bench: &Bench| bench.texts.iter().any(|it| it.text == "background");
+    assert!(!word(&bench));
+    // How many shapes are left of the name, and where that begins.
+    let marks = |bench: &mut Bench, name: &str| {
+        bench.drawing = Some(Vec::new());
+        bench.frame(Vec::new());
+        let rows = bench.controls.iter().filter(|control| {
+            control.name.starts_with(&format!("Subagent: {name}")) && control.rect.width() > 300.0
+        });
+        let row = rows
+            .map(|control| control.rect)
+            .min_by(|a, b| a.height().total_cmp(&b.height()))
+            .unwrap();
+        let mut texts = bench.texts.iter();
+        let title = texts.find(|it| it.text == name && row.contains_rect(it.rect));
+        let left = title.unwrap().rect.left();
+        let before = Rect::from_x_y_ranges(row.left() + 4.0..=left - 1.0, row.y_range());
+        let drawn = bench.drawing.take().unwrap().into_iter();
+        let shapes = drawn.map(|clipped| clipped.shape.visual_bounding_rect());
+        let shapes = shapes.filter(|bounds| bounds.is_positive() && before.contains_rect(*bounds));
+        (shapes.count(), left)
+    };
+    let (builder, explorer) = (marks(&mut bench, "builder"), marks(&mut bench, "explorer"));
+    assert!(builder.0 > explorer.0, "{builder:?} {explorer:?}");
+    assert_eq!(builder.1, explorer.1, "the names stay in line");
+    for (name, background) in [("builder", true), ("explorer", false)] {
+        let mut bench = Bench::with(vec![user("u", "Go")]);
+        subagent(&mut bench, name, |task| task.background = background);
+        bench.settle_text();
+        bench.press(&format!("Subagent: {name}"));
+        bench.settle_text();
+        assert_eq!(word(&bench), background, "{name}");
+    }
+
+    // With little room the model gives way to the word.
+    let mut bench = Bench::with(vec![user("u", "Go")]);
+    bench.size.x = 480.0;
+    subagent(&mut bench, "builder", |task| {
+        task.background = true;
+        task.model = Some("Sonnet 5.6".into());
+        task.effort = Some("high".into());
+    });
+    bench.settle_text();
+    bench.press("Subagent: builder");
+    bench.settle_text();
+    assert!(word(&bench));
+}
+
+/// CV-09: a subagent blinks and a command goes between its color and green.
+#[test]
+fn the_marks_of_what_works_in_the_background_move() {
+    let mut bench = Bench::with(vec![user("u", "Go")]);
+    bench.say(server("s", "npm run dev"));
+    subagent(&mut bench, "builder", |task| task.background = true);
+    bench.settle_text();
+    // The mark of a pill: the shapes left of its words.
+    let mark = |bench: &mut Bench, words: &str| -> Vec<egui::Shape> {
+        bench.drawing = Some(Vec::new());
+        bench.frame(Vec::new());
+        // The conversation has the name too, above.
+        let mut texts = bench.texts.iter().filter(|it| it.text == words);
+        let words = texts.next_back().expect(words).rect;
+        let place = Rect::from_min_max(
+            Pos2::new(words.left() - 26.0, words.center().y - 11.0),
+            Pos2::new(words.left() - 1.0, words.center().y + 11.0),
+        );
+        let drawn = bench.drawing.take().unwrap().into_iter();
+        let shapes = drawn.map(|clipped| clipped.shape);
+        shapes
+            .filter(|shape| place.contains_rect(shape.visual_bounding_rect()))
+            .collect()
+    };
+    let looks = |bench: &mut Bench, words: &str| -> Vec<Vec<egui::Shape>> {
+        let mut looks = Vec::new();
+        for _ in 0..260 {
+            let look = mark(bench, words);
+            if !looks.contains(&look) {
+                looks.push(look);
+            }
+        }
+        looks
+    };
+    let colors = |looks: &[Vec<egui::Shape>]| -> std::collections::HashSet<egui::Color32> {
+        let shapes = looks.iter().flatten();
+        let colors = shapes.filter_map(|shape| match shape {
+            egui::Shape::Path(path) => match path.stroke.color {
+                egui::epaint::ColorMode::Solid(color) => Some(color),
+                egui::epaint::ColorMode::UV(_) => None,
+            },
+            egui::Shape::LineSegment { stroke, .. } => Some(stroke.color),
+            _ => None,
+        });
+        colors.collect()
+    };
+    let agent = looks(&mut bench, "builder");
+    assert_eq!(agent.len(), 3, "open, half open and closed");
+    assert_eq!(colors(&agent).len(), 1, "its color stays");
+    let command = looks(&mut bench, "npm run dev");
+    let shades = colors(&command);
+    assert!(shades.len() > 5, "{shades:?}");
+    let green = |color: &egui::Color32| i32::from(color.g()) - i32::from(color.r());
+    let most = shades.iter().map(green).max().unwrap();
+    let least = shades.iter().map(green).min().unwrap();
+    assert!(most > green(&theme::ACCENT) - 12, "{shades:?}");
+    assert!(least < green(&theme::TEXT_SECONDARY) + 12, "{shades:?}");
+
+    bench.ctx.all_styles_mut(|style| style.animation_time = 0.0);
+    for (words, color) in [
+        ("builder", None),
+        ("npm run dev", Some(theme::TEXT_SECONDARY)),
+    ] {
+        let steady = looks(&mut bench, words);
+        assert_eq!(steady.len(), 1, "{words}");
+        if let Some(color) = color {
+            assert!(colors(&steady).contains(&color));
+        }
+    }
 }
 
 /// *Running command*.

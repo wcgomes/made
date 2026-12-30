@@ -602,7 +602,7 @@ Made MUST build from one source tree for macOS arm64, Linux x64 on X11 and Wayla
 
 #### Scenario: CI builds all targets
 
-- Given the main branch
+- Given a pull request
 - When CI runs
 - Then it produces development artifacts for macOS arm64, Linux x64, and Windows x64
 

@@ -59,29 +59,22 @@ jobs:
           echo "## Upgrade check: first-release exemption ($LATEST)" >> "$GITHUB_STEP_SUMMARY"
 
   upgrade:
-    name: Upgrade ${{ matrix.form }} on ${{ matrix.os }} (automatic checks ${{ matrix.automatic }})
+    name: Upgrade on ${{ matrix.os }} (${{ matrix.forms }})
     needs: releases
     if: needs.releases.outputs.exempt == 'false'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2025, macos-15, ubuntu-24.04]
-        form: [setup, pkg, zip, appimage]
-        automatic: ["on", "off"]
-        exclude:
-          - { os: windows-2025, form: pkg }
-          - { os: windows-2025, form: zip }
-          - { os: windows-2025, form: appimage }
-          - { os: macos-15, form: setup }
-          - { os: macos-15, form: appimage }
-          - { os: ubuntu-24.04, form: setup }
-          - { os: ubuntu-24.04, form: pkg }
-          - { os: ubuntu-24.04, form: zip }
+        include:
+          - { os: windows-2025, forms: setup }
+          - { os: macos-15, forms: pkg zip }
+          - { os: ubuntu-24.04, forms: appimage }
     env:
       PREVIOUS: ${{ needs.releases.outputs.previous }}
       LATEST: ${{ needs.releases.outputs.latest }}
+      FORMS: ${{ matrix.forms }}
     steps:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -93,13 +86,15 @@ jobs:
         run: |
           set -euo pipefail
           version="${PREVIOUS#v}"
-          case "${{ matrix.os }}/${{ matrix.form }}" in
-            windows-2025/setup) pattern="made-$version-windows-x64-setup.exe" ;;
-            macos-15/pkg) pattern="made-$version-macos-arm64.pkg" ;;
-            macos-15/zip) pattern="made-$version-macos-arm64.zip" ;;
-            ubuntu-24.04/appimage) pattern="made-$version-linux-x64.AppImage" ;;
-          esac
-          gh release download "$PREVIOUS" --repo wcgomes/made --pattern "$pattern" --dir previous
+          for form in $FORMS; do
+            case "$form" in
+              setup) pattern="made-$version-windows-x64-setup.exe" ;;
+              pkg) pattern="made-$version-macos-arm64.pkg" ;;
+              zip) pattern="made-$version-macos-arm64.zip" ;;
+              appimage) pattern="made-$version-linux-x64.AppImage" ;;
+            esac
+            gh release download "$PREVIOUS" --repo wcgomes/made --pattern "$pattern" --dir previous
+          done
 
       - name: Install the display stack for the Linux smoke
         if: runner.os == 'Linux'
@@ -109,10 +104,19 @@ jobs:
             libgl1-mesa-dri mesa-vulkan-drivers libvulkan1
           echo "LIBGL_ALWAYS_SOFTWARE=1" >> "$GITHUB_ENV"
 
+      # One machine for all: the script first removes what the run before left.
       - name: Install the previous release, update it in place and verify
         shell: bash
         run: |
           set -euo pipefail
           if command -v python3 >/dev/null 2>&1; then py=python3; else py=python; fi
-          "$py" .github/scripts/upgrade-check.py --form "${{ matrix.form }}" --assets previous \
-            --previous "${PREVIOUS#v}" --latest "${LATEST#v}" --automatic "${{ matrix.automatic }}"
+          failed=""
+          for form in $FORMS; do
+            for automatic in on off; do
+              echo "::group::$form, automatic checks $automatic"
+              "$py" .github/scripts/upgrade-check.py --form "$form" --assets previous \
+                --previous "${PREVIOUS#v}" --latest "${LATEST#v}" --automatic "$automatic" || failed="$failed $form/$automatic"
+              echo "::endgroup::"
+            done
+          done
+          if [ -n "$failed" ]; then echo "failed:$failed" >&2; exit 1; fi

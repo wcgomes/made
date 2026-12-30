@@ -229,7 +229,7 @@ pub(super) fn server_path(path: &Path) -> Option<RemotePath> {
 /// The same for a file as the conversation names it, which may lead through
 /// `..` and, once joined to its folder here, have the separators of this
 /// computer.
-fn server_file(path: &Path) -> Option<RemotePath> {
+pub(super) fn server_file(path: &Path) -> Option<RemotePath> {
     let path = path.to_str()?.replace(MAIN_SEPARATOR, "/");
     let mut parts = Vec::new();
     for part in path.strip_prefix('/')?.split('/') {
@@ -914,8 +914,9 @@ impl Workbench {
             Some(FileSeen::Refused) => Err("The page is outside the agent's folder"),
             Some(FileSeen::Gone) | None => Err("The page is missing or cannot be read"),
         };
-        if let Err(why) = opened {
-            self.page_failed(page, why);
+        match opened {
+            Ok(()) => self.page_opened(&page),
+            Err(why) => self.page_failed(page, why),
         }
         self.wake.wake();
     }

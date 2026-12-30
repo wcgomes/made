@@ -12,6 +12,10 @@ release open (from the first release that has one), and fails unless the install
 build then reports the latest version, the seeded app data is byte-for-byte
 unchanged, the REL-03 layout is complete (on macOS also signed) and the smoke line shows the
 production update location.
+
+On a GitHub runner it first removes what an earlier run left: the installed
+Made, its data and the updates it downloaded. On another machine it removes
+none of that.
 """
 
 from __future__ import annotations
@@ -24,6 +28,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -49,6 +54,50 @@ def data_dir() -> Path:
     if sys.platform == "darwin":
         return home / "Library" / "Application Support" / "Made"
     return Path(os.environ.get("XDG_DATA_HOME") or home / ".local" / "share") / "made"
+
+
+def extract_dir() -> Path:
+    return Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "made-upgraded"
+
+
+def left_by_a_run() -> list[Path]:
+    """All that a run leaves, so that the next one installs and downloads again."""
+    home = Path.home()
+    left = [data_dir(), extract_dir()]
+    if sys.platform == "win32":
+        # The packages of the updater are in the folder of the install.
+        left.append(Path(os.environ["LOCALAPPDATA"]) / "Made")
+        left.append(Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/Made.lnk")
+    elif sys.platform == "darwin":
+        left += [home / "Applications" / "Made.app", home / "Library/Caches/velopack/Made"]
+    else:
+        left += [*(home / "Applications").glob("made-*.AppImage"), home / ".cache" / "made"]
+    return left
+
+
+def start_over() -> None:
+    """Remove what an earlier run left. Only for a runner: it has nobody's data."""
+    if sys.platform == "win32":
+        for name in ("made-app.exe", "agent-browser.exe", "Update.exe"):
+            subprocess.run(["taskkill", "/F", "/T", "/IM", name], capture_output=True)
+        subprocess.run(["reg", "delete", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Made", "/f"], capture_output=True)
+    left = [path for path in left_by_a_run() if path.exists()]
+    # Windows keeps the file of a program for a moment after its end.
+    deadline = time.time() + 60
+    while left:
+        for path in left:
+            if path.is_dir():
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+        left = [path for path in left if path.exists()]
+        if left and time.time() > deadline:
+            sys.exit(f"upgrade-check: an earlier run left what cannot be removed: {[str(path) for path in left]}")
+        if left:
+            time.sleep(2)
 
 
 def make_private(path: Path, directory: bool) -> None:
@@ -157,6 +206,8 @@ def main() -> int:
     parser.add_argument("--automatic", required=True, choices=["on", "off"])
     args = parser.parse_args()
 
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        start_over()
     command, exe_dir, _ = smoke.install(args.form, args.assets, args.previous)
     version = smoke.run(command + ["--version"])
     smoke.check(version.stdout.strip() == f"Made {args.previous}", f"the previous release {args.previous} is installed")
@@ -215,7 +266,7 @@ def main() -> int:
     # The updated install must be the complete REL-03 layout.
     if args.form == "appimage":
         image = Path(command[0])
-        extract = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "made-upgraded"
+        extract = extract_dir()
         extract.mkdir(parents=True, exist_ok=True)
         smoke.run([image, "--appimage-extract"], cwd=extract)
         bin_dir = extract / "squashfs-root" / "usr" / "bin"

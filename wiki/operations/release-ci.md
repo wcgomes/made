@@ -1,20 +1,26 @@
 # Release and CI
 
-Made produces **unsigned development builds** on every push and **unsigned, installable, self-updating releases** from `v*` tags (see [Releases](#releases)). There is no signing, notarization, or package repository. CI proves compilation, contract/PTY tests, smoke markers, and artifact assembly; it does not certify native UX. The five CI workflows were observed green on Linux, macOS arm64/x64, and Windows x64 at the 2026-10-28 snapshot; `release.yml` and `upgrade-check.yml` are covered by the [v0.1.0](../records/20261106-v0-1-0-release.md), [v0.1.1](../records/20261125-v0-1-1-release.md) and [v0.1.2](../records/20261126-v0-1-2-release.md) release records; see [`.github/workflows`](../../.github/workflows) and the [platform matrix](../testing/platform-matrix.md).
+Made produces **unsigned development builds** on pull requests and by hand, and **unsigned, installable, self-updating releases** from `v*` tags (see [Releases](#releases)). There is no signing, notarization, or package repository. CI proves compilation, contract/PTY tests, smoke markers, and artifact assembly; it does not certify native UX. The five CI workflows were observed green on Linux, macOS arm64/x64, and Windows x64 at the 2026-10-28 snapshot; `release.yml` and `upgrade-check.yml` are covered by the [v0.1.0](../records/20261106-v0-1-0-release.md), [v0.1.1](../records/20261125-v0-1-1-release.md) and [v0.1.2](../records/20261126-v0-1-2-release.md) release records; see [`.github/workflows`](../../.github/workflows) and the [platform matrix](../testing/platform-matrix.md).
 
 ## Workflows
 
 | Workflow | Trigger | Coverage |
 |---|---|---|
-| [`ci.yml`](../../.github/workflows/ci.yml) | Push to main, PR, manual | Format/clippy; workspace build/test on macOS arm64, Linux x64, Windows x64; plugin tests/typecheck. |
-| [`ci-artifacts.yml`](../../.github/workflows/ci-artifacts.yml) | Push to main, manual | Debug development artifact packaging for every target. |
-| [`ci-linux-display.yml`](../../.github/workflows/ci-linux-display.yml) | Push/PR/manual | `made-app --smoke-test` under Xvfb X11 and headless Weston Wayland; uploads logs. |
-| [`ci-macos.yml`](../../.github/workflows/ci-macos.yml) | Push/PR/manual | macOS arm64 build, platform contract tests, app smoke, the live browser tests of `ci-browser.yml`, attempted native OpenCode install; TUI interaction manual. The browser tests share this job because GitHub cancels a job that gets no macOS machine within about 15 minutes, so a PR should ask for few. |
-| [`ci-windows.yml`](../../.github/workflows/ci-windows.yml) | Push/PR/manual | Windows build, platform/PTY contract tests, app smoke, attempted native OpenCode install; TUI interaction manual. |
-| [`ci-browser.yml`](../../.github/workflows/ci-browser.yml) | Push to main, PR, manual | The ignored live browser tests with the pinned `agent-browser` and a real Chrome on Windows and Linux (macOS: `ci-macos.yml`), and once on Linux with unprivileged user namespaces restricted. |
-| [`ci-desktop.yml`](../../.github/workflows/ci-desktop.yml) | Push to main, PR, manual | The ignored `live_desktop_*` tests with the pinned `agent-desktop`: Notepad on Windows, Mousepad on Linux under Xvfb, and Linux without the accessibility service. Not on PRs: macOS without the permission, which `sandbox-exec` takes away because the runner image grants it to some programs. The test that needs the permission is run by hand |
+| [`ci.yml`](../../.github/workflows/ci.yml) | PR, manual | Format, clippy, version sites, script and plugin tests on one Linux machine; the whole suite on macOS arm64, Linux x64, Windows x64. |
+| [`ci.yml`](../../.github/workflows/ci.yml), job `cache` | Push to main | Builds the workspace and its tests on each system and stores the cache that PRs start from; checks the version sites. No tests. |
+| [`ci-macos.yml`](../../.github/workflows/ci-macos.yml), [`ci-windows.yml`](../../.github/workflows/ci-windows.yml), [`ci-linux.yml`](../../.github/workflows/ci-linux.yml) | PR, manual | One machine per system with one build: app smoke (Linux: Xvfb X11 and headless Weston Wayland), the ignored live browser and `live_desktop_*` tests with the pinned tools, packaged hooks without Python, attempted native OpenCode install. macOS also builds and tests the companion, and Windows the askpass. TUI interaction manual. |
+| [`ci-ssh-remote.yml`](../../.github/workflows/ci-ssh-remote.yml) | PR, manual, called by `release.yml` and `ci-artifacts.yml` | Linux companions on glibc 2.31 and the SSH smoke; the macOS companion and the Windows askpass outside PRs only. |
+| [`ci-artifacts.yml`](../../.github/workflows/ci-artifacts.yml) | Manual | Debug development artifact packaging for every target. |
 | [`release.yml`](../../.github/workflows/release.yml) | `v*` tag push | Gate, release build and Velopack pack per target, installed smoke, publish (protected `release` environment), post-publish upgrade check. |
-| [`upgrade-check.yml`](../../.github/workflows/upgrade-check.yml) | Manual, called by `release.yml` | Installs the previous published release per target/form and updates it in place to the latest. |
+| [`upgrade-check.yml`](../../.github/workflows/upgrade-check.yml) | Manual, called by `release.yml` | Installs the previous published release per target/form and updates it in place to the latest; one machine per system does all its forms, starting clean each time. |
+
+### Why few machines
+
+macOS machines are scarce: GitHub cancels a job that gets none within about 15 minutes. So a workflow asks for few, on every system alike, and what can share a build shares a machine. Two run side by side on each system, because the suite alone takes most of the time. When you add a test that needs the app, add a step to the job of its system, not a job.
+
+- A step there runs even if an earlier one failed, so one run shows every failure.
+- `main` runs no tests: a PR is tested on the result of its merge. If `main` moved after the PR's last run, start the five workflows of a PR by hand (**Run workflow**) before a release: `ci.yml`, `ci-macos.yml`, `ci-windows.yml`, `ci-linux.yml` and `ci-ssh-remote.yml`.
+- One cache per system, written only by `main`: a cache saved by a PR serves no other PR, and the repository has 10 GB for all. The environment variables `RUST*` and `CARGO*` are part of its key, so they are the same in every workflow. The companion jobs have no cache: they took as long with one.
 
 CI jobs deliberately record “manual validation required” instead of claiming native behavior they cannot exercise.
 
@@ -24,8 +30,7 @@ CI jobs deliberately record “manual validation required” instead of claiming
 |---|---|
 | `made-macos-arm64`, `made-linux-x64`, `made-windows-x64` | `dist/made-app` (or `.exe`) from the build/test matrix; 7-day retention. |
 | `made-development-<target>` | Debug `made-app`, README, Cargo metadata/toolchain, `plugins/opencode-made`, `version.json`; 14-day retention. |
-| `made-linux-x11-smoke-logs`, `made-linux-wayland-smoke-logs` | Xvfb/Weston smoke logs. |
-| `made-macos-arm64-smoke-logs`, `made-windows-smoke-logs` | Platform smoke/OpenCode-install logs. |
+| `made-linux-smoke-logs`, `made-macos-arm64-smoke-logs`, `made-windows-smoke-logs` | Logs of the smoke, the live tests and the OpenCode install. |
 
 The development artifact stages the plugin at `<artifact_root>/plugins/opencode-made`, matching release `AppPaths` resolution. It removes `node_modules` and includes no `/plugin` directory. CI assembled these artifacts at the 2026-10-28 snapshot, but the staged layout has not been launched end-to-end.
 
@@ -59,7 +64,7 @@ Releases are produced only by pushing a `v<major>.<minor>.<patch>` tag; branch p
 Releases are strictly increasing, so a supervisor staged from an older release is always older than the app (see [Claude Code SSH](../integration/claude-code.md#ssh)); the tag decides the version, so there is no bump pull request.
 
 1. Merge the release content to `main` through a pull request, as for any change.
-2. Wait until CI on that merge commit is green. The gate does not check CI status; this wait is the maintainer's responsibility.
+2. Check that the merge commit has the same files as the PR that passed CI (`git diff <PR head> <sha>` is empty). If not, start the five workflows of a PR by hand on `main` and wait until they are green. The gate does not check CI status; this is the maintainer's responsibility.
 3. Tag that commit and push the tag: `git tag vX.Y.Z <sha> && git push origin vX.Y.Z` (stable versions only; `<sha>` must be on `main`).
 4. CI then runs, in order: the version gate (`release-gate.py`: refuses prerelease or build tags, a tag whose commit is not an ancestor of `origin/main`, a version not greater than the newest published stable release, an already published tag, or any version-site disagreement); the SSH companions and the release build and Velopack pack for Windows x64, macOS arm64 and Linux x64 with the glibc 2.35, `NEEDED`, import and minimum-OS checks; the installed-layout smoke of every target and macOS form; then the publish job waits for approval in the `release` environment.
 5. Approve the pending `release` deployment (the run's **Review deployments** button). Publish then removes any stale draft, creates the draft with every asset and `SHA256SUMS` and notes from `.github/release-notes.md`, publishes it with `make_latest=true`, and runs the post-publish upgrade check from the previous release. A failure before publish leaves at most an unpublished draft.

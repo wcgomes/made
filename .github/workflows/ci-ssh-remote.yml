@@ -4,6 +4,9 @@ name: SSH remote companions
 # native askpass helper for each desktop host. Packaging consumes these
 # artifacts in the same workflow run. Nothing in this workflow publishes a
 # companion for download at connection time.
+#
+# No cache: with one, these jobs took as long, and it held 4 GB of the 10 GB
+# that the repository has.
 
 on:
   pull_request:
@@ -11,7 +14,7 @@ on:
   workflow_call:
     inputs:
       release:
-        description: Release build (release.yml); restores no cache.
+        description: Release build (release.yml); stamps the tag's version.
         type: boolean
         default: false
 
@@ -53,17 +56,6 @@ jobs:
         if: ${{ inputs.release }}
         shell: bash
         run: bash .github/scripts/stamp-release-version.sh
-
-      - name: Cache the glibc 2.31 build
-        if: ${{ !inputs.release }}
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            .cargo-home
-            target-glibc231
-          key: glibc231-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            glibc231-${{ matrix.target }}-
 
       # The runner is ubuntu-24.04 (glibc 2.39). Compilation and the runtime
       # smoke happen in Debian 11, whose libc is 2.31. This is target-native
@@ -109,12 +101,6 @@ jobs:
           toolchain: stable
           targets: ${{ matrix.target }}
 
-      - name: Cache Cargo
-        if: matrix.askpass && !inputs.release
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: askpass-${{ matrix.target }}
-
       - name: Build the native Linux askpass
         if: matrix.askpass
         env:
@@ -132,6 +118,8 @@ jobs:
 
   macos-companion:
     name: macOS companion 12.0 (${{ matrix.target }})
+    # On a pull request, the job of ci-macos.yml builds it on the machine it already has.
+    if: github.event_name != 'pull_request'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
@@ -158,12 +146,6 @@ jobs:
         if: ${{ inputs.release }}
         shell: bash
         run: bash .github/scripts/stamp-release-version.sh
-
-      - name: Cache Cargo
-        if: ${{ !inputs.release }}
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: companion-${{ matrix.target }}
 
       - name: Build and test the headless companion
         timeout-minutes: 30
@@ -192,6 +174,8 @@ jobs:
 
   windows-askpass:
     name: Windows askpass (x86_64-pc-windows-msvc)
+    # On a pull request, the job of ci-windows.yml builds it on the machine it already has.
+    if: github.event_name != 'pull_request'
     runs-on: windows-2025
     timeout-minutes: 45
     steps:
@@ -210,12 +194,6 @@ jobs:
         if: ${{ inputs.release }}
         shell: bash
         run: bash .github/scripts/stamp-release-version.sh
-
-      - name: Cache Cargo
-        if: ${{ !inputs.release }}
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: askpass-x86_64-pc-windows-msvc
 
       - name: Build the native Windows askpass
         shell: bash

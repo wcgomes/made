@@ -1,5 +1,8 @@
 name: CI
 
+# A pull request runs everything, on the result of its merge. A push to main
+# only builds: it fills the cache that every pull request starts from, so the
+# suite does not run twice. Run it on main by hand when that is wanted.
 on:
   push:
     branches: [main]
@@ -10,18 +13,26 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Part of the build on macOS, and so of the cache; the other systems ignore it.
+  MACOSX_DEPLOYMENT_TARGET: "12.0"
 
 jobs:
-  lint:
-    name: Format and clippy
+  # What needs no build of its own, on one machine. The plugin is
+  # platform-neutral TypeScript; native OpenCode distribution checks live in the
+  # workflows of each system.
+  checks:
+    name: Format, clippy, versions, scripts and plugin
+    if: github.event_name != 'push'
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 40
+    env:
+      TARGET: x86_64-unknown-linux-gnu
     steps:
       - name: Check out the repository
         uses: actions/checkout@v7
@@ -29,9 +40,10 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
+          targets: ${{ env.TARGET }}
           components: clippy, rustfmt
 
-      - name: Install Linux build dependencies
+      - name: Install the build dependencies and PyYAML for the workflow tests
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -40,26 +52,69 @@ jobs:
             libx11-dev \
             libegl1-mesa-dev \
             libgl1-mesa-dev \
-            libvulkan-dev
+            libvulkan-dev \
+            python3-yaml
 
-      - name: Cache Cargo
+      - name: Install Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: plugins/opencode-made/package-lock.json
+
+      # Filled on main by the `cache` job of ci.yml.
+      - name: Restore the Cargo cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: lint
+          shared-key: workspace
+          save-if: false
 
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      # REL-02: every version site must equal [workspace.package].version.
+      - name: Check that every version site agrees
+        if: ${{ !cancelled() }}
+        run: python3 .github/scripts/check-versions.py
+
+      - name: Test the release helper scripts
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          for test in .github/scripts/test_*.py; do
+            echo "::group::$test"
+            python3 "$test" -v
+            echo "::endgroup::"
+          done
+
+      - name: Install plugin dependencies
+        if: ${{ !cancelled() }}
+        working-directory: plugins/opencode-made
+        run: npm ci
+
+      - name: Test the plugin
+        if: ${{ !cancelled() }}
+        working-directory: plugins/opencode-made
+        run: npm test
+
+      - name: Typecheck the plugin
+        if: ${{ !cancelled() }}
+        working-directory: plugins/opencode-made
+        run: npm run typecheck
+
       - name: Run clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-targets --locked --target "$TARGET" -- -D warnings
 
       # The update tamper/redirect/allowlist tests compile only with the
       # non-default test seam; lint them too.
       - name: Run clippy on the update test seam
-        run: cargo clippy -p made-platform --all-targets --locked --features update-test-seam -- -D warnings
+        if: ${{ !cancelled() }}
+        run: cargo clippy -p made-platform --all-targets --locked --target "$TARGET" --features update-test-seam -- -D warnings
 
   test:
     name: Build and test (${{ matrix.target }})
+    if: github.event_name != 'push'
     runs-on: ${{ matrix.os }}
     # Leaves the test step's own limit plus a build without a cache.
     timeout-minutes: 75
@@ -100,10 +155,12 @@ jobs:
             libgl1-mesa-dev \
             libvulkan-dev
 
-      - name: Cache Cargo
+      # Filled on main by the `cache` job of ci.yml.
+      - name: Restore the Cargo cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          shared-key: workspace
+          save-if: false
 
       - name: Build the workspace
         run: cargo build --workspace --locked --target ${{ matrix.target }}
@@ -147,67 +204,66 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # REL-02: every version site must equal [workspace.package].version. The
-  # release helper scripts' own tests run here too.
-  versions:
-    name: Version sites and release scripts
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
+  # The dependencies of all jobs for a system, saved once: caches of a pull
+  # request serve no other one, and all of them share 10 GB.
+  cache:
+    name: Build and cache (${{ matrix.target }})
+    if: github.event_name == 'push'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+    env:
+      TARGET: ${{ matrix.target }}
     steps:
       - name: Check out the repository
         uses: actions/checkout@v7
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
-
-      - name: Install Node.js 24
-        uses: actions/setup-node@v7
         with:
-          node-version: 24
+          targets: ${{ env.TARGET }}
+          components: clippy
 
-      - name: Install PyYAML for the workflow structure tests
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends python3-yaml
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libegl1-mesa-dev \
+            libgl1-mesa-dev \
+            libvulkan-dev
 
-      - name: Check that every version site agrees
-        run: python3 .github/scripts/check-versions.py
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: workspace
+          # A new lint or version drift must not leave every pull request cold.
+          cache-on-failure: true
 
-      - name: Test the release helper scripts
+      - name: Build the workspace and the tests
+        shell: bash
         run: |
           set -euo pipefail
-          for test in .github/scripts/test_*.py; do
-            echo "::group::$test"
-            python3 "$test" -v
-            echo "::endgroup::"
-          done
+          cargo build --workspace --locked --target "$TARGET"
+          cargo test --workspace --locked --target "$TARGET" --no-run
 
-  # The plugin is platform-neutral TypeScript; one Linux runner is
-  # representative. Native OpenCode distribution checks live in the per-OS
-  # smoke workflows.
-  plugin:
-    name: OpenCode plugin tests
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Check out the repository
-        uses: actions/checkout@v7
+      - name: Run clippy
+        if: runner.os == 'Linux'
+        run: cargo clippy --workspace --all-targets --locked --target "$TARGET" -- -D warnings
 
-      - name: Install Node.js 24
-        uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: plugins/opencode-made/package-lock.json
-
-      - name: Install plugin dependencies
-        working-directory: plugins/opencode-made
-        run: npm ci
-
-      - name: Test the plugin
-        working-directory: plugins/opencode-made
-        run: npm test
-
-      - name: Typecheck the plugin
-        working-directory: plugins/opencode-made
-        run: npm run typecheck
+      # REL-02: also on main.
+      - name: Check that every version site agrees
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: python3 .github/scripts/check-versions.py

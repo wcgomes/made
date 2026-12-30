@@ -485,13 +485,10 @@ fn sync_carets_stay_on_the_source_control_icon() {
         4.0,
         "the files mark stays 4 points left of the icon"
     );
-    assert!(
-        all_text(&output)
-            .lines()
-            .any(|line| line == "Source Control - Changes (1) · 2 to push · 3 to pull"),
-        "{}",
-        all_text(&output)
-    );
+    let told = all_text(&output);
+    for expected in ["Source Control", "Changes (1)", "2 to push · 3 to pull"] {
+        assert!(told.lines().any(|line| line == expected), "{told}");
+    }
     let output = pane.frame(Vec::new());
     assert_eq!(
         accessible_name(&output, id).as_deref(),
@@ -513,21 +510,20 @@ fn the_tooltip_adds_only_the_counts_that_are_not_zero() {
     let id = pane.h.pane.ui_scope().with("source-control");
     for (ahead, behind, changed, expected) in [
         (0, 0, false, "Source Control"),
-        (2, 0, false, "Source Control - 2 to push"),
-        (0, 3, false, "Source Control - 3 to pull"),
-        (2, 3, false, "Source Control - 2 to push · 3 to pull"),
-        (0, 3, true, "Source Control - Changes (1) · 3 to pull"),
+        (2, 0, false, "Source Control\n2 to push"),
+        (0, 3, false, "Source Control\n3 to pull"),
+        (2, 3, false, "Source Control\n2 to push · 3 to pull"),
+        (0, 3, true, "Source Control\nChanges (1)\n3 to pull"),
     ] {
         fixture.state(ahead, behind);
         if changed {
             fs::write(fixture.work.join("a.txt"), "changed\n").unwrap();
         }
         pane.sync_status();
-        let output = pane.hover(id);
+        let told = all_text(&pane.hover(id));
         assert!(
-            all_text(&output).lines().any(|line| line == expected),
-            "expected {expected:?} in {}",
-            all_text(&output)
+            told.trim_end().ends_with(&format!("\n{expected}")),
+            "expected {expected:?} in {told}"
         );
     }
 }

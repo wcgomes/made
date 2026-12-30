@@ -53,7 +53,7 @@ const FILE_GROUND: Color32 = Color32::from_rgb(0x26, 0x2C, 0x36);
 
 /// What tells one artifact from another.
 #[derive(Clone, PartialEq, Eq, Hash)]
-enum Name {
+pub(crate) enum Name {
     File(PathBuf),
     Web(String),
     Data(Bytes),
@@ -62,7 +62,7 @@ enum Name {
 /// The bytes of an image. Only a few of them make its hash: there can be
 /// megabytes.
 #[derive(Clone, PartialEq, Eq)]
-struct Bytes(Arc<[u8]>);
+pub(crate) struct Bytes(Arc<[u8]>);
 
 impl Hash for Bytes {
     fn hash<H: Hasher>(&self, state: &mut H) {
@@ -75,7 +75,7 @@ impl Hash for Bytes {
     }
 }
 
-fn name_of(thing: &Thing) -> Option<Name> {
+pub(super) fn name_of(thing: &Thing) -> Option<Name> {
     Some(match thing {
         Thing::File(path, _) => Name::File(path.clone()),
         Thing::Image(image) => match &image.source {
@@ -160,6 +160,8 @@ pub(super) struct Gallery {
     pub(super) fills: bool,
     /// When the last new one came.
     lit: Option<f64>,
+    /// It came while nobody saw the control.
+    late: bool,
     /// The keyboard goes into the panel.
     focus: bool,
     #[cfg(test)]
@@ -175,6 +177,20 @@ impl Gallery {
         self.list.get(index)
     }
 
+    /// All of them, newest first.
+    pub(super) fn all(&self) -> &[Artifact] {
+        &self.list
+    }
+
+    /// The same as [`Self::update`] while nobody sees the control, which shines
+    /// for a new one when it is back.
+    pub(super) fn update_unseen(&mut self, cx: &mut Cx<'_>) {
+        let late = std::mem::take(&mut self.late);
+        let lit = self.lit;
+        self.update(cx);
+        self.late = late || self.lit != lit;
+    }
+
     pub(super) fn toggle(&mut self) {
         self.open = !self.open;
         self.focus = self.open;
@@ -186,6 +202,9 @@ impl Gallery {
 
     /// Takes what is new in the conversation, once a frame.
     pub(super) fn update(&mut self, cx: &mut Cx<'_>) {
+        if std::mem::take(&mut self.late) {
+            self.lit = Some(cx.now);
+        }
         let conversation = cx.conversation;
         let mut changed = self.main.update(conversation.items(None), cx);
         match conversation.earlier() {

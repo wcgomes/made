@@ -11,7 +11,7 @@ use super::composer::{Composer, Recipient};
 use super::escape::{one_line, reveal};
 use super::item::{
     fill_output, last_line, lines_height, paint_lines, paint_state, row_button, scroll_by_keyboard,
-    Cx, Doc,
+    show_steps, Cx, Doc,
 };
 use super::kit::{self, icon_button};
 use super::list::{Now, Source, Thread, COLUMN, SIDE};
@@ -33,6 +33,9 @@ const DOES: f32 = 110.0;
 /// Sample of the widest duration the column holds, so a counter growing from
 /// seconds to minutes or hours never moves the model beside it.
 const COUNT_SAMPLE: &str = "99 h 59 min";
+/// Room for the mark of what is in the background, and for it with its word.
+const MARK: f32 = 22.0;
+const BADGE: f32 = 105.0;
 /// How long the pointer rests before the panel opens, and how long it may be
 /// away before that closes.
 const REST: f64 = 0.25;
@@ -48,6 +51,8 @@ const PURPOSE: f32 = 280.0;
 /// Room for the pill of several tasks, and the least of it.
 const MANY: f32 = 130.0;
 const FEW: f32 = 62.0;
+/// How wide the button is for a kind of which nothing runs.
+const END: f32 = 34.0;
 /// The least room for the pill of what failed.
 const FAILED: f32 = 104.0;
 /// Most tasks of a kind with a pill each, and the least room there for what a
@@ -141,7 +146,9 @@ fn spoken(ui: &Ui, task: &Task) -> String {
         TaskKind::Subagent => words::task_purpose(task),
         TaskKind::Command(_) => Some(title(task)).filter(|title| !name.ends_with(title.as_str())),
     };
-    for part in [more, model(task), effort(task)].into_iter().flatten() {
+    let background = is_in_background(task).then(|| "in the background".to_owned());
+    let parts = [more, model(task), effort(task), background];
+    for part in parts.into_iter().flatten() {
         name.push_str(", ");
         name.push_str(&part);
     }
@@ -199,7 +206,15 @@ fn paint_words(ui: &Ui, left: egui::Pos2, task: &Task, room: f32) -> egui::Pos2 
     }
     // The name comes first where there is little room.
     let color = color(task);
-    at.x = kit::text(ui, at, &title(task), kit::bold(14.0), color, room);
+    let background = is_in_background(task);
+    let least = if background { MARK } else { 0.0 };
+    at.x = kit::text(ui, at, &title(task), kit::bold(14.0), color, room - least);
+    // What says that it is in the background comes before its model.
+    let end = match end - at.x {
+        _ if !background => end,
+        left if left > BADGE => end - BADGE,
+        _ => end - MARK,
+    };
     let told: Vec<String> = [model(task), effort(task)].into_iter().flatten().collect();
     if !told.is_empty() && end - at.x > 50.0 {
         at.x += 9.0;
@@ -229,10 +244,16 @@ fn paint_model(ui: &Ui, right: egui::Pos2, task: &Task, room: f32) -> f32 {
 }
 
 fn paint_badge(ui: &Ui, mut at: egui::Pos2, task: &Task, end: f32) {
-    let is_subagent = is_subagent(task);
-    if is_subagent && task.background && end - at.x > 104.0 {
-        at.x += 9.0;
-        let color = theme::TEXT_SECONDARY;
+    if !is_in_background(task) {
+        return;
+    }
+    at.x += 9.0;
+    let color = theme::TEXT_SECONDARY;
+    if end - at.x <= BADGE - 9.0 {
+        // Without room for the word.
+        let mark = egui::pos2(at.x + 6.0, at.y);
+        paint_line_icon(ui.painter(), mark, 13.0, LineIcon::Layers, color);
+    } else {
         let words = "background".to_owned();
         let words = ui.painter().layout_no_wrap(words, kit::font(11.5), color);
         let size = egui::vec2(words.size().x + 33.0, 18.0);
@@ -245,6 +266,23 @@ fn paint_badge(ui: &Ui, mut at: egui::Pos2, task: &Task, end: f32) {
         let at = egui::pos2(at.x + 25.0, at.y - words.size().y / 2.0);
         ui.painter().galley(at, words, color);
     }
+}
+
+/// Paints the sign of the background behind the mark of a subagent of 15 points
+/// at `center`, which is painted after it, on a ground of the color `ground`.
+fn paint_behind(ui: &Ui, center: egui::Pos2, ground: Color32) {
+    let at = center + egui::vec2(4.0, -0.4);
+    let color = Color32::from_rgb(0x7F, 0x88, 0x98);
+    paint_line_icon(ui.painter(), at, 14.25, LineIcon::Layers, color);
+    // Around the head and the antenna a gap keeps the two apart.
+    let head = Rect::from_min_max(
+        center + egui::vec2(-4.4, -2.5),
+        center + egui::vec2(4.4, 4.4),
+    );
+    let radius = CornerRadius::same(3);
+    ui.painter().rect_filled(head.expand(1.3), radius, ground);
+    let antenna = Rect::from_center_size(center - egui::vec2(0.0, 3.6), egui::vec2(2.6, 4.8));
+    ui.painter().rect_filled(antenna, 1.0, ground);
 }
 
 fn paint_tile(ui: &Ui, slot: Rect, task: &Task) {
@@ -328,8 +366,8 @@ pub(super) fn show_card(ui: &Ui, rect: Rect, id: Id, task: &Task, cx: &mut Cx<'_
     }
 }
 
-/// What works beside the conversation: the step the agent is at, and what
-/// runs in the background.
+/// What works for the conversation: the step the agent is at, its subagents and
+/// its commands in the background.
 pub(super) struct Strip {
     panel: Option<Panel>,
     /// The kind whose pill the pointer rests on, and since when; without a
@@ -344,6 +382,14 @@ pub(super) struct Strip {
     ran: HashSet<TaskId>,
     /// Those that the user has seen since they failed.
     seen: HashSet<TaskId>,
+    /// Whether the list of the steps is open, and was opened with the keyboard,
+    /// which goes back to the pill.
+    listed: Option<bool>,
+    /// It was only measured so far.
+    fresh: bool,
+    /// The kind whose pill had the keyboard and gives way to the button at the
+    /// end.
+    handed: Option<usize>,
 }
 
 /// The open list of the tasks of one kind.
@@ -360,16 +406,20 @@ struct Panel {
     away: Option<f64>,
     /// The task that the user is asked about before it stops, and since when.
     asked: Option<(TaskId, f64)>,
+    /// It was opened at the end of the line, where a kind is of which nothing
+    /// runs.
+    at_end: bool,
 }
 
-/// The tasks of one kind beside the conversation: subagents, then commands.
+/// The tasks of one kind: subagents, then commands.
 struct Group<'a> {
     kind: usize,
     /// What runs, then what ended, the last first.
     tasks: Vec<&'a Task>,
+    /// Those that run.
     running: usize,
-    /// Those that ended and are not told of anywhere else.
-    ended: usize,
+    /// It has a button at the end of the line instead of pills.
+    at_end: bool,
 }
 
 impl Default for Strip {
@@ -381,23 +431,26 @@ impl Default for Strip {
             since: SystemTime::now(),
             ran: HashSet::new(),
             seen: HashSet::new(),
+            listed: None,
+            fresh: false,
+            handed: None,
         }
     }
 }
 
 impl Strip {
-    /// Draws one line: `now`, what failed, and a pill for each kind of task,
-    /// which opens a panel. `opened` is the task in view. Returns whether the
-    /// user goes to the steps.
+    /// Draws one line: `now`, what failed, and a pill for each kind of task that
+    /// runs, or a button at the end for one that did, which open a panel.
+    /// `opened` is the task in view.
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
         base: Id,
-        now: Option<&Now>,
+        now: Option<&Now<'_>>,
         thread: &Thread,
         opened: Option<&TaskId>,
         cx: &mut Cx<'_>,
-    ) -> bool {
+    ) {
         let tasks = cx.conversation.tasks();
         let beside: Vec<&Task> = tasks
             .iter()
@@ -408,7 +461,11 @@ impl Strip {
                 self.ran.insert(task.id.clone());
             }
         }
-        let shown = self.panel.as_ref().map(|panel| panel.kind).or(self.wanted);
+        // It is for this frame only: later the keyboard is elsewhere.
+        let handed = self.handed.take();
+        // The pill of an open panel stays until that is closed.
+        let kept = self.panel.as_ref().filter(|panel| !panel.at_end);
+        let kept = kept.map(|panel| panel.kind);
         let pinned = self.panel.as_ref().filter(|panel| panel.pinned);
         let pinned = pinned.map(|panel| panel.kind);
         let mut failed: Vec<&Task> = Vec::new();
@@ -425,43 +482,36 @@ impl Strip {
             }
         }
         let groups = [0, 1].map(|of| {
-            let known = beside.iter().filter(|task| kind(task) == of).copied();
+            let known = tasks.iter().filter(|task| kind(task) == of);
             let is_running = |task: &&Task| task.state == TaskState::Running;
             let (mut tasks, mut rest): (Vec<_>, Vec<_>) = known.partition(is_running);
             let running = tasks.len();
             rest.reverse();
-            // What is told in the conversation needs no pill here.
-            let told = |task: &&&Task| {
-                thread.names(&task.id) || failed.iter().any(|failed| failed.id == task.id)
-            };
-            let mut ended = rest.iter().filter(|task| !told(task)).count();
-            if running + ended == 0 && shown == Some(of) {
-                // The pill of an open panel stays.
-                ended = rest.len();
-            }
             tasks.append(&mut rest);
             Group {
                 kind: of,
                 tasks,
                 running,
-                ended,
+                at_end: running == 0 && kept != Some(of),
             }
         });
-        let groups: Vec<Group<'_>> = groups
-            .into_iter()
-            .filter(|group| group.running + group.ended > 0)
-            .collect();
-        if groups.is_empty() && failed.is_empty() && now.is_none() {
+        let groups = groups.into_iter().filter(|group| !group.tasks.is_empty());
+        let (at_end, groups): (Vec<_>, Vec<_>) = groups.partition(|group| group.at_end);
+        if now.is_none() {
+            self.listed = None;
+        }
+        if groups.is_empty() && at_end.is_empty() && failed.is_empty() && now.is_none() {
             self.panel = None;
             self.wanted = None;
-            return false;
+            return;
         }
         let width = ui.available_width();
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, PILLS), Sense::hover());
         let center = rect.top() + PILL / 2.0;
-        let right = rect.right() - 4.0;
+        let mut right = rect.right() - 4.0;
+        right -= at_end.len() as f32 * (END + CARD_GAP);
+        let mut end = right + CARD_GAP;
         let mut at = egui::pos2(rect.left() + 4.0, center);
-        let mut to_steps = false;
         if let Some(now) = now {
             let news = if failed.is_empty() {
                 0.0
@@ -469,9 +519,9 @@ impl Strip {
                 FAILED + CARD_GAP
             };
             let end = right - news - groups.len() as f32 * (FEW + CARD_GAP);
-            let (end, pressed) = show_now(ui, at, end, base.with("step"), now, cx);
-            to_steps = pressed;
-            at.x = end + CARD_GAP;
+            let (pill, pressed) = show_now(ui, at, end, base.with("step"), now, cx);
+            at.x = pill.rect.right() + CARD_GAP;
+            self.show_steps(ui, base.with("steps"), &pill, now, pressed, cx);
         }
         // What failed comes first, until the user has seen it.
         if let Some((task, more)) = failed.split_first() {
@@ -523,7 +573,19 @@ impl Strip {
                 self.show_panel(ui, base, &whole, group, opens, cx);
             }
         }
-        let kinds: Vec<usize> = groups.iter().map(|group| group.kind).collect();
+        for group in &at_end {
+            let size = egui::vec2(END, PILL);
+            let place = Rect::from_min_size(egui::pos2(end, rect.top()), size);
+            let id = base.with(("ended", group.kind));
+            let (response, pressed) = show_ended(ui, place, id, group, cx);
+            if handed == Some(group.kind) {
+                response.request_focus();
+            }
+            self.show_panel(ui, base, &response, group, pressed, cx);
+            end = place.right() + CARD_GAP;
+        }
+        let kinds = groups.iter().chain(&at_end).map(|group| group.kind);
+        let kinds: Vec<usize> = kinds.collect();
         let is_gone = |panel: &Panel| !kinds.contains(&panel.kind);
         if self.panel.as_ref().is_some_and(is_gone) {
             self.panel = None;
@@ -537,7 +599,34 @@ impl Strip {
             self.seen.extend(known.map(|task| task.id.clone()));
             ui.ctx().request_repaint();
         }
-        to_steps
+    }
+
+    /// Opens, draws and closes the list of the steps above its pill.
+    fn show_steps(
+        &mut self,
+        ui: &Ui,
+        popup: Id,
+        pill: &Response,
+        now: &Now<'_>,
+        pressed: bool,
+        cx: &mut Cx<'_>,
+    ) {
+        let opened = pressed && !egui::Popup::is_id_open(ui.ctx(), popup);
+        let width = PANEL.min(ui.min_rect().width() - 20.0);
+        let shown = above(pill, popup, pill.rect)
+            .open_memory(pressed.then_some(egui::SetOpenCommand::Toggle))
+            .show(|ui| {
+                ui.set_width(width);
+                let opened = opened || self.fresh;
+                self.fresh = opened && ui.is_sizing_pass();
+                show_steps(ui, popup, now.plan, room_above(ui, pill), opened, cx);
+            });
+        if shown.is_some() {
+            self.listed
+                .get_or_insert_with(|| pressed && by_key(ui.ctx()));
+        } else if self.listed.take() == Some(true) && ui.memory(|it| it.focused().is_none()) {
+            pill.request_focus();
+        }
     }
 
     /// Opens, draws and closes the panel of `group` above its pill.
@@ -560,6 +649,10 @@ impl Strip {
             }
             if panel.is_some_and(|panel| panel.by_key) && ctx.memory(|it| it.focused().is_none()) {
                 pill.request_focus();
+                if group.running == 0 && !group.at_end {
+                    self.handed = Some(group.kind);
+                    ctx.request_repaint();
+                }
             }
             panel = None;
         }
@@ -572,11 +665,11 @@ impl Strip {
                 return;
             }
             fresh = true;
-            let new = Panel::new(group.kind, true, pressed && by_key(ctx));
+            let new = Panel::new(group, true, pressed && by_key(ctx));
             panel = Some(new);
         } else if panel.is_none() && self.rests(ctx, pill, group.kind, cx.now) {
             fresh = true;
-            panel = Some(Panel::new(group.kind, false, false));
+            panel = Some(Panel::new(group, false, false));
         }
         let Some(mut panel) = panel else { return };
         // A press on the pill of one task opened that instead.
@@ -589,26 +682,16 @@ impl Strip {
         if fresh {
             egui::Popup::open_id(ctx, popup);
         }
-        let screen = ctx.content_rect();
         // Within the column, with its own edge.
         let column = ui.min_rect();
         let width = PANEL.min(column.width() - 20.0);
         let left = pill.rect.left().min(column.right() - width - 18.0);
         let anchor = pill.rect.with_min_x(left);
-        let shown = egui::Popup::menu(pill)
-            .id(popup)
-            .open_memory(None)
-            .anchor(anchor)
-            .align(egui::RectAlign::TOP_START)
-            .align_alternatives(&[egui::RectAlign::TOP_END, egui::RectAlign::BOTTOM_START])
-            .gap(8.0)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .frame(kit::menu_frame().inner_margin(egui::Margin::same(6)))
-            .show(|ui| {
-                ui.set_width(width);
-                let most = (pill.rect.top() - screen.top() - 40.0).max(80.0);
-                panel.show_rows(ui, popup, &group.tasks, most, cx);
-            });
+        let shown = above(pill, popup, anchor).open_memory(None).show(|ui| {
+            ui.set_width(width);
+            let most = room_above(ui, pill);
+            panel.show_rows(ui, popup, &group.tasks, most, cx);
+        });
         if let Some(shown) = shown {
             panel.rect = shown.response.rect;
         }
@@ -649,10 +732,28 @@ impl Strip {
     }
 }
 
+/// A panel above `pill` that begins at the left of `anchor`.
+fn above(pill: &Response, id: Id, anchor: Rect) -> egui::Popup<'_> {
+    egui::Popup::menu(pill)
+        .id(id)
+        .anchor(anchor)
+        .align(egui::RectAlign::TOP_START)
+        .align_alternatives(&[egui::RectAlign::TOP_END, egui::RectAlign::BOTTOM_START])
+        .gap(8.0)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .frame(kit::menu_frame().inner_margin(egui::Margin::same(6)))
+}
+
+/// How high such a panel may be.
+fn room_above(ui: &Ui, pill: &Response) -> f32 {
+    (pill.rect.top() - ui.ctx().content_rect().top() - 40.0).max(80.0)
+}
+
 impl Panel {
-    fn new(kind: usize, pinned: bool, by_key: bool) -> Self {
+    fn new(group: &Group<'_>, pinned: bool, by_key: bool) -> Self {
         Self {
-            kind,
+            kind: group.kind,
+            at_end: group.at_end,
             pinned,
             by_key,
             takes: by_key,
@@ -723,8 +824,10 @@ impl Panel {
     ) {
         let (response, pressed) = row_button(ui, rect, id, &spoken(ui, task), cx);
         let radius = CornerRadius::same(9);
+        let mut ground = kit::MENU;
         if response.contains_pointer() || response.has_focus() {
-            ui.painter().rect_filled(rect, radius, kit::SOFT);
+            ground = kit::SOFT;
+            ui.painter().rect_filled(rect, radius, ground);
         }
         if response.has_focus() {
             theme::paint_inside_focus_ring(ui.painter(), rect, radius);
@@ -778,6 +881,9 @@ impl Panel {
             LineIcon::Prompt
         };
         let mark = egui::pos2(rect.left() + 17.0, center);
+        if is_in_background(task) {
+            paint_behind(ui, mark, ground);
+        }
         paint_line_icon(ui.painter(), mark, 15.0, icon, color(task));
         let end = right.x - 8.0;
         let mut at = egui::pos2(rect.left() + 33.0, center);
@@ -923,8 +1029,9 @@ fn kind(task: &Task) -> usize {
     usize::from(!is_subagent(task))
 }
 
-/// Whether a task stands above the message field. A subagent that its agent
-/// waits for stands in the conversation, when the agent told where.
+/// Whether only the line above the message field tells how a task ended. A
+/// subagent that its agent waits for stands in the conversation too, when the
+/// agent told where.
 fn is_beside(task: &Task, thread: &Thread, cx: &Cx<'_>) -> bool {
     if task.background || matches!(task.kind, TaskKind::Command(_)) {
         return true;
@@ -955,16 +1062,16 @@ fn pill(ui: &Ui, rect: Rect, id: Id, name: &str, cx: &mut Cx<'_>) -> (Response, 
     (response, pressed)
 }
 
-/// Draws the step that the agent is at. Returns where it ends and whether the
-/// user goes to the steps.
+/// Draws the step that the agent is at, quieter while nobody works on it.
+/// Returns its place and whether it was pressed.
 fn show_now(
     ui: &Ui,
     left: egui::Pos2,
     right: f32,
     id: Id,
-    now: &Now,
+    now: &Now<'_>,
     cx: &mut Cx<'_>,
-) -> (f32, bool) {
+) -> (Response, bool) {
     const PARTS: f32 = 52.0;
     const LEAST: f32 = 40.0;
     let count = format!("{} of {}", now.done, now.all);
@@ -972,7 +1079,11 @@ fn show_now(
     let count = ui.painter().layout_no_wrap(count, kit::font(13.0), color);
     let around = 11.0 + PARTS + 9.0 + 9.0 + count.size().x + 11.0;
     let room = (right - left.x - around).min(300.0);
-    let color = theme::TEXT_PRIMARY;
+    let (color, accent) = if now.working {
+        (theme::TEXT_PRIMARY, theme::ACCENT)
+    } else {
+        (theme::TEXT_TERTIARY, theme::ACCENT.gamma_multiply(0.5))
+    };
     let words = (room >= LEAST).then(|| {
         let job = theme::ellipsized_job(now.words.as_str(), kit::font(13.0), color, room);
         ui.painter().layout_job(job)
@@ -984,22 +1095,23 @@ fn show_now(
     };
     let size = egui::vec2(width, PILL);
     let rect = Rect::from_min_size(egui::pos2(left.x, left.y - PILL / 2.0), size);
+    let state = if now.running { "at work" } else { "to do" };
     let name = format!(
-        "Step at work: {}, {} of {} done. Show all",
+        "Task {state}: {}, {} of {} done. Show all",
         now.words, now.done, now.all
     );
-    let (_, pressed) = pill(ui, rect, id, &name, cx);
+    let (response, pressed) = pill(ui, rect, id, &name, cx);
     let mut after = rect.left() + 11.0;
     if let Some(words) = words {
         let bar = Rect::from_min_size(egui::pos2(after, left.y - 2.0), egui::vec2(PARTS, 4.0));
-        kit::progress(ui, bar, now.done, now.running, now.all);
+        kit::progress(ui, bar, now.done, now.running, now.all, accent);
         let at = egui::pos2(bar.right() + 9.0, left.y - words.size().y / 2.0);
         after = at.x + words.size().x + 9.0;
         ui.painter().galley(at, words, color);
     }
     let at = egui::pos2(after, left.y - count.size().y / 2.0);
     ui.painter().galley(at, count, theme::TEXT_TERTIARY);
-    (rect.right(), pressed)
+    (response, pressed)
 }
 
 /// Says that a task failed, and how many more did. Returns where it ends and
@@ -1064,7 +1176,7 @@ fn show_failed(
     (rect.right(), pressed)
 }
 
-/// Draws what runs in the background in few words. Returns where it ends, or
+/// Draws a subagent or command that runs in few words. Returns where it ends, or
 /// `None` when there is no room for it.
 fn show_pill(
     ui: &Ui,
@@ -1114,7 +1226,11 @@ fn show_pill(
     } else {
         theme::TEXT_SECONDARY
     };
-    paint_line_icon(ui.painter(), mark, 16.0, icon, shade);
+    if task.state == TaskState::Running {
+        kit::working_icon(ui, mark, icon, shade, id);
+    } else {
+        paint_line_icon(ui.painter(), mark, 16.0, icon, shade);
+    }
     let at = egui::pos2(rect.left() + 33.0, left.y - name.size().y / 2.0);
     let after = at.x + name.size().x + beside + gap;
     if let Some(purpose) = purpose {
@@ -1192,6 +1308,12 @@ fn is_subagent(task: &Task) -> bool {
     task.kind == TaskKind::Subagent
 }
 
+/// Whether the agent that started a subagent goes on meanwhile. A command here
+/// is always in the background, so nothing is told of that.
+fn is_in_background(task: &Task) -> bool {
+    is_subagent(task) && task.background
+}
+
 fn counted(count: usize, subagents: bool) -> String {
     let kind = if subagents { "subagent" } else { "command" };
     let more = if count == 1 { "" } else { "s" };
@@ -1216,7 +1338,10 @@ fn show_many(
     let (count, whole) = if group.running > 0 {
         (group.running, counted(group.running, subagents))
     } else {
-        (group.ended, format!("{} finished", group.ended))
+        let ended = group.tasks.iter();
+        let ended = ended.filter(|task| task.state != TaskState::Running);
+        let count = ended.count();
+        (count, format!("{count} finished"))
     };
     let color = theme::TEXT_PRIMARY;
     let lay = |text: String| ui.painter().layout_no_wrap(text, kit::font(13.0), color);
@@ -1229,9 +1354,34 @@ fn show_many(
     let (response, pressed) = pill(ui, rect, id, &format!("{whole}. Show all"), cx);
     let mark = egui::pos2(rect.left() + 18.0, left.y);
     let shade = theme::TEXT_SECONDARY;
-    paint_line_icon(ui.painter(), mark, 16.0, icon, shade);
+    if group.running > 0 {
+        kit::working_icon(ui, mark, icon, shade, id);
+    } else {
+        paint_line_icon(ui.painter(), mark, 16.0, icon, shade);
+    }
     let at = egui::pos2(rect.left() + 33.0, left.y - words.size().y / 2.0);
     ui.painter().galley(at, words, color);
+    (response, pressed)
+}
+
+/// Draws the button for a kind of which nothing runs.
+/// Returns whether it was pressed.
+fn show_ended(ui: &Ui, rect: Rect, id: Id, group: &Group<'_>, cx: &mut Cx<'_>) -> (Response, bool) {
+    let subagents = group.kind == 0;
+    let kind = if subagents { "subagents" } else { "commands" };
+    let name = format!("All {kind}, {}", group.tasks.len());
+    let (response, pressed) = pill(ui, rect, id, &name, cx);
+    let icon = if subagents {
+        LineIcon::Agent
+    } else {
+        LineIcon::Prompt
+    };
+    let color = if response.hovered() || response.has_focus() {
+        theme::TEXT_PRIMARY
+    } else {
+        theme::TEXT_TERTIARY
+    };
+    paint_line_icon(ui.painter(), rect.center(), 16.0, icon, color);
     (response, pressed)
 }
 

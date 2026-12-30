@@ -36,6 +36,7 @@ use crate::tooltip;
 use crate::unsaved::{Choice, Intent};
 use crate::updates::{UpdateAction, UpdatePanel};
 use crate::window_chrome::ChromeLayout;
+use crate::workbench::artifacts::above_turn_bar;
 use crate::workbench::{LeftSurface, Workbench};
 use crate::{APP_DESCRIPTION, APP_NAME, APP_VERSION};
 use made_platform::{Clipboard, LogIssueSeverity, PlatformError};
@@ -384,7 +385,7 @@ fn host_tooltip_ui(ui: &mut Ui, host: &crate::app::ScreenHost) {
 }
 
 /// The changes behind the pills, on one line in their colors.
-fn changes_tooltip_line(ui: &mut Ui, pills: &[(made_remote::git::PillKind, usize)]) {
+pub(crate) fn changes_tooltip_line(ui: &mut Ui, pills: &[(made_remote::git::PillKind, usize)]) {
     if pills.is_empty() {
         return;
     }
@@ -7604,7 +7605,16 @@ impl Workbench {
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
                 let mut show_preview = self.left_surface() == LeftSurface::Preview;
+                let turn = if show_preview {
+                    self.file_turn(ui, explorer.as_ref())
+                } else {
+                    None
+                };
+                let whole = ui.available_rect_before_wrap();
+                let (view, below) = above_turn_bar(whole, turn.as_ref());
                 if show_preview {
+                    let view = egui::UiBuilder::new().max_rect(view).id_salt("file-view");
+                    let ui = &mut ui.new_child(view);
                     if let Some(pane) = explorer.as_mut() {
                         // A document link card owns the keyboard while it shows.
                         pane.set_modal_card(
@@ -7655,6 +7665,13 @@ impl Workbench {
                     .as_ref()
                     .and_then(ExplorerPane::prompt_view)
                     .or_else(|| self.remote_file_prompt_view());
+                if let Some(turn) = turn.filter(|_| show_preview) {
+                    let active = self.is_visible()
+                        && prompt.is_none()
+                        && outside_prompt.is_none()
+                        && self.document_url_card().is_none();
+                    self.file_turn_bar(ui, below, &turn, explorer.as_ref(), active);
+                }
                 if !show_preview {
                     // While a file prompt is drawn over the terminal, exclude
                     // pointer hits so clicks on the dialog/scrim never leak.

@@ -163,11 +163,6 @@ pub(crate) fn carets_of(info: Option<&SyncInfo>) -> theme::SyncCarets {
 
 /// The sync parts the tooltip of the source-control icon adds after the
 /// sections: `{ahead} to push` and `{behind} to pull`, zero counts omitted.
-pub(crate) fn tooltip_parts(status: &GitStatusSnapshot) -> Vec<String> {
-    tooltip_parts_of(status.sync.as_ref())
-}
-
-/// [`tooltip_parts`] for the counts `info`.
 pub(crate) fn tooltip_parts_of(info: Option<&SyncInfo>) -> Vec<String> {
     let (ahead, behind) = comparison(info).unwrap_or_default();
     let mut parts = Vec::new();

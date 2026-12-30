@@ -6,8 +6,8 @@ use std::time::{Duration, SystemTime};
 use jiff::tz::TimeZone;
 use made_chat::{
     Access, ChatError, Choice, Conversation, Cover, Effect, FileChangeKind, Incomplete, ItemKind,
-    ItemState, Lasts, Made, NoticeKind, OptionKind, Permission, Reason, StepState, Subject, Task,
-    TaskKind, TaskState, Tool, ToolUse,
+    ItemState, Lasts, Made, NoticeKind, OptionKind, Permission, Reason, Subject, Task, TaskKind,
+    TaskState, Tool, ToolUse,
 };
 
 use super::escape::{one_line, path, readable, reveal};
@@ -157,7 +157,8 @@ pub(super) fn tool(tool: &Tool, state: ItemState, folder: &Path) -> Phrase {
     }
 }
 
-/// What the agent does now, in one line.
+/// What the agent does now, in one line. The step it is at has a place of its
+/// own.
 pub(super) fn doing(conversation: &Conversation, folder: &Path) -> String {
     /// Enough for what belongs to one answer of any use.
     const LOOK: usize = 400;
@@ -167,13 +168,8 @@ pub(super) fn doing(conversation: &Conversation, folder: &Path) -> String {
     let (mut subagent, mut subagents) = (None, 0);
     let mut behind = None;
     let (mut thought, mut writes) = (None, false);
-    let mut steps = None;
     let mut before = false;
     for item in items {
-        if let ItemKind::Plan(plan) = &item.kind {
-            // The last ones count, also when an earlier answer began them.
-            steps = steps.or(Some(&plan.steps).filter(|steps| !steps.is_empty()));
-        }
         before |= matches!(item.kind, ItemKind::User(_));
         if before || item.state != ItemState::Running {
             continue;
@@ -234,11 +230,6 @@ pub(super) fn doing(conversation: &Conversation, folder: &Path) -> String {
         heading(thought).unwrap_or_else(|| "Thinking".to_owned())
     } else if writes {
         "Writing the answer".to_owned()
-    } else if let Some(step) = steps.and_then(|steps| {
-        let mut steps = steps.iter();
-        steps.find(|step| step.state == StepState::Running)
-    }) {
-        one_line(&step.text, 160)
     } else if let Some(subagent) = behind {
         say(subagent)
     } else {

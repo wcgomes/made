@@ -1427,6 +1427,9 @@ pub(crate) enum LineIcon {
     Slash,
     /// The head of a robot: a subagent.
     Agent,
+    /// The same as it blinks, with its eyes half open and closed.
+    AgentBlinks,
+    AgentBlinked,
     /// A speech bubble with a question mark.
     Ask,
     Clock,
@@ -1561,6 +1564,18 @@ impl LineIcon {
                 Line(&[(12.0, 8.0), (12.0, 4.5)]),
                 Line(&[(9.5, 12.6), (9.5, 14.6)]),
                 Line(&[(14.5, 12.6), (14.5, 14.6)]),
+            ],
+            Self::AgentBlinks => &[
+                Panel([5.0, 8.0, 19.0, 19.0], 3.5),
+                Line(&[(12.0, 8.0), (12.0, 4.5)]),
+                Line(&[(9.5, 13.4), (9.5, 14.4)]),
+                Line(&[(14.5, 13.4), (14.5, 14.4)]),
+            ],
+            Self::AgentBlinked => &[
+                Panel([5.0, 8.0, 19.0, 19.0], 3.5),
+                Line(&[(12.0, 8.0), (12.0, 4.5)]),
+                Line(&[(8.4, 14.2), (10.6, 14.2)]),
+                Line(&[(13.4, 14.2), (15.6, 14.2)]),
             ],
             Self::Ask => &[
                 Closed(&[
@@ -2054,7 +2069,7 @@ pub fn refresh_icon_action(
 
 /// Source-control toggle. Ring overrides do not replace the stem, the curve,
 /// or a ring whose change type is absent; the carets are drawn over the glyph
-/// and take no ring color.
+/// and take no ring color. The caller attaches the tooltip.
 pub fn source_control_action(
     ui: &mut Ui,
     id: egui::Id,
@@ -2172,9 +2187,12 @@ fn icon_action_with(ui: &mut Ui, id: egui::Id, options: IconActionOptions<'_>) -
             input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Space)
         });
     let activated = enabled && (response.clicked() || keyboard);
-    response = response
-        .on_hover_text(label.to_owned())
-        .on_disabled_hover_text(label.to_owned());
+    // The caller of the source-control icon attaches what it tells.
+    if rings.is_none() {
+        response = response
+            .on_hover_text(label.to_owned())
+            .on_disabled_hover_text(label.to_owned());
+    }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     ActionResponse {
         response,

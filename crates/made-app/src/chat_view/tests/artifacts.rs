@@ -568,6 +568,10 @@ fn the_context_in_use_shows_only_when_it_is_known() {
     bench.settle();
     let ring = bench.control("74% of the context").unwrap().rect;
     assert!(ring.width() <= 30.0 && !bench.has("148K of 200K tokens"));
+    bench.frame(vec![egui::Event::PointerMoved(ring.center())]);
+    bench.wait(1.0);
+    bench.frames(3);
+    assert!(bench.has("Context usage") && !bench.has("148K"));
     bench.press("74% of the context");
     bench.settle();
     assert!(bench.has("74%") && bench.has("148K of 200K tokens"));

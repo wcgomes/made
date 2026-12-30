@@ -458,7 +458,7 @@ fn development_artifact_uses_the_release_plugin_layout() {
 #[test]
 fn platform_smoke_workflows_do_not_silently_skip_validation() {
     let root = repo_root();
-    let linux = read(root.join(".github/workflows/ci-linux-display.yml")).to_lowercase();
+    let linux = read(root.join(".github/workflows/ci-linux.yml")).to_lowercase();
     let windows = read(root.join(".github/workflows/ci-windows.yml")).to_lowercase();
     let macos = read(root.join(".github/workflows/ci-macos.yml")).to_lowercase();
 

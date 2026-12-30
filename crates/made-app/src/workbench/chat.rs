@@ -74,7 +74,7 @@ const STOP_AGAIN: Duration = Duration::from_millis(400);
 /// A mode, and what a switch between both keeps.
 pub(crate) struct Modes {
     pub(super) shared: TabModes,
-    mode: TabMode,
+    pub(super) mode: TabMode,
     /// The chat side. It stays, without a connection, while the terminal runs,
     /// for the text that the user has typed.
     pub(super) chat: Option<Box<Chat>>,
@@ -103,6 +103,7 @@ pub(crate) struct Modes {
     intents: Vec<ChatIntent>,
     /// The same for the panel over the terminal.
     beside_intents: Vec<ChatIntent>,
+    pub(super) artifacts: super::artifacts::OpenArtifacts,
     replies: Vec<Reply>,
     /// Counts the switches, for the motion of each.
     pub(super) serial: u64,
@@ -465,6 +466,7 @@ impl Modes {
             kept_name: None,
             intents: Vec::new(),
             beside_intents: Vec::new(),
+            artifacts: super::artifacts::OpenArtifacts::default(),
             replies: Vec::new(),
             serial: 0,
             close_ready: false,
@@ -2541,6 +2543,9 @@ impl Workbench {
         let intents = std::mem::take(&mut self.modes.intents);
         let beside = std::mem::take(&mut self.modes.beside_intents);
         let replies = std::mem::take(&mut self.modes.replies);
+        if self.step_artifact() {
+            ctx.request_repaint();
+        }
         if intents.is_empty() && beside.is_empty() && replies.is_empty() {
             return;
         }
@@ -2559,6 +2564,7 @@ impl Workbench {
     /// Do what the user wants of the chat.
     pub fn carry_out(&mut self, intent: ChatIntent) {
         self.last_activity = Instant::now();
+        self.note_artifact(&intent);
         match intent {
             ChatIntent::UseTerminal => return self.request_terminal_from_chat(),
             ChatIntent::Reopen => return self.reopen_chat(),
@@ -2914,14 +2920,20 @@ impl Workbench {
             return self.look_for_server_page(&folder, path);
         }
         let opened = self.browser.open_page(&folder.join(&path), &folder);
-        if let Err(why) = opened {
-            self.page_failed(path, why);
+        match opened {
+            Ok(()) => self.page_opened(&path),
+            Err(why) => self.page_failed(path, why),
         }
         self.wake.wake();
     }
 
     pub(super) fn page_failed(&mut self, path: PathBuf, why: &'static str) {
-        if let Some(chat) = self.modes.chat.as_mut() {
+        self.step_failed(&path, why);
+        // A tab that shows its terminal may still have its earlier chat.
+        let live = self.live_chat().is_some();
+        let beside = self.modes.beside.as_mut().map(|beside| beside.chat());
+        let beside = beside.filter(|_| !live);
+        if let Some(chat) = beside.or(self.modes.chat.as_deref_mut()) {
             chat.view.page_failed(path, why);
         }
     }
@@ -3235,6 +3247,19 @@ impl Workbench {
             self.modes.beside.as_ref().filter(|_| shows)
         };
         self.live_chat().or_else(|| Some(beside()?.view()))
+    }
+
+    /// Takes in what the agent made while something else covers the view.
+    pub(super) fn follow_artifacts(&mut self, ui: &egui::Ui) {
+        let live = self.live_chat().is_some();
+        let folder = self.chat_directory().map(Path::to_path_buf);
+        let beside = self.modes.beside.as_mut().map(|beside| beside.chat());
+        let chat = self.modes.chat.as_deref_mut().filter(|_| live).or(beside);
+        if let Some(chat) = chat {
+            let folder = folder.filter(|_| live);
+            let folder = folder.as_deref().unwrap_or(&chat.folder);
+            chat.view.follow_artifacts(ui, &chat.conversation, folder);
+        }
     }
 
     pub(super) fn show_artifacts(&mut self, ui: &egui::Ui, rect: egui::Rect, id: egui::Id) {

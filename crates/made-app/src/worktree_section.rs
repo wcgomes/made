@@ -17,8 +17,11 @@ use crate::explorer_view::quiet_line;
 use crate::open_workspace::CountsState;
 use crate::sanitize::sanitize_display;
 use crate::theme;
+use crate::tooltip;
 use crate::worktree::{find_containing_worktree, WorktreeSectionItem};
 
+/// What tells the worktree that the session is in.
+const CURRENT_SESSION: &str = "Current session";
 /// Height of the `Worktrees unavailable` line above the rows.
 const FAILURE_HEIGHT: f32 = 20.0;
 /// Height of the `WORKTREES` section header row.
@@ -223,19 +226,24 @@ pub fn clamp_section_height(desired: f32, body_height: f32) -> f32 {
     }
 }
 
-/// Hover tooltip for one worktree row: sanitized full path, plus a second
-/// `Changes: ...` line when the row has a nonzero known count.
-pub fn row_tooltip(item: &WorktreeSectionItem) -> String {
-    let path = sanitize_display(&item.path.display().to_string(), 900);
+/// The tooltip of a worktree row: its path, its branch or commit, whether the
+/// session is in it, and its changes, each with its mark.
+fn row_tooltip_ui(ui: &mut Ui, item: &WorktreeSectionItem, is_session: bool) {
+    tooltip::begin(ui);
+    tooltip::path(ui, &sanitize_display(&item.path.display().to_string(), 900));
     if item.missing {
-        return path;
+        tooltip::warning(ui, "Folder missing or not readable");
+    } else if let Some(head) = &item.head {
+        tooltip::branch(ui, &display_head(head, item.detached));
     }
-    match item.counts {
-        CountsState::Ready(counts) => match counts.summary() {
-            Some(breakdown) => format!("{path}\n{breakdown}"),
-            None => path,
-        },
-        CountsState::Pending | CountsState::Failed => path,
+    if is_session {
+        tooltip::text(ui, CURRENT_SESSION, theme::ACCENT, |ui, icon| {
+            let glyph = theme::IconGlyph::Terminal;
+            theme::paint_icon(ui.painter(), icon, glyph, theme::ACCENT);
+        });
+    }
+    if let Some((_, counts)) = nonzero_counts(item) {
+        crate::ui::changes_tooltip_line(ui, &counts.nonzero());
     }
 }
 
@@ -788,7 +796,12 @@ impl WorktreeSection {
 
         let folder = sanitize_display(&item.folder, 120);
         response.widget_info(|| {
-            egui::WidgetInfo::selected(egui::Role::ListItem, !item.missing, is_viewed, &folder)
+            let name = if is_session {
+                format!("{folder}, {}", CURRENT_SESSION.to_lowercase())
+            } else {
+                folder.clone()
+            };
+            egui::WidgetInfo::selected(egui::Role::ListItem, !item.missing, is_viewed, name)
         });
 
         // Leading repository / linked-worktree icon.
@@ -801,18 +814,17 @@ impl WorktreeSection {
         } else {
             theme::IconGlyph::LinkedWorktree
         };
-        let icon_color = if is_viewed {
-            if is_session {
-                theme::ACCENT
-            } else {
-                theme::INFO
-            }
+        let icon_color = if is_session {
+            theme::ACCENT
+        } else if is_viewed {
+            theme::INFO
         } else {
             theme::TEXT_TERTIARY
         };
         theme::paint_icon(ui.painter(), icon_rect, glyph, icon_color);
 
-        // Right-aligned change indicator (REPOS SourceControl rings + total) and `session` badge.
+        // Right-aligned change indicator (total + REPOS SourceControl rings). The
+        // icon is last, so it stays in line whatever the width of the total.
         let mut right_x = row_rect.right() - 8.0;
         if let Some((total, counts)) = nonzero_counts(item) {
             let count_text = total.to_string();
@@ -821,16 +833,13 @@ impl WorktreeSection {
                 FontId::proportional(theme::SMALL_SIZE),
                 theme::TEXT_TERTIARY,
             );
-            let text_left = right_x - galley.size().x;
             let icon_side = 14.0;
             let icon_gap = 3.0;
             let icon_rect = Rect::from_min_size(
-                egui::pos2(
-                    text_left - icon_gap - icon_side,
-                    row_rect.center().y - icon_side / 2.0,
-                ),
+                egui::pos2(right_x - icon_side, row_rect.center().y - icon_side / 2.0),
                 egui::Vec2::splat(icon_side),
             );
+            let text_left = icon_rect.left() - icon_gap - galley.size().x;
             theme::paint_source_control_icon(
                 ui.painter(),
                 icon_rect,
@@ -844,11 +853,7 @@ impl WorktreeSection {
                 galley,
                 theme::TEXT_TERTIARY,
             );
-            right_x = icon_rect.left() - 6.0;
-        }
-
-        if is_session {
-            right_x = paint_session_badge(ui, row_rect.center().y, right_x) - 6.0;
+            right_x = text_left - 6.0;
         }
 
         // Left-to-right folder name + secondary branch/commit/missing text.
@@ -888,43 +893,9 @@ impl WorktreeSection {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         let clicked = !item.missing && response.clicked();
-        response.on_hover_text(row_tooltip(item));
+        response.on_hover_ui(|ui| row_tooltip_ui(ui, item, is_session));
         clicked
     }
-}
-
-fn paint_session_badge(ui: &Ui, center_y: f32, right_x: f32) -> f32 {
-    let font = FontId::proportional(9.5);
-    let galley = ui
-        .painter()
-        .layout_no_wrap("session".to_owned(), font, theme::ACCENT);
-    let icon_side = 14.0;
-    let gap = 3.0;
-    let pad_x = 5.0;
-    let height = 18.0;
-    let width = pad_x + icon_side + gap + galley.size().x + pad_x;
-    let rect = Rect::from_min_size(
-        egui::pos2(right_x - width, center_y - height / 2.0),
-        egui::vec2(width, height),
-    );
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(4), theme::ACCENT_TINT);
-    let icon_rect = Rect::from_min_size(
-        egui::pos2(rect.left() + pad_x, center_y - icon_side / 2.0),
-        egui::Vec2::splat(icon_side),
-    );
-    theme::paint_icon(
-        ui.painter(),
-        icon_rect,
-        theme::IconGlyph::Terminal,
-        theme::ACCENT,
-    );
-    ui.painter().galley(
-        egui::pos2(icon_rect.right() + gap, center_y - galley.size().y / 2.0),
-        galley,
-        theme::ACCENT,
-    );
-    rect.left()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1401,7 +1372,48 @@ mod tests {
     }
 
     #[test]
-    fn multi_worktree_rows_render_icons_session_badge_counts_unborn_detached_and_missing() {
+    fn the_change_icons_stay_in_line_whatever_the_count() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let ids = WorktreeSectionIds::new(egui::Id::unique("wt-aligned"));
+        let mut section = WorktreeSection::default();
+        section.set_items(vec![
+            make_item(
+                "/work/made",
+                Some("main"),
+                false,
+                true,
+                false,
+                dirty(0, 0, 5, 0),
+            ),
+            make_item(
+                "/work/wt/chat",
+                Some("feat/chat"),
+                false,
+                false,
+                false,
+                dirty(0, 0, 100, 0),
+            ),
+        ]);
+        let size = egui::vec2(360.0, 500.0);
+        let (output, _, _) = run_section(&ctx, size, Vec::new(), &mut section, &ids, None, None);
+
+        let icons: Vec<f32> = collect_circles(&output)
+            .into_iter()
+            .filter(|(_, _, _, stroke)| stroke.color == theme::WARNING)
+            .map(|(center, ..)| center.x)
+            .collect();
+        assert_eq!(icons.len(), 2);
+        assert!((icons[0] - icons[1]).abs() < 0.01, "{icons:?}");
+        for count in ["5", "100"] {
+            let texts = collect_texts(&output);
+            let (_, at) = texts.iter().find(|(text, _)| text == count).unwrap();
+            assert!(at.x < icons[0], "{count} is left of its icon");
+        }
+    }
+
+    #[test]
+    fn multi_worktree_rows_render_icons_counts_unborn_detached_and_missing() {
         let ctx = egui::Context::default();
         theme::install(&ctx);
         let ids = WorktreeSectionIds::new(egui::Id::unique("wt-rows"));
@@ -1469,7 +1481,7 @@ mod tests {
         assert!(text.contains("WORKTREES (6)"), "text={text}");
         assert!(text.contains("made"), "text={text}");
         assert!(text.contains("main"), "text={text}");
-        assert!(text.contains("session"), "session badge text: {text}");
+        assert!(!text.contains("session"), "no badge in the row: {text}");
         assert!(text.contains("subagent-auth"), "text={text}");
         assert!(text.contains("feat/subagent-auth"), "text={text}");
         assert!(text.contains("4"), "dirty count 4: {text}");
@@ -1488,15 +1500,11 @@ mod tests {
             .count();
         assert_eq!(standalone_zeros, 0, "clean/pending/failed must not show 0");
 
-        // Active row uses BG_SELECTED, session badge uses ACCENT_TINT, dirty dots use WARNING.
+        // Active row uses BG_SELECTED, dirty dots use WARNING.
         let rects = collect_rects(&output);
         assert!(
             rects.iter().any(|(_, fill, _)| *fill == theme::BG_SELECTED),
             "active row must paint BG_SELECTED"
-        );
-        assert!(
-            rects.iter().any(|(_, fill, _)| *fill == theme::ACCENT_TINT),
-            "session badge must paint ACCENT_TINT"
         );
         let circles = collect_circles(&output);
         assert!(
@@ -1511,18 +1519,6 @@ mod tests {
                 .any(|(_, _, _, stroke)| stroke.color == theme::SUCCESS),
             "dirty worktree row must paint SourceControl SUCCESS ring for staged/untracked changes"
         );
-
-        // Tooltip helpers: clean has path only; dirty has path + Changes: breakdown.
-        let clean_tip = row_tooltip(&section.items()[0]);
-        assert_eq!(clean_tip, "/work/made");
-        let dirty_tip = row_tooltip(&section.items()[1]);
-        assert!(
-            dirty_tip.starts_with("/work/wt/subagent-auth\nChanges: "),
-            "{dirty_tip}"
-        );
-        assert!(dirty_tip.contains("1 staged"), "{dirty_tip}");
-        assert!(dirty_tip.contains("2 modified"), "{dirty_tip}");
-        assert!(dirty_tip.contains("1 untracked"), "{dirty_tip}");
 
         // Missing worktree renders `missing` and is non-selectable.
         section.set_items(vec![
@@ -1843,6 +1839,130 @@ mod tests {
             scrolling.offset > 0.0,
             "scroll offset must advance for >5 rows"
         );
+    }
+
+    #[test]
+    fn the_session_row_is_told_by_color_and_name_while_another_is_viewed() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        ctx.enable_accesskit();
+        let ids = WorktreeSectionIds::new(egui::Id::unique("wt-session"));
+        let mut section = WorktreeSection::default();
+        let auth = Some("feat/auth");
+        section.set_items(vec![
+            make_item("/work/made", Some("main"), false, true, false, clean()),
+            make_item("/work/wt/auth", auth, false, false, false, clean()),
+            make_item("/work/wt/tests", auth, false, false, false, clean()),
+        ]);
+        let (output, _, _) = run_section(
+            &ctx,
+            egui::vec2(360.0, 500.0),
+            Vec::new(),
+            &mut section,
+            &ids,
+            Some(Path::new("/work/wt/auth")),
+            Some(Path::new("/work/made")),
+        );
+        let name = |index| {
+            let update = output.platform_output.accesskit_update.as_ref().unwrap();
+            let id = ids.row(index).accesskit_id();
+            let node = update.nodes.iter().find(|(node, _)| *node == id);
+            node.unwrap().1.label().unwrap().to_owned()
+        };
+        assert_eq!(
+            [name(0), name(1), name(2)],
+            ["made", "auth, current session", "tests"]
+        );
+        // The dots of the linked-worktree mark have its color.
+        let texts = collect_texts(&output);
+        let color = |folder: &str| {
+            let (_, at) = texts.iter().find(|(text, _)| text == folder).unwrap();
+            let circles = collect_circles(&output);
+            let mut circles = circles.into_iter();
+            let beside = |center: egui::Pos2| {
+                center.x < at.x && (at.y - 4.0..at.y + ROW_HEIGHT - 4.0).contains(&center.y)
+            };
+            circles.find(|circle| beside(circle.0)).unwrap().2
+        };
+        assert_eq!(color("auth"), theme::ACCENT);
+        assert_eq!(color("tests"), theme::TEXT_TERTIARY);
+    }
+
+    #[test]
+    fn row_tooltips_tell_path_branch_session_and_changes() {
+        let session = PathBuf::from("/work/made/crates");
+        let viewed = PathBuf::from("/work/wt/auth");
+        let expected: [&[&str]; 4] = [
+            &["/work/made", "main", "Current session"],
+            &[
+                "/work/wt/auth",
+                "feat/auth",
+                "Changes: 1 staged \u{b7} 2 modified",
+            ],
+            &["/work/wt/tests", "a1b2c3d0"],
+            &["/work/wt/gone", "Folder missing or not readable"],
+        ];
+        for (index, expected) in expected.iter().enumerate() {
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            ctx.style_mut_of(egui::Theme::Dark, |style| {
+                style.interaction.tooltip_delay = 0.0;
+                style.interaction.show_tooltips_only_when_still = false;
+            });
+            let ids = WorktreeSectionIds::new(egui::Id::unique("wt-tooltips"));
+            let mut section = WorktreeSection::default();
+            let failed = CountsState::Failed;
+            section.set_items(vec![
+                make_item("/work/made", Some("main"), false, true, false, clean()),
+                make_item(
+                    "/work/wt/auth",
+                    Some("feat/auth"),
+                    false,
+                    false,
+                    false,
+                    dirty(0, 1, 2, 0),
+                ),
+                make_item(
+                    "/work/wt/tests",
+                    Some("a1b2c3d0e5"),
+                    true,
+                    false,
+                    false,
+                    failed,
+                ),
+                make_item("/work/wt/gone", Some("old"), false, false, true, failed),
+            ]);
+            let mut run = |events| {
+                let size = egui::vec2(700.0, 500.0);
+                let section = &mut section;
+                run_section(
+                    &ctx,
+                    size,
+                    events,
+                    section,
+                    &ids,
+                    Some(&session),
+                    Some(&viewed),
+                )
+                .0
+            };
+            let rows = run(Vec::new());
+            let folder = ["made", "auth", "tests", "gone"][index];
+            let texts = collect_texts(&rows);
+            let (_, at) = texts.iter().find(|(text, _)| text == folder).unwrap();
+            let at = *at + egui::vec2(4.0, 4.0);
+            for _ in 0..3 {
+                run(vec![egui::Event::PointerMoved(at)]);
+            }
+            let hovered = collect_texts(&run(Vec::new()));
+            // What the rows show without the tooltip is no part of it.
+            let told: Vec<&str> = hovered
+                .iter()
+                .skip_while(|(text, _)| !text.starts_with("/work"))
+                .map(|(text, _)| text.as_str())
+                .collect();
+            assert_eq!(told, *expected);
+        }
     }
 
     #[test]

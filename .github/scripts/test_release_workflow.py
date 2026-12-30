@@ -70,7 +70,7 @@ class ReleaseWorkflowTest(unittest.TestCase):
                 self.assertNotEqual(job.get("permissions", {}).get("contents"), "write", name)
         channels = {entry["channel"] for entry in jobs["build"]["strategy"]["matrix"]["include"]}
         self.assertEqual(channels, {"win-x64", "osx-arm64", "linux-x64"})
-        smoke = {(e["channel"], e["form"]) for e in jobs["smoke"]["strategy"]["matrix"]["include"]}
+        smoke = {(e["channel"], form) for e in jobs["smoke"]["strategy"]["matrix"]["include"] for form in e["forms"].split()}
         for expected in [("win-x64", "setup"), ("osx-arm64", "pkg"), ("osx-arm64", "zip"),
                          ("linux-x64", "appimage")]:
             self.assertIn(expected, smoke)
@@ -84,8 +84,7 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertEqual(self.release["jobs"]["companions"]["with"], {"release": True})
         for name, job in self.companions["jobs"].items():
             for step in steps(job):
-                if step.get("uses", "").startswith(("actions/cache", "Swatinem/rust-cache")):
-                    self.assertIn("!inputs.release", step.get("if", ""), f"{name}: {step.get('name')}")
+                self.assertFalse(step.get("uses", "").startswith(("actions/cache", "Swatinem/rust-cache")), name)
 
     def test_every_third_party_action_is_pinned_to_a_commit(self) -> None:
         for workflow in (self.release, self.upgrade, self.companions):
@@ -214,35 +213,81 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertLess(names.index("Fetch agent-desktop"), names.index("Check the Linux baseline (glibc 2.35, NEEDED allowlist)"))
 
     def test_the_live_browser_tests_run_on_every_platform_with_a_sandbox(self) -> None:
-        job = load("ci-browser.yml")["jobs"]["live"]
-        runs = job["strategy"]["matrix"]["include"]
-        self.assertEqual(sorted(run["os"] for run in runs), ["ubuntu-24.04", "ubuntu-24.04", "windows-2025"])
-        self.assertEqual([run["restricted"] for run in runs if run["os"].startswith("ubuntu")], ["0", "1"])
-        # On macOS they share the machine of the app smoke test.
-        macos = load("ci-macos.yml")["jobs"]["macos-native"]
-        live = next(step for step in steps(macos) if "TESTS" in step.get("env", {}))
-        self.assertIn("cargo test", live["run"])
-        # With CI set, agent-browser starts Chrome without its sandbox.
-        for step in [*steps(job), live]:
-            if "cargo test" in step.get("run", "") or "agent-browser open" in step.get("run", ""):
-                self.assertIn("unset CI\n", step["run"], step["name"])
         source = (WORKFLOWS.parents[1] / "crates/made-app/src/browser/mod.rs").read_text(encoding="utf-8")
-        lists = [run["tests"] for run in runs] + [live["env"]["TESTS"]]
-        for test in {name for names in lists for name in names.split()}:
-            self.assertEqual(source.count(f"fn {test}"), 1, test)
+        for name, runs in (("macos", 1), ("windows", 1), ("linux", 2)):
+            job = steps(load(f"ci-{name}.yml")["jobs"][name])
+            live = [step for step in job if "TESTS" in step.get("env", {})]
+            self.assertEqual(len(live), runs, name)
+            # With CI set, agent-browser starts Chrome without its sandbox.
+            for step in job:
+                if step in live or 'agent-browser" open' in step.get("run", ""):
+                    self.assertIn("unset CI\n", step["run"], step["name"])
+            for step in live:
+                self.assertIn("cargo test", step["run"])
+                for test in step["env"]["TESTS"].split():
+                    self.assertEqual(source.count(f"fn {test}"), 1, test)
+        # On Linux once as Ubuntu is installed, and once without its restriction.
+        restriction = [step["run"][-1] for step in job if "apparmor_restrict_unprivileged_userns=" in step.get("run", "")]
+        self.assertEqual(restriction, ["1", "0"])
+        names = [step["name"] for step in job]
+        order = ["Restrict unprivileged user namespaces", "Check that the restriction stops a downloaded Chrome",
+                 live[0]["name"], "Lift the restriction", live[1]["name"]]
+        self.assertEqual([name for name in names if name in order], order)
 
     def test_the_live_desktop_tests_run_where_the_system_can_do_them(self) -> None:
-        text = (WORKFLOWS / "ci-desktop.yml").read_text(encoding="utf-8")
         source = (WORKFLOWS.parents[1] / "crates/made-app/src/desktop/tests.rs").read_text(encoding="utf-8")
         existing = re.findall(r'#\[ignore = "[^"]+"\]\nfn (live_desktop_\w+)\(', source)
         self.assertEqual(source.count("fn live_desktop_"), len(existing))
         # Needs the permission, so a person runs it.
         existing.remove("live_desktop_two_conversations_write_apart")
-        self.assertEqual(set(re.findall(r"\blive_desktop_\w+", text)), set(existing))
-        jobs = load("ci-desktop.yml")["jobs"]
-        self.assertEqual([run["os"] for run in jobs["live"]["strategy"]["matrix"]["include"]], ["windows-2025", "ubuntu-24.04"])
-        # macOS machines are few: a pull request does not ask for this one.
-        self.assertEqual(jobs["macos"]["if"], "github.event_name != 'pull_request'")
+        run = {name: set(re.findall(r"\blive_desktop_\w+", (WORKFLOWS / f"ci-{name}.yml").read_text(encoding="utf-8")))
+               for name in ("macos", "windows", "linux")}
+        self.assertEqual(set().union(*run.values()), set(existing))
+        self.assertEqual(run["macos"], {"live_desktop_denied_permission_is_told"})
+        self.assertEqual(run["windows"], {"live_desktop_editor_is_written_and_closed"})
+
+    def test_a_pull_request_uses_two_machines_of_macos_and_two_of_windows(self) -> None:
+        machines = {"macos": 0, "windows": 0}
+        for path in WORKFLOWS.glob("*.yml"):
+            workflow = load(path.name)
+            if "pull_request" not in workflow["on"]:
+                continue
+            for job in workflow["jobs"].values():
+                if job.get("if") in ("github.event_name == 'push'", "github.event_name != 'pull_request'"):
+                    continue
+                matrix = job.get("strategy", {}).get("matrix", {}).get("include", [{}])
+                for entry in matrix:
+                    system = entry.get("os", job["runs-on"]).split("-")[0]
+                    if system in machines:
+                        machines[system] += 1
+        self.assertEqual(machines, {"macos": 2, "windows": 2})
+
+    def test_only_main_fills_the_one_cache_of_each_system(self) -> None:
+        for path in WORKFLOWS.glob("*.yml"):
+            workflow = load(path.name)
+            for name, job in workflow["jobs"].items():
+                for step in steps(job):
+                    self.assertFalse(step.get("uses", "").startswith("actions/cache"), f"{path.name} {name}")
+                    if not step.get("uses", "").startswith("Swatinem/rust-cache"):
+                        continue
+                    self.assertEqual(step["with"]["shared-key"], "workspace", f"{path.name} {name}")
+                    saves = step["with"].get("save-if", True)
+                    self.assertEqual(saves, (path.name, name) == ("ci.yml", "cache"), f"{path.name} {name}")
+                    # rust-cache makes these part of the key.
+                    self.assertEqual(workflow["env"]["RUST_BACKTRACE"], 1, path.name)
+                    self.assertEqual(workflow["env"]["CARGO_TERM_COLOR"], "always", path.name)
+        cache = load("ci.yml")["jobs"]["cache"]
+        self.assertEqual(cache["if"], "github.event_name == 'push'")
+        # REL-02 asks for it on every push to main too.
+        self.assertTrue(any("check-versions.py" in step.get("run", "") for step in steps(cache)))
+
+    def test_the_upgrade_check_covers_every_form_with_both_choices(self) -> None:
+        job = self.upgrade["jobs"]["upgrade"]
+        forms = {entry["os"]: entry["forms"] for entry in job["strategy"]["matrix"]["include"]}
+        self.assertEqual(forms, {"windows-2025": "setup", "macos-15": "pkg zip", "ubuntu-24.04": "appimage"})
+        check = next(step["run"] for step in steps(job) if "upgrade-check.py" in step.get("run", ""))
+        self.assertIn("for form in $FORMS; do", check)
+        self.assertIn("for automatic in on off; do", check)
 
     def test_no_release_build_enables_the_test_only_update_seam(self) -> None:
         for name in ("release.yml", "upgrade-check.yml", "ci-ssh-remote.yml"):

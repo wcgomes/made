@@ -113,7 +113,7 @@ The conversation's content MUST be on screen while the other side opens, with a 
 
 The chat MUST show the conversation in order: the user's messages with their images and files, the agent's answers as rendered Markdown with highlighted code, its thinking where the agent gives it, its tool calls, plans, and notices such as errors, limits and compaction. An answer MUST appear as the agent produces it. A conversation opened with earlier messages MUST show them, newest first in time to load, and older ones on scrolling.
 
-A tool call MUST be one line that says in plain words what is done and to what, with its state (running, done, failed, refused), and MUST open to its input and output. Output that is open MUST have the colors that the program gave its text and its ground, in the palette of the terminal; while it is closed, none of them show and its whole output is not read for them. A change to a file MUST open as a highlighted diff. A failed call that stands alone MUST show its error without opening. A file or folder that the chat names in a call, a request, a list or an attachment MUST have the icon it has in the explorer. A list of steps MUST show how many are done and which one is under way, also above the message field while the list itself is out of view. The list of tasks that an agent keeps with its own tool MUST show as such a list and not as calls: one list for each answer, renewed in place as the agent changes it. In a conversation of the chat Made MUST turn that tool on where the agent has it turned off, unless an environment variable of the user sets it, and MUST NOT ask the agent to use it. While the agent works, one line above the message field MUST say in plain words what it does now, as far as the agent tells, and otherwise that it works. A kind of content that Made does not know MUST appear as a plain named line, never be dropped silently or stop the conversation.
+A tool call MUST be one line that says in plain words what is done and to what, with its state (running, done, failed, refused), and MUST open to its input and output. Output that is open MUST have the colors that the program gave its text and its ground, in the palette of the terminal; while it is closed, none of them show and its whole output is not read for them. A change to a file MUST open as a highlighted diff. A failed call that stands alone MUST show its error without opening. A file or folder that the chat names in a call, a request, a list or an attachment MUST have the icon it has in the explorer. A list of steps MUST be one line of the conversation that tells how many are done and opens to all of them; steps that belong to a plan with a text MUST show below it while any is left. While the last list has a step that is left, a control above the message field MUST show the step under way, or else the next one, and how many are done, whether the agent works or not, and quieter while it does not. The control MUST open the whole list over the conversation, which does not move, and the open list MUST follow the changes that the agent makes. When no step is left, the control MUST go; Made MUST NOT offer to dismiss or change a list, which is the agent's. The list of tasks that an agent keeps with its own tool MUST show as such a list and not as calls: one list for each answer, renewed in place as the agent changes it. In a conversation of the chat Made MUST turn that tool on where the agent has it turned off, unless an environment variable of the user sets it, and MUST NOT ask the agent to use it. While the agent works, one line above the message field MUST say in plain words what it does now, as far as the agent tells, and otherwise that it works; it does not repeat the step under way. A kind of content that Made does not know MUST appear as a plain named line, never be dropped silently or stop the conversation.
 
 The view MUST follow the end while it is there, MUST stay where the user scrolled otherwise, and MUST then offer a way back that says when there is something new. Text MUST be selectable and copyable, code blocks MUST have a copy control, file paths of the workspace MUST open in Made's preview, and web links MUST use the question of `URL Open Confirmation Card`.
 
@@ -146,6 +146,11 @@ An item that is running MUST show the icon of what it does, in the accent color,
 - Given an agent that keeps a list of tasks while it answers
 - When it begins one task and completes another
 - Then the same list shows both changes with the number of tasks done, and no call of the list's tool shows beside it
+
+#### Scenario: Tasks that are left
+- Given an agent that stopped with one of its three tasks done
+- When the user presses the control above the message field, which shows the task that comes next and how many are done
+- Then all three tasks show over the conversation, which stays where it is, and the control stays until the agent has no task left in its list
 
 #### Scenario: Agent stops unexpectedly
 - Given an answer in progress
@@ -335,7 +340,7 @@ While a question waits for the answer, only its card MUST show it.
 
 ### Requirement: Subagents and background work (CV-09)
 
-While there are any, the chat MUST show the subagents and background commands of the conversation in one place, each with its description, its state and how long it has run. A subagent MUST be shown by the name the agent gives it, with a mark and a color that stay the same for that name, and with its model and effort where the agent tells them; what the agent does not tell MUST be left out, never guessed. Color MUST NOT be the only difference. A subagent that the main agent waits for MUST stand in the conversation, and one known to run in the background, like a background command, above the message field. A subagent MUST open to its task, steps and result, as far as the agent reveals them, with a way back; a command MUST open to its output. Made MUST offer to stop each one where the agent lets a client do so, and otherwise MUST NOT show a stop control for it. Finished ones MUST stay readable in the conversation. A running foreground command MUST show its output as the agent delivers it.
+While there are any, the chat MUST show the subagents and background commands of the conversation in one place, each with its description, its state and how long it has run. A subagent MUST be shown by the name the agent gives it, with a mark and a color that stay the same for that name, and with its model and effort where the agent tells them; what the agent does not tell MUST be left out, never guessed. Color MUST NOT be the only difference. Every subagent that works MUST stand above the message field, like a background command, whether the agent that started it waits for it or goes on meanwhile; one that it waits for MUST stand in the conversation too. One known to run in the background MUST have a mark for that in the list, and that mark with the word "background" where it is open, or the mark alone where the word has no room. A subagent MUST open to its task, steps and result, as far as the agent reveals them, with a way back; a command MUST open to its output. Made MUST offer to stop each one where the agent lets a client do so, and otherwise MUST NOT show a stop control for it. Finished ones MUST stay readable in the conversation. The line above the message field MUST lead to a list of all subagents and one of all commands of the conversation, those that run first: from the pills while one of the kind runs there, and, once there was one and none of the kind runs any more, from a button with only its icon at the right end of the line. The button MUST NOT show while one of its kind runs. A list that is open MUST stay in its place when the last one ends. Above the message field the mark of a command that runs MUST turn slowly from its color to green and back now and then, and that of a subagent that works MUST blink its eyes now and then without changing its color; both MUST rest in between, and MUST be steady with reduced motion. A running foreground command MUST show its output as the agent delivers it.
 
 Opening a subagent or a command that is open already MUST NOT open it again: one step back always leaves it. While a subagent is open, the message field MUST be its own where the agent has a function for a message to it, and MUST NOT show otherwise, nor while a command is open.
 
@@ -344,10 +349,15 @@ Opening a subagent or a command that is open already MUST NOT open it again: one
 - When the user opens it and stops it
 - Then its output was visible, its process ends, and its state says stopped
 
+#### Scenario: All that worked
+- Given a conversation whose subagents and background commands have all ended
+- When the user looks at the line above the message field and presses the icon of the subagents at its right end
+- Then a list shows all of them with their state, and each opens to its steps and result
+
 #### Scenario: Who works
 - Given an agent that started one subagent it waits for and one in the background, and that tells the model of only the first
 - When both work
-- Then each shows its name, mark and task, the first in the conversation with its model, the second above the message field without one, and the word subagent is not needed to tell them from a command
+- Then each shows its name, mark and task, both above the message field and in their list, where only the second has the mark of the background and only the first its model, and the word subagent is not needed to tell them from a command
 
 #### Scenario: Follow a subagent
 - Given an agent that started a subagent
@@ -569,10 +579,17 @@ A new artifact MUST change the number with a short highlight that does not repea
 
 In terminal mode the tab MUST have the same control and panel for the conversation that the terminal shows, where Made can read that conversation without a second process that works on it: for Claude Code, for OpenCode, and for Codex on its shared server. The panel stands over the terminal, has no way to a place in the conversation, and Escape closes it without reaching the terminal. Reading MUST NOT write to the conversation. For other agents there is no control in terminal mode.
 
+While an artifact is open in the file view or in the browser of the tab, whether the user opened it from the panel or from the conversation, and there is another one that can be opened, a bar below it MUST show its number and how many there are, with a button for the previous and one for the next. They follow the order of the conversation, end at the first and the last, and open each under the rules of CV-10. The left and right arrow keys MUST do the same while the keyboard is in the bar or in a file view that shows no editor; the bar takes the keyboard when a page opens, unless the user already writes in the message field when a page of a server arrives. Keys that go to the page in the browser, to an editor or to the message field MUST stay theirs. Artifacts that are made meanwhile MUST count at once. An image of another server that was not loaded, and a file that is known to be gone, MUST be passed over; a page that turns out not to open MUST say why. The bar MUST go when the browser leaves the page, while the user comments on it, and when another file is opened. Unsaved edits MUST be asked about as with any other file. The same applies in terminal mode.
+
 #### Scenario: Find an artifact again
 - Given a long conversation in which the agent showed an image and made a page
 - When the user opens the panel and chooses to go to the image's place
 - Then the conversation shows that place, and the page can be opened beside the chat from the panel
+
+#### Scenario: One artifact after the other
+- Given an agent that made an image, a page and another image in one answer
+- When the user opens the first image and presses the right arrow key twice
+- Then the page shows in the browser beside the chat, then the second image in the file view, and the bar says "3 of 3"
 
 #### Scenario: What does not count
 - Given a conversation in which the user sent an image and the agent changed three source files
