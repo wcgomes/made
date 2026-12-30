@@ -1374,9 +1374,11 @@ impl Lines {
                 return Ok(from);
             }
             take(&line);
-            if line.ends_with(b"\n") || line.len() == MAX_MESSAGE {
-                from += line.len() as u64;
+            if !line.ends_with(b"\n") && line.len() < MAX_MESSAGE {
+                // It is being written. The next reading has all of it.
+                return Ok(from);
             }
+            from += line.len() as u64;
         }
     }
 

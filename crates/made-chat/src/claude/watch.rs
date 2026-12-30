@@ -11,7 +11,6 @@ use std::time::{Duration, Instant, SystemTime};
 
 use super::todos::Stored;
 use super::transcript::{data_directory, is_plain, runs_since, Files, Page, Pages};
-use crate::items::renew_lists;
 use crate::process::start;
 use crate::{
     Action, Activity, Capabilities, ChatError, Connection, Event, Item, ItemKind, ItemState, Open,
@@ -181,7 +180,8 @@ impl Watching {
         let mut page = pages.next(&self.files, None);
         self.todos = pages.take_todos();
         goes_on(&mut page, self.since);
-        for item in renew_lists(page.items) {
+        // Every task list, so that each is known for the answer it is of.
+        for item in page.items {
             self.outlet.send(Event::Item(item));
         }
         for task in page.tasks {

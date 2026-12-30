@@ -3256,8 +3256,9 @@ fn what_is_stored_already_does_not_change_the_task_list_twice() {
 fn another_conversation_begins_without_the_tasks_of_the_last() {
     let mut chat = Chat::new();
     chat.begin();
+    // The one with the first number is gone, and the second not over.
     chat.call("c1", "TaskCreate", json!({ "subject": "old" }));
-    chat.returned("c1", "ok".into(), created("1", "old"), json!({}));
+    chat.returned("c1", "ok".into(), created("2", "old"), json!({}));
     chat.until(|chat| chat.items(None).len() == 1);
     let id = json!({ "new_conversation_id": "another" });
     chat.system("conversation_reset", id);
@@ -3320,20 +3321,31 @@ fn a_task_list_is_followed_while_the_interface_works() {
     };
     let connection = made_chat::claude::watch(open, events, std::sync::Arc::new(|_| {})).unwrap();
     let mut conversation = made_chat::Conversation::new();
-    let mut until = |states: &[StepState]| loop {
+    let mut until = |length: usize, states: &[StepState]| loop {
         let items = conversation.items(None);
         let lists = items.iter().filter_map(|item| match &item.kind {
             ItemKind::Plan(plan) => Some(plan.steps.iter().map(|step| step.state).collect()),
             _ => None,
         });
-        if lists.collect::<Vec<Vec<_>>>() == [states] {
+        let lists: Vec<Vec<_>> = lists.collect();
+        assert!(lists.len() < 2, "{lists:?}");
+        if items.len() == length && lists == [states] {
             break;
         }
         let event = seen.recv_timeout(std::time::Duration::from_secs(10));
         conversation.apply(event.expect("it is reported"));
     };
-    until(&[StepState::Open]);
+    until(2, &[StepState::Open]);
     let done = json!({ "success": true, "taskId": "1" });
+    let mut texts = 0;
+    let mut write_texts = |store: &mut Store, count: usize| {
+        for _ in 0..count {
+            texts += 1;
+            store.text(&format!("t{texts}"), "More");
+        }
+        store.write();
+        texts
+    };
     for (id, status, state) in [
         ("c2", "in_progress", StepState::Running),
         ("c3", "completed", StepState::Done),
@@ -3341,8 +3353,13 @@ fn a_task_list_is_followed_while_the_interface_works() {
         let input = json!({ "taskId": "1", "status": status });
         store.add(id, call(id, "TaskUpdate", input));
         store.add(&format!("r-{id}"), result(id, "ok", done.clone()));
-        store.write();
-        until(&[state]);
+        until(2 + write_texts(&mut store, 90), &[state]);
+    }
+    // The newest page begins later and later, and its first list is still
+    // that of the answer before.
+    store.user("u2", "Go on");
+    for _ in 0..3 {
+        until(3 + write_texts(&mut store, 12), &[StepState::Done]);
     }
     connection.close(std::time::Duration::from_secs(2));
 }

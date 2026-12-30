@@ -416,7 +416,7 @@ fn is_task_list(item: &Item) -> bool {
 }
 
 /// Leaves one task list in each answer: the last, where the first was.
-pub(crate) fn renew_lists(items: Vec<Item>) -> Vec<Item> {
+fn renew_lists(items: Vec<Item>) -> Vec<Item> {
     let mut kept: Vec<Item> = Vec::with_capacity(items.len());
     let mut shown: Option<usize> = None;
     for item in items {
