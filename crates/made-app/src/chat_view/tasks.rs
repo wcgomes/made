@@ -268,6 +268,23 @@ fn paint_badge(ui: &Ui, mut at: egui::Pos2, task: &Task, end: f32) {
     }
 }
 
+/// Paints the sign of the background behind the mark of a subagent of 15 points
+/// at `center`, which is painted after it, on a ground of the color `ground`.
+fn paint_behind(ui: &Ui, center: egui::Pos2, ground: Color32) {
+    let at = center + egui::vec2(4.0, -0.4);
+    let color = Color32::from_rgb(0x7F, 0x88, 0x98);
+    paint_line_icon(ui.painter(), at, 14.25, LineIcon::Layers, color);
+    // Around the head and the antenna a gap keeps the two apart.
+    let head = Rect::from_min_max(
+        center + egui::vec2(-4.4, -2.5),
+        center + egui::vec2(4.4, 4.4),
+    );
+    let radius = CornerRadius::same(3);
+    ui.painter().rect_filled(head.expand(1.3), radius, ground);
+    let antenna = Rect::from_center_size(center - egui::vec2(0.0, 3.6), egui::vec2(2.6, 4.8));
+    ui.painter().rect_filled(antenna, 1.0, ground);
+}
+
 fn paint_tile(ui: &Ui, slot: Rect, task: &Task) {
     let icon = match task.kind {
         TaskKind::Subagent => LineIcon::Agent,
@@ -807,8 +824,10 @@ impl Panel {
     ) {
         let (response, pressed) = row_button(ui, rect, id, &spoken(ui, task), cx);
         let radius = CornerRadius::same(9);
+        let mut ground = kit::MENU;
         if response.contains_pointer() || response.has_focus() {
-            ui.painter().rect_filled(rect, radius, kit::SOFT);
+            ground = kit::SOFT;
+            ui.painter().rect_filled(rect, radius, ground);
         }
         if response.has_focus() {
             theme::paint_inside_focus_ring(ui.painter(), rect, radius);
@@ -862,6 +881,9 @@ impl Panel {
             LineIcon::Prompt
         };
         let mark = egui::pos2(rect.left() + 17.0, center);
+        if is_in_background(task) {
+            paint_behind(ui, mark, ground);
+        }
         paint_line_icon(ui.painter(), mark, 15.0, icon, color(task));
         let end = right.x - 8.0;
         let mut at = egui::pos2(rect.left() + 33.0, center);
@@ -869,15 +891,7 @@ impl Panel {
             TaskKind::Subagent => (kit::bold(13.0), color(task)),
             TaskKind::Command(_) => (kit::mono(12.5), theme::TEXT_PRIMARY),
         };
-        let background = is_in_background(task);
-        let least = if background { MARK } else { 0.0 };
-        at.x = kit::text(ui, at, &title(task), font, tone, end - at.x - least) + 9.0;
-        if background {
-            let mark = egui::pos2(at.x + 6.0, center);
-            let color = theme::TEXT_SECONDARY;
-            paint_line_icon(ui.painter(), mark, 13.0, LineIcon::Layers, color);
-            at.x += 21.0;
-        }
+        at.x = kit::text(ui, at, &title(task), font, tone, end - at.x) + 9.0;
         let does = purpose(task).or_else(|| match task.kind {
             TaskKind::Subagent => activity(task, cx),
             TaskKind::Command(_) => Some(last_line(&task.output)),

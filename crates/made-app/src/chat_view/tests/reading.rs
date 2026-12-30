@@ -1879,32 +1879,29 @@ fn the_list_and_the_open_subagent_tell_what_is_in_the_background() {
     bench.settle_text();
     let word = |bench: &Bench| bench.texts.iter().any(|it| it.text == "background");
     assert!(!word(&bench));
-    // What is drawn between the name and what the subagent does.
+    // How many shapes are left of the name, and where that begins.
     let marks = |bench: &mut Bench, name: &str| {
         bench.drawing = Some(Vec::new());
         bench.frame(Vec::new());
-        let row = bench.controls.iter().filter(|control| {
+        let rows = bench.controls.iter().filter(|control| {
             control.name.starts_with(&format!("Subagent: {name}")) && control.rect.width() > 300.0
         });
-        let row = row.map(|control| control.rect);
-        let row = row
+        let row = rows
+            .map(|control| control.rect)
             .min_by(|a, b| a.height().total_cmp(&b.height()))
             .unwrap();
-        let inside = |text: &str| {
-            let mut texts = bench.texts.iter();
-            let text = texts.find(|it| it.text == text && row.contains_rect(it.rect));
-            text.expect("a text of the row").rect
-        };
-        let (name, does) = (inside(name), inside(&format!("Work of {name}")));
-        let between = Rect::from_x_y_ranges(name.right()..=does.left(), row.y_range());
+        let mut texts = bench.texts.iter();
+        let title = texts.find(|it| it.text == name && row.contains_rect(it.rect));
+        let left = title.unwrap().rect.left();
+        let before = Rect::from_x_y_ranges(row.left() + 4.0..=left - 1.0, row.y_range());
         let drawn = bench.drawing.take().unwrap().into_iter();
         let shapes = drawn.map(|clipped| clipped.shape.visual_bounding_rect());
-        shapes
-            .filter(|bounds| bounds.is_positive() && between.contains_rect(*bounds))
-            .count()
+        let shapes = shapes.filter(|bounds| bounds.is_positive() && before.contains_rect(*bounds));
+        (shapes.count(), left)
     };
-    assert!(marks(&mut bench, "builder") > 0);
-    assert_eq!(marks(&mut bench, "explorer"), 0);
+    let (builder, explorer) = (marks(&mut bench, "builder"), marks(&mut bench, "explorer"));
+    assert!(builder.0 > explorer.0, "{builder:?} {explorer:?}");
+    assert_eq!(builder.1, explorer.1, "the names stay in line");
     for (name, background) in [("builder", true), ("explorer", false)] {
         let mut bench = Bench::with(vec![user("u", "Go")]);
         subagent(&mut bench, name, |task| task.background = background);
@@ -1914,8 +1911,7 @@ fn the_list_and_the_open_subagent_tell_what_is_in_the_background() {
         assert_eq!(word(&bench), background, "{name}");
     }
 
-    // With little room the model gives way to the word, and a long title to
-    // the mark.
+    // With little room the model gives way to the word.
     let mut bench = Bench::with(vec![user("u", "Go")]);
     bench.size.x = 480.0;
     subagent(&mut bench, "builder", |task| {
@@ -1927,43 +1923,6 @@ fn the_list_and_the_open_subagent_tell_what_is_in_the_background() {
     bench.press("Subagent: builder");
     bench.settle_text();
     assert!(word(&bench));
-
-    let marks = |background: bool| {
-        let mut bench = Bench::with(vec![user("u", "Go")]);
-        bench.size.x = 420.0;
-        let title = "Find every caller of the parser in all of the crates and list them";
-        let mut task = Task::new("long", TaskKind::Subagent, title);
-        task.background = background;
-        task.can_stop = true;
-        bench.say(Event::Task(task));
-        bench.settle_text();
-        rest(&mut bench, "Subagent: Find");
-        bench.settle_text();
-        bench.drawing = Some(Vec::new());
-        bench.frame(Vec::new());
-        let rows = bench.controls.iter().filter(|control| {
-            control.name.starts_with("Subagent: Find") && control.rect.width() > 300.0
-        });
-        let row = rows
-            .map(|control| control.rect)
-            .min_by(|a, b| a.height().total_cmp(&b.height()));
-        let row = row.unwrap();
-        let mut texts = bench.texts.iter();
-        let title = texts.find(|it| it.text.starts_with("Find") && row.contains_rect(it.rect));
-        let title = title.unwrap().rect;
-        let after = Rect::from_x_y_ranges(title.right()..=title.right() + 24.0, row.y_range());
-        let drawn = bench.drawing.take().unwrap().into_iter();
-        let shapes = drawn.map(|clipped| clipped.shape.visual_bounding_rect());
-        shapes
-            .filter(|bounds| bounds.is_positive() && after.contains_rect(*bounds))
-            .count()
-    };
-    assert!(
-        marks(true) > marks(false),
-        "{} {}",
-        marks(true),
-        marks(false)
-    );
 }
 
 /// CV-09: a subagent blinks and a command goes between its color and green.
