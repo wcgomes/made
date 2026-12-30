@@ -191,7 +191,6 @@ impl Workbench {
         let id = self.browser_id("scheme");
         let menu = self.browser_id("scheme-menu");
         let was_open = egui::Popup::is_id_open(ui.ctx(), menu);
-        ui.add_space(4.0);
         let fixed = choice != SchemeChoice::System;
         let button = theme::icon_action(
             ui,
@@ -257,7 +256,7 @@ impl Workbench {
         };
         let needed = WORDS_ROOM + if in_use { WORDS_ROOM_IN_USE } else { 0.0 };
         let shown = match (agents, follows) {
-            (true, _) => format!("{} · agent", text(size)),
+            (true, _) => format!("Agent · {}", text(size)),
             (_, true) => format!("Auto · {}", text(size)),
             _ => text(size),
         };
@@ -270,7 +269,6 @@ impl Workbench {
         let id = self.browser_id("size");
         let menu = self.browser_id("size-menu");
         let was_open = egui::Popup::is_id_open(ui.ctx(), menu);
-        ui.add_space(4.0);
         let button = size_button(ui, id, words, agents, was_open).on_hover_ui(|ui| {
             tooltip::begin(ui);
             tooltip::title(ui, &format!("Page size {}", text(size)), |ui, icon| {

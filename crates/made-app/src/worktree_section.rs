@@ -41,6 +41,12 @@ pub const DIVIDER_HEIGHT: f32 = 7.0;
 /// Height of the worktree peek strip directly below the explorer card header.
 pub const PEEK_STRIP_HEIGHT: f32 = 24.0;
 
+/// Width of the bright edge at the left of the peek strip.
+const PEEK_EDGE_WIDTH: f32 = 3.0;
+/// Icon of a button in the peek strip, and the room around it and its word.
+const PEEK_ICON: f32 = 14.0;
+const PEEK_BUTTON_PAD: f32 = 6.0;
+const PEEK_BUTTON_GAP: f32 = 4.0;
 /// Minimum context-label width kept beside the `Session` button before the
 /// button collapses to icon-only.
 const PEEK_MIN_CONTEXT_WIDTH: f32 = 92.0;
@@ -100,6 +106,11 @@ impl WorktreeSectionIds {
         self.scope.with("peek-return")
     }
 
+    /// The control in the peek strip that takes the terminal to the viewed worktree.
+    pub fn peek_terminal_folder(&self) -> egui::Id {
+        self.scope.with("peek-terminal-folder")
+    }
+
     /// The dismissible `WARNING_TINT` worktree removal notice.
     pub fn notice(&self) -> egui::Id {
         self.scope.with("notice")
@@ -116,6 +127,12 @@ impl WorktreeSectionIds {
 pub struct PeekInfo {
     /// Folder name of the currently viewed (peeked) worktree.
     pub viewed_folder: String,
+    /// Root of the viewed worktree: a local path, or a remote display path.
+    pub viewed_path: PathBuf,
+    /// The tab belongs to an agent, in its TUI or as a chat, not to a shell.
+    pub agent: bool,
+    /// The strip offers `Set as terminal folder` for the viewed worktree.
+    pub terminal_folder_offered: bool,
     /// Folder name of the session worktree (shown in `EXPLORER`).
     pub session_worktree_folder: String,
     /// Display name of the exact session root (used in the return tooltip).
@@ -131,9 +148,17 @@ impl PeekInfo {
     /// worktree that owns the terminal/session.
     pub fn label(&self, _git_open: bool) -> String {
         format!(
-            "Outside session ({})",
+            "Outside {} session ({})",
+            if self.agent { "agent" } else { "terminal" },
             sanitize_display(&self.session_worktree_folder, 120)
         )
+    }
+
+    /// Tooltip and accessible name of the control that takes the terminal to the
+    /// viewed worktree.
+    pub fn terminal_folder_tooltip(&self) -> String {
+        let name = sanitize_display(&self.viewed_folder, 120);
+        format!("Set as terminal folder: {name}")
     }
 
     /// Tooltip and accessible name for the `Session` return button.
@@ -989,25 +1014,38 @@ fn paint_row_labels(
     }
 }
 
-/// Paint the `24px` peek strip into `rect`. Returns `true` when the user
-/// activates the `Session` return control by pointer, Enter or Space.
+/// What the user asked for in the peek strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PeekAction {
+    /// Back to the worktree of the session.
+    Return,
+    /// The shell is to go to the root of the viewed worktree.
+    SetTerminalFolder,
+}
+
+/// Paint the `24px` peek strip into `rect`. Returns what the user activated
+/// there by pointer, Enter or Space.
 pub(crate) fn peek_strip_ui(
     ui: &mut Ui,
     rect: Rect,
     peek: &PeekInfo,
     git_open: bool,
     ids: &WorktreeSectionIds,
-) -> bool {
+) -> Option<PeekAction> {
     let mut strip = ui.new_child(UiBuilder::new().max_rect(rect));
     let _ = strip.allocate_exact_size(rect.size(), Sense::hover());
     strip
         .painter()
-        .rect_filled(rect, CornerRadius::ZERO, theme::INFO_TINT);
+        .rect_filled(rect, CornerRadius::ZERO, theme::INFO_BAND);
     strip.painter().hline(
         rect.x_range(),
         rect.bottom() - 0.5,
         Stroke::new(1.0, theme::BORDER_HEADER),
     );
+    let edge = Rect::from_min_size(rect.min, egui::vec2(PEEK_EDGE_WIDTH, rect.height()));
+    strip
+        .painter()
+        .rect_filled(edge, CornerRadius::ZERO, theme::INFO);
 
     // Leading monochrome linked-worktree icon.
     let icon_rect = Rect::from_min_size(
@@ -1027,15 +1065,18 @@ pub(crate) fn peek_strip_ui(
     let label_galley = strip
         .painter()
         .layout_no_wrap("Session".to_owned(), btn_font, theme::INFO);
-    let btn_icon_side = 14.0;
-    let btn_pad_x = 6.0;
-    let btn_gap = 4.0;
-    let full_btn_w = btn_pad_x + btn_icon_side + btn_gap + label_galley.size().x + btn_pad_x;
+    let full_btn_w = 2.0 * PEEK_BUTTON_PAD + PEEK_ICON + PEEK_BUTTON_GAP + label_galley.size().x;
     let icon_only_w = 24.0;
     let right_margin = 6.0;
     let context_gap = 8.0;
-    let icon_only = (rect.right() - right_margin - full_btn_w - context_gap - context_left)
-        < PEEK_MIN_CONTEXT_WIDTH;
+    let folder_width = 24.0;
+    let folder_room = if peek.terminal_folder_offered {
+        folder_width + 4.0
+    } else {
+        0.0
+    };
+    let taken = right_margin + full_btn_w + folder_room + context_gap;
+    let icon_only = (rect.right() - taken - context_left) < PEEK_MIN_CONTEXT_WIDTH;
     let btn_w = if icon_only { icon_only_w } else { full_btn_w };
     let btn_rect = Rect::from_min_size(
         egui::pos2(
@@ -1047,7 +1088,8 @@ pub(crate) fn peek_strip_ui(
 
     // Left-side context text eliding cleanly before the return button.
     let context_text = peek.label(git_open);
-    let context_width = (btn_rect.left() - context_gap - context_left).max(0.0);
+    let context_right = btn_rect.left() - folder_room;
+    let context_width = (context_right - context_gap - context_left).max(0.0);
     if context_width >= 4.0 {
         theme::paint_ellipsized_centered(
             strip.painter(),
@@ -1055,73 +1097,90 @@ pub(crate) fn peek_strip_ui(
             rect.center().y,
             &context_text,
             FontId::proportional(10.5),
-            theme::TEXT_SECONDARY,
+            theme::TEXT_PRIMARY,
             context_width,
         );
     }
     let context_rect = Rect::from_min_max(
         rect.min,
-        egui::pos2(btn_rect.left().max(rect.left()), rect.bottom()),
+        egui::pos2(context_right.max(rect.left()), rect.bottom()),
     );
     strip
         .interact(context_rect, ids.peek_strip(), Sense::hover())
         .on_hover_text(context_text);
 
-    // Return button interaction and visuals.
-    let tooltip = peek.return_tooltip();
-    let response = strip.interact(btn_rect, ids.peek_return(), Sense::click());
-    let hovered = response.hovered();
-    let pill = Rect::from_center_size(
-        btn_rect.center(),
-        egui::vec2(btn_rect.width(), (btn_rect.height() - 4.0).max(16.0)),
-    );
-    if hovered || response.is_pointer_button_down_on() {
-        strip
-            .painter()
-            .rect_filled(pill, CornerRadius::same(4), theme::BG_HOVER);
+    let mut action = None;
+    if peek.terminal_folder_offered {
+        let place = Rect::from_min_size(
+            egui::pos2(context_right, rect.top()),
+            egui::vec2(folder_width, rect.height()),
+        );
+        let id = ids.peek_terminal_folder();
+        let glyph = theme::IconGlyph::Terminal;
+        if peek_button(
+            &strip,
+            place,
+            id,
+            glyph,
+            None,
+            &peek.terminal_folder_tooltip(),
+        ) {
+            action = Some(PeekAction::SetTerminalFolder);
+        }
     }
-    let fg = if hovered {
+    let words = (!icon_only).then_some("Session");
+    let id = ids.peek_return();
+    let glyph = theme::IconGlyph::Undo;
+    if peek_button(&strip, btn_rect, id, glyph, words, &peek.return_tooltip()) {
+        action = Some(PeekAction::Return);
+    }
+    action
+}
+
+/// A button of the peek strip as high as that, which lights up clear of its
+/// edges. Returns whether it was activated by pointer, Enter or Space.
+fn peek_button(
+    ui: &Ui,
+    rect: Rect,
+    id: egui::Id,
+    glyph: theme::IconGlyph,
+    words: Option<&str>,
+    name: &str,
+) -> bool {
+    let response = ui.interact(rect, id, Sense::click());
+    let pill = rect.shrink2(egui::vec2(0.0, 3.0));
+    let radius = CornerRadius::same(5);
+    let color = if response.hovered() || response.is_pointer_button_down_on() {
+        ui.painter()
+            .rect_filled(pill, radius, theme::INFO.gamma_multiply(0.25));
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         theme::TEXT_PRIMARY
     } else {
         theme::INFO
     };
-    if icon_only {
-        let glyph_rect =
-            Rect::from_center_size(btn_rect.center(), egui::Vec2::splat(btn_icon_side));
-        theme::paint_icon(strip.painter(), glyph_rect, theme::IconGlyph::Undo, fg);
-    } else {
-        let glyph_rect = Rect::from_min_size(
-            egui::pos2(
-                btn_rect.left() + btn_pad_x,
-                btn_rect.center().y - btn_icon_side / 2.0,
-            ),
-            egui::Vec2::splat(btn_icon_side),
-        );
-        theme::paint_icon(strip.painter(), glyph_rect, theme::IconGlyph::Undo, fg);
-        let text_galley =
-            strip
-                .painter()
-                .layout_no_wrap("Session".to_owned(), FontId::proportional(10.5), fg);
-        strip.painter().galley(
-            egui::pos2(
-                glyph_rect.right() + btn_gap,
-                btn_rect.center().y - text_galley.size().y / 2.0,
-            ),
-            text_galley,
-            fg,
+    let icon = match words {
+        Some(_) => rect.left_center() + egui::vec2(PEEK_BUTTON_PAD + PEEK_ICON / 2.0, 0.0),
+        None => rect.center(),
+    };
+    let icon = Rect::from_center_size(icon, egui::Vec2::splat(PEEK_ICON));
+    theme::paint_icon(ui.painter(), icon, glyph, color);
+    if let Some(words) = words {
+        ui.painter().text(
+            icon.right_center() + egui::vec2(PEEK_BUTTON_GAP, 0.0),
+            egui::Align2::LEFT_CENTER,
+            words,
+            FontId::proportional(10.5),
+            color,
         );
     }
     if response.has_focus() {
-        theme::paint_inside_focus_ring(strip.painter(), btn_rect, 4);
-    }
-    if hovered {
-        strip.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        theme::paint_inside_focus_ring(ui.painter(), pill, radius);
     }
     let keyboard = response.has_focus()
-        && strip.input(|input| input.key_pressed(Key::Enter) || input.key_pressed(Key::Space));
+        && ui.input(|input| input.key_pressed(Key::Enter) || input.key_pressed(Key::Space));
     let activated = response.clicked() || keyboard;
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &tooltip));
-    response.on_hover_text(tooltip);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+    response.on_hover_text(name);
     activated
 }
 
@@ -2489,17 +2548,23 @@ mod tests {
     fn peek_strip_renders_copy_narrows_to_icon_only_and_activates_by_click_and_keyboard() {
         let peek = PeekInfo {
             viewed_folder: "subagent-auth".to_owned(),
+            viewed_path: PathBuf::from("/work/subagent-auth"),
+            agent: true,
+            terminal_folder_offered: false,
             session_worktree_folder: "made".to_owned(),
             session_root_name: "made".to_owned(),
             session_root_path: PathBuf::from("/work/made"),
             session_is_subdirectory: false,
         };
-        assert_eq!(peek.label(true), "Outside session (made)");
-        assert_eq!(peek.label(false), "Outside session (made)");
+        assert_eq!(peek.label(true), "Outside agent session (made)");
+        assert_eq!(peek.label(false), "Outside agent session (made)");
         assert_eq!(peek.return_tooltip(), "Return to session worktree: made");
 
         let sub_peek = PeekInfo {
             viewed_folder: "subagent-auth".to_owned(),
+            viewed_path: PathBuf::from("/work/subagent-auth"),
+            agent: true,
+            terminal_folder_offered: false,
             session_worktree_folder: "made".to_owned(),
             session_root_name: "made-app".to_owned(),
             session_root_path: PathBuf::from("/work/made/crates/made-app"),
@@ -2527,17 +2592,18 @@ mod tests {
             let mut output = ctx.run_ui(raw, |ui| {
                 let rect =
                     Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, PEEK_STRIP_HEIGHT));
-                returned = peek_strip_ui(ui, rect, &peek, git_open, &ids);
+                returned =
+                    peek_strip_ui(ui, rect, &peek, git_open, &ids) == Some(PeekAction::Return);
             });
             output.textures_delta.clear();
             (output, returned)
         };
 
-        // Wide REPOS strip shows `Outside session (made)` + `Session` button on INFO_TINT.
+        // Wide REPOS strip shows `Outside agent session (made)` + `Session` button on INFO_BAND.
         let (wide_repos, returned) = run_peek(300.0, true, Vec::new());
         assert!(!returned);
         let text = output_text(&wide_repos);
-        assert!(text.contains("Outside session (made)"), "{text}");
+        assert!(text.contains("Outside agent session (made)"), "{text}");
         assert!(
             text.contains("Session"),
             "wide strip shows Session label: {text}"
@@ -2545,15 +2611,53 @@ mod tests {
         assert!(
             collect_rects(&wide_repos)
                 .iter()
-                .any(|(_, fill, _)| *fill == theme::INFO_TINT),
-            "peek strip must use INFO_TINT surface"
+                .any(|(_, fill, _)| *fill == theme::INFO_BAND),
+            "peek strip must use INFO_BAND surface"
         );
 
-        // Wide EXPLORER strip shows `Outside session (made)` + `Session`.
+        // Wide EXPLORER strip shows `Outside agent session (made)` + `Session`.
         let (wide_exp, _) = run_peek(300.0, false, Vec::new());
         let text = output_text(&wide_exp);
-        assert!(text.contains("Outside session (made)"), "{text}");
+        assert!(text.contains("Outside agent session (made)"), "{text}");
         assert!(text.contains("Session"), "{text}");
+
+        assert!(
+            ctx.read_response(ids.peek_terminal_folder()).is_none(),
+            "an agent's tab does not take its terminal elsewhere"
+        );
+        let shell = PeekInfo {
+            agent: false,
+            terminal_folder_offered: true,
+            ..peek.clone()
+        };
+        assert_eq!(shell.label(false), "Outside terminal session (made)");
+        assert_eq!(
+            shell.terminal_folder_tooltip(),
+            "Set as terminal folder: subagent-auth"
+        );
+        for width in [300.0, 200.0, 150.0] {
+            let own = egui::Context::default();
+            theme::install(&own);
+            for _ in 0..2 {
+                let size = egui::vec2(width, PEEK_STRIP_HEIGHT);
+                let rect = Rect::from_min_size(egui::Pos2::ZERO, size);
+                let raw = egui::RawInput {
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                };
+                let mut output = own.run_ui(raw, |ui| {
+                    peek_strip_ui(ui, rect, &shell, false, &ids);
+                });
+                output.textures_delta.clear();
+            }
+            let place = |id| own.read_response(id).unwrap().rect;
+            let (folder, back) = (place(ids.peek_terminal_folder()), place(ids.peek_return()));
+            assert!(
+                folder.left() > 30.0 && folder.right() < back.left(),
+                "{width}"
+            );
+            assert!(back.right() <= width, "{width}");
+        }
 
         // Narrow strip collapses return button to icon-only (no `Session` label text).
         let (narrow, _) = run_peek(150.0, true, Vec::new());

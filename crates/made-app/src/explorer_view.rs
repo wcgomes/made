@@ -80,7 +80,9 @@ use crate::worktree::{
     BranchReply, ChangeKind, DiffRequest, DiffSide, FolderMark, GitDiffRead, GitStatusRow,
     GitStatusSnapshot, GROUP_CHANGES, GROUP_MERGE, GROUP_STAGED, GROUP_UNTRACKED,
 };
-use crate::worktree_section::{self, PeekInfo, WorktreePick, WorktreeSection, WorktreeSectionIds};
+use crate::worktree_section::{
+    self, PeekAction, PeekInfo, WorktreePick, WorktreeSection, WorktreeSectionIds,
+};
 
 /// The detail that marks a root whose folder no longer exists, as when a
 /// branch switch removed it. The explorer then says so instead of the generic
@@ -1183,6 +1185,8 @@ struct ExplorerCardResult {
     worktree_pick: Option<WorktreePick>,
     /// The `Session` return button in the peek strip was activated.
     return_to_session: bool,
+    /// `Set as terminal folder` in the peek strip was activated.
+    set_terminal_folder: bool,
     /// What the user asked of the sync coordinator.
     sync: Vec<SyncRequest>,
     /// The fetch control's menu was asked for.
@@ -1700,6 +1704,14 @@ impl ExplorerPane {
     /// Configure the `24px` peek strip shown while viewing a non-session worktree.
     pub fn set_peek_info(&mut self, peek: Option<PeekInfo>) {
         self.peek_info = peek;
+    }
+
+    /// What the tab runs now, which can change while the strip is shown.
+    pub(crate) fn set_peek_session(&mut self, agent: bool, terminal_folder_offered: bool) {
+        if let Some(peek) = &mut self.peek_info {
+            peek.agent = agent;
+            peek.terminal_folder_offered = terminal_folder_offered;
+        }
     }
 
     /// Active peek strip context, if any.
@@ -4335,6 +4347,10 @@ impl ExplorerPane {
         if result.return_to_session {
             self.pending_return_to_session = true;
         }
+        if result.set_terminal_folder {
+            let viewed = self.peek_info.as_ref().map(|peek| peek.viewed_path.clone());
+            self.file_ops.choose_terminal_folder(viewed);
+        }
         let asked = std::mem::take(&mut result.sync);
         if !asked.is_empty() {
             // The workbench takes the requests on its next pass.
@@ -4981,8 +4997,11 @@ fn explorer_card_ui(
             egui::pos2(card_rect.left() + 1.0, header_rect.bottom()),
             egui::vec2((card_rect.width() - 2.0).max(1.0), peek_height),
         );
-        result.return_to_session =
-            worktree_section::peek_strip_ui(ui, row, peek, git_open, &wt_ids);
+        match worktree_section::peek_strip_ui(ui, row, peek, git_open, &wt_ids) {
+            Some(PeekAction::Return) => result.return_to_session = true,
+            Some(PeekAction::SetTerminalFolder) => result.set_terminal_folder = true,
+            None => {}
+        }
     }
 
     // The sync strip is one 24-point row under the header (and peek strip, if any).
@@ -8060,6 +8079,12 @@ pub fn remote_explorer_ui_with(
         }
         result
     };
+    if result.set_terminal_folder {
+        if let Some(context) = file_ops.as_mut() {
+            let viewed = peek.map(|peek| peek.viewed_path.clone());
+            context.ops.choose_terminal_folder(viewed);
+        }
+    }
     if result.discard_notice_dismissed {
         if let Some((state, _)) = discards.as_mut() {
             state.dismiss_result();
@@ -13437,6 +13462,9 @@ mod tests {
         // With peek info in EXPLORER: 24px strip appears directly below header, pushing tree down 24px.
         pane.set_peek_info(Some(PeekInfo {
             viewed_folder: "subagent-auth".to_owned(),
+            viewed_path: PathBuf::from("/work/subagent-auth"),
+            agent: true,
+            terminal_folder_offered: false,
             session_worktree_folder: "made".to_owned(),
             session_root_name: "made".to_owned(),
             session_root_path: PathBuf::from("/work/made"),
@@ -13445,7 +13473,7 @@ mod tests {
         let peek_exp = render(&mut pane, Vec::new());
         let peek_exp_text = output_text(&peek_exp);
         assert!(
-            peek_exp_text.contains("Outside session (made)"),
+            peek_exp_text.contains("Outside agent session (made)"),
             "EXPLORER peek strip copy: {peek_exp_text}"
         );
         let peek_file_y = text_positions(&peek_exp)
@@ -13465,7 +13493,7 @@ mod tests {
         let _ = render(&mut pane, Vec::new());
         let peek_repos_text = output_text(&peek_repos);
         assert!(
-            peek_repos_text.contains("Outside session (made)"),
+            peek_repos_text.contains("Outside agent session (made)"),
             "REPOS peek strip copy: {peek_repos_text}"
         );
         let sync_ids = SyncIds::new(pane.ui_scope);

@@ -19,6 +19,7 @@ use super::escape::one_line;
 use super::images::Look;
 use super::item::{row_button, Cx};
 use super::kit::{self, icon_button};
+use super::meters::Meters;
 use super::numbered::{self, Attachments, Marks};
 use super::options::Options;
 use super::request::note;
@@ -146,6 +147,7 @@ pub(super) struct Composer {
     /// The subagent that this field is for, as last told.
     to: Option<Recipient>,
     pub(super) options: Options,
+    meters: Meters,
     servers: Servers,
 }
 
@@ -1440,11 +1442,13 @@ impl Composer {
                 place(context_width, 0.0),
                 field.with("context"),
                 context,
+                &mut self.meters,
                 cx,
             );
         }
         if let (Some(usage), Some(rect)) = (usage, quota) {
-            usage::show(ui, rect, given.viewport, field.with("usage"), usage, cx);
+            let id = field.with("usage");
+            usage::show(ui, rect, given.viewport, id, usage, &mut self.meters, cx);
         }
     }
 
@@ -2129,7 +2133,14 @@ const STOP: Color32 = Color32::from_rgb(0x2F, 0x36, 0x42);
 
 /// How much of the model's context is in use: a ring that fills, and the words
 /// for who asks.
-fn show_context(ui: &mut Ui, rect: Rect, id: Id, context: &ContextUse, cx: &mut Cx<'_>) {
+fn show_context(
+    ui: &mut Ui,
+    rect: Rect,
+    id: Id,
+    context: &ContextUse,
+    meters: &mut Meters,
+    cx: &mut Cx<'_>,
+) {
     let share = (context.used as f64 / context.total as f64).clamp(0.0, 1.0) as f32;
     let percent = (share * 100.0).round() as u32;
     let (used, total) = (words::tokens(context.used), words::tokens(context.total));
@@ -2148,7 +2159,7 @@ fn show_context(ui: &mut Ui, rect: Rect, id: Id, context: &ContextUse, cx: &mut 
     let rect = Rect::from_center_size(rect.center(), egui::Vec2::splat(usage::TARGET));
     let (response, pressed) = row_button(ui, rect, id, &told, cx);
     let menu = id.with("menu");
-    let open = egui::Popup::is_id_open(ui.ctx(), menu);
+    let open = meters.opens(&response, menu, pressed, cx.now);
     let lit = response.hovered() || response.has_focus() || open;
     if lit {
         ui.painter()
@@ -2176,9 +2187,8 @@ fn show_context(ui: &mut Ui, rect: Rect, id: Id, context: &ContextUse, cx: &mut 
     if response.has_focus() {
         theme::paint_inside_focus_ring(ui.painter(), rect, CornerRadius::same(9));
     }
-    egui::Popup::menu(&response)
-        .id(menu)
-        .open_memory(pressed.then_some(egui::SetOpenCommand::Toggle))
+    let shown = meters
+        .hold(egui::Popup::menu(&response).id(menu), open)
         .align(egui::RectAlign::TOP_END)
         .gap(8.0)
         .frame(kit::menu_frame().inner_margin(Margin::symmetric(14, 12)))
@@ -2255,8 +2265,8 @@ fn show_context(ui: &mut Ui, rect: Rect, id: Id, context: &ContextUse, cx: &mut 
                     .rect_filled(mark, CornerRadius::same(2), *color);
             }
         });
-    if !open {
-        response.on_hover_text("Context usage");
+    if let Some(shown) = shown {
+        meters.drew(ui.ctx(), shown.response.rect, pressed);
     }
 }
 

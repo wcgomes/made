@@ -10,6 +10,7 @@ use made_chat::{ProviderUsage, UsageBilling, UsageWindow};
 
 use super::composer::{say, show_pair};
 use super::item::{row_button, Cx};
+use super::meters::Meters;
 use super::{kit, words};
 use crate::theme;
 
@@ -128,12 +129,13 @@ pub(super) fn show(
     limit: Rect,
     id: Id,
     usage: &ProviderUsage,
+    meters: &mut Meters,
     cx: &mut Cx<'_>,
 ) {
     let rect = Rect::from_center_size(rect.center(), egui::Vec2::splat(TARGET));
     let (response, pressed) = row_button(ui, rect, id, "Provider usage", cx);
     let id = id.with("menu");
-    let open = egui::Popup::is_id_open(ui.ctx(), id);
+    let open = meters.opens(&response, id, pressed, cx.now);
     let focus = response.has_focus();
     let radius = CornerRadius::same(9);
     if response.hovered() || focus || open {
@@ -151,9 +153,8 @@ pub(super) fn show(
     let anchor = rect.with_min_x(left);
     let height = (rect.top() - screen.top() - margin.sum().y - 8.0).max(32.0);
     let away = cx.away.is_some();
-    let shown = egui::Popup::menu(&response)
-        .id(id)
-        .open_memory(pressed.then_some(egui::SetOpenCommand::Toggle))
+    let shown = meters
+        .hold(egui::Popup::menu(&response).id(id), open)
         .anchor(anchor)
         .align(egui::RectAlign::TOP_START)
         .gap(8.0)
@@ -165,11 +166,10 @@ pub(super) fn show(
                 .auto_shrink([false, true])
                 .show(ui, |ui| details(ui, usage, away));
         });
-    if shown.is_none() {
-        if focus && !response.hovered() {
-            response.show_tooltip_text("Provider usage");
-        }
-        response.on_hover_text("Provider usage");
+    if let Some(shown) = shown {
+        meters.drew(ui.ctx(), shown.response.rect, pressed);
+    } else if focus && !response.hovered() {
+        response.show_tooltip_text("Provider usage");
     }
 }
 

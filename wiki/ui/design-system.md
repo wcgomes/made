@@ -50,6 +50,7 @@ Made uses the implemented **Calm Editor** visual system: quiet dark chrome, one 
 | `WARNING` | `#E9B872` | Degraded, busy, attention, exited. |
 | `ERROR` | `#E58A8A` | Error, workspace-tab close hover, hover of an icon that removes, cancels or ends something (`icon_action_toned`; one that confirms takes `ACCENT`), unsupported, failed. |
 | `INFO` | `#8FB8E8` | Unread, informational. |
+| `INFO_BAND` | `#2B415E` | Information to be noticed while it holds, without looking like a warning: the peek strip, with its edge, icons and button in `INFO`. |
 | `FOCUS` | `#B8F0C9` | Focus ring. |
 | `TERMINAL_CURSOR` | `#D7DDE7` | Terminal cursor; neutral terminal foreground, not the accent. |
 | `SCROLL_TRACK` | `#14171D` | Terminal track only while the bar is hovered or dragged. |

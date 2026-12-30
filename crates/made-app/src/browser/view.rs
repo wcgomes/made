@@ -16,7 +16,6 @@ use super::{BrowserLayout, PageDialog, PageState, PageTab};
 use crate::explorer_view::paint_card_header;
 use crate::sanitize::sanitize_display;
 use crate::theme::{self, Layout};
-use crate::tui::TerminalTarget;
 use crate::workbench::artifacts::above_turn_bar;
 use crate::workbench::Workbench;
 
@@ -200,7 +199,7 @@ impl Workbench {
     /// while a question, a download or a failure waits.
     pub(crate) fn browser_button_rect(&self, card: Rect) -> Option<Rect> {
         let shown = self.browser().is_available()
-            && (self.terminal_target() != TerminalTarget::Shell || self.browser().needs_button())
+            && (!self.terminal_target().is_shell() || self.browser().needs_button())
             && self.browser().layout() == BrowserLayout::Hidden
             && card.width() > 120.0;
         shown.then(|| {
@@ -391,7 +390,7 @@ impl Workbench {
         let shown = self.browser().layout();
         let mut right = ui.new_child(
             UiBuilder::new()
-                .max_rect(content)
+                .max_rect(content.with_max_x(header.right() - BUTTON_INSET))
                 .layout(egui::Layout::right_to_left(Align::Center)),
         );
         right.spacing_mut().item_spacing.x = 4.0;
@@ -410,41 +409,42 @@ impl Workbench {
                 "Terminal only (the browser stays open)",
             )
         };
-        for (part, glyph, label, layout) in [
+        // Each control goes there and back in one place: the first one, where the
+        // globe is without the panel, between the browser and what it covers,
+        // and the second between the browser alone and both.
+        let back = (
+            "terminal",
+            if chat {
+                theme::IconGlyph::Chat
+            } else {
+                theme::IconGlyph::Terminal
+            },
+            if page.running { alone_running } else { alone },
+            BrowserLayout::Hidden,
+        );
+        let share = if shown == BrowserLayout::Split {
             (
-                "full",
+                "share",
                 theme::IconGlyph::FullPane,
                 "Browser only",
                 BrowserLayout::Full,
-            ),
-            (
-                "split",
-                if chat {
-                    theme::IconGlyph::SplitChat
-                } else {
-                    theme::IconGlyph::SplitTerminal
-                },
-                beside,
-                BrowserLayout::Split,
-            ),
-            (
-                "terminal",
-                if chat {
-                    theme::IconGlyph::Chat
-                } else {
-                    theme::IconGlyph::Terminal
-                },
-                if page.running { alone_running } else { alone },
-                BrowserLayout::Hidden,
-            ),
-        ] {
+            )
+        } else {
+            let glyph = if chat {
+                theme::IconGlyph::SplitChat
+            } else {
+                theme::IconGlyph::SplitTerminal
+            };
+            ("share", glyph, beside, BrowserLayout::Split)
+        };
+        for (part, glyph, label, layout) in [back, share] {
             let action = theme::icon_action(
                 &mut right,
                 self.browser_id(part),
                 glyph,
                 label,
-                shown == layout,
-                24.0,
+                false,
+                BUTTON_SIDE,
                 theme::BG_HEADER,
             );
             if action.activated {
@@ -499,35 +499,21 @@ impl Workbench {
     fn browser_toolbar(&mut self, ui: &mut Ui, toolbar: Rect, layout: &Layout, page: &PageState) {
         let content = toolbar.shrink2(egui::vec2(layout.header_padding_x, 0.0));
         let ids = ["back", "forward", "reload"].map(|part| self.browser_id(part));
+        // In the columns of the header's controls. The comment has the corner,
+        // whatever else there is room for.
         let mut right = ui.new_child(
             UiBuilder::new()
-                .max_rect(content)
+                .max_rect(content.with_max_x(toolbar.right() - BUTTON_INSET))
                 .layout(egui::Layout::right_to_left(Align::Center)),
         );
-        let outside = made_platform::open_url::validate_url(&page.url).ok();
-        // The narrowest panel has no room for it beside the address.
-        // Nor would `localhost` be the same computer there for an SSH tab.
-        let external = content.width() >= EXTERNAL_ROOM && !self.terminal_target().is_remote() && {
-            let action = theme::icon_action_enabled(
-                &mut right,
-                self.browser_id("external"),
-                theme::IconGlyph::OpenExternal,
-                "Open in your browser (the agent has no access there)",
-                false,
-                24.0,
-                theme::BG_HEADER,
-                outside.is_some(),
-            );
-            right.add_space(4.0);
-            action.activated
-        };
+        right.spacing_mut().item_spacing.x = 4.0;
         let commenting = theme::icon_action_enabled(
             &mut right,
             self.browser_id("comment"),
             theme::IconGlyph::Annotate,
             "Comment on this page",
             false,
-            24.0,
+            BUTTON_SIDE,
             theme::BG_HEADER,
             super::can_comment(page) && self.browser().view.image.is_some(),
         )
@@ -546,7 +532,25 @@ impl Workbench {
         if shown > 0.0 && words {
             right.add_space(8.0);
             in_use_label(&mut right, shown);
+            right.add_space(4.0);
         }
+        // Beside the address, which it opens.
+        let outside = made_platform::open_url::validate_url(&page.url).ok();
+        // The narrowest panel has no room for it beside the address.
+        // Nor would `localhost` be the same computer there for an SSH tab.
+        let external = content.width() >= EXTERNAL_ROOM
+            && !self.terminal_target().is_remote()
+            && theme::icon_action_enabled(
+                &mut right,
+                self.browser_id("external"),
+                theme::IconGlyph::OpenExternal,
+                "Open in your browser (the agent has no access there)",
+                false,
+                BUTTON_SIDE,
+                theme::BG_HEADER,
+                outside.is_some(),
+            )
+            .activated;
         let right_edge = right.min_rect().left() - 8.0;
 
         let mut left = ui.new_child(

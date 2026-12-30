@@ -10,7 +10,7 @@ use eframe::egui::{
 use super::feedback::{
     badge_center, Feedback, Saving, BADGE, CASING, MARK, MARK_CASING, MARK_EDGE, OUTLINE,
 };
-use super::view::{band, button, cut_to, image_rect, paint_page};
+use super::view::{band, button, cut_to, image_rect, paint_page, BUTTON_INSET};
 use super::{BrowserLayout, PageState};
 use crate::terminal_view::TerminalPane;
 use crate::theme::{self, Layout};
@@ -88,7 +88,8 @@ impl Workbench {
             "No agent takes a message in this tab"
         };
         let enabled = ready && !feedback.marks.is_empty() && !saving;
-        let mut right = row(ui, content, egui::Layout::right_to_left(Align::Center));
+        let ends = content.with_max_x(toolbar.right() - BUTTON_INSET);
+        let mut right = row(ui, ends, egui::Layout::right_to_left(Align::Center));
         let add = theme::primary_action(
             &mut right,
             self.browser_id("add-comments"),

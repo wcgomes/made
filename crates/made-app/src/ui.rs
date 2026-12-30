@@ -7515,8 +7515,10 @@ impl Workbench {
                         );
                         content_ui.set_clip_rect(rect.intersect(ui.clip_rect()));
                         let terminal_folder_offered = self.terminal_folder_offered();
+                        let agent = self.is_agent_tab();
                         if let Some(explorer) = explorer.as_mut() {
                             explorer.set_native_backdrop_applied(native_backdrop_applied);
+                            explorer.set_peek_session(agent, terminal_folder_offered);
                             explorer
                                 .file_ops_mut()
                                 .set_terminal_folder_offered(terminal_folder_offered);

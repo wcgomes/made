@@ -110,6 +110,8 @@ pub const ERROR: Color32 = Color32::from_rgb(229, 138, 138);
 pub const ERROR_TINT: Color32 = Color32::from_rgb(48, 39, 45);
 pub const INFO: Color32 = Color32::from_rgb(143, 184, 232);
 pub const INFO_TINT: Color32 = Color32::from_rgb(37, 45, 56);
+/// Information that is to be noticed while it holds.
+pub const INFO_BAND: Color32 = Color32::from_rgb(43, 65, 94);
 pub const VIOLET: Color32 = Color32::from_rgb(0xBB, 0xA2, 0xEA);
 pub const PINK: Color32 = Color32::from_rgb(0xE3, 0x9B, 0xC1);
 pub const FOCUS: Color32 = Color32::from_rgb(0xB8, 0xF0, 0xC9);
@@ -2648,6 +2650,8 @@ fn paint_icon_with(
             }
         }
         IconGlyph::Annotate => {
+            // The pencil stands out at the top: lower, both are in the middle.
+            let point = |x: f32, y: f32| point(x - 0.25, y + 0.5);
             // The pencil enters at the corner that the bubble leaves open.
             line(vec![
                 point(0.75, -5.0),
@@ -4526,6 +4530,20 @@ mod tests {
                 4.5,
             ),
             ("info / tint", srgb_of(INFO), srgb_of(INFO_TINT), 6.74, 4.5),
+            (
+                "primary / info band",
+                srgb_of(TEXT_PRIMARY),
+                srgb_of(INFO_BAND),
+                8.47,
+                4.5,
+            ),
+            (
+                "info / info band",
+                srgb_of(INFO),
+                srgb_of(INFO_BAND),
+                5.04,
+                4.5,
+            ),
             ("focus / card", srgb_of(FOCUS), srgb_of(BG_CARD), 13.56, 3.0),
             (
                 "selected tab primary",

@@ -646,7 +646,11 @@ fn provider_usage_stays_in_the_compact_toolbar_and_its_details_fit() {
     bench.frame(vec![egui::Event::PointerMoved(usage)]);
     bench.wait(1.0);
     bench.frames(3);
-    assert!(bench.has("Provider usage"));
+    assert!(bench.has("ChatGPT Plus"));
+    bench.frame(vec![egui::Event::PointerMoved(egui::pos2(5.0, 5.0))]);
+    bench.wait(1.0);
+    bench.frames(3);
+    assert!(!bench.has("ChatGPT Plus"), "it leaves with the pointer");
     bench.press("Provider usage");
     assert!(bench.has("ChatGPT Plus"));
     assert!(bench.has("Monthly"));

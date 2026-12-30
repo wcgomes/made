@@ -2896,6 +2896,9 @@ impl Workbench {
             .unwrap_or(false);
         Some(PeekInfo {
             viewed_folder: worktree_folder_name(peek),
+            viewed_path: peek.to_path_buf(),
+            agent: self.is_agent_tab(),
+            terminal_folder_offered: self.terminal_folder_offered(),
             session_worktree_folder,
             session_root_name: worktree_folder_name(session),
             session_root_path: session.to_path_buf(),
@@ -3006,20 +3009,23 @@ impl Workbench {
         self.terminal_target
     }
 
+    /// Whether the tab belongs to an agent, started directly or in its shell,
+    /// as a TUI or as a chat.
+    pub(crate) fn is_agent_tab(&self) -> bool {
+        !self.terminal_target.is_shell() || crate::ui::tab_brand(self).is_some()
+    }
+
     /// Whether the Explorer offers `Set as terminal folder`: the tab's
     /// terminal is a running shell, here or on its server, with no agent
     /// session branding the tab and no full-screen program on it. Made cannot
     /// see the shell's prompt or foreground job, so a line-mode program run
     /// from the shell (a REPL, a `read` prompt) would get the line instead.
     pub fn terminal_folder_offered(&self) -> bool {
-        matches!(
-            self.terminal_target,
-            TerminalTarget::Shell | TerminalTarget::RemoteShell { .. }
-        ) && self
-            .terminal
-            .as_ref()
-            .is_some_and(|terminal| terminal.is_running() && !terminal.alternate_screen())
-            && crate::ui::tab_brand(self).is_none()
+        !self.is_agent_tab()
+            && self
+                .terminal
+                .as_ref()
+                .is_some_and(|terminal| terminal.is_running() && !terminal.alternate_screen())
     }
 
     /// The folder the remote Explorer's `Set as terminal folder` chose.
@@ -5018,6 +5024,9 @@ impl Workbench {
             .unwrap_or(false);
         Some(PeekInfo {
             viewed_folder: folder_of(peek),
+            viewed_path: crate::explorer_file_ops::remote_display_path(peek),
+            agent: self.is_agent_tab(),
+            terminal_folder_offered: self.terminal_folder_offered(),
             session_worktree_folder,
             session_root_name: folder_of(session),
             session_root_path: PathBuf::from(crate::explorer_view::remote_path_text(session)),
@@ -13317,6 +13326,7 @@ mod tests {
             }
         };
 
+        let globe = ctx.read_response(workbench.browser_id("open")).unwrap();
         click(&mut workbench, "open");
         assert_eq!(workbench.browser().layout(), BrowserLayout::Full);
         assert!(!workbench.terminal_on_screen());
@@ -13391,16 +13401,29 @@ mod tests {
         frame(&mut workbench, Vec::new());
         frame(&mut workbench, Vec::new());
 
-        click(&mut workbench, "split");
+        // The way back is where the globe was, and the two views of the browser
+        // share a place too.
+        let place = |workbench: &Workbench, part: &str| {
+            let control = ctx.read_response(workbench.browser_id(part)).unwrap();
+            control.rect
+        };
+        let back = place(&workbench, "terminal");
+        assert_eq!(back.x_range(), globe.rect.x_range());
+        assert!((back.center().y - globe.rect.center().y).abs() <= 3.0);
+        let share = place(&workbench, "share");
+
+        click(&mut workbench, "share");
         assert_eq!(workbench.browser().layout(), BrowserLayout::Split);
         assert!(workbench.terminal_on_screen());
-        click(&mut workbench, "full");
+        assert_eq!(place(&workbench, "terminal"), back);
+        assert_eq!(place(&workbench, "share"), share);
+        click(&mut workbench, "share");
         assert_eq!(workbench.browser().layout(), BrowserLayout::Full);
         assert!(!workbench.terminal_on_screen());
         // A file opened meanwhile covers both, and the browser stays behind it.
         assert!(!workbench.browser().shows_terminal(LeftSurface::Preview));
 
-        click(&mut workbench, "split");
+        click(&mut workbench, "share");
         assert!(workbench.terminal_on_screen());
         click(&mut workbench, "terminal");
         assert_eq!(workbench.browser().layout(), BrowserLayout::Hidden);
@@ -15159,6 +15182,9 @@ mod tests {
         }
         let (_temp, mut workbench, _) = browser_workbench();
         let card = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let on_server = TerminalTarget::RemoteShell {
+            authority: made_remote::protocol::AuthorityId([7; 16]),
+        };
         for (page, shown) in [
             (PageState::default(), false),
             (
@@ -15195,11 +15221,14 @@ mod tests {
                 page,
                 ..Default::default()
             });
-            assert_eq!(
-                workbench.browser_button_rect(card).is_some(),
-                shown,
-                "{what}"
-            );
+            for target in [TerminalTarget::Shell, on_server] {
+                workbench.terminal_target = target;
+                assert_eq!(
+                    workbench.browser_button_rect(card).is_some(),
+                    shown,
+                    "{target:?}: {what}"
+                );
+            }
         }
     }
 
@@ -15602,7 +15631,7 @@ mod tests {
 
         // The agent's stays, and says so, until the user takes over.
         panel.told((390, 844));
-        assert!(shows(&mut panel, "390×844 · agent"));
+        assert!(shows(&mut panel, "Agent · 390×844"));
         panel.size.x -= 100.0;
         panel.idle();
         panel.press("size");
@@ -15610,7 +15639,7 @@ mod tests {
         assert!(shows(&mut panel, "Changing it may affect its work"));
         panel.press("size-auto");
         assert_eq!(panel.obeyed(), auto);
-        assert!(shows(&mut panel, &named) && !shows(&mut panel, "agent"));
+        assert!(shows(&mut panel, &named) && !shows(&mut panel, "Agent · "));
         // Rotating what follows the panel does nothing.
         panel.press("size");
         panel.press("size-rotate");
@@ -15692,8 +15721,8 @@ mod tests {
         workbench.browser_mut().pretend = Some(pretend_page());
         let small = egui::vec2(720.0, 480.0);
         let mut left: Vec<&str> = vec![
-            "tab-1", "close-1", "tab-2", "close-2", "new-tab", "quit", "terminal", "split", "full",
-            "back", "forward", "reload", "address", "size", "scheme", "external", "splitter",
+            "tab-1", "close-1", "tab-2", "close-2", "new-tab", "quit", "terminal", "share", "back",
+            "forward", "reload", "address", "size", "scheme", "external", "splitter",
         ];
         let sizing = |workbench: &Workbench, size| {
             let browser = workbench.browser();
@@ -15711,6 +15740,11 @@ mod tests {
                 .unwrap_or_else(|| panic!("{part}"))
                 .rect;
             assert!(window.contains_rect(rect), "{part}: {rect:?}");
+        }
+        // The rows of the panel share their columns.
+        for (above, below) in [("terminal", "comment"), ("share", "scheme")] {
+            let place = |part| ctx.read_response(workbench.browser_id(part)).unwrap().rect;
+            assert_eq!(place(above).x_range(), place(below).x_range(), "{below}");
         }
         let first = workbench.browser_id("back");
         ctx.memory_mut(|memory| memory.request_focus(first));
@@ -34110,7 +34144,7 @@ branch refs/heads/feat/subagent-auth
             );
             assert!(text.contains("(2)"), "WORKTREES count must render: {text}");
             assert!(
-                text.contains("Outside session (made)"),
+                text.contains("Outside agent session (made)"),
                 "EXPLORER peek strip must render: {text}"
             );
             assert!(text.contains("subagent-auth"), "{text}");
@@ -34145,7 +34179,7 @@ branch refs/heads/feat/subagent-auth
                 "WORKTREES section must NOT render in REPOS: {text2}"
             );
             assert!(
-                text2.contains("Outside session (made)"),
+                text2.contains("Outside agent session (made)"),
                 "REPOS peek strip must render: {text2}"
             );
             // Check BranchSwitcher worktree hints were populated for `main` (in session worktree)
