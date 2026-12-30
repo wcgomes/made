@@ -52,8 +52,7 @@ pub(super) struct DocumentStyle {
     code_ground: Color32,
     inline_code: f32,
     chip: Color32,
-    /// Colors of headings and of inline code, when they are not that of text.
-    heading: Option<Color32>,
+    /// Color of inline code, when it is not that of text.
     inline_code_text: Option<Color32>,
 }
 
@@ -71,7 +70,6 @@ impl DocumentStyle {
         code_ground: theme::BG_ELEVATED,
         inline_code: 0.85,
         chip: theme::BG_SELECTED,
-        heading: None,
         inline_code_text: None,
     };
     pub(super) const CHAT: Self = Self {
@@ -86,7 +84,6 @@ impl DocumentStyle {
         code_ground: Color32::from_rgb(0x14, 0x17, 0x1C),
         inline_code: 0.87,
         chip: Color32::from_rgb(0x23, 0x28, 0x30),
-        heading: Some(Color32::from_rgb(0x9C, 0xC6, 0xFF)),
         inline_code_text: Some(Color32::from_rgb(0x8F, 0xD8, 0xDC)),
         ..Self::FILE
     };
@@ -94,7 +91,6 @@ impl DocumentStyle {
     pub(super) const QUIET: Self = Self {
         color: theme::TEXT_TERTIARY,
         body: 14.0,
-        heading: None,
         inline_code_text: None,
         ..Self::CHAT
     };
@@ -2561,8 +2557,6 @@ impl Page {
             theme::TEXT_TERTIARY
         } else if self.in_header && self.look.chat {
             theme::TEXT_SECONDARY
-        } else if row.has(flag::HEADING) {
-            self.look.heading.unwrap_or(self.look.color)
         } else {
             self.look.color
         }

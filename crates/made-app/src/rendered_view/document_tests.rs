@@ -323,7 +323,7 @@ fn color_of(items: &[Item], part: &str) -> Color32 {
 }
 
 #[test]
-fn headings_and_inline_code_of_an_answer_have_colors_of_their_own() {
+fn only_inline_code_and_links_of_an_answer_have_colors_of_their_own() {
     let text = "### Title\n\nwords `code` **strong** [link `within`](https://example.com)\n\n\
                 - point\n\n| Head |\n|---|\n| **cell** |\n\n\
                 <table><tr><th>Side</th><td>value</td></tr></table>\n";
@@ -332,11 +332,8 @@ fn headings_and_inline_code_of_an_answer_have_colors_of_their_own() {
     bench.append(text);
     bench.settle();
     let color = |part: &str| color_of(&bench.items, part);
-    let (heading, code) = (color("Title"), color("code"));
-    assert_ne!(heading, theme::TEXT_PRIMARY);
-    assert_ne!(code, theme::TEXT_PRIMARY);
-    assert_ne!(heading, code);
-    for part in ["words", "strong", "point", "cell", "Side", "value"] {
+    assert_ne!(color("code"), theme::TEXT_PRIMARY);
+    for part in ["Title", "words", "strong", "point", "cell", "Side", "value"] {
         assert_eq!(color(part), theme::TEXT_PRIMARY, "{part}");
     }
     assert_eq!(color("within"), theme::ACCENT);

@@ -117,7 +117,7 @@ A tool call MUST be one line that says in plain words what is done and to what, 
 
 The view MUST follow the end while it is there, MUST stay where the user scrolled otherwise, and MUST then offer a way back that says when there is something new. Text MUST be selectable and copyable, code blocks MUST have a copy control, file paths of the workspace MUST open in Made's preview, and web links MUST use the question of `URL Open Confirmation Card`.
 
-In an answer, headings and inline code MUST each have a color of their own, apart from that of links, except that headings in a quote and those of the lowest level stay muted; other text, bold text and the marks of lists MUST stay neutral. Thinking MUST stay in one quiet color, links apart.
+In an answer, inline code MUST have a color of its own, apart from that of links; headings MUST have the color of the text, except that those in a quote and of the lowest level stay muted; other text, bold text and the marks of lists MUST stay neutral. Thinking MUST stay in one quiet color, links apart.
 
 A finished answer MUST have a control that copies all of it as the agent wrote it. The user MUST be able to search the text of the conversation with the platform's find shortcut, go through the matches, and see how many there are; when older messages are not loaded, the search MUST say so and offer to load them.
 
