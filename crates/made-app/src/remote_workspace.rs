@@ -799,6 +799,8 @@ pub enum RemoteResult {
     /// document.
     Link {
         document: RemotePath,
+        /// As it was asked for.
+        target: LinkBytes,
         answer: LinkAnswer,
         fragment: Option<String>,
     },
@@ -3072,6 +3074,7 @@ impl RemoteWorkspace {
         }
         Ok(self.settle_link(id).map(|request| RemoteResult::Link {
             document: request.document,
+            target: request.target,
             answer,
             fragment: request.fragment,
         }))

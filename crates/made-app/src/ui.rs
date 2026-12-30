@@ -7599,6 +7599,7 @@ impl Workbench {
         }
 
         let outside_prompt = self.outside_prompt_view().cloned();
+        let mut outside_link = None;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
@@ -7628,6 +7629,7 @@ impl Workbench {
                         if let Some(notice) = pane.take_link_notice() {
                             self.set_notice(notice);
                         }
+                        outside_link = pane.take_outside_link();
                     } else if self.is_remote() {
                         match self.remote_preview_ui(ui, layout) {
                             PreviewUiAction::Close => {
@@ -7704,6 +7706,9 @@ impl Workbench {
             );
         }
         self.explorer = explorer;
+        if let Some((path, anchor)) = outside_link {
+            self.open_local_named_file(path, None, anchor);
+        }
         if opened_source_control {
             self.refresh_git_status_if_stale();
         }
@@ -10271,6 +10276,7 @@ mod tests {
                 path: "/srv/outside/pic.png".into(),
                 folder: "/srv/outside".into(),
                 line: None,
+                anchor: None,
             },
         };
         let mut time = 0.0;

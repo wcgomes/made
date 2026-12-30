@@ -715,8 +715,20 @@ impl Workbench {
         Some(panel.asker())
     }
 
+    /// While another worktree is viewed, the session's own files are outside
+    /// the root of the server's reads. They are still the workspace's.
+    fn read_session_while_away(&mut self) {
+        if let Some(remote) = self.remote.as_mut() {
+            if remote.workspace.peek_root().is_some() {
+                let session = remote.workspace.session_root().clone();
+                remote.workspace.add_read_root(session);
+            }
+        }
+    }
+
     /// Where the view of the conversation reads its files.
     pub(super) fn server_files(&mut self) -> Option<Arc<dyn FarFiles>> {
+        self.read_session_while_away();
         let remote = self.remote.as_mut()?;
         let root = remote.workspace.root().clone();
         let read_roots = remote.workspace.read_roots().to_vec();
@@ -756,11 +768,24 @@ impl Workbench {
             Some(_) => DocMode::Source,
             None => DocMode::Rendered,
         };
+        self.open_server_path(path, mode, line, None);
+    }
+
+    /// Open a file of the server that the chat or a rendered document names,
+    /// asking once for a read-only allowance when it lies outside.
+    pub(super) fn open_server_path(
+        &mut self,
+        path: RemotePath,
+        mode: DocMode,
+        line: Option<u32>,
+        anchor: Option<String>,
+    ) {
+        self.read_session_while_away();
         let Some(remote) = self.remote.as_ref() else {
             return self.set_notice(crate::explorer_view::LINK_OUTSIDE_FOLDER);
         };
         if remote.workspace.opens(&path) {
-            return self.open_remote_outside_file(path, mode, line, None);
+            return self.open_remote_outside_file(path, mode, line, anchor);
         }
         if !remote
             .workspace
@@ -769,25 +794,27 @@ impl Workbench {
         {
             return self.set_notice(crate::explorer_view::LINK_OUTSIDE_FOLDER);
         }
-        if remote.workspace.can_read(&path) {
-            return self.open_remote_outside_file(path, mode, line, None);
-        }
         let Some(folder) = crate::outside::remote_parent(&path) else {
             return self.set_notice(crate::explorer_view::LINK_OUTSIDE_FOLDER);
         };
-        match self.modes.shared.outside_remote(folder.as_bytes()) {
+        // A refusal holds, also below a folder that was allowed later.
+        let answer = self.modes.shared.outside_remote(folder.as_bytes());
+        if answer != Some(false) && remote.workspace.can_read(&path) {
+            return self.open_remote_outside_file(path, mode, line, anchor);
+        }
+        match answer {
             Some(true) => {
                 if let Some(remote) = self.remote.as_mut() {
                     remote.workspace.add_read_root(folder);
                 }
-                self.open_remote_outside_file(path, mode, line, None);
+                self.open_remote_outside_file(path, mode, line, anchor);
             }
             Some(false) => {
                 self.set_notice("Opening files from this folder was declined for this session.")
             }
             None => {
                 let mut prompt =
-                    crate::outside::OutsidePrompt::remote(&path, &folder, mode, line, None);
+                    crate::outside::OutsidePrompt::remote(&path, &folder, mode, line, anchor);
                 prompt.server = Some(self.server_name().to_owned());
                 self.ask_outside_prompt(prompt);
             }

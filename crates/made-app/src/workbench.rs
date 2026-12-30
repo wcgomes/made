@@ -5591,6 +5591,7 @@ impl Workbench {
     fn apply_remote_link(
         &mut self,
         document: &made_remote::protocol::RemotePath,
+        target: &made_remote::protocol::LinkBytes,
         answer: made_remote::protocol::LinkAnswer,
         fragment: Option<String>,
     ) {
@@ -5628,6 +5629,18 @@ impl Workbench {
                 }
             }
             LinkAnswer::OutsideRoot => {
+                let root = file
+                    .owner()
+                    .map_or(remote.workspace.root(), |owner| &owner.path);
+                let named = crate::outside::remote_link_target(root, document, target.as_bytes())
+                    // One that Made may read leads out through a symlink.
+                    .filter(|path| {
+                        remote.workspace.outside_read() && !remote.workspace.can_read(path)
+                    });
+                if let Some(path) = named {
+                    let mode = crate::rendered_view::DocMode::Rendered;
+                    return self.open_server_path(path, mode, None, fragment);
+                }
                 self.set_notice("This link points outside the workspace and was not opened.");
             }
             LinkAnswer::Missing => self.set_notice("The linked file does not exist."),
@@ -6373,9 +6386,10 @@ impl Workbench {
                 } => file.image_result(request_id, state, bytes),
                 RemoteResult::Link {
                     document,
+                    target,
                     answer,
                     fragment,
-                } => links.push((document, answer, fragment)),
+                } => links.push((document, target, answer, fragment)),
                 RemoteResult::Failed(failure) if failure.kind == ActionKind::DocumentImage => {
                     file.image_failed(failure.code);
                 }
@@ -6431,8 +6445,8 @@ impl Workbench {
         for code in failed_links {
             self.remote_link_failed(code);
         }
-        for (document, answer, fragment) in links {
-            self.apply_remote_link(&document, answer, fragment);
+        for (document, target, answer, fragment) in links {
+            self.apply_remote_link(&document, &target, answer, fragment);
         }
         self.reopen_kept_remote_file();
         if let (Some(file), Some(remote)) = (self.remote_file.as_mut(), self.remote.as_mut()) {
@@ -12664,6 +12678,111 @@ mod tests {
         });
         out.textures_delta.clear();
         out
+    }
+
+    /// Files that the chat names while another worktree is viewed, and folders
+    /// whose answers contradict each other.
+    #[test]
+    fn a_chat_opens_the_files_of_its_session_and_respects_a_refusal() {
+        if crate::isolated_home::isolated(
+            "workbench::tests::a_chat_opens_the_files_of_its_session_and_respects_a_refusal",
+        ) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        let [session, other, shared] = ["session", "other", "shared"].map(|name| base.join(name));
+        for folder in [&session.join("sub"), &other, &shared.join("private")] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let files = [
+            session.join("a.txt"),
+            shared.join("b.txt"),
+            shared.join("private/c.txt"),
+            session.join("shot.png"),
+        ];
+        for file in &files {
+            std::fs::write(file, "text\n").unwrap();
+        }
+        let [own, allowed, private, picture] = files;
+        let mut bench = idle_workbench(TerminalTarget::Shell, None);
+        bench.tracked_session_root = Some(session.clone());
+        bench.explorer = Some(ExplorerPane::new(&session, bench.viewed_generation));
+
+        // The images of the workspace, though the agent's last command ran
+        // below it; none beside it, though one ran there.
+        for folder in [session.join("sub"), shared.clone()] {
+            let far = bench.chat_files(&folder).unwrap();
+            let shown = far.look(&[picture.clone()]).unwrap();
+            assert!(matches!(shown[0], crate::chat_view::FileLook::Here(..)));
+            assert_eq!(far.read(&shared.join("b.png")), None);
+        }
+
+        // The session's own file needs no question and can be edited.
+        bench.peek_worktree(other);
+        assert!(bench.peek_root().is_some());
+        bench.open_local_named_file(own.clone(), None, None);
+        assert!(bench.outside_prompt_view().is_none());
+        assert!(bench.peek_root().is_none());
+        let explorer = bench.explorer.as_ref().unwrap();
+        assert_eq!(explorer.preview_path(), Some(own.as_path()));
+        assert!(explorer.can_write_path(&own));
+
+        // The refusal of a folder outlives an allowance of the one above.
+        bench.open_local_named_file(private.clone(), None, None);
+        bench.answer_outside_prompt(false);
+        bench.open_local_named_file(allowed, None, None);
+        bench.answer_outside_prompt(true);
+        bench.open_local_named_file(private.clone(), None, None);
+        assert!(bench.notice().unwrap().contains("declined"));
+        let explorer = bench.explorer.as_ref().unwrap();
+        assert_ne!(explorer.preview_path(), Some(private.as_path()));
+    }
+
+    /// The question over a chat takes Escape: it neither stops the agent nor
+    /// stays open.
+    #[test]
+    fn escape_cancels_the_outside_question_and_not_the_answer_of_the_agent() {
+        if crate::isolated_home::isolated(
+            "workbench::tests::escape_cancels_the_outside_question_and_not_the_answer_of_the_agent",
+        ) {
+            return;
+        }
+        let (temp, mut bench, _writes) = browser_workbench();
+        bench.terminal_target = TerminalTarget::Tui(crate::integrations::CLAUDE_CODE);
+        let agent = bench.pretend_chat(temp.path(), Some("one"), None);
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let rest = |bench: &mut Workbench| {
+            for _ in 0..3 {
+                bench.tick(&ctx);
+                workbench_frame(&ctx, bench, 1000.0, Vec::new());
+            }
+        };
+        agent.say(made_chat::Event::Activity(made_chat::Activity::Working));
+        rest(&mut bench);
+        let outside = temp.path().join("elsewhere/a.txt");
+        bench.ask_outside_prompt(crate::outside::OutsidePrompt::local(
+            &outside,
+            outside.parent().unwrap(),
+            None,
+            None,
+        ));
+        rest(&mut bench);
+        let escape = || key_press(egui::Key::Escape);
+        let stopped = || {
+            let asked = agent.taken();
+            asked
+                .iter()
+                .any(|action| matches!(action, made_chat::Action::Stop))
+        };
+        workbench_frame(&ctx, &mut bench, 1000.0, escape());
+        assert!(bench.outside_prompt_view().is_none(), "it is cancelled");
+        assert!(!stopped(), "the agent goes on");
+        // The next one is for the agent again.
+        rest(&mut bench);
+        workbench_frame(&ctx, &mut bench, 1000.0, escape());
+        assert!(stopped());
     }
 
     #[test]

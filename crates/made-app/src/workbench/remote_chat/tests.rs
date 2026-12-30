@@ -973,6 +973,23 @@ fn the_files_of_the_chat_are_those_of_the_server() {
             file.path() == &remote_path(&guide) && !file.is_editing() && file.read_only_text()
         })
     });
+    // A link of the document to a folder without an answer asks too.
+    let link = |tab: &mut Workbench, target: &str| {
+        let target = made_remote::protocol::LinkBytes::new(target.as_bytes()).unwrap();
+        let outside = made_remote::protocol::LinkAnswer::OutsideRoot;
+        tab.apply_remote_link(&remote_path(&guide), &target, outside, None);
+    };
+    link(&mut bench.tab, "../elsewhere/linked.md");
+    let prompt = bench.tab.outside_prompt_view().expect("asks about a link");
+    assert!(prompt.path.ends_with("/elsewhere/linked.md"));
+    bench.tab.answer_outside_prompt(false);
+    link(&mut bench.tab, "nested/escapes.md");
+    assert!(bench.tab.outside_prompt_view().is_none());
+    assert!(bench
+        .tab
+        .notice()
+        .unwrap()
+        .contains("outside the workspace"));
     bench.tab.carry_out(open(second.to_str().unwrap(), None));
     assert!(bench.tab.outside_prompt_view().is_none());
     bench.until("the subfolder file", |tab| {

@@ -188,7 +188,7 @@ impl Workbench {
     /// Draws the panel over the terminal in `body`.
     pub(crate) fn panel_over_terminal_ui(&mut self, ui: &mut Ui, body: Rect) {
         let browser = self.browser.is_available();
-        let active = self.visible && self.modes.asks_nothing();
+        let active = self.visible && self.modes.asks_nothing() && self.outside_prompts.is_empty();
         let agent = self.agent_name();
         let folder = self
             .modes

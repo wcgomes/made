@@ -896,7 +896,7 @@ struct LinkLookup {
     /// The file view the link is in.
     serial: u64,
     fragment: Option<String>,
-    result: Receiver<Resolution>,
+    result: Receiver<(Resolution, Option<PathBuf>)>,
 }
 
 /// The rendered face of the open Markdown or HTML file, local or of a server.
@@ -1428,6 +1428,7 @@ pub struct ExplorerPane {
     link_notice: Option<String>,
     /// A heading to scroll to once the file a link opened is shown.
     pending_anchor: Option<(PathBuf, String)>,
+    outside_link: Option<(PathBuf, Option<String>)>,
     /// The line to show of the file that is being opened.
     pending_line: Option<(PathBuf, usize)>,
     /// A relative link being resolved on a worker.
@@ -1560,6 +1561,7 @@ impl ExplorerPane {
             modal_card: false,
             link_notice: None,
             pending_anchor: None,
+            outside_link: None,
             pending_line: None,
             link_lookup: None,
             link_pool: Arc::new(Pool::new("made-link-lookup", 1)),
@@ -2299,6 +2301,12 @@ impl ExplorerPane {
     pub(crate) fn open_preview_at(&mut self, path: PathBuf, line: usize) {
         self.open_preview(path.clone());
         self.pending_line = Some((path, line));
+    }
+
+    /// Open `path` and scroll its rendered face to the heading `anchor`.
+    pub(crate) fn open_preview_at_anchor(&mut self, path: PathBuf, anchor: String) {
+        self.open_preview(path.clone());
+        self.pending_anchor = Some((path, anchor));
     }
 
     /// Grant `root` read-only for previews of this pane and its open file.
@@ -3135,10 +3143,13 @@ impl ExplorerPane {
                 let (sender, result) = mpsc::sync_channel(1);
                 let wake = self.wake.clone();
                 let started = Pool::submit(&self.link_pool, 0, move || {
-                    let resolution =
-                        made_explorer::markup::links::resolve_file(&guard, &document, &target);
+                    use made_explorer::markup::links::{outside_file, resolve_file};
+                    let resolution = resolve_file(&guard, &document, &target);
+                    let outside = (resolution == Resolution::OutsideRoot)
+                        .then(|| outside_file(&guard, &document, &target))
+                        .flatten();
                     // The link may have been replaced by another one.
-                    drop(sender.send(resolution));
+                    drop(sender.send((resolution, outside)));
                     wake.wake();
                 });
                 if started {
@@ -3167,13 +3178,13 @@ impl ExplorerPane {
         if lookup.serial != self.view_serial {
             return;
         }
-        let resolution = match lookup.result.try_recv() {
-            Ok(resolution) => resolution,
+        let (resolution, outside) = match lookup.result.try_recv() {
+            Ok(answer) => answer,
             Err(mpsc::TryRecvError::Empty) => {
                 self.link_lookup = Some(lookup);
                 return;
             }
-            Err(mpsc::TryRecvError::Disconnected) => Resolution::Unreadable,
+            Err(mpsc::TryRecvError::Disconnected) => (Resolution::Unreadable, None),
         };
         match resolution {
             // A document kept open after the root changed: only what the
@@ -3193,6 +3204,9 @@ impl ExplorerPane {
                 self.pending_anchor = anchor;
             }
             Resolution::Folder(path) => self.reveal_folder(&path),
+            Resolution::OutsideRoot if outside.is_some() => {
+                self.outside_link = outside.map(|path| (path, lookup.fragment));
+            }
             Resolution::OutsideRoot => {
                 self.link_notice =
                     Some("This link points outside the workspace and was not opened.".to_owned());
@@ -3204,6 +3218,12 @@ impl ExplorerPane {
                 self.link_notice = Some("The linked file could not be read.".to_owned());
             }
         }
+    }
+
+    /// The existing file outside the workspace that a link names, with its
+    /// fragment. The user is asked before it is read.
+    pub(crate) fn take_outside_link(&mut self) -> Option<(PathBuf, Option<String>)> {
+        self.outside_link.take()
     }
 
     /// Whether a link revealed a folder the explorer should show.
@@ -12695,6 +12715,38 @@ mod tests {
         assert!(!pane.source_control_open(), "the file tree shows");
         assert!(pane.take_reveal_request());
         assert!(!pane.take_reveal_request(), "once");
+    }
+
+    #[test]
+    fn a_link_to_an_existing_file_outside_the_root_is_asked_about() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(temp.path()).unwrap();
+        let root = base.join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(base.join("shared.md"), "# Shared\n").unwrap();
+        let (mut pane, _, _) = pane_with_open_file(&root, "guide.md", "# Guide\n");
+        for (raw, found) in [
+            ("../shared.md#top", true),
+            ("../gone.md", false),
+            ("..", false),
+        ] {
+            let made_explorer::markup::links::TargetKind::File(file) =
+                made_explorer::markup::links::classify(raw).kind
+            else {
+                panic!("{raw} is no path")
+            };
+            pane.follow_link(LinkActivation::File(file));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while pane.link_pending() {
+                assert!(Instant::now() < deadline);
+                pane.poll_link_lookup();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let asked = found.then(|| (base.join("shared.md"), Some("top".to_owned())));
+            assert_eq!(pane.take_outside_link(), asked, "{raw}");
+            assert_eq!(pane.take_link_notice().is_some(), !found, "{raw}");
+            assert_eq!(pane.preview_path(), Some(root.join("guide.md").as_path()));
+        }
     }
 
     /// A link of a document kept open after a root change leads inside its own

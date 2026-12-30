@@ -37,6 +37,7 @@ use super::files::Finder;
 use super::{IntegrationState, RootSwitchOrigin, SessionFocusController, SessionMap, Workbench};
 use crate::chat_view::{ChatIntent, ChatView, FarFiles};
 use crate::diagnostics::{DiagnosticLog, LogLevel};
+use crate::explorer_view::ExplorerPane;
 use crate::folder_trust::{Coverage, Reach};
 use crate::integrations::{
     contributed_environment, ChatDecl, ChatProcess, FollowKind, IntegrationList, IntegrationRef,
@@ -2735,41 +2736,61 @@ impl Workbench {
             return self.open_server_file(&folder, path, line);
         }
         let path = folder.join(path);
-        self.open_local_named_file(path, line);
+        self.open_local_named_file(path, line, None);
     }
 
-    /// Open a file the chat named, asking once for a read-only allowance when
+    /// Open a file that the chat or a rendered document names, asking once for a read-only allowance when
     /// it lies outside the workspace.
-    pub(super) fn open_local_named_file(&mut self, path: PathBuf, line: Option<u32>) {
+    pub(crate) fn open_local_named_file(
+        &mut self,
+        path: PathBuf,
+        line: Option<u32>,
+        anchor: Option<String>,
+    ) {
         if self.explorer.is_none() {
             return self.set_notice("The file view is not available in this tab.");
         }
         let Ok(canonical) = std::fs::canonicalize(&path) else {
-            return self.perform_local_open(path, line);
+            return self.perform_local_open(path, line, anchor);
         };
-        let (writable, readable) = self.explorer.as_ref().map_or((false, false), |explorer| {
-            (
-                explorer.can_write_path(&canonical),
-                explorer.can_read_path(&canonical),
-            )
-        });
-        if writable || readable {
-            return self.perform_local_open(canonical, line);
+        let can = |tab: &Self, ask: fn(&ExplorerPane, &Path) -> bool| {
+            tab.explorer
+                .as_ref()
+                .is_some_and(|explorer| ask(explorer, &canonical))
+        };
+        if can(self, ExplorerPane::can_write_path) || canonical.is_dir() {
+            return self.perform_local_open(canonical, line, anchor);
+        }
+        // While another worktree is viewed, the session's own files are still
+        // the workspace's: they open where they can be edited.
+        let of_session = self.peek_root().is_some()
+            && self
+                .session_root()
+                .and_then(|root| std::fs::canonicalize(root).ok())
+                .is_some_and(|root| canonical.starts_with(root));
+        if of_session {
+            self.return_to_session_worktree();
+            return self.perform_local_open(canonical, line, anchor);
         }
         let Some(folder) = crate::outside::canonical_folder(&canonical) else {
-            return self.perform_local_open(canonical, line);
+            return self.perform_local_open(canonical, line, anchor);
         };
-        let known = crate::outside::under_any(&canonical, &crate::outside::local_tui_roots());
-        if known || self.modes.shared.outside_local(&folder) == Some(true) {
-            self.grant_local_read(&folder);
-            return self.perform_local_open(canonical, line);
-        }
-        if self.modes.shared.outside_local(&folder) == Some(false) {
+        // A refusal holds, also below a folder that was allowed later.
+        let answer = self.modes.shared.outside_local(&folder);
+        if answer == Some(false) {
             return self
                 .set_notice("Opening files from this folder was declined for this session.");
         }
+        if can(self, ExplorerPane::can_read_path) {
+            return self.perform_local_open(canonical, line, anchor);
+        }
+        let known = crate::outside::under_any(&canonical, &crate::outside::local_tui_roots());
+        if known || answer == Some(true) {
+            self.grant_local_read(&folder);
+            return self.perform_local_open(canonical, line, anchor);
+        }
         self.ask_outside_prompt(crate::outside::OutsidePrompt::local(
-            &canonical, &folder, line,
+            &canonical, &folder, line, anchor,
         ));
     }
 
@@ -2779,13 +2800,14 @@ impl Workbench {
         }
     }
 
-    fn perform_local_open(&mut self, path: PathBuf, line: Option<u32>) {
+    fn perform_local_open(&mut self, path: PathBuf, line: Option<u32>, anchor: Option<String>) {
         let Some(explorer) = self.explorer.as_mut() else {
             return;
         };
-        match line {
-            Some(line) => explorer.open_preview_at(path, line as usize),
-            None => explorer.open_preview(path),
+        match (line, anchor) {
+            (Some(line), _) => explorer.open_preview_at(path, line as usize),
+            (None, Some(anchor)) => explorer.open_preview_at_anchor(path, anchor),
+            (None, None) => explorer.open_preview(path),
         }
         self.wake.wake();
     }
@@ -2816,11 +2838,16 @@ impl Workbench {
         };
         use crate::outside::OutsidePending;
         match prompt.pending {
-            OutsidePending::LocalOpen { path, folder, line } => {
+            OutsidePending::LocalOpen {
+                path,
+                folder,
+                line,
+                anchor,
+            } => {
                 self.modes.shared.remember_outside_local(&folder, allow);
                 if allow {
                     self.grant_local_read(&folder);
-                    self.perform_local_open(path, line);
+                    self.perform_local_open(path, line, anchor);
                 }
             }
             OutsidePending::RemoteOpen {
@@ -2850,8 +2877,11 @@ impl Workbench {
         if self.remote.is_some() {
             return self.server_files();
         }
+        // Not the agent's folder: that is where its last command ran, which
+        // may be below the workspace or outside of it.
+        let root = self.session_root().unwrap_or(folder);
         Some(Arc::new(crate::chat_view::LocalFiles::new(
-            folder.to_path_buf(),
+            root.to_path_buf(),
             self.modes.shared.clone(),
         )))
     }
@@ -3138,7 +3168,9 @@ impl Workbench {
 
     pub(super) fn show_conversation(&mut self, ui: &mut egui::Ui, live: bool) {
         let agent = self.agent_label();
-        let covered = self.modes.ask.is_some() || self.desktop_card_open();
+        let covered = self.modes.ask.is_some()
+            || self.desktop_card_open()
+            || !self.outside_prompts.is_empty();
         let active = live && self.visible && !covered;
         let folder = self
             .chat_directory()

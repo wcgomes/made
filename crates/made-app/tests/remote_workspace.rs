@@ -6356,6 +6356,7 @@ mod document_requests {
             workspace.accept(good.clone()).unwrap(),
             Some(RemoteResult::Link {
                 document: path("/project/docs/guide.md"),
+                target: LinkBytes::new(b"../README.md").unwrap(),
                 answer: file("/project/README.md"),
                 fragment: Some("top".to_owned()),
             })
@@ -10205,6 +10206,7 @@ mod document_on_a_server {
                         document,
                         answer,
                         fragment,
+                        ..
                     } => self.links.push((document, answer, fragment)),
                     RemoteResult::Failed(failure) if failure.kind == ActionKind::DocumentImage => {
                         self.file.image_failed(failure.code);

@@ -41,6 +41,7 @@ pub(crate) enum OutsidePending {
         path: PathBuf,
         folder: PathBuf,
         line: Option<u32>,
+        anchor: Option<String>,
     },
     RemoteOpen {
         path: RemotePath,
@@ -62,7 +63,12 @@ pub(crate) struct OutsidePrompt {
 }
 
 impl OutsidePrompt {
-    pub(crate) fn local(path: &Path, folder: &Path, line: Option<u32>) -> Self {
+    pub(crate) fn local(
+        path: &Path,
+        folder: &Path,
+        line: Option<u32>,
+        anchor: Option<String>,
+    ) -> Self {
         Self {
             path: path.display().to_string(),
             folder: folder.display().to_string(),
@@ -71,6 +77,7 @@ impl OutsidePrompt {
                 path: path.to_path_buf(),
                 folder: folder.to_path_buf(),
                 line,
+                anchor,
             },
         }
     }
@@ -108,4 +115,62 @@ pub(crate) fn remote_parent(path: &RemotePath) -> Option<RemotePath> {
         bytes[..cut].to_vec()
     })
     .ok()
+}
+
+/// Where the link `target`, as written in the server's `document`, points when
+/// `root` owns the document. `None` when it can name no file.
+pub(crate) fn remote_link_target(
+    root: &RemotePath,
+    document: &RemotePath,
+    target: &[u8],
+) -> Option<RemotePath> {
+    let folder = remote_parent(document)?;
+    let base = if target.starts_with(b"/") {
+        root
+    } else {
+        &folder
+    };
+    let mut parts: Vec<&[u8]> = base
+        .as_bytes()
+        .split(|byte| *byte == b'/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    let mut names_file = false;
+    for part in target.split(|byte| *byte == b'/') {
+        names_file = !matches!(part, b"" | b"." | b"..");
+        match part {
+            b"" | b"." => {}
+            b".." => {
+                parts.pop()?;
+            }
+            name => parts.push(name),
+        }
+    }
+    if !names_file {
+        return None;
+    }
+    let mut path = Vec::new();
+    for part in parts {
+        path.push(b'/');
+        path.extend_from_slice(part);
+    }
+    RemotePath::new(path).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_remote_link_names_a_file_beside_its_document_or_under_the_root() {
+        let path = |text: &str| RemotePath::new(text.as_bytes().to_vec()).unwrap();
+        let (root, document) = (path("/w/repo"), path("/w/repo/docs/a.md"));
+        let target = |raw: &str| remote_link_target(&root, &document, raw.as_bytes());
+        assert_eq!(target("../../b.md"), Some(path("/w/b.md")));
+        assert_eq!(target("./c.md"), Some(path("/w/repo/docs/c.md")));
+        assert_eq!(target("/../d.md"), Some(path("/w/d.md")));
+        for no_file in ["../..", "../../x/", ".", "../../../../../x"] {
+            assert_eq!(target(no_file), None, "{no_file}");
+        }
+    }
 }
