@@ -2248,7 +2248,7 @@ pub(super) fn show_pair(
 }
 
 /// Tells words that are painted to who does not see them.
-fn say(response: &egui::Response, words: &str) {
+pub(super) fn say(response: &egui::Response, words: &str) {
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, words));
 }
 

@@ -104,9 +104,12 @@ fn quota(paid: bool) -> Event {
             450_000,
         ),
     ];
-    if !paid {
-        windows.push(window("month", "Monthly", None, 45.0, 1_990_000));
-    }
+    windows.push(if paid {
+        let name = "claude-opus-with-a-long-name \u{b7} Weekly";
+        window("model", name, Some(10_080), 3.0, 450_000)
+    } else {
+        window("month", "Monthly", None, 45.0, 1_990_000)
+    });
     Event::ProviderUsage(Some(made_chat::ProviderUsage {
         provider: if paid { "Anthropic" } else { "OpenCode Go" }.into(),
         plan: paid.then(|| "Max".into()),

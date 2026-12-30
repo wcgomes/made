@@ -3,12 +3,12 @@
 use std::time::{Duration, SystemTime};
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, Id, Margin, Rect, Sense, Stroke, StrokeKind, Ui,
+    self, Align2, Color32, CornerRadius, FontId, Id, Margin, Rect, Sense, Stroke, StrokeKind, Ui,
 };
 use jiff::tz::TimeZone;
 use made_chat::{ProviderUsage, UsageBilling, UsageWindow};
 
-use super::composer::show_pair;
+use super::composer::{say, show_pair};
 use super::item::{row_button, Cx};
 use super::{kit, words};
 use crate::theme;
@@ -44,6 +44,13 @@ pub(super) fn available(usage: &ProviderUsage) -> bool {
         || charged(usage.billing)
 }
 
+/// The windows from the shortest to the longest, then those of unknown length.
+fn by_length(usage: &ProviderUsage) -> Vec<&UsageWindow> {
+    let mut windows: Vec<_> = usage.windows.iter().collect();
+    windows.sort_by_key(|window| (window.duration_minutes.is_none(), window.duration_minutes));
+    windows
+}
+
 /// The windows that are drawn beside the ring, the shortest first: as many as
 /// the plan has, up to [`TRACKS`]. Of more, those of 5 hours and of the week
 /// come before others.
@@ -54,11 +61,8 @@ fn meters(usage: &ProviderUsage) -> Vec<&UsageWindow> {
     ) {
         return Vec::new();
     }
-    let known = usage.windows.iter();
-    let mut known: Vec<_> = known.filter(|window| share(window).is_some()).collect();
-    let length =
-        |window: &&UsageWindow| (window.duration_minutes.is_none(), window.duration_minutes);
-    known.sort_by_key(length);
+    let mut known = by_length(usage);
+    known.retain(|window| share(window).is_some());
     if known.len() > TRACKS {
         let main = |minutes| {
             let mut windows = known.iter();
@@ -232,6 +236,29 @@ fn divide(ui: &mut Ui) {
     ui.painter().hline(rect.x_range(), rect.center().y, line);
 }
 
+/// A name that is not of Made, whole on as many lines as it takes, and a value
+/// at the right edge of the first.
+fn show_named(
+    ui: &mut Ui,
+    (name, (font, color)): (&str, (FontId, Color32)),
+    (value, (value_font, value_color)): (&str, (FontId, Color32)),
+) {
+    const LINE: f32 = 20.0;
+    let painter = ui.painter().clone();
+    let value_galley = painter.layout_no_wrap(value.to_owned(), value_font, value_color);
+    let whole = ui.available_width();
+    let room = (whole - value_galley.size().x - 8.0).max(1.0);
+    let galley = painter.layout(name.to_owned(), font, color, room);
+    let first = galley.rows.first().map_or(0.0, |row| row.height());
+    let height = LINE + galley.size().y - first;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(whole, height), Sense::hover());
+    say(&response, [name, value].join(" ").trim_end());
+    let at = |left: f32, height: f32| egui::pos2(left, rect.top() + (LINE - height) / 2.0);
+    let size = value_galley.size();
+    painter.galley(at(rect.right() - size.x, size.y), value_galley, value_color);
+    painter.galley(at(rect.left(), first), galley, color);
+}
+
 /// One window: what is left in words and as a bar, and when it begins anew.
 fn show_window(ui: &mut Ui, usage: &ProviderUsage, window: &UsageWindow, now: u64) {
     let quiet = (kit::font(12.5), theme::TEXT_SECONDARY);
@@ -243,7 +270,7 @@ fn show_window(ui: &mut Ui, usage: &ProviderUsage, window: &UsageWindow, now: u6
         value.as_str(),
         (kit::bold(12.5), left.map_or(quiet.1, tone)),
     );
-    show_pair(ui, 20.0, 0.0, (&window.label, quiet), value);
+    show_named(ui, (&window.label, quiet), value);
     if let Some(share) = left {
         let size = egui::vec2(ui.available_width(), 14.0);
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
@@ -281,13 +308,7 @@ fn details(ui: &mut Ui, usage: &ProviderUsage, away: bool) {
     let quiet = (kit::font(12.5), theme::TEXT_SECONDARY);
     let title = (kit::bold(13.5), theme::TEXT_PRIMARY);
     let plan = usage.plan.as_deref().unwrap_or_default();
-    show_pair(
-        ui,
-        20.0,
-        0.0,
-        (&usage.provider, title),
-        (plan, quiet.clone()),
-    );
+    show_named(ui, (&usage.provider, title), (plan, quiet.clone()));
 
     let now = SystemTime::UNIX_EPOCH
         .elapsed()
@@ -307,7 +328,7 @@ fn details(ui: &mut Ui, usage: &ProviderUsage, away: bool) {
         ui.ctx().request_repaint_after(Duration::from_secs(next));
     }
 
-    for (at, window) in usage.windows.iter().enumerate() {
+    for (at, window) in by_length(usage).into_iter().enumerate() {
         ui.add_space(if at == 0 { 8.0 } else { 10.0 });
         show_window(ui, usage, window, now);
     }
@@ -406,6 +427,41 @@ mod tests {
         usage.billing = Some(UsageBilling::Api);
         assert!(picked(&usage).is_empty());
         assert!(available(&usage));
+    }
+
+    #[test]
+    fn little_that_is_left_has_a_color_of_its_own() {
+        for (percent, color, bar) in [
+            (100.0, theme::TEXT_PRIMARY, theme::ACCENT),
+            (21.0, theme::TEXT_PRIMARY, theme::ACCENT),
+            (20.0, theme::WARNING, theme::WARNING),
+            (6.0, theme::WARNING, theme::WARNING),
+            (5.0, theme::ERROR, theme::ERROR),
+            (0.0, theme::ERROR, theme::ERROR),
+        ] {
+            assert_eq!(tone(percent / 100.0), color, "{percent}");
+            assert_eq!(filling(percent / 100.0), bar, "{percent}");
+        }
+    }
+
+    #[test]
+    fn a_long_name_takes_more_lines_and_stays_whole() {
+        let ctx = egui::Context::default();
+        let height = |name: &str| {
+            let mut height = 0.0;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(272.0);
+                let look = (FontId::proportional(12.5), theme::TEXT_SECONDARY);
+                let before = ui.cursor().top();
+                ui.spacing_mut().item_spacing.y = 0.0;
+                show_named(ui, (name, look.clone()), ("100% remaining", look));
+                height = ui.cursor().top() - before;
+            });
+            output.textures_delta.clear();
+            height
+        };
+        assert_eq!(height("Weekly"), 20.0);
+        assert!(height(&format!("{} \u{b7} Weekly", "model-".repeat(12))) > 40.0);
     }
 
     #[test]
