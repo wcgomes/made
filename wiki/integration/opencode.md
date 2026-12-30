@@ -57,6 +57,8 @@ OpenCode v2.1.4 did not load a bare `.ts` path in the Phase 0 probe; it loaded t
 
 The managed service reads its configuration (`OPENCODE_CONFIG_CONTENT` included) and its skill folders only when it starts, usually before Made does, so what a later launch sets there has no effect. So the browser skill does not go through it: the plugin attaches an instruction entry to each conversation on screen (`createBrowserNote` in [`integration.ts`](../../plugins/opencode-made/src/integration.ts)), which a running service takes at once. The entry is stored with the conversation and stays after Made is closed; subagent sessions do not inherit it: they know of the browser only when their parent tells them, as it did in the one session tried.
 
+The quota of OpenCode Go has two sources for the same reason ([`usage.rs`](../../crates/made-chat/src/opencode/usage.rs)). When an OpenCode account pays (the provider's `integrationID` is `opencode`), the service tells it at `/api/experimental/usage/limits`, whoever started the service. When a Go key pays, it comes from a server plugin that Made injects, so it shows only once Made's own configuration started the service; the plugin gets nothing for an account. A button to restart the service was considered and dropped: it would stop conversations open elsewhere.
+
 Made composes `OPENCODE_CLI_CONFIG_CONTENT` in memory for the launch; it never edits the user's `cli.json`:
 
 1. Read the user's `cli.json` as a read-only base, if present.
