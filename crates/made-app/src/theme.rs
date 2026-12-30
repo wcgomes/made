@@ -1364,8 +1364,10 @@ pub enum IconGlyph {
     Refresh,
     /// Floppy disk outline: save the current document.
     Save,
-    /// Speech bubble: comment on the page.
+    /// Speech bubble: the conversation.
     Comment,
+    /// Speech bubble with a pencil: mark what is wrong on the page.
+    Annotate,
     /// Two speech bubbles: the chat of an agent tab.
     Chat,
     /// Two overlapping rounded sheets: copy text to the clipboard.
@@ -2622,6 +2624,35 @@ fn paint_icon_with(
                 ],
                 stroke,
             ));
+        }
+        IconGlyph::Annotate => {
+            // The pencil enters at the corner that the bubble leaves open.
+            line(vec![
+                point(0.75, -5.0),
+                point(-6.0, -5.0),
+                point(-6.0, 3.0),
+                point(-3.75, 3.0),
+                point(-3.75, 5.75),
+                point(-1.0, 3.0),
+                point(5.5, 3.0),
+                point(5.5, 0.5),
+            ]);
+            // Along its axis from the tip, and across it.
+            let pencil = [
+                (0.0, 0.0),
+                (2.6, -1.45),
+                (9.0, -1.45),
+                (9.0, 1.45),
+                (2.6, 1.45),
+            ];
+            let turn = std::f32::consts::FRAC_1_SQRT_2;
+            let pencil = pencil.map(|(along, across)| {
+                point(
+                    -0.75 + turn * (along + across),
+                    0.5 + turn * (across - along),
+                )
+            });
+            painter.add(egui::Shape::closed_line(pencil.to_vec(), stroke));
         }
         IconGlyph::Chat => {
             // The front one covers a corner of the one behind.

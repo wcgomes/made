@@ -514,7 +514,7 @@ impl Workbench {
         let commenting = theme::icon_action_enabled(
             &mut right,
             self.browser_id("comment"),
-            theme::IconGlyph::Comment,
+            theme::IconGlyph::Annotate,
             "Comment on this page",
             false,
             24.0,
