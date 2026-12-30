@@ -7713,7 +7713,7 @@ impl Workbench {
                             if capabilities.outside_read {
                                 remote
                                     .workspace
-                                    .add_read_roots(capabilities.tui_roots.clone());
+                                    .set_tui_roots(capabilities.tui_roots.clone());
                             }
                             remote.start_shell = Some(capabilities.start_shell);
                             if self.terminal_target.agent().is_some() {
@@ -12764,6 +12764,21 @@ mod tests {
         assert!(bench.notice().unwrap().contains("declined"));
         let explorer = bench.explorer.as_ref().unwrap();
         assert_ne!(explorer.preview_path(), Some(private.as_path()));
+
+        // A refusal above the folder of an agent leaves that one.
+        let home = std::fs::canonicalize(host_platform().home_dir().unwrap()).unwrap();
+        let (note, plan) = (home.join("note.txt"), home.join(".claude/plans/a.txt"));
+        std::fs::create_dir_all(plan.parent().unwrap()).unwrap();
+        for file in [&note, &plan] {
+            std::fs::write(file, "text\n").unwrap();
+        }
+        bench.open_local_named_file(note.clone(), None, None);
+        bench.answer_outside_prompt(false);
+        bench.open_local_named_file(plan.clone(), None, None);
+        let explorer = bench.explorer.as_ref().unwrap();
+        assert_eq!(explorer.preview_path(), Some(plan.as_path()));
+        let declined = |path: &Path| crate::outside::declined_local(&bench.modes.shared, path);
+        assert!(declined(&note) && !declined(&plan));
     }
 
     /// A refused folder below an allowed one: neither a link nor an image of a

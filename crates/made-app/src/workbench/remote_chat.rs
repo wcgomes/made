@@ -81,6 +81,8 @@ struct ServerReads {
     root: RemotePath,
     /// The server's TUI roots and the folders allowed for this session.
     read_roots: Vec<RemotePath>,
+    /// Those of the server's TUIs alone.
+    tui_roots: Vec<RemotePath>,
     /// That of the session, while another worktree is viewed.
     session: Option<RemotePath>,
     /// What the user answered about folders outside.
@@ -108,7 +110,7 @@ impl ServerFiles {
         }
         let own = |session: &RemotePath| path.is_within(session);
         let declined = !state.session.as_ref().is_some_and(own)
-            && crate::outside::declined_remote(&state.answers, path);
+            && crate::outside::declined_remote(&state.answers, &state.tui_roots, path);
         if !state.outside_read || declined {
             return None;
         }
@@ -728,6 +730,7 @@ impl Workbench {
         let reads = ServerReads {
             root: remote.workspace.root().clone(),
             read_roots: remote.workspace.read_roots(),
+            tui_roots: remote.workspace.tui_roots().to_vec(),
             session: remote.workspace.session_beside().cloned(),
             answers: self.modes.shared.clone(),
             outside_read: remote.workspace.outside_read(),

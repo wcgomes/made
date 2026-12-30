@@ -2778,8 +2778,7 @@ impl Workbench {
             return self.perform_local_open(canonical, line, anchor);
         };
         // A refusal holds, also below a folder that was allowed later.
-        let answer = self.modes.shared.outside_local(&folder);
-        if answer == Some(false) {
+        if crate::outside::declined_local(&self.modes.shared, &canonical) {
             return self
                 .set_notice("Opening files from this folder was declined for this session.");
         }
@@ -2787,7 +2786,7 @@ impl Workbench {
             return self.perform_local_open(canonical, line, anchor);
         }
         let known = crate::outside::under_any(&canonical, &crate::outside::local_tui_roots());
-        if known || answer == Some(true) {
+        if known || self.modes.shared.outside_local(&folder) == Some(true) {
             self.grant_local_read(&folder);
             return self.perform_local_open(canonical, line, anchor);
         }

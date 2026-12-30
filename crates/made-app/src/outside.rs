@@ -36,15 +36,24 @@ pub(crate) fn canonical_folder(path: &Path) -> Option<PathBuf> {
 }
 
 /// Whether the user declined the folder of an existing local file. That holds
-/// for every way to the file, also below a folder that was allowed later.
+/// for every way to the file, also below a folder that was allowed later. The
+/// folders of the agents are not asked about: a refusal above them leaves them.
 pub(crate) fn declined_local(answers: &TabModes, path: &Path) -> bool {
-    canonical_folder(path).is_some_and(|folder| answers.outside_local(&folder) == Some(false))
+    canonical_folder(path).is_some_and(|folder| {
+        answers.outside_local(&folder) == Some(false) && !under_any(&folder, &local_tui_roots())
+    })
 }
 
-/// The same for a file of the server of `answers`.
-pub(crate) fn declined_remote(answers: &TabModes, path: &RemotePath) -> bool {
-    remote_parent(path)
-        .is_some_and(|folder| answers.outside_remote(folder.as_bytes()) == Some(false))
+/// The same for a file of the server of `answers`, whose agents have
+/// `tui_roots`.
+pub(crate) fn declined_remote(
+    answers: &TabModes,
+    tui_roots: &[RemotePath],
+    path: &RemotePath,
+) -> bool {
+    !tui_roots.iter().any(|root| path.is_within(root))
+        && remote_parent(path)
+            .is_some_and(|folder| answers.outside_remote(folder.as_bytes()) == Some(false))
 }
 
 /// What the user is answering about an outside-workspace path.

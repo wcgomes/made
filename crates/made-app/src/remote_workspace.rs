@@ -911,6 +911,8 @@ pub struct RemoteWorkspace {
     read_roots: Vec<RemotePath>,
     /// What the user answered about folders outside, shared by all tabs.
     outside_answers: TabModes,
+    /// The folders of the server's agent TUIs, which need no answer.
+    tui_roots: Vec<RemotePath>,
     /// The launch folder was gone when the tab opened.
     launch_missing: bool,
     /// Where the program was started instead. Being there is not a navigation:
@@ -1205,6 +1207,7 @@ impl RemoteWorkspace {
             shell: None,
             read_roots: Vec::new(),
             outside_answers: TabModes::default(),
+            tui_roots: Vec::new(),
             launch_missing: false,
             stand_in: None,
             selection: None,
@@ -1584,6 +1587,17 @@ impl RemoteWorkspace {
         }
     }
 
+    /// Allow the folders of the server's agent TUIs, whatever the user answers
+    /// about the folders above them.
+    pub(crate) fn set_tui_roots(&mut self, roots: Vec<RemotePath>) {
+        self.add_read_roots(roots.iter().cloned());
+        self.tui_roots = roots;
+    }
+
+    pub(crate) fn tui_roots(&self) -> &[RemotePath] {
+        &self.tui_roots
+    }
+
     /// The read-only outside roots currently allowed for this tab.
     pub fn read_roots(&self) -> Vec<RemotePath> {
         self.allowed_roots().cloned().collect()
@@ -1611,7 +1625,7 @@ impl RemoteWorkspace {
             && !self
                 .session_beside()
                 .is_some_and(|session| path.is_within(session))
-            && crate::outside::declined_remote(&self.outside_answers, path)
+            && crate::outside::declined_remote(&self.outside_answers, &self.tui_roots, path)
     }
 
     /// Whether the helper can read outside the root with an explicit grant.
@@ -9400,12 +9414,17 @@ branch refs/heads/foo
         answers.remember_outside_remote(b"/shared", true);
         // The workspace itself is not asked about.
         answers.remember_outside_remote(b"/srv", false);
+        // Nor are the folders of the agents, below one that was declined.
+        ws.set_tui_roots(vec![path("/home/me/.claude")]);
+        answers.remember_outside_remote(b"/home/me", false);
         for (document, target, sent) in [
             ("/shared/guide.md", "p.png", true),
             ("/shared/guide.md", "private/p.png", false),
             ("/shared/guide.md", "sub/../private/deep/p.png", false),
             ("/srv/made/a.md", "../../shared/private/p.png", false),
             ("/srv/made/a.md", "p.png", true),
+            ("/home/me/.claude/plans/a.md", "p.png", true),
+            ("/home/me/.claude/plans/a.md", "../../p.png", false),
         ] {
             let asked = ws.read_document_image(path(document), link(target), None);
             assert_eq!(asked.is_ok(), sent, "{document} {target}");

@@ -1061,7 +1061,10 @@ fn links_and_images_of_the_server_follow_the_answers_of_the_user() {
     std::fs::create_dir_all(base.join("n/private")).unwrap();
     std::fs::create_dir_all(base.join("m")).unwrap();
     std::fs::write(base.join("secret.md"), "secret\n").unwrap();
-    std::os::unix::fs::symlink(base.join("secret.md"), base.join("n/escape.md")).unwrap();
+    let mut link = std::process::Command::new("ln");
+    link.arg("-s")
+        .args([base.join("secret.md"), base.join("n/escape.md")]);
+    assert!(link.status().unwrap().success());
     let [guide, private, other] = ["n/guide.md", "n/private/c.png", "m/other.md"].map(|name| {
         let file = base.join(name);
         std::fs::write(&file, "# Text\n").unwrap();
