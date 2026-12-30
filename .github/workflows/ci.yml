@@ -249,6 +249,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: workspace
+          # A new lint or version drift must not leave every pull request cold.
+          cache-on-failure: true
 
       - name: Build the workspace and the tests
         shell: bash
@@ -260,3 +262,8 @@ jobs:
       - name: Run clippy
         if: runner.os == 'Linux'
         run: cargo clippy --workspace --all-targets --locked --target "$TARGET" -- -D warnings
+
+      # REL-02: also on main.
+      - name: Check that every version site agrees
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: python3 .github/scripts/check-versions.py

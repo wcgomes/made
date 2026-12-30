@@ -51,7 +51,6 @@ jobs:
           cargo test -p made-app --lib --locked --target "$TARGET" --no-run
 
       - name: Stage the browser, the desktop tool and the plugin packages
-        id: stage
         shell: bash
         run: CARGO_TARGET_DIR="$PWD/target/$TARGET" bash scripts/stage-browser.sh debug
 

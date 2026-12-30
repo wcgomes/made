@@ -74,7 +74,6 @@ jobs:
           cargo test -p made-app --lib --locked --target "$TARGET" --no-run
 
       - name: Stage the browser, the desktop tool and the plugin packages
-        id: stage
         shell: bash
         run: CARGO_TARGET_DIR="$PWD/target/$TARGET" bash scripts/stage-browser.sh debug
 
@@ -154,8 +153,8 @@ jobs:
           cat > "$RUNNER_TEMP/live.sh" <<'SCRIPT'
           set -euo pipefail
           mkdir -p logs
-          cargo test -p made-app --lib --locked --target "$TARGET" -- --ignored --test-threads=1 --nocapture "$@" 2>&1 | tee logs/live-desktop.log
-          grep -q "test result: ok\. $# passed" logs/live-desktop.log
+          cargo test -p made-app --lib --locked --target "$TARGET" -- --ignored --test-threads=1 --nocapture "$@" 2>&1 | tee logs/live-desktop-$1.log
+          grep -q "test result: ok\. $# passed" "logs/live-desktop-$1.log"
           if [ -e "$HOME/.agent-desktop" ]; then
             echo "the tool used its default folder" >&2
             exit 1
