@@ -695,6 +695,38 @@ impl WorktreeSectionItem {
     pub fn matches_path(&self, candidate: &Path) -> bool {
         same_worktree_path(&self.path, candidate)
     }
+
+    /// Put the branch or detached commit of this item into `meta`.
+    pub(crate) fn update_head(&self, meta: &mut WorktreeMetadata) {
+        if self.head.is_none() {
+            return;
+        }
+        meta.detached = self.detached;
+        if self.detached {
+            meta.branch = None;
+            meta.commit_abbrev = self.head.clone();
+        } else if meta.branch != self.head {
+            // The list names no commit for a branch.
+            meta.branch = self.head.clone();
+            meta.commit_abbrev = None;
+        }
+    }
+}
+
+/// Keep showing the counts of `previous` in a list whose own are still being
+/// read, so they do not vanish on every refresh.
+pub(crate) fn keep_known_counts(
+    worktrees: &mut [WorktreeSectionItem],
+    previous: &[WorktreeSectionItem],
+) {
+    for item in worktrees {
+        if item.missing || item.counts != CountsState::Pending {
+            continue;
+        }
+        if let Some(known) = previous.iter().find(|known| known.matches_path(&item.path)) {
+            item.counts = known.counts;
+        }
+    }
 }
 
 /// Display folder name for a worktree path.

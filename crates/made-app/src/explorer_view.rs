@@ -1406,6 +1406,8 @@ pub struct ExplorerPane {
     native_backdrop_applied: bool,
     source_control_open: bool,
     source_control_opened: bool,
+    /// The git view returns once this root is known to be a git worktree.
+    source_control_pending: bool,
     fs_activity: bool,
     git_header: GitHeader,
     git_status: Option<GitStatusSnapshot>,
@@ -1544,6 +1546,7 @@ impl ExplorerPane {
             native_backdrop_applied: false,
             source_control_open: false,
             source_control_opened: false,
+            source_control_pending: false,
             fs_activity: false,
             git_header: GitHeader::default(),
             git_status: None,
@@ -3222,6 +3225,7 @@ impl ExplorerPane {
         };
         self.reveal_requested = true;
         self.source_control_open = false;
+        self.source_control_pending = false;
         self.branches.close();
         let mut chain = Vec::new();
         let mut current = folder.parent();
@@ -3821,6 +3825,9 @@ impl ExplorerPane {
             self.source_control_open = false;
             self.branches.close();
             self.discards.cancel();
+        } else if std::mem::take(&mut self.source_control_pending) {
+            self.source_control_open = true;
+            self.source_control_opened = true;
         }
         self.git_header = chrome.header;
         self.git_status = chrome.status;
@@ -4055,6 +4062,16 @@ impl ExplorerPane {
     /// The ids of the sync controls.
     pub fn sync_ids(&self) -> SyncIds {
         SyncIds::new(self.ui_scope)
+    }
+
+    /// Whether the git view shows, or returns when the repository is read.
+    pub(crate) fn wants_source_control(&self) -> bool {
+        self.source_control_open || self.source_control_pending
+    }
+
+    /// Show the git view as soon as the root is known to be a git worktree.
+    pub(crate) fn restore_source_control(&mut self) {
+        self.source_control_pending = true;
     }
 
     /// Take the "user just opened source control" edge so the workbench can refresh.

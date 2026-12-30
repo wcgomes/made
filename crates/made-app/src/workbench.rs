@@ -63,10 +63,11 @@ use crate::tui::{ResumeSession, TerminalTarget};
 use crate::wake::AppWake;
 use crate::workspace::{fallback_terminal_cwd, LaunchPlan, WorkspaceError};
 use crate::worktree::{
-    find_containing_worktree, worktree_contains_path, worktree_folder_name, BranchOps, DiscardKind,
-    DiscardOps, DiscardQuestion, DiscardReply, ExplorerWorktreeReads, ExplorerWorktreeUpdate,
-    GitDiffReads, GitGate, GitHistoryReads, GitRunner, GitStatusRead, GitStatusSnapshot,
-    MetadataStatus, SyncInfo, WorktreeMetadata, WorktreeSectionItem, DISCARD_PENDING_AFTER,
+    find_containing_worktree, keep_known_counts, worktree_contains_path, worktree_folder_name,
+    BranchOps, DiscardKind, DiscardOps, DiscardQuestion, DiscardReply, ExplorerWorktreeReads,
+    ExplorerWorktreeUpdate, GitDiffReads, GitGate, GitHistoryReads, GitRunner, GitStatusRead,
+    GitStatusSnapshot, MetadataStatus, SyncInfo, WorktreeMetadata, WorktreeSectionItem,
+    DISCARD_PENDING_AFTER,
 };
 use crate::worktree_section::PeekInfo;
 use crate::{APP_NAME, APP_VERSION};
@@ -2768,7 +2769,13 @@ impl Workbench {
         let Some(session) = self.session_root().map(Path::to_path_buf) else {
             return;
         };
-        if worktree_contains_path(&worktree_path, &session) {
+        // Worktrees nest (`.claude/worktrees/<name>`): only the innermost one
+        // that holds the session is the session's.
+        let is_session = match find_containing_worktree(&self.explorer_worktree_items, &session) {
+            Some(index) => self.explorer_worktree_items[index].matches_path(&worktree_path),
+            None => worktree_contains_path(&worktree_path, &session),
+        };
+        if is_session {
             if self.peek_root.is_some() {
                 self.return_to_session_worktree();
             }
@@ -2899,25 +2906,44 @@ impl Workbench {
         })
     }
 
+    /// While another worktree is viewed, only the list tells which branch the
+    /// session's own has now.
+    fn refresh_session_head(&mut self) {
+        let Some(item) = self
+            .session_root()
+            .and_then(|session| find_containing_worktree(&self.explorer_worktree_items, session))
+            .map(|index| &self.explorer_worktree_items[index])
+        else {
+            return;
+        };
+        let Some(meta) = self.session_worktree_metadata.as_mut() else {
+            return;
+        };
+        item.update_head(meta);
+    }
+
     fn sync_worktree_ui_state(&mut self) {
         let session = self.session_root().map(Path::to_path_buf);
         let viewed = self.explorer_root().map(Path::to_path_buf);
         let peek_info = self.build_peek_info();
         let mut hints = std::collections::HashMap::new();
         if let Some(viewed_root) = viewed.as_deref() {
-            for item in &self.explorer_worktree_items {
+            let items = &self.explorer_worktree_items;
+            let viewed_index = find_containing_worktree(items, viewed_root);
+            let session_index = session
+                .as_deref()
+                .and_then(|session_root| find_containing_worktree(items, session_root));
+            for (index, item) in items.iter().enumerate() {
                 if item.missing || item.detached {
                     continue;
                 }
                 let Some(branch) = item.head.as_deref() else {
                     continue;
                 };
-                if worktree_contains_path(&item.path, viewed_root) {
+                if viewed_index == Some(index) {
                     continue;
                 }
-                let is_session = session
-                    .as_deref()
-                    .is_some_and(|session_root| worktree_contains_path(&item.path, session_root));
+                let is_session = session_index == Some(index);
                 hints.insert(
                     branch.to_owned(),
                     BranchWorktreeHint {
@@ -5138,7 +5164,8 @@ impl Workbench {
         let was_branch_writing = self.remote_worktrees_was_branch_writing;
         let was_git_root_known = self.remote_worktrees_was_git_root_known;
 
-        self.remote_worktrees_was_visible = self.visible;
+        let visible = self.visible && self.explorer_visible;
+        self.remote_worktrees_was_visible = visible;
         self.remote_worktrees_was_git_open = git_open;
         self.remote_worktrees_was_section_open = section_open;
         self.remote_worktrees_was_branch_open = branch_open;
@@ -5148,9 +5175,9 @@ impl Workbench {
         self.remote_worktrees_was_git_root_known = git_root_known;
 
         let window_focused = ctx.input(|input| input.viewport().focused != Some(false));
-        let active_focused = self.visible && window_focused;
+        let active_focused = visible && window_focused;
         if !active_focused {
-            if !was_visible && self.visible {
+            if !was_visible && visible {
                 self.remote_worktrees_due = true;
             }
             return false;
@@ -9980,19 +10007,10 @@ impl Workbench {
             SessionFollowUpdate::ActiveDirectoryUnavailable {
                 session_id, detail, ..
             } => {
-                let was_peeking = self.peek_root.take().is_some();
-                self.tracked_session_root = Some(outcome.root.clone());
-                self.last_session_generation = outcome.generation;
-                if outcome.generation > self.viewed_generation {
-                    self.viewed_generation = outcome.generation;
-                } else if was_peeking {
-                    self.viewed_generation = self.viewed_generation.next();
-                }
-                self.integration
-                    .note_active_directory_unavailable(session_id.clone(), detail.clone());
-                self.present_unavailable_root(
+                self.note_session_folder_unavailable(
+                    session_id.to_string(),
                     outcome.root.clone(),
-                    self.viewed_generation,
+                    outcome.generation,
                     detail.clone(),
                 );
                 self.diag.log_mut().push(
@@ -10015,6 +10033,45 @@ impl Workbench {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// The folder of the active session cannot be used; `root` is the last one
+    /// that could.
+    fn note_session_folder_unavailable(
+        &mut self,
+        session_id: String,
+        root: PathBuf,
+        generation: RootGeneration,
+        detail: String,
+    ) {
+        self.integration
+            .note_active_directory_unavailable(session_id, detail.clone());
+        let same_root = self
+            .tracked_session_root
+            .as_deref()
+            .is_some_and(|prev| same_worktree_path(prev, &root));
+        if self.peek_root.is_some() && same_root {
+            // The session stayed where it was: the user keeps viewing
+            // the other worktree, and returning marks the root.
+            self.last_session_generation = generation;
+        } else {
+            let was_peeking = self.peek_root.take().is_some();
+            let advanced = generation != self.last_session_generation;
+            self.tracked_session_root = Some(root.clone());
+            self.last_session_generation = generation;
+            if generation > self.viewed_generation {
+                self.viewed_generation = generation;
+            } else if was_peeking || advanced {
+                self.viewed_generation = self.viewed_generation.next();
+            }
+            self.present_unavailable_root(
+                root.clone(),
+                self.viewed_generation,
+                detail.clone(),
+                was_peeking,
+            );
+            self.sync_worktree_ui_state();
         }
     }
 
@@ -10107,12 +10164,14 @@ impl Workbench {
     /// root so tree, watcher, and preview work started for the previous root
     /// identity cannot be applied. The preview surface and its pending reads
     /// are closed before the rebuild. If the last usable root itself no longer
-    /// exists, the retained pane is kept and marked unavailable.
+    /// exists, the retained pane is kept and marked unavailable, unless it
+    /// shows the worktree of a peek that ended (`was_peeking`).
     fn present_unavailable_root(
         &mut self,
         root: PathBuf,
         generation: RootGeneration,
         detail: String,
+        was_peeking: bool,
     ) {
         // This covers both the rebuilt-tree and `keep_cached_tree` branches,
         // including the case where the last usable root itself was deleted.
@@ -10122,7 +10181,7 @@ impl Workbench {
             .explorer
             .as_ref()
             .is_none_or(|explorer| explorer.generation() != generation);
-        let keep_cached_tree = self.explorer.is_some() && !usable_directory(&root);
+        let keep_cached_tree = self.explorer.is_some() && !was_peeking && !usable_directory(&root);
         if needs_rebuild && !keep_cached_tree {
             let retained = self
                 .explorer
@@ -10230,10 +10289,14 @@ impl Workbench {
         };
         let history = explorer.detach_history();
         let worktrees = explorer.detach_worktree_section();
+        let git_view = explorer.wants_source_control();
         *explorer = local_explorer(&root, generation, wake);
         explorer.adopt_history(history);
         explorer.adopt_worktree_section(worktrees);
         if origin == RootSwitchOrigin::WorktreePeek {
+            if git_view {
+                explorer.restore_source_control();
+            }
             if !self.explorer_worktree_items.is_empty() {
                 explorer
                     .worktree_section_mut()
@@ -10648,7 +10711,14 @@ impl Workbench {
             ),
             None => (false, None, None),
         };
-        if return_clicked {
+        let navigates = return_clicked || pick.is_some() || branch_jump.is_some();
+        if navigates && self.branch_ops.is_writing() {
+            // The answer of the running write belongs to this pane.
+            if let Some(explorer) = self.explorer.as_mut() {
+                explorer.set_worktree_notice(Some(BRANCH_WRITE_RUNS.to_owned()));
+            }
+            active = true;
+        } else if return_clicked {
             self.return_to_session_worktree();
             active = true;
         } else if let Some(pick) = pick {
@@ -10682,7 +10752,8 @@ impl Workbench {
         for update in self.explorer_worktrees.poll_at(gate, now) {
             active = true;
             match update {
-                ExplorerWorktreeUpdate::List { worktrees, .. } => {
+                ExplorerWorktreeUpdate::List { mut worktrees, .. } => {
+                    keep_known_counts(&mut worktrees, &self.explorer_worktree_items);
                     self.explorer_worktree_items = worktrees.clone();
                     if let Some(explorer) = self.explorer.as_mut() {
                         explorer.worktree_section_mut().set_items(worktrees);
@@ -10696,6 +10767,7 @@ impl Workbench {
                         if !still_present {
                             removed_peek = Some(worktree_folder_name(peek));
                         }
+                        self.refresh_session_head();
                     }
                 }
                 ExplorerWorktreeUpdate::Counts { path, counts, .. } => {
@@ -10732,17 +10804,18 @@ impl Workbench {
         let was_branch_open = self.explorer_worktrees_was_branch_open;
         let last_status_serial = self.explorer_worktrees_last_status_serial;
 
-        self.explorer_worktrees_was_visible = self.visible;
+        let visible = self.visible && self.explorer_visible;
+        self.explorer_worktrees_was_visible = visible;
         self.explorer_worktrees_was_git_open = git_open;
         self.explorer_worktrees_was_section_open = section_open;
         self.explorer_worktrees_was_branch_open = branch_open;
         self.explorer_worktrees_last_status_serial = self.git_status.serial;
 
         let window_focused = ctx.input(|input| input.viewport().focused != Some(false));
-        let active_focused = self.visible && window_focused;
+        let active_focused = visible && window_focused;
         if !active_focused {
             self.explorer_worktrees.watch(None);
-            if !was_visible && self.visible {
+            if !was_visible && visible {
                 self.explorer_worktrees_due = true;
             }
             return active;
@@ -11969,6 +12042,10 @@ fn diagnostics_log_path(paths: Option<&AppPaths>) -> Option<PathBuf> {
 /// An explorer for a local root. Its permanent deletes ask git, with the
 /// hardened read-only reads, whether everything they would remove can be
 /// restored; a remote explorer is not an [`ExplorerPane`] and installs none.
+/// Says why another worktree is not shown yet.
+const BRANCH_WRITE_RUNS: &str =
+    "A branch change is still running. Choose the worktree again when it ends.";
+
 fn local_explorer(root: &Path, generation: RootGeneration, wake: AppWake) -> ExplorerPane {
     let mut explorer = ExplorerPane::with_wake(root, generation, wake);
     let runner = GitRunner::from_env();
@@ -32182,6 +32259,7 @@ mod tests {
             explorer.set_session_root(Some(root.to_path_buf()));
             wb.explorer = Some(explorer);
             wb.visible = true;
+            wb.explorer_visible = true;
             // Drive initial worktree metadata synchronously so tests don't race the worker.
             let meta = crate::worktree::read_metadata(root);
             wb.worktree.metadata = Some(meta.clone());
@@ -32379,6 +32457,170 @@ mod tests {
             assert!(wb2.explorer.as_ref().unwrap().root_unavailable().is_some());
         }
 
+        fn wait_for_worktrees(wb: &mut Workbench, count: usize) {
+            let ctx = egui::Context::default();
+            wb.explorer_worktrees_due = true;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while wb.explorer_worktree_items.len() < count
+                || wb.explorer_worktree_items.iter().any(|item| {
+                    !item.missing && item.counts == crate::open_workspace::CountsState::Pending
+                })
+            {
+                assert!(Instant::now() < deadline, "the worktrees were not read");
+                wb.pump_explorer_worktrees(&ctx, Instant::now());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        #[test]
+        fn a_nested_worktree_and_the_one_around_it_are_told_apart() {
+            if crate::isolated_home::isolated(
+                "workbench::tests::local_git_header_sync::a_nested_worktree_and_the_one_around_it_are_told_apart",
+            ) {
+                return;
+            }
+            let (_tmp, main_dir, _sub_dir, _sibling_dir) = init_two_worktree_repo();
+            let nested = main_dir.join(".claude").join("worktrees").join("foo");
+            run_git_ok(
+                &main_dir,
+                &["worktree", "add", "-b", "foo", nested.to_str().unwrap()],
+            );
+
+            // The session is in the nested one: the outer one is another.
+            let mut wb = local_test_workbench(&nested);
+            wait_for_worktrees(&mut wb, 3);
+            wb.peek_worktree(main_dir.clone());
+            assert_eq!(wb.peek_root(), Some(main_dir.as_path()));
+            wb.peek_worktree(nested.clone());
+            assert!(wb.peek_root().is_none(), "its own worktree is the session");
+
+            // The session is in the outer one, the nested one is viewed: the
+            // branch of the outer one leads back to the session.
+            let mut wb = local_test_workbench(&main_dir);
+            wait_for_worktrees(&mut wb, 3);
+            wb.peek_worktree(nested.clone());
+            assert_eq!(wb.peek_root(), Some(nested.as_path()));
+            let hints = wb
+                .explorer
+                .as_ref()
+                .unwrap()
+                .branch_switcher()
+                .worktree_hints();
+            assert!(hints["main"].is_session);
+            assert!(
+                !hints.contains_key("foo"),
+                "the viewed worktree has no hint"
+            );
+            wb.peek_worktree(main_dir);
+            assert!(wb.peek_root().is_none());
+        }
+
+        #[test]
+        fn known_change_counts_stay_while_the_list_is_read_again() {
+            if crate::isolated_home::isolated(
+                "workbench::tests::local_git_header_sync::known_change_counts_stay_while_the_list_is_read_again",
+            ) {
+                return;
+            }
+            let (_tmp, main_dir, _sub_dir, _sibling_dir) = init_two_worktree_repo();
+            let mut wb = local_test_workbench(&main_dir);
+            wait_for_worktrees(&mut wb, 2);
+            let ctx = egui::Context::default();
+            wb.explorer_worktrees_due = true;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                wb.pump_explorer_worktrees(&ctx, Instant::now());
+                assert!(
+                    wb.explorer_worktree_items
+                        .iter()
+                        .all(|item| item.counts != crate::open_workspace::CountsState::Pending),
+                    "a count vanished during the refresh"
+                );
+                if !wb.explorer_worktrees.is_in_flight() {
+                    break;
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        #[test]
+        fn a_peek_from_the_git_view_stays_in_the_git_view() {
+            if crate::isolated_home::isolated(
+                "workbench::tests::local_git_header_sync::a_peek_from_the_git_view_stays_in_the_git_view",
+            ) {
+                return;
+            }
+            let (_tmp, main_dir, _sub_dir, sibling_dir) = init_two_worktree_repo();
+            let mut wb = local_test_workbench(&main_dir);
+            let chrome = |known: bool| crate::explorer_view::ExplorerGitChrome {
+                header: crate::explorer_view::GitHeader {
+                    show_icon: known,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let explorer = wb.explorer.as_mut().unwrap();
+            explorer.apply_git_chrome(chrome(true));
+            explorer.restore_source_control();
+            explorer.apply_git_chrome(chrome(true));
+            assert!(explorer.source_control_open());
+
+            wb.peek_worktree(sibling_dir);
+            for back in [false, true] {
+                if back {
+                    wb.return_to_session_worktree();
+                }
+                let explorer = wb.explorer.as_mut().unwrap();
+                explorer.apply_git_chrome(chrome(false));
+                assert!(!explorer.source_control_open(), "nothing is known yet");
+                explorer.apply_git_chrome(chrome(true));
+                assert!(explorer.source_control_open());
+            }
+        }
+
+        #[test]
+        fn a_peek_outlives_a_session_folder_that_is_gone() {
+            if crate::isolated_home::isolated(
+                "workbench::tests::local_git_header_sync::a_peek_outlives_a_session_folder_that_is_gone",
+            ) {
+                return;
+            }
+            let (_tmp, main_dir, _sub_dir, sibling_dir) = init_two_worktree_repo();
+            let mut wb = local_test_workbench(&main_dir);
+            wb.peek_worktree(sibling_dir.clone());
+            std::fs::remove_dir_all(&main_dir).unwrap();
+            wb.note_session_folder_unavailable(
+                "ses".to_owned(),
+                main_dir.clone(),
+                wb.last_session_generation,
+                "gone".to_owned(),
+            );
+            assert_eq!(wb.peek_root(), Some(sibling_dir.as_path()));
+            assert!(wb.explorer.as_ref().unwrap().peek_info().is_some());
+            wb.return_to_session_worktree();
+            let explorer = wb.explorer.as_ref().unwrap();
+            assert_eq!(explorer.root(), Some(main_dir.as_path()));
+            assert!(explorer.root_unavailable().is_some());
+
+            // Another session's folder ends the peek, and nothing of the
+            // viewed worktree stays behind it.
+            let (_tmp, main_dir, _sub_dir, sibling_dir) = init_two_worktree_repo();
+            let mut wb = local_test_workbench(&main_dir);
+            wb.peek_worktree(sibling_dir);
+            let other = main_dir.join("not-there");
+            wb.note_session_folder_unavailable(
+                "ses".to_owned(),
+                other.clone(),
+                wb.last_session_generation.next(),
+                "gone".to_owned(),
+            );
+            assert!(wb.peek_root().is_none());
+            let explorer = wb.explorer.as_ref().unwrap();
+            assert!(explorer.peek_info().is_none());
+            assert_eq!(explorer.root(), Some(other.as_path()));
+        }
+
         #[test]
         fn hidden_workspace_does_not_poll_worktrees() {
             if crate::isolated_home::isolated(
@@ -32400,6 +32642,15 @@ mod tests {
                 wb.explorer_worktrees_last_refresh.is_none(),
                 "hidden workspace must not schedule worktree refreshes"
             );
+            wb.visible = true;
+            wb.explorer_visible = false;
+            wb.pump_explorer_worktrees(&ctx, now + Duration::from_secs(10));
+            assert!(
+                wb.explorer_worktrees_last_refresh.is_none(),
+                "a hidden explorer must not schedule worktree refreshes"
+            );
+            wb.explorer_visible = true;
+            wb.visible = false;
 
             // Becoming visible triggers an immediate refresh.
             wb.visible = true;

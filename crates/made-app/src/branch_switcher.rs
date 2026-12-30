@@ -392,6 +392,11 @@ impl BranchSwitcher {
         self.notice = None;
     }
 
+    #[cfg(test)]
+    pub(crate) fn worktree_hints(&self) -> &HashMap<String, BranchWorktreeHint> {
+        &self.worktree_hints
+    }
+
     /// Supply non-missing sibling worktrees by local branch name.
     pub fn set_worktree_hints(&mut self, hints: HashMap<String, BranchWorktreeHint>) {
         self.worktree_hints = hints;
