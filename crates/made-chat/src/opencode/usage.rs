@@ -30,41 +30,55 @@ enum Source {
 }
 
 impl Source {
-    /// `None` when requests go to another address, which Go does not pay for.
+    /// `None` when the account does not pay for the requests. Both have only
+    /// what `route` keeps.
     fn of(provider: Option<&Value>, model: Option<&Value>) -> Option<Self> {
         let account = provider.filter(|provider| provider["integrationID"] == "opencode");
         let Some(provider) = account else {
             // The plugin looks at the address itself.
             return Some(Self::Key);
         };
-        let address = |of: &Value| of["settings"]["baseURL"].as_str().map(str::to_owned);
-        [Some(provider), model]
-            .into_iter()
-            .flatten()
-            .filter_map(address)
-            .all(|address| is_host(&address, "opencode.ai"))
-            .then(|| Self::Account(str_of(&provider["headers"], ORG).map(str::to_owned)))
+        // What a model sets goes before what its provider sets.
+        let parts = [model, Some(provider)].into_iter().flatten();
+        if parts.clone().any(|part| part[ELSEWHERE] == true) {
+            return None;
+        }
+        let workspace = parts.filter_map(|part| str_of(part, WORKSPACE)).next();
+        Some(Self::Account(workspace.map(str::to_owned)))
     }
 }
 
-/// The header with the workspace of an account.
-const ORG: &str = "x-opencode-org-id";
+/// Whether the requests go to another address, or with credentials of their
+/// own.
+const ELSEWHERE: &str = "elsewhere";
+/// The workspace that the requests name.
+const WORKSPACE: &str = "workspace";
 
-/// Where the requests of a provider or model go and who pays, without the rest
-/// of its settings, which may hold keys. Empty for others than Go, which has
-/// its identifier under `name`.
+/// Who pays for the requests of a provider or model, without its settings and
+/// headers, which may hold keys. Empty for others than Go, which has its
+/// identifier under `name`.
 pub(super) fn route(of: &Map<String, Value>, name: &str) -> Map<String, Value> {
+    let mut route = Map::new();
     if of.get(name).is_none_or(|id| id != GO) {
-        return Map::new();
+        return route;
     }
-    let part = |part: &str, key: &str| {
-        let value = of.get(part)?.get(key)?.clone();
-        Some((part.to_owned(), json!({ key: value })))
+    let header = |name: &str| {
+        let mut headers = of.get("headers")?.as_object()?.iter();
+        let (_, value) = headers.find(|(key, _)| key.eq_ignore_ascii_case(name))?;
+        Some(value)
     };
-    let payer = of.get_key_value("integrationID");
-    let payer = payer.map(|(key, value)| (key.clone(), value.clone()));
-    let parts = [part("settings", "baseURL"), part("headers", ORG), payer];
-    parts.into_iter().flatten().collect()
+    let address = of.get("settings").and_then(|all| str_of(all, "baseURL"));
+    let elsewhere = address.is_some_and(|address| !is_host(address, "opencode.ai"))
+        || header("authorization").is_some();
+    route.insert(ELSEWHERE.into(), elsewhere.into());
+    let workspace = header("x-opencode-org-id").map(|value| (WORKSPACE, value));
+    let payer = of
+        .get("integrationID")
+        .map(|value| ("integrationID", value));
+    for (key, value) in [workspace, payer].into_iter().flatten() {
+        route.insert(key.into(), value.clone());
+    }
+    route
 }
 
 #[derive(Default)]
@@ -304,42 +318,59 @@ mod tests {
         assert!(account_report(&json!({"data":null}), None).is_none());
     }
 
-    #[test]
-    fn only_the_address_and_the_payer_of_go_are_kept() {
-        let whole = |id: &str| {
-            let whole = json!({
-                "id": id,
-                "integrationID": "opencode",
-                "settings": {"baseURL": "https://opencode.ai/v1", "apiKey": "private-marker"},
-                "headers": {"x-opencode-org-id": "org_1", "authorization": "private-marker"}
-            });
-            route(whole.as_object().unwrap(), "id")
-        };
-        let kept = Value::Object(whole("opencode-go"));
-        assert_eq!(kept["integrationID"], "opencode");
-        assert_eq!(kept["settings"]["baseURL"], "https://opencode.ai/v1");
-        assert_eq!(kept["headers"][ORG], "org_1");
-        assert!(!kept.to_string().contains("private-marker"));
-        assert!(whole("acme").is_empty());
+    fn routed(whole: &Value) -> Value {
+        Value::Object(route(whole.as_object().unwrap(), "id"))
     }
 
     #[test]
-    fn an_account_pays_only_at_the_address_of_opencode() {
-        let provider = |address: &str| {
+    fn only_who_pays_for_go_is_kept() {
+        let whole = |id: &str| {
             json!({
+                "id": id,
                 "integrationID": "opencode",
-                "settings": {"baseURL": address, "transport": "websocket"},
-                "headers": {"x-opencode-org-id": "org_1"}
+                "settings": {
+                    "baseURL": "https://user:private-marker@opencode.ai/v1",
+                    "apiKey": "private-marker"
+                },
+                "headers": {"X-OpenCode-Org-ID": "org_1", "Authorization": "private-marker"}
             })
         };
-        let own = provider("https://opencode.ai/inference/go/openai/v1");
-        let other = provider("https://proxy.invalid/v1");
-        let account = Some(Source::Account(Some("org_1".into())));
-        assert!(Source::of(Some(&own), None) == account);
-        assert!(Source::of(Some(&own), Some(&own)) == account);
-        assert!(Source::of(Some(&own), Some(&other)).is_none());
-        assert!(Source::of(Some(&other), None).is_none());
-        let key = json!({"integrationID": "opencode-go"});
+        assert_eq!(
+            routed(&whole("opencode-go")),
+            json!({"integrationID": "opencode", "workspace": "org_1", "elsewhere": true})
+        );
+        assert_eq!(routed(&whole("acme")), json!({}));
+    }
+
+    #[test]
+    fn an_account_pays_only_for_its_own_requests_to_opencode() {
+        let part = |address: &str, headers: Value| {
+            routed(&json!({
+                "id": GO,
+                "integrationID": "opencode",
+                "settings": {"baseURL": address, "transport": "websocket"},
+                "headers": headers
+            }))
+        };
+        let address = "https://opencode.ai/inference/go/openai/v1";
+        let org = |id: &str| json!({"x-opencode-org-id": id});
+        let account = |id: &str| Some(Source::Account(Some(id.into())));
+        let own = part(address, org("org_1"));
+        let plain = routed(&json!({"id": GO}));
+        assert!(Source::of(Some(&own), None) == account("org_1"));
+        assert!(Source::of(Some(&own), Some(&plain)) == account("org_1"));
+        // The model names another workspace.
+        let model = part(address, org("org_2"));
+        assert!(Source::of(Some(&own), Some(&model)) == account("org_2"));
+
+        let other = part("https://proxy.invalid/v1", org("org_1"));
+        let keyed = part(address, json!({"AUTHORIZATION": "Bearer mine"}));
+        for foreign in [&other, &keyed] {
+            assert!(Source::of(Some(&own), Some(foreign)).is_none());
+            assert!(Source::of(Some(foreign), Some(&plain)).is_none());
+        }
+
+        let key = routed(&json!({"id": GO, "integrationID": "opencode-go"}));
         assert!(Source::of(Some(&key), None) == Some(Source::Key));
         assert!(Source::of(None, None) == Some(Source::Key));
     }
