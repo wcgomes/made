@@ -412,7 +412,6 @@ impl ChatView {
         let below_corner = above.with_min_y((rect.top() + top).min(above.bottom()));
         let items = conversation.items(None);
         let mut back = false;
-        let mut to_steps = None;
         let panel = self.gallery.place(rect, above.bottom(), asked, &cx);
         if let Some(panel) = panel.filter(|_| self.gallery.fills) {
             // It takes the place of all else, which stays as it is.
@@ -467,19 +466,15 @@ impl ChatView {
                         let told = self.rewind.line(conversation).or(note);
                         self.line.show(ui, empty, told, &cx);
                     }
-                    // While the agent works, its step stays in sight.
+                    // While steps are left they stay in sight.
                     let working = *conversation.activity() == Activity::Working;
-                    let away = self.thread.steps_away();
-                    let away = away.filter(|_| working && self.tasks.is_empty());
-                    let now = away.and_then(|index| Now::of(items, index));
+                    let steps = self.thread.steps();
+                    let steps = steps.filter(|_| self.tasks.is_empty());
+                    let now = steps.and_then(|index| Now::of(items, index, working));
                     let thread = &self.thread;
                     let opened = self.tasks.last().map(|open| &open.id);
-                    if self
-                        .strip
-                        .show(ui, base, now.as_ref(), thread, opened, &mut cx)
-                    {
-                        to_steps = now.map(|now| now.index);
-                    }
+                    self.strip
+                        .show(ui, base, now.as_ref(), thread, opened, &mut cx);
                     // What is asked for gets the room that the controls leave:
                     // they must be in sight with it.
                     let rest = self.dock - self.requests.content_height();
@@ -549,10 +544,6 @@ impl ChatView {
                 });
                 ui.min_rect().height()
             });
-        if let Some(index) = to_steps {
-            self.thread.scroll(Scroll::To(index));
-            ui.ctx().request_repaint();
-        }
         if (shown.inner - self.dock).abs() > 0.5 {
             self.dock = shown.inner;
             ui.ctx()

@@ -204,14 +204,21 @@ pub(super) fn color_of(name: &str) -> Color32 {
 }
 
 /// Parts of a whole in `rect`: done, at work, and left.
-pub(super) fn progress(ui: &Ui, rect: Rect, done: usize, running: bool, all: usize) {
+pub(super) fn progress(
+    ui: &Ui,
+    rect: Rect,
+    done: usize,
+    running: bool,
+    all: usize,
+    accent: Color32,
+) {
     let left = Color32::from_rgb(0x2F, 0x36, 0x42);
     let radius = CornerRadius::from(rect.height() / 2.0);
     let color = |index: usize| {
         if index < done {
-            theme::ACCENT
+            accent
         } else if running && index == done {
-            theme::ACCENT.gamma_multiply(0.4)
+            accent.gamma_multiply(0.4)
         } else {
             left
         }
@@ -222,7 +229,7 @@ pub(super) fn progress(ui: &Ui, rect: Rect, done: usize, running: bool, all: usi
         ui.painter().rect_filled(rect, radius, left);
         let share = done as f32 / all.max(1) as f32;
         let lit = rect.with_max_x(rect.left() + rect.width() * share);
-        ui.painter().rect_filled(lit, radius, theme::ACCENT);
+        ui.painter().rect_filled(lit, radius, accent);
         return;
     }
     for index in 0..all {

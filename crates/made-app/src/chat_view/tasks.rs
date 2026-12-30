@@ -11,7 +11,7 @@ use super::composer::{Composer, Recipient};
 use super::escape::{one_line, reveal};
 use super::item::{
     fill_output, last_line, lines_height, paint_lines, paint_state, row_button, scroll_by_keyboard,
-    Cx, Doc,
+    show_steps, Cx, Doc,
 };
 use super::kit::{self, icon_button};
 use super::list::{Now, Source, Thread, COLUMN, SIDE};
@@ -344,6 +344,9 @@ pub(super) struct Strip {
     ran: HashSet<TaskId>,
     /// Those that the user has seen since they failed.
     seen: HashSet<TaskId>,
+    /// Whether the list of the steps is open, and was only measured so far.
+    listed: bool,
+    fresh: bool,
 }
 
 /// The open list of the tasks of one kind.
@@ -381,23 +384,24 @@ impl Default for Strip {
             since: SystemTime::now(),
             ran: HashSet::new(),
             seen: HashSet::new(),
+            listed: false,
+            fresh: false,
         }
     }
 }
 
 impl Strip {
     /// Draws one line: `now`, what failed, and a pill for each kind of task,
-    /// which opens a panel. `opened` is the task in view. Returns whether the
-    /// user goes to the steps.
+    /// which opens a panel. `opened` is the task in view.
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
         base: Id,
-        now: Option<&Now>,
+        now: Option<&Now<'_>>,
         thread: &Thread,
         opened: Option<&TaskId>,
         cx: &mut Cx<'_>,
-    ) -> bool {
+    ) {
         let tasks = cx.conversation.tasks();
         let beside: Vec<&Task> = tasks
             .iter()
@@ -451,17 +455,19 @@ impl Strip {
             .into_iter()
             .filter(|group| group.running + group.ended > 0)
             .collect();
+        if now.is_none() {
+            self.listed = false;
+        }
         if groups.is_empty() && failed.is_empty() && now.is_none() {
             self.panel = None;
             self.wanted = None;
-            return false;
+            return;
         }
         let width = ui.available_width();
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, PILLS), Sense::hover());
         let center = rect.top() + PILL / 2.0;
         let right = rect.right() - 4.0;
         let mut at = egui::pos2(rect.left() + 4.0, center);
-        let mut to_steps = false;
         if let Some(now) = now {
             let news = if failed.is_empty() {
                 0.0
@@ -469,9 +475,9 @@ impl Strip {
                 FAILED + CARD_GAP
             };
             let end = right - news - groups.len() as f32 * (FEW + CARD_GAP);
-            let (end, pressed) = show_now(ui, at, end, base.with("step"), now, cx);
-            to_steps = pressed;
-            at.x = end + CARD_GAP;
+            let (pill, pressed) = show_now(ui, at, end, base.with("step"), now, cx);
+            at.x = pill.rect.right() + CARD_GAP;
+            self.show_steps(ui, base.with("steps"), &pill, now, pressed, cx);
         }
         // What failed comes first, until the user has seen it.
         if let Some((task, more)) = failed.split_first() {
@@ -537,7 +543,32 @@ impl Strip {
             self.seen.extend(known.map(|task| task.id.clone()));
             ui.ctx().request_repaint();
         }
-        to_steps
+    }
+
+    /// Opens, draws and closes the list of the steps above its pill.
+    fn show_steps(
+        &mut self,
+        ui: &Ui,
+        popup: Id,
+        pill: &Response,
+        now: &Now<'_>,
+        pressed: bool,
+        cx: &mut Cx<'_>,
+    ) {
+        let opened = pressed && !egui::Popup::is_id_open(ui.ctx(), popup);
+        let width = PANEL.min(ui.min_rect().width() - 20.0);
+        let shown = above(pill, popup, pill.rect)
+            .open_memory(pressed.then_some(egui::SetOpenCommand::Toggle))
+            .show(|ui| {
+                ui.set_width(width);
+                let opened = opened || self.fresh;
+                self.fresh = opened && ui.is_sizing_pass();
+                show_steps(ui, popup, now.plan, room_above(ui, pill), opened, cx);
+            });
+        let was_open = std::mem::replace(&mut self.listed, shown.is_some());
+        if was_open && !self.listed && ui.memory(|it| it.focused().is_none()) {
+            pill.request_focus();
+        }
     }
 
     /// Opens, draws and closes the panel of `group` above its pill.
@@ -589,26 +620,16 @@ impl Strip {
         if fresh {
             egui::Popup::open_id(ctx, popup);
         }
-        let screen = ctx.content_rect();
         // Within the column, with its own edge.
         let column = ui.min_rect();
         let width = PANEL.min(column.width() - 20.0);
         let left = pill.rect.left().min(column.right() - width - 18.0);
         let anchor = pill.rect.with_min_x(left);
-        let shown = egui::Popup::menu(pill)
-            .id(popup)
-            .open_memory(None)
-            .anchor(anchor)
-            .align(egui::RectAlign::TOP_START)
-            .align_alternatives(&[egui::RectAlign::TOP_END, egui::RectAlign::BOTTOM_START])
-            .gap(8.0)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .frame(kit::menu_frame().inner_margin(egui::Margin::same(6)))
-            .show(|ui| {
-                ui.set_width(width);
-                let most = (pill.rect.top() - screen.top() - 40.0).max(80.0);
-                panel.show_rows(ui, popup, &group.tasks, most, cx);
-            });
+        let shown = above(pill, popup, anchor).open_memory(None).show(|ui| {
+            ui.set_width(width);
+            let most = room_above(ui, pill);
+            panel.show_rows(ui, popup, &group.tasks, most, cx);
+        });
         if let Some(shown) = shown {
             panel.rect = shown.response.rect;
         }
@@ -647,6 +668,23 @@ impl Strip {
         }
         true
     }
+}
+
+/// A panel above `pill` that begins at the left of `anchor`.
+fn above(pill: &Response, id: Id, anchor: Rect) -> egui::Popup<'_> {
+    egui::Popup::menu(pill)
+        .id(id)
+        .anchor(anchor)
+        .align(egui::RectAlign::TOP_START)
+        .align_alternatives(&[egui::RectAlign::TOP_END, egui::RectAlign::BOTTOM_START])
+        .gap(8.0)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .frame(kit::menu_frame().inner_margin(egui::Margin::same(6)))
+}
+
+/// How high such a panel may be.
+fn room_above(ui: &Ui, pill: &Response) -> f32 {
+    (pill.rect.top() - ui.ctx().content_rect().top() - 40.0).max(80.0)
 }
 
 impl Panel {
@@ -955,16 +993,16 @@ fn pill(ui: &Ui, rect: Rect, id: Id, name: &str, cx: &mut Cx<'_>) -> (Response, 
     (response, pressed)
 }
 
-/// Draws the step that the agent is at. Returns where it ends and whether the
-/// user goes to the steps.
+/// Draws the step that the agent is at, quieter while nobody works on it.
+/// Returns its place and whether it was pressed.
 fn show_now(
     ui: &Ui,
     left: egui::Pos2,
     right: f32,
     id: Id,
-    now: &Now,
+    now: &Now<'_>,
     cx: &mut Cx<'_>,
-) -> (f32, bool) {
+) -> (Response, bool) {
     const PARTS: f32 = 52.0;
     const LEAST: f32 = 40.0;
     let count = format!("{} of {}", now.done, now.all);
@@ -972,7 +1010,11 @@ fn show_now(
     let count = ui.painter().layout_no_wrap(count, kit::font(13.0), color);
     let around = 11.0 + PARTS + 9.0 + 9.0 + count.size().x + 11.0;
     let room = (right - left.x - around).min(300.0);
-    let color = theme::TEXT_PRIMARY;
+    let (color, accent) = if now.working {
+        (theme::TEXT_PRIMARY, theme::ACCENT)
+    } else {
+        (theme::TEXT_TERTIARY, theme::ACCENT.gamma_multiply(0.5))
+    };
     let words = (room >= LEAST).then(|| {
         let job = theme::ellipsized_job(now.words.as_str(), kit::font(13.0), color, room);
         ui.painter().layout_job(job)
@@ -984,22 +1026,23 @@ fn show_now(
     };
     let size = egui::vec2(width, PILL);
     let rect = Rect::from_min_size(egui::pos2(left.x, left.y - PILL / 2.0), size);
+    let state = if now.running { "at work" } else { "to do" };
     let name = format!(
-        "Step at work: {}, {} of {} done. Show all",
+        "Task {state}: {}, {} of {} done. Show all",
         now.words, now.done, now.all
     );
-    let (_, pressed) = pill(ui, rect, id, &name, cx);
+    let (response, pressed) = pill(ui, rect, id, &name, cx);
     let mut after = rect.left() + 11.0;
     if let Some(words) = words {
         let bar = Rect::from_min_size(egui::pos2(after, left.y - 2.0), egui::vec2(PARTS, 4.0));
-        kit::progress(ui, bar, now.done, now.running, now.all);
+        kit::progress(ui, bar, now.done, now.running, now.all, accent);
         let at = egui::pos2(bar.right() + 9.0, left.y - words.size().y / 2.0);
         after = at.x + words.size().x + 9.0;
         ui.painter().galley(at, words, color);
     }
     let at = egui::pos2(after, left.y - count.size().y / 2.0);
     ui.painter().galley(at, count, theme::TEXT_TERTIARY);
-    (rect.right(), pressed)
+    (response, pressed)
 }
 
 /// Says that a task failed, and how many more did. Returns where it ends and

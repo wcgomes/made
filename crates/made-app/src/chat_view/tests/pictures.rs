@@ -513,7 +513,7 @@ fn own_scene(name: &str, bench: &mut Bench) -> bool {
                 bench.press("3 commands");
             }
         }
-        "steps" | "steps-away" | "steps-done" => {
+        "steps" | "steps-away" | "steps-done" | "steps-line" | "steps-open" | "steps-idle" => {
             let done = if name == "steps-done" { 5 } else { 2 };
             bench.open(
                 vec![user("u", "Fix the parser"), five_steps("p", done)],
@@ -525,6 +525,20 @@ fn own_scene(name: &str, bench: &mut Bench) -> bool {
                 say_all(bench, agents());
                 bench.say(Event::Item(answer("a", ANSWER, ItemState::Done)));
                 bench.say(Event::Item(answer("a2", ANSWER, ItemState::Done)));
+            }
+            match name {
+                "steps-line" => {
+                    bench.settle_text();
+                    bench.press("Tasks");
+                }
+                "steps-open" => {
+                    bench.settle_text();
+                    bench.press("Task at work");
+                }
+                "steps-idle" => {
+                    bench.say(Event::Activity(Activity::Idle(Outcome::Completed)));
+                }
+                _ => {}
             }
         }
         "rich" => {
@@ -1265,7 +1279,7 @@ fn many_tasks() -> Vec<Task> {
     tasks.collect()
 }
 
-const SCENES: [&str; 94] = [
+const SCENES: [&str; 97] = [
     "block-live",
     "block-done",
     "block-open",
@@ -1310,6 +1324,9 @@ const SCENES: [&str; 94] = [
     "steps",
     "steps-away",
     "steps-done",
+    "steps-line",
+    "steps-open",
+    "steps-idle",
     "rich",
     "side",
     "states",

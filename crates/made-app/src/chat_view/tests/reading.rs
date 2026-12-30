@@ -51,7 +51,7 @@ fn every_kind_of_item_shows_in_order() {
         "I look for it",
         "src/main.rs",
         "It begins",
-        "Write a test for empty input",
+        "Tasks \u{b7} 1 of 3",
         "The answer was cut off",
         "Not shown: hologram",
         "Thanks",
@@ -799,33 +799,128 @@ fn steps(states: &[StepState]) -> Item {
 }
 
 #[test]
-fn the_step_at_work_stays_in_sight_while_the_agent_works() {
+fn the_step_at_work_stays_in_sight_until_no_step_is_left() {
     use StepState::{Done, Dropped, Open, Running};
     let mut bench = Bench::with(vec![
         user("u", "Go"),
         steps(&[Done, Running, Open, Dropped]),
     ]);
     bench.say(Event::Activity(Activity::Working));
-    bench.frames(3);
-    let pill = "Step at work";
-    assert!(bench.has("1 of 3") && bench.control(pill).is_none());
+    bench.settle_text();
+    let control = bench.control("Task at work").unwrap();
+    assert!(control.name.contains("Part 1, 1 of 3 done"));
     for item in long(20) {
         bench.say(Event::Item(item));
     }
-    bench.settle();
-    let control = bench.control(pill).unwrap();
-    assert!(control.name.contains("Part 1, 1 of 3 done"));
-    bench.press(pill);
-    bench.settle();
-    // It leads there, and is not needed there.
-    assert!(bench.has("Tasks") && bench.has("Part 0") && bench.control(pill).is_none());
-    bench.key(Key::End);
-    bench.view.thread.scroll(Scroll::End);
-    bench.settle();
-    assert!(bench.control(pill).is_some());
+    bench.settle_text();
+    assert!(bench.control("Task at work").is_some());
+    // The agent stopped, and the step is still to do.
     bench.say(Event::Activity(Activity::Idle(Outcome::Completed)));
     bench.settle();
-    assert!(bench.control(pill).is_none(), "nobody works");
+    assert!(bench.control("Task at work").is_none());
+    let control = bench.control("Task to do").unwrap();
+    assert!(control.name.contains("Part 1, 1 of 3 done"));
+    bench.say(Event::Item(steps(&[Done, Done, Done, Dropped])));
+    bench.settle();
+    assert!(bench.control("Task ").is_none(), "nothing is left");
+}
+
+#[test]
+fn the_step_at_work_opens_the_list_and_leaves_the_conversation_where_it_is() {
+    use StepState::{Done, Open, Running};
+    let mut items = vec![user("u", "Go"), steps(&[Done, Running, Open])];
+    items.extend(long(20));
+    let mut bench = Bench::with(items);
+    bench.say(Event::Activity(Activity::Working));
+    bench.settle_text();
+    let pill = "Task at work";
+    assert!(!bench.has("Part 0") && bench.view.thread.is_following());
+    bench.press(pill);
+    bench.settle_text();
+    assert!(bench.has("Part 0") && bench.has("Part 2"));
+    assert!(bench.view.thread.is_following(), "the conversation moved");
+    // It is as new as the list of the agent.
+    bench.say(Event::Item(steps(&[Done, Done, Running, Open])));
+    bench.settle_text();
+    assert!(bench.has("Part 3") && bench.control(pill).unwrap().name.contains("2 of 4"));
+    bench.press(pill);
+    bench.settle_text();
+    assert!(!bench.has("Part 0"), "a second press closes it");
+    bench.press(pill);
+    bench.settle_text();
+    assert!(bench.has("Part 0"));
+    bench.say(Event::Item(steps(&[Done; 4])));
+    bench.settle_text();
+    assert!(!bench.has("Part 0") && bench.control(pill).is_none());
+    // Nor does it come back by itself with the next list.
+    bench.say(Event::Item(steps(&[Done, Running])));
+    bench.settle_text();
+    assert!(!bench.has("Part 0") && bench.control(pill).is_some());
+}
+
+#[test]
+fn the_keyboard_opens_and_closes_the_list_of_steps() {
+    let mut bench = Bench::with(vec![
+        user("u", "Go"),
+        steps(&[StepState::Done, StepState::Running]),
+    ]);
+    bench.say(Event::Activity(Activity::Working));
+    bench.settle_text();
+    for _ in 0..30 {
+        if bench.focused_name().starts_with("Task at work") {
+            break;
+        }
+        bench.key(Key::Tab);
+    }
+    assert!(bench.focused_name().starts_with("Task at work"));
+    bench.key(Key::Enter);
+    bench.settle_text();
+    assert!(bench.has("Part 0"));
+    bench.key(Key::Escape);
+    bench.settle_text();
+    assert!(!bench.has("Part 0"));
+    assert!(bench.focused_name().starts_with("Task at work"));
+    assert_eq!(*bench.chat.activity(), Activity::Working);
+}
+
+#[test]
+fn a_long_list_of_steps_opens_at_the_one_at_work_and_scrolls() {
+    let mut states = vec![StepState::Done; 40];
+    states.push(StepState::Running);
+    states.extend([StepState::Open; 20]);
+    let mut bench = Bench::with(vec![user("u", "Go"), steps(&states)]);
+    bench.say(Event::Activity(Activity::Working));
+    bench.settle_text();
+    bench.press("Task at work");
+    bench.settle_text();
+    let seen = |bench: &Bench, name: &str| {
+        let screen = Rect::from_min_size(Pos2::ZERO, bench.size);
+        let mut rows = bench.controls.iter();
+        rows.any(|row| row.name == name && screen.contains_rect(row.rect))
+    };
+    assert!(seen(&bench, "Part 40, at work") && !seen(&bench, "Part 0, done"));
+    assert!(bench.has("40 of 61"), "how far it is stays in sight");
+    let list = bench.control("Tasks").unwrap().rect;
+    bench.wheel(list.center(), 9000.0);
+    bench.settle_text();
+    assert!(seen(&bench, "Part 0, done"));
+}
+
+#[test]
+fn steps_are_one_line_of_the_conversation_that_opens() {
+    use StepState::{Done, Dropped, Open, Running};
+    let mut bench = Bench::with(vec![user("u", "Go"), steps(&[Done, Running, Open])]);
+    let line = "Tasks \u{b7} 1 of 3";
+    assert!(bench.has(line) && !bench.has("Part 0"));
+    bench.press(line);
+    bench.settle();
+    assert!(bench.has("Part 0") && bench.has("Part 2"));
+    // It stays open while the agent changes it.
+    bench.say(Event::Item(steps(&[Done, Done, Running])));
+    bench.settle();
+    assert!(bench.has("Tasks \u{b7} 2 of 3") && bench.has("Part 0"));
+    let bench = Bench::with(vec![user("u", "Go"), steps(&[Dropped, Dropped])]);
+    assert!(bench.has("Tasks dropped") && !bench.has("Part 0"));
 }
 
 #[test]
@@ -1412,8 +1507,8 @@ fn step_failure_and_tasks_fit_in_a_narrow_window() {
             }
             bench.settle_text();
             let case = format!("{width} {failures}");
-            assert!(bench.control("Step at work").is_some(), "{case}");
-            let line = bench.control("Step at work").unwrap().rect.center().y;
+            assert!(bench.control("Task at work").is_some(), "{case}");
+            let line = bench.control("Task at work").unwrap().rect.center().y;
             let on_line = |control: &&Control| (control.rect.center().y - line).abs() < 1.0;
             let mut pills: Vec<Rect> = bench
                 .controls

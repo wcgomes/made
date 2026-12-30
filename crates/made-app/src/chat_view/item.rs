@@ -441,6 +441,7 @@ pub(super) fn estimate(item: &Item, width: f32) -> f32 {
         ItemKind::Answer(answer) => lines(answer.text.len(), 15.0, 24.0),
         ItemKind::Thinking(_) | ItemKind::Unknown(_) => HEAD,
         ItemKind::Tool(tool) => HEAD + if tool.error.is_some() { 22.0 } else { 0.0 },
+        ItemKind::Plan(plan) if plan.text.is_empty() => HEAD,
         ItemKind::Plan(plan) => {
             lines(plan.text.len(), 15.0, 24.0) + plan.steps.len() as f32 * STEP + STEPS_TOP
         }
@@ -1396,9 +1397,14 @@ fn file_part(
 }
 
 fn steps(plan: &made_chat::Plan) -> Content {
+    Content::Steps(steps_of(plan))
+}
+
+/// The steps of a plan, as they are shown.
+fn steps_of(plan: &made_chat::Plan) -> Vec<(StepState, String)> {
     let steps = plan.steps.iter();
     let steps = steps.map(|step| (step.state, one_line(&step.text, 400)));
-    Content::Steps(steps.collect())
+    steps.collect()
 }
 
 /// Lines that show whole, on a ground of their own.
@@ -1602,18 +1608,24 @@ fn head(item: &Item, cx: &Cx<'_>) -> Option<Head> {
             let ended = |step: &made_chat::PlanStep| {
                 matches!(step.state, StepState::Done | StepState::Dropped)
             };
-            let done = plan.steps.iter();
-            let done = done.filter(|step| step.state == StepState::Done).count();
-            if done == 0 || !plan.steps.iter().all(ended) {
+            let (done, all) = count_steps(plan.steps.iter().map(|step| step.state));
+            let over = done > 0 && plan.steps.iter().all(ended);
+            // Steps that are left stand below the text of their plan.
+            if plan.steps.is_empty() || !over && !plan.text.is_empty() {
                 return None;
             }
             head.steps = true;
             head.chevron = true;
-            head.words.verb = "";
-            head.words.object = if done == 1 {
-                "1 task done".to_owned()
+            head.words.icon = if over {
+                LineIcon::Check
             } else {
-                format!("{done} tasks done")
+                LineIcon::List
+            };
+            head.words.object = match (over, done) {
+                (false, _) if all == 0 => "Tasks dropped".to_owned(),
+                (false, _) => format!("Tasks \u{b7} {done} of {all}"),
+                (true, 1) => "1 task done".to_owned(),
+                (true, _) => format!("{done} tasks done"),
             };
         }
         _ => return None,
@@ -1743,7 +1755,7 @@ impl Line<'_> {
     fn paint_mark(&self, ui: &Ui, rect: Rect, busy: Color32) {
         if self.head.steps {
             let slot = Rect::from_min_size(rect.min, egui::Vec2::splat(HEAD));
-            return kit::tile(ui, slot, LineIcon::Check, theme::ACCENT);
+            return kit::tile(ui, slot, self.head.words.icon, theme::ACCENT);
         }
         let mark = egui::pos2(rect.left() + 8.0, rect.center().y);
         if self.head.state == ItemState::Done {
@@ -2655,9 +2667,59 @@ pub(super) fn count_steps(states: impl Iterator<Item = StepState>) -> (usize, us
 
 /// The steps of the agent, with how far it is.
 fn paint_steps(ui: &Ui, rect: Rect, id: Id, steps: &[(StepState, String)]) {
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(14), kit::PANEL);
+    paint_progress(ui, rect, id, steps);
+    paint_rows(ui, rect.with_min_y(rect.top() + STEPS_TOP), id, steps);
+}
+
+/// The steps of the agent in a panel no higher than `most`. Where they do not
+/// fit they scroll, and it opens at the one at work.
+pub(super) fn show_steps(
+    ui: &mut Ui,
+    id: Id,
+    plan: &made_chat::Plan,
+    most: f32,
+    opened: bool,
+    cx: &mut Cx<'_>,
+) {
+    let steps = steps_of(plan);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let width = ui.available_width();
+    let (head, _) = ui.allocate_exact_size(egui::vec2(width, STEPS_TOP), Sense::hover());
+    paint_progress(ui, head, id, &steps);
+    let most = (most - STEPS_TOP).max(2.0 * STEP);
+    let whole = steps.len() as f32 * STEP + 4.0;
+    egui::ScrollArea::vertical()
+        .max_height(most)
+        // The first frame of a menu has the room below the control only.
+        .min_scrolled_height(most)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            let outer = cx.reveal.take();
+            if whole > most {
+                let seen = ui.clip_rect();
+                scroll_by_keyboard(ui, seen, id.with("keys"), "Tasks", cx);
+            }
+            let size = egui::vec2(ui.available_width(), whole);
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            paint_rows(ui, rect, id, &steps);
+            let is_left = |state| steps.iter().position(|(of, _)| *of == state);
+            let now = is_left(StepState::Running).or_else(|| is_left(StepState::Open));
+            if let Some(now) = now.filter(|_| opened) {
+                let top = rect.top() + now as f32 * STEP;
+                let row = Rect::from_x_y_ranges(rect.x_range(), top..=top + STEP);
+                let none = egui::style::ScrollAnimation::none();
+                ui.scroll_to_rect_animation(row, Some(egui::Align::Center), none);
+            }
+            cx.reveal = outer;
+        });
+}
+
+/// How far the steps are, in the top of `rect`.
+fn paint_progress(ui: &Ui, rect: Rect, id: Id, steps: &[(StepState, String)]) {
     const SIDE: f32 = 20.0;
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(14), kit::PANEL);
     let (done, all) = count_steps(steps.iter().map(|(state, _)| *state));
     let running = steps.iter().any(|(state, _)| *state == StepState::Running);
     let head = rect.top() + 24.5;
@@ -2673,12 +2735,15 @@ fn paint_steps(ui: &Ui, rect: Rect, id: Id, steps: &[(StepState, String)]) {
         egui::pos2(rect.left() + SIDE, rect.top() + 46.0),
         egui::vec2(rect.width() - 2.0 * SIDE, 4.0),
     );
-    kit::progress(ui, bar, done, running, all);
+    kit::progress(ui, bar, done, running, all, theme::ACCENT);
     let response = ui.interact(rect.with_max_y(bar.bottom()), id, Sense::hover());
     let name = format!("Tasks, {words} done");
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &name));
+}
+
+fn paint_rows(ui: &Ui, rect: Rect, id: Id, steps: &[(StepState, String)]) {
     for (index, (state, words)) in steps.iter().enumerate() {
-        let at = rect.min + egui::vec2(10.0, STEPS_TOP + index as f32 * STEP);
+        let at = rect.min + egui::vec2(10.0, index as f32 * STEP);
         let row = Rect::from_min_size(at, egui::vec2(rect.width() - 20.0, STEP - 2.0));
         if near(ui, row) {
             paint_step(ui, row, *state, words);

@@ -345,9 +345,8 @@ pub(super) struct Thread {
     view: Option<(f32, f32)>,
     frame: u64,
     boxes: Vec<Rect>,
-    /// The last item with steps, and whether it is on screen.
+    /// The last item with steps.
     steps: Option<usize>,
-    steps_seen: bool,
     /// Tasks that stand in the conversation.
     named: HashSet<TaskId>,
     /// Items laid out in the last frame.
@@ -380,7 +379,6 @@ impl Default for Thread {
             frame: 0,
             boxes: Vec::new(),
             steps: None,
-            steps_seen: false,
             named: HashSet::new(),
             #[cfg(test)]
             laid_out: 0,
@@ -442,9 +440,9 @@ impl Thread {
         }
     }
 
-    /// Where the steps of the agent are, while they are out of view.
-    pub(super) fn steps_away(&self) -> Option<usize> {
-        self.steps.filter(|_| !self.steps_seen)
+    /// Where the steps of the agent are.
+    pub(super) fn steps(&self) -> Option<usize> {
+        self.steps
     }
 
     /// Whether the call that started the task is in the conversation.
@@ -1101,10 +1099,6 @@ impl Thread {
         let viewport = Viewport { top: view.0, same };
         let placed = self.place_all(ui, source, top_room, moves, viewport, cx);
         let column = Pos2::new(left, rect.top());
-        self.steps_seen = placed.iter().any(|item| {
-            let bottom = item.top + self.rows[item.index].height;
-            Some(item.index) == self.steps && item.top < cx.screen - 40.0 && bottom > 40.0
-        });
         self.paint(ui, rect, column, source, &placed, cx);
         if inner && wheel != 0.0 {
             // What the box under the pointer left over.
@@ -1662,17 +1656,19 @@ fn paint_mark(ui: &Ui, rect: Rect, time: f64) -> bool {
 }
 
 /// The step that the agent is at, for the line above the message field.
-pub(super) struct Now {
-    pub(super) index: usize,
+pub(super) struct Now<'a> {
+    pub(super) plan: &'a made_chat::Plan,
     pub(super) words: String,
     pub(super) done: usize,
     pub(super) all: usize,
+    /// Whether the agent works, and on this step.
+    pub(super) working: bool,
     pub(super) running: bool,
 }
 
-impl Now {
-    /// `None` when all steps are done.
-    pub(super) fn of(items: &VecDeque<Item>, index: usize) -> Option<Self> {
+impl<'a> Now<'a> {
+    /// `None` when no step is left. `working` is whether the agent works.
+    pub(super) fn of(items: &'a VecDeque<Item>, index: usize, working: bool) -> Option<Self> {
         let ItemKind::Plan(plan) = &items.get(index)?.kind else {
             return None;
         };
@@ -1682,11 +1678,12 @@ impl Now {
         let states = plan.steps.iter().map(|step| step.state);
         let (done, all) = super::item::count_steps(states);
         Some(Self {
-            index,
+            plan,
             words: super::escape::one_line(&step.text, 200),
             done,
             all,
-            running: running.is_some(),
+            working,
+            running: working && running.is_some(),
         })
     }
 }
