@@ -35,9 +35,22 @@ pub fn remote(path: &Path) -> Result<RemotePath, ErrorCode> {
 }
 
 /// The supported-TUI root folders on this server user's home, canonical and
-/// bounded for `Capabilities.tui_roots`.
+/// bounded for `Capabilities.tui_roots`. A TUI names its files under the home
+/// as spelled, so with a home reached through a symlink each folder in it is
+/// told in that spelling too.
 pub fn tui_read_roots(home: &Path, environment: &made_platform::Environment) -> Vec<RemotePath> {
-    made_platform::tui_data_roots(home, environment)
+    let mut roots = made_platform::tui_data_roots(home, environment);
+    if let Some(canonical) = std::fs::canonicalize(home)
+        .ok()
+        .filter(|canonical| canonical != home)
+    {
+        let spelled: Vec<_> = roots
+            .iter()
+            .filter_map(|root| Some(home.join(root.strip_prefix(&canonical).ok()?)))
+            .collect();
+        roots.extend(spelled);
+    }
+    roots
         .into_iter()
         .filter_map(|path| remote(&path).ok())
         .take(16)

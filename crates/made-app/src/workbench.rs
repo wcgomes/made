@@ -4987,12 +4987,7 @@ impl Workbench {
         let remote = self.remote.as_ref()?;
         let peek = remote.workspace.peek_root()?;
         let session = remote.workspace.session_root();
-        let session_wt = remote
-            .workspace
-            .worktrees()
-            .iter()
-            .filter(|wt| session.is_within(&wt.remote_path))
-            .max_by_key(|wt| wt.remote_path.as_bytes().len());
+        let session_wt = remote.workspace.worktree_containing(session);
         let folder_of = |path: &made_remote::protocol::RemotePath| {
             let text = crate::explorer_view::remote_path_text(path);
             text.rsplit('/')
@@ -5050,8 +5045,14 @@ impl Workbench {
                 None => self.remote_worktree_section.clear_failed(),
             }
         }
-        let viewed = remote.workspace.root();
-        let session = remote.workspace.session_root();
+        let containing = |path| {
+            remote
+                .workspace
+                .worktree_containing(path)
+                .map(|wt| &wt.remote_path)
+        };
+        let viewed = containing(remote.workspace.root());
+        let session = containing(remote.workspace.session_root());
         let mut hints = std::collections::HashMap::new();
         for wt in remote.workspace.worktrees() {
             if wt.item.missing || wt.item.detached {
@@ -5060,10 +5061,10 @@ impl Workbench {
             let Some(branch) = wt.item.head.as_deref() else {
                 continue;
             };
-            if viewed.is_within(&wt.remote_path) {
+            if viewed == Some(&wt.remote_path) {
                 continue;
             }
-            let is_session = session.is_within(&wt.remote_path);
+            let is_session = session == Some(&wt.remote_path);
             hints.insert(
                 branch.to_owned(),
                 BranchWorktreeHint {
@@ -5182,15 +5183,29 @@ impl Workbench {
             return false;
         }
 
-        let immediate = self.remote_worktrees_due
+        let send_counts = |workbench: &mut Self| {
+            if workbench
+                .remote
+                .as_mut()
+                .is_some_and(|remote| remote.workspace.send_due_worktree_counts())
+            {
+                ctx.request_repaint();
+            }
+        };
+        let list_wanted = self.remote_worktrees_due
             || !was_visible
             || !was_connected
             || !was_git_root_known
             || (was_git_open && !git_open)
             || (!was_section_open && section_open)
             || (!was_branch_open && branch_open)
-            || git_reads != last_git_reads
             || (was_branch_writing && !branch_writing);
+        let immediate = list_wanted || git_reads != last_git_reads;
+        if !list_wanted {
+            // The Git reads that made them due brought the list: while the
+            // counts are read, it is not read once more.
+            send_counts(self);
+        }
 
         let periodic_due = if !git_open {
             match self.remote_worktrees_last_refresh {
@@ -5230,6 +5245,7 @@ impl Workbench {
                 }
             }
         }
+        send_counts(self);
         false
     }
 
@@ -33152,6 +33168,52 @@ branch refs/heads/feat/subagent-auth
         }
 
         #[test]
+        fn a_nested_remote_worktree_and_the_one_around_it_have_hints_of_their_own() {
+            if crate::isolated_home::isolated(
+                "workbench::tests::remote_worktree_view::a_nested_remote_worktree_and_the_one_around_it_have_hints_of_their_own",
+            ) {
+                return;
+            }
+            const NESTED: &str = "/srv/made/.claude/worktrees/foo";
+            let porcelain = TWO_WORKTREES_PORCELAIN
+                .replace("/srv/wt/subagent-auth", NESTED)
+                .replace("feat/subagent-auth", "foo");
+            let mut wb = remote_workbench_at("/srv/made/crates", true);
+            wb.remote_workspace_mut()
+                .unwrap()
+                .begin_resnapshot()
+                .unwrap();
+            for _ in 0..2 {
+                drive_remote_git_snapshot(&mut wb, "/srv/made", "main", &porcelain, b"", None);
+            }
+            // The session is in the outer one, the nested one is viewed: the
+            // branch of the outer one leads back to the session.
+            assert!(wb.peek_remote_worktree(RemotePath::new(NESTED).unwrap()));
+            drive_remote_git_snapshot(&mut wb, NESTED, "foo", &porcelain, b"", None);
+            wb.sync_remote_worktree_ui();
+            let hints = wb.remote_branches.worktree_hints();
+            assert!(hints["main"].is_session);
+            assert!(
+                !hints.contains_key("foo"),
+                "the viewed worktree has no hint"
+            );
+            let peek = wb.build_remote_peek_info().expect("remote peek info");
+            assert_eq!(peek.session_worktree_folder, "made");
+
+            // The other way round, the outer one is not the session's.
+            let mut wb = remote_workbench_at(NESTED, true);
+            wb.remote_workspace_mut()
+                .unwrap()
+                .begin_resnapshot()
+                .unwrap();
+            for _ in 0..2 {
+                drive_remote_git_snapshot(&mut wb, NESTED, "foo", &porcelain, b"", None);
+            }
+            wb.sync_remote_worktree_ui();
+            assert!(!wb.remote_branches.worktree_hints()["main"].is_session);
+        }
+
+        #[test]
         fn hidden_remote_tab_does_not_poll_and_active_refreshes_on_10s_cadence() {
             if crate::isolated_home::isolated(
                 "workbench::tests::remote_worktree_view::hidden_remote_tab_does_not_poll_and_active_refreshes_on_10s_cadence",
@@ -33228,17 +33290,32 @@ branch refs/heads/feat/subagent-auth
                 },
             ))
             .unwrap();
-            if let Some(counts_cmd) = ws.next_command() {
-                ws.accept(WireEnvelope::new(
-                    counts_cmd.identity.clone(),
-                    counts_cmd.request_id,
-                    Operation::WorktreeCountsResult {
-                        entries: Vec::new(),
-                        truncated: false,
-                    },
-                ))
-                .unwrap();
-            }
+            // The list makes the counts due; they wait for the focus.
+            let unfocused = egui::Context::default();
+            let mut raw = egui::RawInput::default();
+            raw.viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .focused = Some(false);
+            unfocused.run_ui(raw, |_| {}).textures_delta.clear();
+            wb.pump_remote_worktrees(&unfocused, t0 + Duration::from_secs(17));
+            assert!(
+                wb.remote_workspace_mut().unwrap().next_command().is_none(),
+                "an unfocused window must not have the siblings read"
+            );
+            wb.pump_remote_worktrees(&ctx, t0 + Duration::from_secs(18));
+            let ws = wb.remote_workspace_mut().unwrap();
+            let counts_cmd = ws.next_command().expect("the counts are read");
+            assert_eq!(counts_cmd.operation, Operation::WorktreeCountsRead);
+            ws.accept(WireEnvelope::new(
+                counts_cmd.identity.clone(),
+                counts_cmd.request_id,
+                Operation::WorktreeCountsResult {
+                    entries: Vec::new(),
+                    truncated: false,
+                },
+            ))
+            .unwrap();
 
             // At +5s (local cadence): must NOT refresh yet on SSH (10s cadence).
             assert!(

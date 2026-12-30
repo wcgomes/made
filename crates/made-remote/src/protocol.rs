@@ -37,7 +37,8 @@ pub const MAX_HISTORY_WIRE_BYTES: u64 = 8 * 1024 * 1024;
 /// `WorktreeCountsRead` returns.
 pub const MAX_WORKTREE_COUNTS: usize = 64;
 /// Total wall-clock budget for reading sibling worktree change counts on the
-/// server, keeping the reply safely inside the 10-second [`RPC_BOUND`].
+/// server, keeping the reply safely inside the 10-second [`RPC_BOUND`] the
+/// client waits for it.
 pub const WORKTREE_COUNTS_BUDGET: std::time::Duration = std::time::Duration::from_secs(7);
 /// Serialized JSON byte budget reserved for the `entries` array inside
 /// [`Operation::WorktreeCountsResult`], leaving headroom below
@@ -424,7 +425,8 @@ pub struct Capabilities {
     #[serde(default)]
     pub outside_read: bool,
     /// The server user's existing supported-TUI root folders, canonical and
-    /// bounded. Only filled when `outside_read` is true.
+    /// as spelled under a home reached through a symlink, bounded. Only filled
+    /// when `outside_read` is true.
     #[serde(default)]
     pub tui_roots: Vec<RemotePath>,
     /// The supervisor decodes `WatchDir`, `UnwatchDir` and encodes

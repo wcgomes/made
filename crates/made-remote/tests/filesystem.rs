@@ -3568,3 +3568,28 @@ fn the_browse_grant_lists_branches_and_adds_a_worktree_beside_the_repository() {
     assert!(created.join("tracked.txt").is_file());
     assert!(matches!(outcome(4), WorktreeAddition::Refused { .. }));
 }
+
+#[test]
+fn tui_roots_are_told_in_both_spellings_of_a_symlinked_home() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let real = base.join("real");
+    fs::create_dir_all(real.join(".claude")).unwrap();
+    fs::create_dir_all(real.join(".local/share/opencode")).unwrap();
+    let home = base.join("home");
+    symlink(&real, &home).unwrap();
+    let environment = made_platform::Environment::from_pairs([("PATH", "")]);
+    let told = |home: &Path| made_remote::filesystem::tui_read_roots(home, &environment);
+    assert_eq!(
+        told(&home),
+        [
+            real.join(".claude"),
+            real.join(".local/share/opencode"),
+            home.join(".claude"),
+            home.join(".local/share/opencode"),
+        ]
+        .map(|path| remote(&path).unwrap())
+    );
+    // Nothing is told twice.
+    assert_eq!(told(&real).len(), 2);
+}

@@ -986,7 +986,8 @@ fn is_image(operation: &Operation) -> bool {
 /// Requests whose answer waits on git or on a long walk of the tree. They run
 /// one at a time on a worker thread, so a slow `git`, or a delete of a large
 /// tree, never stops the loop that serves the terminal, heartbeats and every
-/// other request.
+/// other request. The worktree counts have a worker of their own: they may
+/// take most of the time the client waits for any of the others.
 fn is_heavy(operation: &Operation) -> bool {
     matches!(
         operation,
@@ -1009,8 +1010,9 @@ struct HeavyWork {
     results: Receiver<HeavyDone>,
     /// The request on the worker, if any.
     running: Option<u64>,
-    /// The running request was cancelled: its answer is dropped.
-    running_cancelled: bool,
+    /// The running request was cancelled: its answer is dropped. The worker
+    /// sees it too.
+    running_cancelled: Arc<AtomicBool>,
     /// Each request with the view of the filesystem it was accepted under.
     queue: std::collections::VecDeque<(WireEnvelope, Filesystem)>,
 }
@@ -1022,7 +1024,7 @@ impl Default for HeavyWork {
             sender,
             results,
             running: None,
-            running_cancelled: false,
+            running_cancelled: Arc::default(),
             queue: std::collections::VecDeque::new(),
         }
     }
@@ -1034,6 +1036,7 @@ fn run_heavy(
     operation: &Operation,
     worktree_counts_budget: Duration,
     worktree_counts_payload_bytes: usize,
+    wanted: &dyn Fn() -> bool,
 ) -> Result<Vec<Operation>, ErrorCode> {
     Ok(match operation {
         Operation::DeleteCheck { path } => vec![Operation::DeleteChecked {
@@ -1055,6 +1058,7 @@ fn run_heavy(
             git,
             worktree_counts_budget,
             worktree_counts_payload_bytes,
+            wanted,
         )?],
         _ => return Err(ErrorCode::InvalidRequest),
     })
@@ -1066,12 +1070,14 @@ fn run_heavy(
 /// Strictly confined to resolved directories belonging to the current root's
 /// repository (`common_dir` verified), capped at [`MAX_WORKTREE_COUNTS`],
 /// guarded against [`MAX_FRAME_BYTES`], and bounded in total wall-clock time
-/// by `budget` (default [`WORKTREE_COUNTS_BUDGET`]).
+/// by `budget` (default [`WORKTREE_COUNTS_BUDGET`]). Once `wanted` says no,
+/// no further worktree is read.
 fn read_worktree_counts(
     root: &Path,
     git: &GitRunner,
     budget: Duration,
     max_payload_bytes: usize,
+    wanted: &dyn Fn() -> bool,
 ) -> Result<Operation, ErrorCode> {
     use crate::git::{
         parse_porcelain_v1_z, parse_worktree_entries, resolve_git_dirs, ChangeCounts, GitCommand,
@@ -1094,6 +1100,9 @@ fn read_worktree_counts(
     let mut entries = Vec::new();
 
     for worktree in worktrees {
+        if !wanted() {
+            return Err(ErrorCode::Stale);
+        }
         if Instant::now() >= deadline {
             truncated = true;
             break;
@@ -1221,6 +1230,8 @@ pub struct Supervisor {
     /// Set by a test: how the listener fails from then on.
     accept_fails: Option<AcceptFailure>,
     heavy: HeavyWork,
+    /// The `WorktreeCountsRead` that runs and the one waiting for it.
+    worktree_counts: HeavyWork,
     worktree_counts_budget: Duration,
     worktree_counts_payload_bytes: usize,
     integration: Option<Integration>,
@@ -1323,7 +1334,8 @@ struct GitReads {
     jobs: SyncSender<GitJob>,
     results: Receiver<GitDone>,
     /// The attachment epoch and root generation reads are still wanted for.
-    /// A queued read of an older one is skipped before it runs.
+    /// A queued read of an older one is skipped before it runs, and worktree
+    /// counts stop at the next worktree.
     current: Arc<GitWanted>,
 }
 
@@ -1676,6 +1688,7 @@ impl Supervisor {
             probe: WorkProbe::default(),
             accept_fails: None,
             heavy: HeavyWork::default(),
+            worktree_counts: HeavyWork::default(),
             worktree_counts_budget: WORKTREE_COUNTS_BUDGET,
             worktree_counts_payload_bytes: MAX_WORKTREE_COUNTS_PAYLOAD_BYTES,
             integration,
@@ -2856,11 +2869,12 @@ impl Supervisor {
             Cancel { request_id } => {
                 // A request not yet started never runs; one that runs is
                 // not stopped (git is never killed) but is not answered.
-                self.heavy
-                    .queue
-                    .retain(|(queued, _)| queued.request_id != *request_id);
-                if self.heavy.running == Some(*request_id) {
-                    self.heavy.running_cancelled = true;
+                for work in [&mut self.heavy, &mut self.worktree_counts] {
+                    work.queue
+                        .retain(|(queued, _)| queued.request_id != *request_id);
+                    if work.running == Some(*request_id) {
+                        work.running_cancelled.store(true, Ordering::Relaxed);
+                    }
                 }
                 if let Some(attachment) = &mut self.attachment {
                     for held in [
@@ -2913,16 +2927,7 @@ impl Supervisor {
                 }
             }
             Operation::WorktreeCountsRead => {
-                let mut replaced = Vec::new();
-                self.heavy.queue.retain(|(queued, _)| {
-                    if matches!(queued.operation, Operation::WorktreeCountsRead) {
-                        replaced.push(queued.clone());
-                        false
-                    } else {
-                        true
-                    }
-                });
-                for old in replaced {
+                for (old, _) in std::mem::take(&mut self.worktree_counts.queue) {
                     self.reply(
                         &old,
                         Operation::Error {
@@ -2933,7 +2938,8 @@ impl Supervisor {
             }
             _ => {}
         }
-        if self.heavy.queue.len() >= MAX_HEAVY_QUEUED {
+        let counts = matches!(request.operation, Operation::WorktreeCountsRead);
+        if self.heavy_work(counts).queue.len() >= MAX_HEAVY_QUEUED {
             self.reply(
                 request,
                 Operation::Error {
@@ -2942,23 +2948,37 @@ impl Supervisor {
             );
             return;
         }
-        self.heavy
+        let files = self.filesystem.worker_view();
+        self.heavy_work(counts)
             .queue
-            .push_back((request.clone(), self.filesystem.worker_view()));
-        self.start_heavy();
+            .push_back((request.clone(), files));
+        self.start_heavy(counts);
     }
 
-    fn start_heavy(&mut self) {
-        if self.heavy.running.is_some() {
+    /// The worker of the worktree counts, or the one of every other heavy
+    /// request.
+    fn heavy_work(&mut self, counts: bool) -> &mut HeavyWork {
+        if counts {
+            &mut self.worktree_counts
+        } else {
+            &mut self.heavy
+        }
+    }
+
+    fn start_heavy(&mut self, counts: bool) {
+        let work = self.heavy_work(counts);
+        if work.running.is_some() {
             return;
         }
-        let Some((request, files)) = self.heavy.queue.pop_front() else {
+        let Some((request, files)) = work.queue.pop_front() else {
             return;
         };
-        self.heavy.running = Some(request.request_id);
-        self.heavy.running_cancelled = false;
+        work.running = Some(request.request_id);
+        work.running_cancelled = Arc::default();
+        let cancelled = Arc::clone(&work.running_cancelled);
+        let sender = work.sender.clone();
+        let current = Arc::clone(&self.git_reads.current);
         let git = self.git.clone();
-        let sender = self.heavy.sender.clone();
         let bell = Arc::clone(&self.bell);
         let worktree_counts_budget = self.worktree_counts_budget;
         let worktree_counts_payload_bytes = self.worktree_counts_payload_bytes;
@@ -2970,6 +2990,7 @@ impl Supervisor {
                     &request.operation,
                     worktree_counts_budget,
                     worktree_counts_payload_bytes,
+                    &|| !cancelled.load(Ordering::Relaxed) && current.wants(&request.identity),
                 )
             }))
             .unwrap_or(Err(ErrorCode::Unavailable));
@@ -2981,21 +3002,24 @@ impl Supervisor {
     /// Answer finished heavy requests. An answer for a connection that is gone
     /// is dropped: the client that asked has already treated it as lost.
     fn poll_heavy(&mut self) {
-        while let Ok((request, result)) = self.heavy.results.try_recv() {
-            self.heavy.running = None;
-            let cancelled = std::mem::take(&mut self.heavy.running_cancelled);
-            if !cancelled
-                && self.attachment.is_some()
-                && transport_matches(&request.identity, &self.identity)
-            {
-                match result {
-                    Ok(replies) => self.reply_all(&request, replies),
-                    Err(code) => {
-                        self.reply(&request, Operation::Error { code });
+        for counts in [false, true] {
+            while let Ok((request, result)) = self.heavy_work(counts).results.try_recv() {
+                let work = self.heavy_work(counts);
+                work.running = None;
+                let cancelled = work.running_cancelled.load(Ordering::Relaxed);
+                if !cancelled
+                    && self.attachment.is_some()
+                    && transport_matches(&request.identity, &self.identity)
+                {
+                    match result {
+                        Ok(replies) => self.reply_all(&request, replies),
+                        Err(code) => {
+                            self.reply(&request, Operation::Error { code });
+                        }
                     }
                 }
+                self.start_heavy(counts);
             }
-            self.start_heavy();
         }
     }
 
