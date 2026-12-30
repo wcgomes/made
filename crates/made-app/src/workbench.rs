@@ -32832,10 +32832,10 @@ mod tests {
             }
             let (_tmp, main_dir, _sub_dir, _sibling_dir) = init_two_worktree_repo();
             let nested = main_dir.join(".claude").join("worktrees").join("foo");
-            run_git_ok(
-                &main_dir,
-                &["worktree", "add", "-b", "foo", nested.to_str().unwrap()],
-            );
+            // Git takes no canonical path of Windows.
+            let path = nested.to_str().unwrap();
+            let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+            run_git_ok(&main_dir, &["worktree", "add", "-b", "foo", path]);
 
             // The session is in the nested one: the outer one is another.
             let mut wb = local_test_workbench(&nested);
