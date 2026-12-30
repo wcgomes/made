@@ -143,7 +143,9 @@ fn spoken(ui: &Ui, task: &Task) -> String {
         TaskKind::Subagent => words::task_purpose(task),
         TaskKind::Command(_) => Some(title(task)).filter(|title| !name.ends_with(title.as_str())),
     };
-    for part in [more, model(task), effort(task)].into_iter().flatten() {
+    let background = is_in_background(task).then(|| "in the background".to_owned());
+    let parts = [more, model(task), effort(task), background];
+    for part in parts.into_iter().flatten() {
         name.push_str(", ");
         name.push_str(&part);
     }
@@ -178,7 +180,8 @@ fn activity(task: &Task, cx: &Cx<'_>) -> Option<String> {
 /// Paints the mark and the name of a task with what is known of it, from
 /// `left` on.
 fn paint_name(ui: &Ui, left: egui::Pos2, task: &Task, room: f32) {
-    let end = paint_words(ui, left, task, room);
+    let badge = if is_in_background(task) { 22.0 } else { 0.0 };
+    let end = paint_words(ui, left, task, room - badge);
     paint_badge(ui, end, task, left.x + room);
 }
 
@@ -231,10 +234,16 @@ fn paint_model(ui: &Ui, right: egui::Pos2, task: &Task, room: f32) -> f32 {
 }
 
 fn paint_badge(ui: &Ui, mut at: egui::Pos2, task: &Task, end: f32) {
-    let is_subagent = is_subagent(task);
-    if is_subagent && task.background && end - at.x > 104.0 {
-        at.x += 9.0;
-        let color = theme::TEXT_SECONDARY;
+    if !is_in_background(task) {
+        return;
+    }
+    at.x += 9.0;
+    let color = theme::TEXT_SECONDARY;
+    if end - at.x <= 95.0 {
+        // Without room for the word.
+        let mark = egui::pos2(at.x + 6.0, at.y);
+        paint_line_icon(ui.painter(), mark, 13.0, LineIcon::Layers, color);
+    } else {
         let words = "background".to_owned();
         let words = ui.painter().layout_no_wrap(words, kit::font(11.5), color);
         let size = egui::vec2(words.size().x + 33.0, 18.0);
@@ -330,8 +339,8 @@ pub(super) fn show_card(ui: &Ui, rect: Rect, id: Id, task: &Task, cx: &mut Cx<'_
     }
 }
 
-/// What works beside the conversation: the step the agent is at, and what
-/// runs in the background.
+/// What works for the conversation: the step the agent is at, its subagents and
+/// its commands in the background.
 pub(super) struct Strip {
     panel: Option<Panel>,
     /// The kind whose pill the pointer rests on, and since when; without a
@@ -378,10 +387,9 @@ struct Panel {
 /// The tasks of one kind: subagents, then commands.
 struct Group<'a> {
     kind: usize,
-    /// What runs beside the conversation, then what runs in it, then what ended,
-    /// the last first.
+    /// What runs, then what ended, the last first.
     tasks: Vec<&'a Task>,
-    /// Those that run beside the conversation.
+    /// Those that run.
     running: usize,
     /// It has a button at the end of the line instead of pills.
     at_end: bool,
@@ -426,10 +434,11 @@ impl Strip {
                 self.ran.insert(task.id.clone());
             }
         }
+        // It is for this frame only: later the keyboard is elsewhere.
+        let handed = self.handed.take();
         // The pill of an open panel stays until that is closed.
         let kept = self.panel.as_ref().filter(|panel| !panel.at_end);
         let kept = kept.map(|panel| panel.kind);
-        let listed = self.panel.as_ref().map(|panel| panel.kind).or(self.wanted);
         let pinned = self.panel.as_ref().filter(|panel| panel.pinned);
         let pinned = pinned.map(|panel| panel.kind);
         let mut failed: Vec<&Task> = Vec::new();
@@ -449,9 +458,7 @@ impl Strip {
             let known = tasks.iter().filter(|task| kind(task) == of);
             let is_running = |task: &&Task| task.state == TaskState::Running;
             let (mut tasks, mut rest): (Vec<_>, Vec<_>) = known.partition(is_running);
-            let is_beside = |task: &Task| beside.iter().any(|it| it.id == task.id);
-            tasks.sort_by_key(|task| !is_beside(task));
-            let running = tasks.iter().filter(|task| is_beside(task)).count();
+            let running = tasks.len();
             rest.reverse();
             tasks.append(&mut rest);
             Group {
@@ -461,16 +468,8 @@ impl Strip {
                 at_end: running == 0 && kept != Some(of),
             }
         });
-        let groups: Vec<Group<'_>> = groups
-            .into_iter()
-            .filter(|group| {
-                // The button is for what is over: not while one works in the
-                // conversation, unless its list is open.
-                let works = group.tasks.first().map(|it| it.state == TaskState::Running);
-                works.is_some_and(|works| !(group.at_end && works) || listed == Some(group.kind))
-            })
-            .collect();
-        let (at_end, groups): (Vec<_>, Vec<_>) = groups.into_iter().partition(|it| it.at_end);
+        let groups = groups.into_iter().filter(|group| !group.tasks.is_empty());
+        let (at_end, groups): (Vec<_>, Vec<_>) = groups.partition(|group| group.at_end);
         if now.is_none() {
             self.listed = None;
         }
@@ -552,7 +551,7 @@ impl Strip {
             let place = Rect::from_min_size(egui::pos2(end, rect.top()), size);
             let id = base.with(("ended", group.kind));
             let (response, pressed) = show_ended(ui, place, id, group, cx);
-            if self.handed.take_if(|kind| *kind == group.kind).is_some() {
+            if handed == Some(group.kind) {
                 response.request_focus();
             }
             self.show_panel(ui, base, &response, group, pressed, cx);
@@ -861,6 +860,12 @@ impl Panel {
             TaskKind::Command(_) => (kit::mono(12.5), theme::TEXT_PRIMARY),
         };
         at.x = kit::text(ui, at, &title(task), font, tone, end - at.x) + 9.0;
+        if is_in_background(task) && end - at.x > 14.0 {
+            let mark = egui::pos2(at.x + 6.0, center);
+            let color = theme::TEXT_SECONDARY;
+            paint_line_icon(ui.painter(), mark, 13.0, LineIcon::Layers, color);
+            at.x += 21.0;
+        }
         let does = purpose(task).or_else(|| match task.kind {
             TaskKind::Subagent => activity(task, cx),
             TaskKind::Command(_) => Some(last_line(&task.output)),
@@ -998,8 +1003,9 @@ fn kind(task: &Task) -> usize {
     usize::from(!is_subagent(task))
 }
 
-/// Whether a task stands above the message field. A subagent that its agent
-/// waits for stands in the conversation, when the agent told where.
+/// Whether only the line above the message field tells how a task ended. A
+/// subagent that its agent waits for stands in the conversation too, when the
+/// agent told where.
 fn is_beside(task: &Task, thread: &Thread, cx: &Cx<'_>) -> bool {
     if task.background || matches!(task.kind, TaskKind::Command(_)) {
         return true;
@@ -1144,7 +1150,7 @@ fn show_failed(
     (rect.right(), pressed)
 }
 
-/// Draws what runs in the background in few words. Returns where it ends, or
+/// Draws a subagent or command that runs in few words. Returns where it ends, or
 /// `None` when there is no room for it.
 fn show_pill(
     ui: &Ui,
@@ -1274,6 +1280,12 @@ fn pill_width(ui: &Ui, task: &Task) -> f32 {
 
 fn is_subagent(task: &Task) -> bool {
     task.kind == TaskKind::Subagent
+}
+
+/// Whether the agent that started a subagent goes on meanwhile. A command here
+/// is always in the background, so nothing is told of that.
+fn is_in_background(task: &Task) -> bool {
+    is_subagent(task) && task.background
 }
 
 fn counted(count: usize, subagents: bool) -> String {

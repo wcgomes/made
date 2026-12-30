@@ -740,7 +740,7 @@ fn subagent(bench: &mut Bench, id: &str, change: impl FnOnce(&mut Task)) {
 }
 
 #[test]
-fn what_the_agent_waits_for_stands_in_the_conversation_and_the_rest_above_the_field() {
+fn what_works_stands_above_the_field_and_what_the_agent_waits_for_in_the_conversation_too() {
     let mut bench = Bench::with(vec![user("u", "Go")]);
     subagent(&mut bench, "explorer", |task| {
         task.model = Some("Haiku".into());
@@ -754,10 +754,24 @@ fn what_the_agent_waits_for_stands_in_the_conversation_and_the_rest_above_the_fi
     bench.frames(3);
     let field = bench.control("Attach").or(bench.control("Add")).unwrap();
     let field = field.rect.top();
-    let explorer = bench.control("Subagent: explorer").unwrap().rect;
-    let builder = bench.control("Subagent: builder").unwrap().rect;
+    let places = |bench: &Bench, of: &str| -> Vec<Rect> {
+        let known = bench.controls.iter();
+        let known = known.filter(|it| it.role != accesskit::Role::Label && it.name.starts_with(of));
+        let mut places: Vec<Rect> = known.map(|it| it.rect).collect();
+        places.sort_by(|a, b| a.top().total_cmp(&b.top()));
+        places
+    };
+    let explorer = places(&bench, "Subagent: explorer");
+    let [card, explorer] = explorer[..] else {
+        panic!("{explorer:?}")
+    };
+    let builder = places(&bench, "Subagent: builder");
+    let [builder] = builder[..] else {
+        panic!("{builder:?}")
+    };
     let command = bench.control("Command: npm run dev").unwrap().rect;
-    assert!(explorer.height() > 50.0 && explorer.bottom() < builder.top());
+    assert!(card.height() > 50.0 && card.bottom() < builder.top());
+    assert_eq!(explorer.top(), builder.top());
     assert!(builder.bottom() < field && command.top() == builder.top());
     assert!(bench.has("Started in the background:"));
     // Nothing is said of a model or an effort that the agent did not tell.
@@ -767,6 +781,7 @@ fn what_the_agent_waits_for_stands_in_the_conversation_and_the_rest_above_the_fi
     let builder = name(&bench, "Subagent: builder");
     assert!(builder.starts_with("Subagent: builder, Work of builder, "));
     assert!(!builder.contains("Haiku") && !builder.to_lowercase().contains("effort"));
+    assert!(builder.contains("in the background") && !explorer.contains("in the background"));
     // Done, it stands where it was started.
     subagent(&mut bench, "builder", |task| {
         task.background = true;
@@ -1840,14 +1855,64 @@ fn what_ended_stays_listed_at_the_end_of_the_line() {
     bench.frames(3);
     assert_eq!(bench.focused_name(), "All commands, 9");
 
-    // Only what ended is called so.
+    // One that its agent waits for keeps the pill as well.
     let mut bench = Bench::with(vec![user("u", "Go")]);
     subagent(&mut bench, "builder", |task| task.background = true);
     subagent(&mut bench, "reviewer", |_| ());
     bench.settle_text();
     rest(&mut bench, "Subagent: builder");
     end(&mut bench, "builder");
-    assert!(bench.has("1 finished") && bench.control("All ").is_none());
+    assert!(!bench.has("1 finished") && bench.control("All ").is_none());
+    end(&mut bench, "reviewer");
+    assert!(bench.has("2 finished") && bench.control("All ").is_none());
+}
+
+/// CV-09, *Who works*: a mark without words in the list, and the word where the
+/// subagent is open.
+#[test]
+fn the_list_and_the_open_subagent_tell_what_is_in_the_background() {
+    let mut bench = Bench::with(vec![user("u", "Go")]);
+    subagent(&mut bench, "builder", |task| task.background = true);
+    subagent(&mut bench, "explorer", |_| ());
+    bench.settle_text();
+    rest(&mut bench, "Subagent: builder");
+    bench.settle_text();
+    let word = |bench: &Bench| bench.texts.iter().any(|it| it.text == "background");
+    assert!(!word(&bench));
+    // What is drawn between the name and what the subagent does.
+    let marks = |bench: &mut Bench, name: &str| {
+        bench.drawing = Some(Vec::new());
+        bench.frame(Vec::new());
+        let row = bench.controls.iter().filter(|control| {
+            control.name.starts_with(&format!("Subagent: {name}")) && control.rect.width() > 300.0
+        });
+        let row = row.map(|control| control.rect);
+        let row = row
+            .min_by(|a, b| a.height().total_cmp(&b.height()))
+            .unwrap();
+        let inside = |text: &str| {
+            let mut texts = bench.texts.iter();
+            let text = texts.find(|it| it.text == text && row.contains_rect(it.rect));
+            text.expect("a text of the row").rect
+        };
+        let (name, does) = (inside(name), inside(&format!("Work of {name}")));
+        let between = Rect::from_x_y_ranges(name.right()..=does.left(), row.y_range());
+        let drawn = bench.drawing.take().unwrap().into_iter();
+        let shapes = drawn.map(|clipped| clipped.shape.visual_bounding_rect());
+        shapes
+            .filter(|bounds| bounds.is_positive() && between.contains_rect(*bounds))
+            .count()
+    };
+    assert!(marks(&mut bench, "builder") > 0);
+    assert_eq!(marks(&mut bench, "explorer"), 0);
+    for (name, background) in [("builder", true), ("explorer", false)] {
+        let mut bench = Bench::with(vec![user("u", "Go")]);
+        subagent(&mut bench, name, |task| task.background = background);
+        bench.settle_text();
+        bench.press(&format!("Subagent: {name}"));
+        bench.settle_text();
+        assert_eq!(word(&bench), background, "{name}");
+    }
 }
 
 /// CV-09: a subagent blinks and a command goes between its color and green.
