@@ -902,6 +902,7 @@ fn is_data(operation: &Operation) -> bool {
             | Operation::DiffResult { .. }
             | Operation::BranchListResult { .. }
             | Operation::HistoryResult { .. }
+            | Operation::WorktreeCountsResult { .. }
             | Operation::DiscardPart { .. }
             | Operation::CodexSnapshot { .. }
             | Operation::CodexEvent { .. }
@@ -994,6 +995,7 @@ fn is_heavy(operation: &Operation) -> bool {
             | Operation::DiffRead { .. }
             | Operation::BranchRead
             | Operation::HistoryRead { .. }
+            | Operation::WorktreeCountsRead
     )
 }
 
@@ -1030,6 +1032,8 @@ fn run_heavy(
     files: &Filesystem,
     git: &GitRunner,
     operation: &Operation,
+    worktree_counts_budget: Duration,
+    worktree_counts_payload_bytes: usize,
 ) -> Result<Vec<Operation>, ErrorCode> {
     Ok(match operation {
         Operation::DeleteCheck { path } => vec![Operation::DeleteChecked {
@@ -1046,8 +1050,111 @@ fn run_heavy(
         } => return files.diff(git, *side, path, original.as_ref()),
         Operation::BranchRead => return files.branches(git),
         Operation::HistoryRead { query } => return files.history(git, query),
+        Operation::WorktreeCountsRead => vec![read_worktree_counts(
+            files.root(),
+            git,
+            worktree_counts_budget,
+            worktree_counts_payload_bytes,
+        )?],
         _ => return Err(ErrorCode::InvalidRequest),
     })
+}
+
+/// Read whole-working-tree change counts for non-bare worktrees listed by the
+/// current root's repository using only hardened read-only git reads.
+///
+/// Strictly confined to resolved directories belonging to the current root's
+/// repository (`common_dir` verified), capped at [`MAX_WORKTREE_COUNTS`],
+/// guarded against [`MAX_FRAME_BYTES`], and bounded in total wall-clock time
+/// by `budget` (default [`WORKTREE_COUNTS_BUDGET`]).
+fn read_worktree_counts(
+    root: &Path,
+    git: &GitRunner,
+    budget: Duration,
+    max_payload_bytes: usize,
+) -> Result<Operation, ErrorCode> {
+    use crate::git::{
+        parse_porcelain_v1_z, parse_worktree_entries, resolve_git_dirs, ChangeCounts, GitCommand,
+        GitRunError,
+    };
+
+    let deadline = Instant::now() + budget;
+    let root_dirs = resolve_git_dirs(root).ok_or(ErrorCode::Unavailable)?;
+    let listed = git
+        .read_bytes_by(GitCommand::WorktreeList, root, deadline)
+        .map_err(|_| ErrorCode::Unavailable)?;
+    let listed = std::str::from_utf8(&listed).map_err(|_| ErrorCode::Unavailable)?;
+
+    let mut worktrees = parse_worktree_entries(listed);
+    let mut truncated = worktrees.len() > MAX_WORKTREE_COUNTS;
+    worktrees.truncate(MAX_WORKTREE_COUNTS);
+
+    let mut frame_budget = WorktreeCountsFrameBudget::new(max_payload_bytes);
+    let mut seen = std::collections::HashSet::new();
+    let mut entries = Vec::new();
+
+    for worktree in worktrees {
+        if Instant::now() >= deadline {
+            truncated = true;
+            break;
+        }
+        if worktree.missing || !worktree.path.is_absolute() {
+            continue;
+        }
+        let Ok(canonical) = fs::canonicalize(&worktree.path) else {
+            continue;
+        };
+        if !canonical.is_dir() || fs::symlink_metadata(canonical.join(".git")).is_err() {
+            continue;
+        }
+        if resolve_git_dirs(&canonical).is_none_or(|dirs| dirs.common_dir != root_dirs.common_dir) {
+            continue;
+        }
+        if !seen.insert(canonical.clone()) {
+            continue;
+        }
+        let Ok(remote_path) = crate::filesystem::remote(&worktree.path)
+            .or_else(|_| crate::filesystem::remote(&canonical))
+        else {
+            continue;
+        };
+
+        // Check worst-case serialized entry size before spawning `git status`
+        // so we neither waste work nor risk exceeding `MAX_FRAME_BYTES`.
+        let worst_case = WorktreeCountEntry {
+            path: remote_path.clone(),
+            counts: Some(ChangeCounts {
+                conflicted: usize::MAX,
+                staged: usize::MAX,
+                modified: usize::MAX,
+                untracked: usize::MAX,
+            }),
+        };
+        if !frame_budget.can_fit(&worst_case) {
+            truncated = true;
+            break;
+        }
+
+        let counts = match git.read_bytes_by(GitCommand::Status, &canonical, deadline) {
+            Ok(bytes) => Some(ChangeCounts::from_records(&parse_porcelain_v1_z(&bytes))),
+            Err(GitRunError::Deadline) => {
+                truncated = true;
+                break;
+            }
+            Err(_) => None,
+        };
+        let entry = WorktreeCountEntry {
+            path: remote_path,
+            counts,
+        };
+        if !frame_budget.try_push(&entry) {
+            truncated = true;
+            break;
+        }
+        entries.push(entry);
+    }
+
+    Ok(Operation::WorktreeCountsResult { entries, truncated })
 }
 
 /// Heartbeat, terminal I/O, and close are not filesystem-generation scoped.
@@ -1114,6 +1221,8 @@ pub struct Supervisor {
     /// Set by a test: how the listener fails from then on.
     accept_fails: Option<AcceptFailure>,
     heavy: HeavyWork,
+    worktree_counts_budget: Duration,
+    worktree_counts_payload_bytes: usize,
     integration: Option<Integration>,
     grok: GrokTracker,
     grok_detected: bool,
@@ -1567,6 +1676,8 @@ impl Supervisor {
             probe: WorkProbe::default(),
             accept_fails: None,
             heavy: HeavyWork::default(),
+            worktree_counts_budget: WORKTREE_COUNTS_BUDGET,
+            worktree_counts_payload_bytes: MAX_WORKTREE_COUNTS_PAYLOAD_BYTES,
             integration,
             grok: grok_tracker,
             grok_detected,
@@ -1669,6 +1780,20 @@ impl Supervisor {
     pub fn with_waits(mut self, lease: Duration, discard_idle: Duration) -> Self {
         self.lease.term = lease;
         self.discards.set_idle(discard_idle);
+        self
+    }
+
+    /// Override the wall-clock budget and serialized payload cap for
+    /// `WorktreeCountsRead`, for tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_worktree_counts_limits(
+        mut self,
+        budget: Duration,
+        max_payload_bytes: usize,
+    ) -> Self {
+        self.worktree_counts_budget = budget;
+        self.worktree_counts_payload_bytes = max_payload_bytes;
         self
     }
 
@@ -2330,6 +2455,7 @@ impl Supervisor {
                     git_branch_delete: true,
                     git_discard: true,
                     git_history: true,
+                    git_worktrees: true,
                     sync: true,
                     document_image: true,
                     link_resolve: true,
@@ -2736,30 +2862,52 @@ impl Supervisor {
     }
 
     fn submit_heavy(&mut self, request: &WireEnvelope) {
-        // Re-reading the diff of a file replaces the read still waiting for
-        // it: the newest answer is the one wanted, and the replaced request
-        // is told it is stale.
-        if let Operation::DiffRead { path, .. } = &request.operation {
-            let mut replaced = Vec::new();
-            self.heavy
-                .queue
-                .retain(|(queued, _)| match &queued.operation {
-                    Operation::DiffRead {
-                        path: queued_path, ..
-                    } if queued_path == path => {
+        // Re-reading the diff of a file, or sibling worktree counts, replaces
+        // the read still waiting for it: the newest answer is the one wanted,
+        // and the replaced request is told it is stale.
+        match &request.operation {
+            Operation::DiffRead { path, .. } => {
+                let mut replaced = Vec::new();
+                self.heavy
+                    .queue
+                    .retain(|(queued, _)| match &queued.operation {
+                        Operation::DiffRead {
+                            path: queued_path, ..
+                        } if queued_path == path => {
+                            replaced.push(queued.clone());
+                            false
+                        }
+                        _ => true,
+                    });
+                for old in replaced {
+                    self.reply(
+                        &old,
+                        Operation::Error {
+                            code: ErrorCode::Stale,
+                        },
+                    );
+                }
+            }
+            Operation::WorktreeCountsRead => {
+                let mut replaced = Vec::new();
+                self.heavy.queue.retain(|(queued, _)| {
+                    if matches!(queued.operation, Operation::WorktreeCountsRead) {
                         replaced.push(queued.clone());
                         false
+                    } else {
+                        true
                     }
-                    _ => true,
                 });
-            for old in replaced {
-                self.reply(
-                    &old,
-                    Operation::Error {
-                        code: ErrorCode::Stale,
-                    },
-                );
+                for old in replaced {
+                    self.reply(
+                        &old,
+                        Operation::Error {
+                            code: ErrorCode::Stale,
+                        },
+                    );
+                }
             }
+            _ => {}
         }
         if self.heavy.queue.len() >= MAX_HEAVY_QUEUED {
             self.reply(
@@ -2788,9 +2936,17 @@ impl Supervisor {
         let git = self.git.clone();
         let sender = self.heavy.sender.clone();
         let bell = Arc::clone(&self.bell);
+        let worktree_counts_budget = self.worktree_counts_budget;
+        let worktree_counts_payload_bytes = self.worktree_counts_payload_bytes;
         thread::spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run_heavy(&files, &git, &request.operation)
+                run_heavy(
+                    &files,
+                    &git,
+                    &request.operation,
+                    worktree_counts_budget,
+                    worktree_counts_payload_bytes,
+                )
             }))
             .unwrap_or(Err(ErrorCode::Unavailable));
             let _ = sender.send((request, result));

@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use made_explorer::root_switch::RootGeneration;
 
@@ -643,6 +643,623 @@ fn read_target(
         if sender.send(update).is_err() {
             return;
         }
+    }
+}
+
+/// Maximum number of worktrees whose change counts are read per explorer refresh.
+pub const MAX_WORKTREE_COUNTS: usize = 64;
+
+/// How long to wait before retrying a failed worktree list read automatically.
+pub const WORKTREE_LIST_RETRY_AFTER: Duration = Duration::from_secs(30);
+
+/// One worktree row in the explorer's `WORKTREES` section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeSectionItem {
+    /// Working-tree top-level path (canonicalized locally; POSIX remote path over SSH).
+    pub path: PathBuf,
+    /// Display folder name derived from `path`.
+    pub folder: String,
+    /// Branch name (including an unborn branch name when known), or 8-character
+    /// detached commit id. `None` when unknown.
+    pub head: Option<String>,
+    /// Whether `HEAD` is detached.
+    pub detached: bool,
+    /// Whether this is the repository's main worktree (`false` for all
+    /// worktrees of a bare repository).
+    pub is_main: bool,
+    /// Whether the worktree directory is missing or unreadable.
+    pub missing: bool,
+    /// Whole-working-tree change counts.
+    pub counts: CountsState,
+}
+
+impl WorktreeSectionItem {
+    /// Build a section item from a parsed `git worktree list --porcelain`
+    /// entry. `counts` starts as [`CountsState::Pending`].
+    ///
+    /// `is_main` should be `true` only for the first entry of a non-bare
+    /// repository (`index == 0 && !bare_main`).
+    pub fn from_entry(entry: &WorktreeEntry, path: PathBuf, is_main: bool, missing: bool) -> Self {
+        Self {
+            folder: worktree_folder_name(&path),
+            head: entry.head_label(),
+            detached: entry.detached,
+            is_main,
+            missing,
+            counts: CountsState::Pending,
+            path,
+        }
+    }
+
+    /// Whether `candidate` refers to the same worktree path as this item.
+    pub fn matches_path(&self, candidate: &Path) -> bool {
+        same_worktree_path(&self.path, candidate)
+    }
+}
+
+/// Display folder name for a worktree path.
+pub fn worktree_folder_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Convert `git worktree list --porcelain` output into
+/// [`WorktreeSectionItem`]s in repository order (main worktree first, or the
+/// first non-bare worktree first for a bare repository).
+///
+/// `resolve` maps each entry's raw path and git-reported `missing` flag to
+/// `(resolved_path, missing)`. Local callers canonicalize and check directory
+/// readability; remote callers pass the POSIX path through without touching the
+/// local filesystem.
+pub fn worktree_section_items(
+    porcelain: &str,
+    mut resolve: impl FnMut(&Path, bool) -> (PathBuf, bool),
+) -> Vec<WorktreeSectionItem> {
+    let bare_main = made_remote::git::first_worktree_is_bare(porcelain);
+    parse_worktree_entries(porcelain)
+        .into_iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            let (path, missing) = resolve(&entry.path, entry.missing);
+            WorktreeSectionItem::from_entry(&entry, path, index == 0 && !bare_main, missing)
+        })
+        .collect()
+}
+
+/// Whether `worktree` equals or is an ancestor directory of `target`.
+/// Pure: compares path components (handling Windows spelling variants via
+/// [`same_worktree_path`]).
+pub fn worktree_contains_path(worktree: &Path, target: &Path) -> bool {
+    if same_worktree_path(worktree, target) {
+        return true;
+    }
+    target.starts_with(worktree)
+        || target
+            .ancestors()
+            .skip(1)
+            .any(|ancestor| same_worktree_path(worktree, ancestor))
+}
+
+/// Return the index of the worktree in `items` that contains `target`
+/// (matching the deepest worktree path when worktrees are nested). Pure: does
+/// not touch the filesystem.
+pub fn find_containing_worktree(items: &[WorktreeSectionItem], target: &Path) -> Option<usize> {
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| worktree_contains_path(&item.path, target))
+        .max_by_key(|(_, item)| item.path.components().count())
+        .map(|(index, _)| index)
+}
+
+fn resolve_local_worktree(raw: &Path, git_missing: bool) -> (PathBuf, bool) {
+    let path = canonical(raw);
+    let missing = git_missing || fs::read_dir(&path).is_err();
+    (path, missing)
+}
+
+/// One reply from [`ExplorerWorktreeReads`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExplorerWorktreeUpdate {
+    /// The worktree list for the requested repository, with counts initially
+    /// [`CountsState::Pending`].
+    List {
+        /// Root generation and connection epoch the request belonged to.
+        gate: GitGate,
+        /// Whether the repository's first (main) worktree record is bare.
+        bare_main: bool,
+        /// Non-bare worktrees in repository order (main first, or first
+        /// non-bare first for a bare repository).
+        worktrees: Vec<WorktreeSectionItem>,
+    },
+    /// Whole-working-tree change counts for one worktree of that list.
+    Counts {
+        /// Root generation and connection epoch the request belonged to.
+        gate: GitGate,
+        /// Worktree top-level path the counts belong to.
+        path: PathBuf,
+        /// Its counts.
+        counts: CountsState,
+    },
+    /// The worktree list read failed.
+    ListFailed {
+        /// Root generation and connection epoch the request belonged to.
+        gate: GitGate,
+        /// Error reason suitable for display in tooltips.
+        reason: String,
+    },
+}
+
+impl ExplorerWorktreeUpdate {
+    const fn gate(&self) -> GitGate {
+        match self {
+            Self::List { gate, .. } | Self::Counts { gate, .. } | Self::ListFailed { gate, .. } => {
+                *gate
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ExplorerJob {
+    sequence: u64,
+    gate: GitGate,
+    target: PathBuf,
+    periodic: bool,
+}
+
+#[derive(Debug, Default)]
+struct ExplorerWorkerSlot {
+    state: Mutex<ExplorerWorkerState>,
+    wake: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct ExplorerWorkerState {
+    pending: Option<ExplorerJob>,
+    running: Option<(u64, GitGate)>,
+    latest_sequence: u64,
+    latest_gate: Option<GitGate>,
+    watch: Option<(GitGate, PathBuf, Duration)>,
+    backoff_until: Option<(GitGate, Instant)>,
+    closed: bool,
+}
+
+impl ExplorerWorkerSlot {
+    fn lock(&self) -> std::sync::MutexGuard<'_, ExplorerWorkerState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn superseded(&self, sequence: u64) -> bool {
+        let state = self.lock();
+        state.closed || state.latest_sequence != sequence
+    }
+
+    fn set_backoff(&self, gate: GitGate, until: Instant) {
+        self.lock().backoff_until = Some((gate, until));
+    }
+
+    fn clear_backoff(&self, gate: GitGate) {
+        let mut state = self.lock();
+        if state
+            .backoff_until
+            .is_some_and(|(backoff_gate, _)| backoff_gate == gate)
+        {
+            state.backoff_until = None;
+        }
+    }
+
+    fn next(&self) -> Option<ExplorerJob> {
+        let mut state = self.lock();
+        loop {
+            if state.closed {
+                return None;
+            }
+            if let Some(job) = state.pending.take() {
+                state.running = Some((job.sequence, job.gate));
+                return Some(job);
+            }
+            if let Some((gate, target, interval)) = state.watch.clone() {
+                let wait_for = match state.backoff_until {
+                    Some((backoff_gate, until)) if backoff_gate == gate => {
+                        let now = Instant::now();
+                        if until > now {
+                            until.saturating_duration_since(now)
+                        } else {
+                            interval
+                        }
+                    }
+                    _ => interval,
+                };
+                let (next_state, wait) = self
+                    .wake
+                    .wait_timeout(state, wait_for)
+                    .unwrap_or_else(|poison| poison.into_inner());
+                state = next_state;
+                if state.closed {
+                    return None;
+                }
+                if let Some(job) = state.pending.take() {
+                    state.running = Some((job.sequence, job.gate));
+                    return Some(job);
+                }
+                if wait.timed_out() {
+                    if let Some((backoff_gate, until)) = state.backoff_until {
+                        if backoff_gate == gate && Instant::now() < until {
+                            continue;
+                        }
+                    }
+                    if let Some((w_gate, w_target, _)) = state.watch.clone() {
+                        if w_gate == gate && w_target == target {
+                            let sequence = state.latest_sequence;
+                            state.running = Some((sequence, w_gate));
+                            return Some(ExplorerJob {
+                                sequence,
+                                gate: w_gate,
+                                target: w_target,
+                                periodic: true,
+                            });
+                        }
+                    }
+                }
+                continue;
+            }
+            state = self
+                .wake
+                .wait(state)
+                .unwrap_or_else(|poison| poison.into_inner());
+        }
+    }
+
+    fn finish(&self, sequence: u64) {
+        let mut state = self.lock();
+        if state.running.is_some_and(|(seq, _)| seq == sequence) {
+            state.running = None;
+        }
+    }
+}
+
+struct RunningGuard<'a>(&'a ExplorerWorkerSlot, u64);
+
+impl Drop for RunningGuard<'_> {
+    fn drop(&mut self) {
+        self.0.finish(self.1);
+    }
+}
+
+/// Bounded off-thread worktree list and per-worktree change-count reads for
+/// the explorer's `WORKTREES` section on one worker thread per workspace.
+///
+/// At most one refresh runs at a time per workspace: duplicate requests for
+/// the current gate while in flight are ignored, requests for a new gate
+/// supersede any earlier refresh between git commands, stale replies are
+/// discarded, counts are capped at [`MAX_WORKTREE_COUNTS`] non-missing
+/// worktrees per refresh, and list-read failures back off for
+/// [`WORKTREE_LIST_RETRY_AFTER`] for the same gate.
+#[derive(Debug)]
+pub struct ExplorerWorktreeReads {
+    runner: GitRunner,
+    next_sequence: u64,
+    latest_sequence: u64,
+    latest_gate: Option<GitGate>,
+    backoff: Option<(GitGate, Instant)>,
+    shared: Arc<ExplorerWorkerSlot>,
+    worker: Option<thread::JoinHandle<()>>,
+    sender: WakingSender<(u64, ExplorerWorktreeUpdate)>,
+    receiver: Receiver<(u64, ExplorerWorktreeUpdate)>,
+}
+
+impl ExplorerWorktreeReads {
+    /// Reads with `runner`'s executable and the bounded limits.
+    pub fn new(runner: GitRunner) -> Self {
+        Self::with_wake(runner, AppWake::new())
+    }
+
+    /// [`Self::new`] whose replies wake the window through `wake`.
+    pub fn with_wake(runner: GitRunner, wake: AppWake) -> Self {
+        let (sender, receiver) = WakingSender::channel(wake);
+        Self {
+            runner,
+            next_sequence: 0,
+            latest_sequence: 0,
+            latest_gate: None,
+            backoff: None,
+            shared: Arc::new(ExplorerWorkerSlot::default()),
+            worker: None,
+            sender,
+            receiver,
+        }
+    }
+
+    /// Request a worktree refresh for `target` under `gate`. Returns `true`
+    /// when a refresh was queued, or `false` when suppressed by an in-flight
+    /// refresh for the same gate or failure retry backoff.
+    pub fn request(&mut self, gate: GitGate, target: PathBuf) -> bool {
+        self.request_at(gate, target, Instant::now())
+    }
+
+    /// [`Self::request`] evaluated at `now` for deterministic retry backoff.
+    pub fn request_at(&mut self, gate: GitGate, target: PathBuf, now: Instant) -> bool {
+        if self
+            .backoff
+            .is_some_and(|(backoff_gate, _)| backoff_gate != gate)
+        {
+            self.backoff = None;
+        }
+        if self
+            .backoff
+            .is_some_and(|(backoff_gate, until)| backoff_gate == gate && now < until)
+        {
+            return false;
+        }
+        let sequence = {
+            let mut state = self.shared.lock();
+            if state.latest_gate == Some(gate)
+                && (state.pending.is_some() || state.running.is_some())
+            {
+                return false;
+            }
+            self.next_sequence += 1;
+            let sequence = self.next_sequence;
+            self.latest_sequence = sequence;
+            self.latest_gate = Some(gate);
+            state.latest_sequence = sequence;
+            state.latest_gate = Some(gate);
+            state.backoff_until = None;
+            state.pending = Some(ExplorerJob {
+                sequence,
+                gate,
+                target,
+                periodic: false,
+            });
+            sequence
+        };
+        if !self.ensure_worker() {
+            self.shared.lock().pending = None;
+            let _ = self.sender.send((
+                sequence,
+                ExplorerWorktreeUpdate::ListFailed {
+                    gate,
+                    reason: "the worktree worker could not start".to_owned(),
+                },
+            ));
+        }
+        self.shared.wake.notify_one();
+        true
+    }
+
+    /// Configure a low-frequency background watch (`Some`) while the active
+    /// focused tab shows `EXPLORER` in a git repository, or stop it (`None`)
+    /// when hidden, unfocused, or outside `EXPLORER`. Background checks wake
+    /// the UI only when the worktree list or change counts actually change.
+    pub fn watch(&mut self, wanted: Option<(GitGate, PathBuf, Duration)>) {
+        let changed = {
+            let mut state = self.shared.lock();
+            if state.watch == wanted {
+                false
+            } else {
+                state.watch = wanted.clone();
+                true
+            }
+        };
+        if !changed {
+            return;
+        }
+        if wanted.is_some() {
+            let _ = self.ensure_worker();
+        }
+        self.shared.wake.notify_one();
+    }
+
+    fn ensure_worker(&mut self) -> bool {
+        if self.worker.is_some() {
+            return true;
+        }
+        let runner = self.runner.clone();
+        let shared = Arc::clone(&self.shared);
+        let sender = self.sender.clone();
+        self.worker = thread::Builder::new()
+            .name("made-explorer-worktrees".to_owned())
+            .spawn(move || {
+                let mut last_snapshot: Option<(GitGate, bool, Vec<WorktreeSectionItem>)> = None;
+                while let Some(job) = shared.next() {
+                    let _guard = RunningGuard(&shared, job.sequence);
+                    read_explorer_worktrees(
+                        &runner,
+                        &shared,
+                        &sender,
+                        &mut last_snapshot,
+                        job.sequence,
+                        job.gate,
+                        &job.target,
+                        job.periodic,
+                    );
+                }
+            })
+            .ok();
+        self.worker.is_some()
+    }
+
+    /// Whether a refresh is queued or currently running on the worker.
+    pub fn is_in_flight(&self) -> bool {
+        let state = self.shared.lock();
+        state.pending.is_some() || state.running.is_some()
+    }
+
+    /// Earliest instant at which a failed refresh for `gate` may retry.
+    pub fn retry_not_before(&self, gate: GitGate) -> Option<Instant> {
+        self.backoff
+            .filter(|(backoff_gate, _)| *backoff_gate == gate)
+            .map(|(_, until)| until)
+    }
+
+    /// Replies matching `current` and the latest request sequence. Stale
+    /// replies are discarded.
+    pub fn poll(&mut self, current: GitGate) -> Vec<ExplorerWorktreeUpdate> {
+        self.poll_at(current, Instant::now())
+    }
+
+    /// [`Self::poll`] recording failure retry backoff relative to `now`.
+    pub fn poll_at(&mut self, current: GitGate, now: Instant) -> Vec<ExplorerWorktreeUpdate> {
+        let latest = self.latest_sequence;
+        let updates: Vec<ExplorerWorktreeUpdate> = self
+            .receiver
+            .try_iter()
+            .filter(|(sequence, update)| *sequence == latest && update.gate() == current)
+            .map(|(_, update)| update)
+            .collect();
+        for update in &updates {
+            match update {
+                ExplorerWorktreeUpdate::List { .. } => {
+                    if self
+                        .backoff
+                        .is_some_and(|(backoff_gate, _)| backoff_gate == current)
+                    {
+                        self.backoff = None;
+                    }
+                }
+                ExplorerWorktreeUpdate::ListFailed { .. } => {
+                    self.backoff = Some((current, now + WORKTREE_LIST_RETRY_AFTER));
+                }
+                ExplorerWorktreeUpdate::Counts { .. } => {}
+            }
+        }
+        updates
+    }
+}
+
+impl Drop for ExplorerWorktreeReads {
+    /// Stop the worker after its current git command; never waits for it.
+    fn drop(&mut self) {
+        self.shared.lock().closed = true;
+        self.shared.wake.notify_one();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_explorer_worktrees(
+    runner: &GitRunner,
+    shared: &ExplorerWorkerSlot,
+    sender: &WakingSender<(u64, ExplorerWorktreeUpdate)>,
+    last_snapshot: &mut Option<(GitGate, bool, Vec<WorktreeSectionItem>)>,
+    sequence: u64,
+    gate: GitGate,
+    target: &Path,
+    periodic: bool,
+) {
+    if shared.superseded(sequence) {
+        return;
+    }
+    let listed = match runner
+        .bounded()
+        .read_bytes(GitCommand::WorktreeList, target)
+    {
+        Ok(bytes) => {
+            shared.clear_backoff(gate);
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+        Err(error) => {
+            if !shared.superseded(sequence) {
+                *last_snapshot = None;
+                shared.set_backoff(gate, Instant::now() + WORKTREE_LIST_RETRY_AFTER);
+                let _ = sender.send((
+                    sequence,
+                    ExplorerWorktreeUpdate::ListFailed {
+                        gate,
+                        reason: error.to_string(),
+                    },
+                ));
+            }
+            return;
+        }
+    };
+    if shared.superseded(sequence) {
+        return;
+    }
+    let bare_main = made_remote::git::first_worktree_is_bare(&listed);
+    let mut worktrees = worktree_section_items(&listed, resolve_local_worktree);
+    let counted: Vec<PathBuf> = worktrees
+        .iter()
+        .filter(|item| !item.missing)
+        .take(MAX_WORKTREE_COUNTS)
+        .map(|item| item.path.clone())
+        .collect();
+
+    if periodic {
+        // Periodic background checks compute the full snapshot off-thread and
+        // wake the UI ONLY when the worktree list or change counts changed.
+        for path in &counted {
+            if shared.superseded(sequence) {
+                return;
+            }
+            let counts = runner.read_change_counts(path);
+            if let Some(item) = worktrees.iter_mut().find(|item| item.path == *path) {
+                item.counts = counts;
+            }
+        }
+        if shared.superseded(sequence) {
+            return;
+        }
+        if last_snapshot
+            .as_ref()
+            .is_some_and(|(prev_gate, prev_bare, prev_items)| {
+                *prev_gate == gate && *prev_bare == bare_main && *prev_items == worktrees
+            })
+        {
+            return;
+        }
+        *last_snapshot = Some((gate, bare_main, worktrees.clone()));
+        let _ = sender.send((
+            sequence,
+            ExplorerWorktreeUpdate::List {
+                gate,
+                bare_main,
+                worktrees,
+            },
+        ));
+        return;
+    }
+
+    if sender
+        .send((
+            sequence,
+            ExplorerWorktreeUpdate::List {
+                gate,
+                bare_main,
+                worktrees: worktrees.clone(),
+            },
+        ))
+        .is_err()
+    {
+        return;
+    }
+    for path in counted {
+        if shared.superseded(sequence) {
+            return;
+        }
+        let counts = runner.read_change_counts(&path);
+        if shared.superseded(sequence) {
+            return;
+        }
+        if let Some(item) = worktrees.iter_mut().find(|item| item.path == path) {
+            item.counts = counts;
+        }
+        if sender
+            .send((
+                sequence,
+                ExplorerWorktreeUpdate::Counts { gate, path, counts },
+            ))
+            .is_err()
+        {
+            return;
+        }
+    }
+    if !shared.superseded(sequence) {
+        *last_snapshot = Some((gate, bare_main, worktrees));
     }
 }
 
@@ -1795,5 +2412,627 @@ mod tests {
         assert!(!is_read_only_git_args(&["commit", "-m", "x"]));
         assert!(!is_read_only_git_args(&["checkout", "main"]));
         assert!(!is_read_only_git_args(&["status", "--porcelain=v1"]));
+    }
+
+    use std::process::Command;
+    use std::time::Instant;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=Test User",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {:?} failed in {}: {}",
+            args,
+            dir.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    fn init_repo_with_commit(dir: &Path, branch: &str) -> String {
+        fs::create_dir_all(dir).expect("create repo dir");
+        git(dir, &["init", "-b", branch]);
+        fs::write(dir.join("README.md"), "hello\n").expect("write README");
+        git(dir, &["add", "README.md"]);
+        git(dir, &["commit", "-m", "initial commit"]);
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    fn gate(generation: u64) -> GitGate {
+        GitGate {
+            generation: RootGeneration::new(generation),
+            epoch: 0,
+        }
+    }
+
+    fn drain_until_idle(
+        reads: &mut ExplorerWorktreeReads,
+        current: GitGate,
+    ) -> Vec<ExplorerWorktreeUpdate> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut updates = Vec::new();
+        loop {
+            updates.extend(reads.poll(current));
+            if !reads.is_in_flight() {
+                updates.extend(reads.poll(current));
+                return updates;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for ExplorerWorktreeReads"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn collect_list_and_counts(
+        updates: Vec<ExplorerWorktreeUpdate>,
+    ) -> (bool, Vec<WorktreeSectionItem>, Vec<(PathBuf, CountsState)>) {
+        let mut bare_main = false;
+        let mut list = None;
+        let mut counts = Vec::new();
+        for update in updates {
+            match update {
+                ExplorerWorktreeUpdate::List {
+                    bare_main: bare,
+                    worktrees,
+                    ..
+                } => {
+                    bare_main = bare;
+                    list = Some(worktrees);
+                }
+                ExplorerWorktreeUpdate::Counts {
+                    path, counts: c, ..
+                } => {
+                    counts.push((path, c));
+                }
+                ExplorerWorktreeUpdate::ListFailed { reason, .. } => {
+                    panic!("unexpected ListFailed: {reason}");
+                }
+            }
+        }
+        (
+            bare_main,
+            list.expect("expected ExplorerWorktreeUpdate::List"),
+            counts,
+        )
+    }
+
+    #[cfg(unix)]
+    fn write_wrapper(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let script = format!("#!/bin/sh\n{body}\n");
+        fs::write(path, script).expect("write wrapper script");
+        let mut perms = fs::metadata(path).expect("stat wrapper").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).expect("chmod wrapper");
+    }
+
+    #[test]
+    fn explorer_worktree_reads_single_worktree() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("single");
+        init_repo_with_commit(&repo, "main");
+        let canonical_repo = canonical(&repo);
+
+        let mut reads = ExplorerWorktreeReads::new(GitRunner::new());
+        assert!(reads.request(gate(1), repo));
+        let (bare_main, items, counts) =
+            collect_list_and_counts(drain_until_idle(&mut reads, gate(1)));
+        assert!(!bare_main);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].path, canonical_repo);
+        assert_eq!(items[0].folder, "single");
+        assert_eq!(items[0].head.as_deref(), Some("main"));
+        assert!(!items[0].detached);
+        assert!(items[0].is_main);
+        assert!(!items[0].missing);
+        assert_eq!(items[0].counts, CountsState::Pending);
+        assert_eq!(
+            counts,
+            vec![(canonical_repo, CountsState::Ready(ChangeCounts::default()))]
+        );
+    }
+
+    #[test]
+    fn explorer_worktree_reads_bare_repo_one_and_two_linked() {
+        let temp = tempfile::tempdir().unwrap();
+        let seed = temp.path().join("seed");
+        init_repo_with_commit(&seed, "main");
+        git(&seed, &["branch", "feat-b"]);
+
+        let bare = temp.path().join("repo.git");
+        let clone_out = Command::new("git")
+            .args([
+                "clone",
+                "--bare",
+                seed.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ])
+            .output()
+            .expect("bare clone");
+        assert!(clone_out.status.success());
+
+        let wt1 = temp.path().join("wt-one");
+        git(&bare, &["worktree", "add", wt1.to_str().unwrap(), "main"]);
+        let c_wt1 = canonical(&wt1);
+
+        let mut reads = ExplorerWorktreeReads::new(GitRunner::new());
+        assert!(reads.request(gate(1), wt1.clone()));
+        let (bare_main, items, counts) =
+            collect_list_and_counts(drain_until_idle(&mut reads, gate(1)));
+        assert!(bare_main);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].path, c_wt1);
+        assert_eq!(items[0].folder, "wt-one");
+        assert_eq!(items[0].head.as_deref(), Some("main"));
+        assert!(!items[0].is_main);
+        assert_eq!(counts.len(), 1);
+        assert_eq!(counts[0].0, c_wt1);
+
+        let wt2 = temp.path().join("wt-two");
+        git(&bare, &["worktree", "add", wt2.to_str().unwrap(), "feat-b"]);
+        let c_wt2 = canonical(&wt2);
+        fs::write(wt2.join("dirty.txt"), "x").unwrap();
+
+        assert!(reads.request(gate(2), wt1));
+        let (bare_main, items, counts) =
+            collect_list_and_counts(drain_until_idle(&mut reads, gate(2)));
+        assert!(bare_main);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].path, c_wt1);
+        assert_eq!(items[1].path, c_wt2);
+        assert!(!items[0].is_main);
+        assert!(!items[1].is_main);
+        assert_eq!(
+            counts,
+            vec![
+                (c_wt1, CountsState::Ready(ChangeCounts::default())),
+                (
+                    c_wt2,
+                    CountsState::Ready(ChangeCounts {
+                        untracked: 1,
+                        ..ChangeCounts::default()
+                    })
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn explorer_worktree_reads_multiple_worktrees_and_subdirectory() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = temp.path().join("made");
+        init_repo_with_commit(&main, "main");
+        let sub = main.join("crates/made-app");
+        fs::create_dir_all(&sub).unwrap();
+        git(&main, &["branch", "feat/auth"]);
+        git(&main, &["branch", "feat/tests"]);
+
+        let wt_auth = temp.path().join("wt-auth");
+        let wt_tests = temp.path().join("wt-tests");
+        git(
+            &main,
+            &["worktree", "add", wt_auth.to_str().unwrap(), "feat/auth"],
+        );
+        git(
+            &main,
+            &["worktree", "add", wt_tests.to_str().unwrap(), "feat/tests"],
+        );
+        fs::write(wt_auth.join("README.md"), "modified\n").unwrap();
+        fs::write(wt_auth.join("new.rs"), "fn main() {}\n").unwrap();
+
+        let c_main = canonical(&main);
+        let c_sub = canonical(&sub);
+        let c_auth = canonical(&wt_auth);
+        let c_tests = canonical(&wt_tests);
+
+        let mut reads = ExplorerWorktreeReads::new(GitRunner::new());
+        assert!(reads.request(gate(1), sub));
+        let (bare_main, items, counts) =
+            collect_list_and_counts(drain_until_idle(&mut reads, gate(1)));
+        assert!(!bare_main);
+        assert_eq!(
+            items.iter().map(|i| i.path.as_path()).collect::<Vec<_>>(),
+            vec![c_main.as_path(), c_auth.as_path(), c_tests.as_path()]
+        );
+        assert!(items[0].is_main);
+        assert!(!items[1].is_main);
+        assert!(!items[2].is_main);
+        assert_eq!(find_containing_worktree(&items, &c_sub), Some(0));
+        assert_eq!(
+            find_containing_worktree(&items, &c_auth.join("README.md")),
+            Some(1)
+        );
+        assert_eq!(items[0].head.as_deref(), Some("main"));
+        assert_eq!(items[1].head.as_deref(), Some("feat/auth"));
+        assert_eq!(items[2].head.as_deref(), Some("feat/tests"));
+        assert_eq!(
+            counts,
+            vec![
+                (c_main, CountsState::Ready(ChangeCounts::default())),
+                (
+                    c_auth,
+                    CountsState::Ready(ChangeCounts {
+                        modified: 1,
+                        untracked: 1,
+                        ..ChangeCounts::default()
+                    })
+                ),
+                (c_tests, CountsState::Ready(ChangeCounts::default())),
+            ]
+        );
+    }
+
+    #[test]
+    fn explorer_worktree_reads_detached_unborn_and_missing() {
+        let temp = tempfile::tempdir().unwrap();
+
+        // Unborn HEAD repository.
+        let unborn = temp.path().join("unborn");
+        fs::create_dir_all(&unborn).unwrap();
+        git(&unborn, &["init", "-b", "draft"]);
+        let mut reads = ExplorerWorktreeReads::new(GitRunner::new());
+        assert!(reads.request(gate(1), unborn.clone()));
+        let (_, unborn_items, _) = collect_list_and_counts(drain_until_idle(&mut reads, gate(1)));
+        assert_eq!(unborn_items.len(), 1);
+        assert_eq!(unborn_items[0].head.as_deref(), Some("draft"));
+        assert!(!unborn_items[0].detached);
+        assert!(unborn_items[0].is_main);
+
+        // Detached HEAD + missing linked worktree.
+        let main = temp.path().join("main");
+        let sha = init_repo_with_commit(&main, "main");
+        let short_sha = &sha[..8];
+        let detached = temp.path().join("detached");
+        let missing = temp.path().join("gone");
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                detached.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "stale",
+                missing.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        fs::remove_dir_all(&missing).unwrap();
+
+        assert!(reads.request(gate(2), main));
+        let (_, items, counts) = collect_list_and_counts(drain_until_idle(&mut reads, gate(2)));
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[1].folder, "detached");
+        assert_eq!(items[1].head.as_deref(), Some(short_sha));
+        assert!(items[1].detached);
+        assert!(!items[1].missing);
+        assert_eq!(items[2].folder, "gone");
+        assert!(items[2].missing);
+        assert!(!counts.iter().any(|(path, _)| path == &missing));
+        assert_eq!(counts.len(), 2);
+    }
+
+    #[test]
+    fn explorer_worktree_reads_caps_counts_at_64() {
+        assert_eq!(MAX_WORKTREE_COUNTS, 64);
+        let temp = tempfile::tempdir().unwrap();
+        let main = temp.path().join("main");
+        init_repo_with_commit(&main, "main");
+        for index in 0..65 {
+            let wt = temp.path().join(format!("wt-{index:02}"));
+            git(
+                &main,
+                &["worktree", "add", "--detach", wt.to_str().unwrap(), "HEAD"],
+            );
+        }
+
+        let mut reads = ExplorerWorktreeReads::new(GitRunner::new());
+        assert!(reads.request(gate(1), main));
+        let (_, items, counts) = collect_list_and_counts(drain_until_idle(&mut reads, gate(1)));
+        assert_eq!(items.len(), 66);
+        assert_eq!(counts.len(), MAX_WORKTREE_COUNTS);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explorer_worktree_reads_single_in_flight_and_stale_discard() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo_a = temp.path().join("repo-a");
+        let repo_b = temp.path().join("repo-b");
+        init_repo_with_commit(&repo_a, "alpha");
+        init_repo_with_commit(&repo_b, "beta");
+
+        let entered = temp.path().join("entered");
+        let release = temp.path().join("release");
+        let log = temp.path().join("calls.log");
+        let wrapper = temp.path().join("fake-git");
+        write_wrapper(
+            &wrapper,
+            &format!(
+                r#"
+case "$*" in
+  *"repo-a"*"worktree list --porcelain"*)
+    echo "a" >> "{log}"
+    : > "{entered}"
+    while [ ! -f "{release}" ]; do sleep 0.01; done
+    ;;
+esac
+exec git "$@"
+"#,
+                log = log.display(),
+                entered = entered.display(),
+                release = release.display(),
+            ),
+        );
+
+        let mut reads = ExplorerWorktreeReads::new(GitRunner::with_program(wrapper));
+        assert!(reads.request(gate(1), repo_a.clone()));
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while !entered.exists() {
+            assert!(Instant::now() < wait_deadline, "wrapper was not entered");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(reads.is_in_flight());
+        // Duplicate request for the same gate must not enqueue a second run.
+        assert!(!reads.request(gate(1), repo_a));
+
+        // Switching to a new gate supersedes gate(1) and discards its reply.
+        assert!(reads.request(gate(2), repo_b.clone()));
+        fs::write(&release, "go").unwrap();
+
+        let updates = drain_until_idle(&mut reads, gate(2));
+        let (_, items, counts) = collect_list_and_counts(updates);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].path, canonical(&repo_b));
+        assert_eq!(items[0].head.as_deref(), Some("beta"));
+        assert_eq!(counts.len(), 1);
+        assert_eq!(counts[0].0, canonical(&repo_b));
+        let calls = fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(calls.lines().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explorer_worktree_reads_failure_retries_after_30s() {
+        assert_eq!(WORKTREE_LIST_RETRY_AFTER, Duration::from_secs(30));
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo_with_commit(&repo, "main");
+        let other = temp.path().join("other");
+        init_repo_with_commit(&other, "other");
+
+        let wrapper = temp.path().join("fail-git");
+        write_wrapper(
+            &wrapper,
+            r#"
+case "$*" in
+  *"repo"*"worktree list --porcelain"*)
+    echo "simulated worktree failure" >&2
+    exit 128
+    ;;
+esac
+exec git "$@"
+"#,
+        );
+
+        let mut reads = ExplorerWorktreeReads::new(GitRunner::with_program(wrapper));
+        let t0 = Instant::now();
+        assert!(reads.request_at(gate(1), repo.clone(), t0));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut failed = None;
+        while failed.is_none() {
+            for update in reads.poll_at(gate(1), t0) {
+                if let ExplorerWorktreeUpdate::ListFailed { gate: g, reason } = update {
+                    failed = Some((g, reason));
+                }
+            }
+            if failed.is_none() {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for ListFailed"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_eq!(failed.unwrap().0, gate(1));
+        assert_eq!(
+            reads.retry_not_before(gate(1)),
+            Some(t0 + Duration::from_secs(30))
+        );
+        assert!(!reads.request_at(gate(1), repo.clone(), t0 + Duration::from_secs(29)));
+        // Different gate is not blocked by gate(1)'s backoff.
+        assert!(reads.request_at(gate(2), other, t0 + Duration::from_secs(1)));
+        let _ = drain_until_idle(&mut reads, gate(2));
+        // Wait for worker idle and verify exact 30s boundary on a fresh failure.
+        let t1 = t0 + Duration::from_secs(2);
+        assert!(reads.request_at(gate(3), repo.clone(), t1));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_failure = false;
+        while !saw_failure || reads.is_in_flight() {
+            for update in reads.poll_at(gate(3), t1) {
+                if matches!(update, ExplorerWorktreeUpdate::ListFailed { .. }) {
+                    saw_failure = true;
+                }
+            }
+            if !saw_failure || reads.is_in_flight() {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for ListFailed"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(!reads.request_at(gate(3), repo.clone(), t1 + Duration::from_secs(29)));
+        assert!(reads.request_at(gate(3), repo, t1 + Duration::from_secs(30)));
+        let _ = reads.poll_at(gate(3), t1 + Duration::from_secs(30));
+    }
+
+    #[test]
+    fn explorer_worktree_reads_watch_discovers_new_sibling_worktree_and_stays_quiet_when_unchanged()
+    {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let main_dir = tmp.path().join("made");
+        init_repo_with_commit(&main_dir, "main");
+
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wake_counter = Arc::clone(&wakes);
+        let ctx = eframe::egui::Context::default();
+        ctx.set_request_repaint_callback(move |_| {
+            wake_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        let wake = AppWake::new();
+        wake.bind(&ctx);
+        let mut reads = ExplorerWorktreeReads::with_wake(GitRunner::new(), wake);
+        let g = gate(1);
+        assert!(reads.request(g, main_dir.clone()));
+        let initial = drain_until_idle(&mut reads, g);
+        assert!(initial.iter().any(
+            |u| matches!(u, ExplorerWorktreeUpdate::List { worktrees, .. } if worktrees.len() == 1)
+        ));
+
+        // Start fast background watch: while repo is unchanged, no extra wakes fire.
+        let wakes_before_idle = wakes.load(std::sync::atomic::Ordering::SeqCst);
+        reads.watch(Some((g, main_dir.clone(), Duration::from_millis(60))));
+        thread::sleep(Duration::from_millis(220));
+        assert!(
+            reads.poll(g).is_empty(),
+            "unchanged watch must emit no update"
+        );
+        assert_eq!(
+            wakes.load(std::sync::atomic::Ordering::SeqCst),
+            wakes_before_idle,
+            "unchanged periodic watch must not wake the UI"
+        );
+
+        // Subagent creates a new sibling worktree and edits a file inside it.
+        let sibling = tmp.path().join("subagent-auth");
+        git(
+            &main_dir,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/subagent-auth",
+                sibling.to_str().unwrap(),
+            ],
+        );
+        fs::write(sibling.join("auth.rs"), "pub fn auth() {}\n").expect("write auth");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut found = None;
+        while found.is_none() && Instant::now() < deadline {
+            for update in reads.poll(g) {
+                if let ExplorerWorktreeUpdate::List { worktrees, .. } = update {
+                    if worktrees.len() == 2 {
+                        found = Some(worktrees);
+                    }
+                }
+            }
+            if found.is_none() {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        reads.watch(None);
+        let items = found.expect("background watch must discover newly created sibling worktree");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1].folder, "subagent-auth");
+        assert_eq!(
+            items[1].counts,
+            CountsState::Ready(ChangeCounts {
+                untracked: 1,
+                ..Default::default()
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explorer_worktree_reads_watch_reports_periodic_failure_and_respects_30s_backoff() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo_with_commit(&repo, "main");
+        let fail_flag = temp.path().join("fail");
+        let calls_log = temp.path().join("calls.log");
+        let wrapper = temp.path().join("toggle-git");
+        write_wrapper(
+            &wrapper,
+            &format!(
+                r#"
+case "$*" in
+  *"worktree list --porcelain"*)
+    if [ -f "{fail_flag}" ]; then
+      echo "fail" >> "{calls_log}"
+      echo "simulated failure" >&2
+      exit 128
+    fi
+    ;;
+esac
+exec git "$@"
+"#,
+                fail_flag = fail_flag.display(),
+                calls_log = calls_log.display(),
+            ),
+        );
+
+        let mut reads = ExplorerWorktreeReads::new(GitRunner::with_program(wrapper));
+        let g = gate(1);
+        assert!(reads.request(g, repo.clone()));
+        let _ = drain_until_idle(&mut reads, g);
+
+        // Start fast 50ms periodic watch, then trigger failure.
+        fs::write(&fail_flag, "1").unwrap();
+        reads.watch(Some((g, repo.clone(), Duration::from_millis(50))));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_failed = false;
+        while !saw_failed && Instant::now() < deadline {
+            for update in reads.poll(g) {
+                if matches!(update, ExplorerWorktreeUpdate::ListFailed { .. }) {
+                    saw_failed = true;
+                }
+            }
+            if !saw_failed {
+                thread::sleep(Duration::from_millis(15));
+            }
+        }
+        assert!(
+            saw_failed,
+            "periodic watch must emit ListFailed when worktree list fails"
+        );
+
+        // Even with a 50ms watch interval, the worker must honor the 30s backoff
+        // and not retry during the next 200ms.
+        thread::sleep(Duration::from_millis(200));
+        reads.watch(None);
+        let calls = fs::read_to_string(&calls_log).unwrap_or_default();
+        assert_eq!(
+            calls.lines().count(),
+            1,
+            "periodic watch must not retry during the 30s failure backoff"
+        );
     }
 }

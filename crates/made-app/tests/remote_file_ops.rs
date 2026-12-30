@@ -233,6 +233,7 @@ impl Remote {
                         loses_unsaved: &move |_| loses,
                     }),
                     discards: None,
+                    ..Default::default()
                 },
             );
         });

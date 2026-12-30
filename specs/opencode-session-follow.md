@@ -278,13 +278,19 @@ While integration is connected with session tabs enabled and no active OpenCode 
 
 ### Requirement: Worktree Awareness
 
-Made MUST treat an OpenCode-managed worktree as the active workspace when the active session's working directory is that worktree. Made MUST make the worktree root, branch or worktree metadata, and active session inspectable in Diagnostics and the optional session map. Explorer root identity and session-map presentation are owned by the UI spec. Made MUST NOT create, remove, merge, or otherwise manage worktrees.
+Made MUST treat an OpenCode-managed worktree as the active workspace when the active session's working directory is that worktree. Made MUST make the worktree root, branch or worktree metadata, and active session inspectable in Diagnostics and the optional session map. When the user explicitly selects a sibling worktree to inspect in the explorer (`Worktree peek strip and return`), Made MUST temporarily display that worktree in the explorer and `REPOS` without changing the active session, terminal, or session-follow tracking of the session root across any follow source (shell cwd, OpenCode, Claude Code, Grok Build, Antigravity or Codex); any change to the owning session root, or removal of the peeked worktree, MUST clear that override and resume following the session root, while Diagnostics continues to expose the session root alongside the viewed worktree. Explorer root identity, worktree peek controls, and session-map presentation are owned by the UI spec. Made MUST NOT create, remove, merge, or otherwise manage worktrees.
 
 #### Scenario: OpenCode-created worktree becomes active
 
 - Given OpenCode creates a worktree and opens a session in it
 - When that session becomes active
 - Then the explorer shows the worktree root, its branch/worktree and active-session details are inspectable in Diagnostics and the optional session map, and the main checkout is not shown or modified
+
+#### Scenario: Peeking a sibling worktree keeps session tracking intact
+
+- Given an active session in worktree A and a sibling worktree B in the same repository
+- When the user peeks worktree B in the explorer and later switches the active session to worktree C
+- Then worktree B displays in the explorer while the session remains in A, Diagnostics reports A as the session root and B as the viewed worktree, and switching the active session to C clears the peek and follows C
 
 #### Scenario: Worktree metadata unavailable
 

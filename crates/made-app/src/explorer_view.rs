@@ -21,7 +21,7 @@
 //! terminal keeps Ctrl+S as XOFF.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Arc;
@@ -47,7 +47,9 @@ use made_explorer::save::{DiskState, FileSaver, FileVersion, SaveError, SavedFil
 use made_explorer::tree::{DirListing, DirRequest, EntryKind, TreeModel, TreeRow};
 use made_explorer::watch::{FsWatcher, WatchEvent, WatchEventKind};
 
-use crate::branch_switcher::{self, BranchIds, BranchRequest, BranchSwitcher, SWITCH_BRANCH};
+use crate::branch_switcher::{
+    self, BranchIds, BranchRequest, BranchSwitcher, BranchWorktreeHint, SWITCH_BRANCH,
+};
 use crate::commit_history_view::{CommitFileOpen, CommitHistory, CommitHistoryIds};
 use crate::diagnostics::{DiagnosticLog, LogLevel};
 use crate::diff_view::{
@@ -74,6 +76,7 @@ use crate::worktree::{
     BranchReply, ChangeKind, DiffRequest, DiffSide, FolderMark, GitDiffRead, GitStatusRow,
     GitStatusSnapshot, GROUP_CHANGES, GROUP_MERGE, GROUP_STAGED, GROUP_UNTRACKED,
 };
+use crate::worktree_section::{self, PeekInfo, WorktreePick, WorktreeSection, WorktreeSectionIds};
 
 /// The detail that marks a root whose folder no longer exists, as when a
 /// branch switch removed it. The explorer then says so instead of the generic
@@ -1154,6 +1157,11 @@ struct ExplorerCardResult {
     head: Option<HeadControl>,
     branch_notice_dismissed: bool,
     discard_notice_dismissed: bool,
+    worktree_notice_dismissed: bool,
+    /// A non-missing, non-active row in `WORKTREES` was activated.
+    worktree_pick: Option<WorktreePick>,
+    /// The `Session` return button in the peek strip was activated.
+    return_to_session: bool,
     /// What the user asked of the sync coordinator.
     sync: Vec<SyncRequest>,
     /// The fetch control's menu was asked for.
@@ -1296,6 +1304,14 @@ struct ExplorerCardView<'a> {
     branch_notice: Option<String>,
     /// What a discard did, when its row is not shown to carry it.
     discard_notice: Option<String>,
+    /// Active peek strip context when viewing a non-session worktree.
+    peek: Option<&'a PeekInfo>,
+    /// Dismissible `WARNING_TINT` notice shown after a peeked worktree is removed.
+    worktree_notice: Option<&'a str>,
+    /// Workspace's owning session root (for the `session` badge in `WORKTREES`).
+    session_root: Option<&'a Path>,
+    /// Currently viewed root (for the active row highlight in `WORKTREES`).
+    viewed_root: Option<&'a Path>,
 }
 
 /// Branch and worktree facts the explorer header needs. Made never invents a branch.
@@ -1454,6 +1470,18 @@ pub struct ExplorerPane {
     write_busy: bool,
     /// What the sync coordinator says of this tab, and what the user asked of it.
     sync: SyncUi,
+    /// Collapsible `WORKTREES` section anchored at the bottom of `EXPLORER`.
+    worktree_section: WorktreeSection,
+    /// Workspace's owning session root (falls back to `self.root` when unset).
+    session_root: Option<PathBuf>,
+    /// Context for the `24px` peek strip when viewing a non-session worktree.
+    peek_info: Option<PeekInfo>,
+    /// Dismissible `WARNING_TINT` notice shown after a peeked worktree is removed.
+    worktree_notice: Option<String>,
+    /// Worktree row activated by the user, waiting to be taken by the workbench.
+    pending_worktree_pick: Option<WorktreePick>,
+    /// `Session` return control activated in the peek strip, waiting to be taken.
+    pending_return_to_session: bool,
 }
 
 impl std::fmt::Debug for ExplorerPane {
@@ -1555,6 +1583,12 @@ impl ExplorerPane {
             discard_ready: false,
             write_busy: false,
             sync: SyncUi::default(),
+            worktree_section: WorktreeSection::default(),
+            session_root: None,
+            peek_info: None,
+            worktree_notice: None,
+            pending_worktree_pick: None,
+            pending_return_to_session: false,
         };
         pane.install_root(root.as_ref());
         pane
@@ -1610,6 +1644,62 @@ impl ExplorerPane {
     /// The id of the unsaved-changes dot, present only while it is painted.
     pub fn unsaved_indicator_id(&self) -> egui::Id {
         self.ui_scope.with("preview-unsaved")
+    }
+
+    /// Read-only access to the `WORKTREES` section state.
+    pub fn worktree_section(&self) -> &WorktreeSection {
+        &self.worktree_section
+    }
+
+    /// Mutable access to the `WORKTREES` section state.
+    pub fn worktree_section_mut(&mut self) -> &mut WorktreeSection {
+        &mut self.worktree_section
+    }
+
+    /// Stable widget ids for the `WORKTREES` section, peek strip, and removal notice.
+    pub fn worktree_section_ids(&self) -> WorktreeSectionIds {
+        WorktreeSectionIds::new(self.ui_scope)
+    }
+
+    /// Record the workspace's owning session root so the `session` badge tracks it
+    /// even while viewing another worktree or a subdirectory.
+    pub fn set_session_root(&mut self, root: Option<PathBuf>) {
+        self.session_root = root;
+    }
+
+    /// Configure the `24px` peek strip shown while viewing a non-session worktree.
+    pub fn set_peek_info(&mut self, peek: Option<PeekInfo>) {
+        self.peek_info = peek;
+    }
+
+    /// Active peek strip context, if any.
+    pub fn peek_info(&self) -> Option<&PeekInfo> {
+        self.peek_info.as_ref()
+    }
+
+    /// Set or clear the dismissible `WARNING_TINT` worktree removal notice.
+    pub fn set_worktree_notice(&mut self, notice: Option<String>) {
+        self.worktree_notice = notice;
+    }
+
+    /// Active worktree removal notice text, if any.
+    pub fn worktree_notice(&self) -> Option<&str> {
+        self.worktree_notice.as_deref()
+    }
+
+    /// Whether the git view (`REPOS`) is currently showing instead of the file tree (`EXPLORER`).
+    pub const fn is_source_control_open(&self) -> bool {
+        self.source_control_open
+    }
+
+    /// Take the latest user-activated worktree pick from `WORKTREES`, if any.
+    pub fn take_worktree_pick(&mut self) -> Option<WorktreePick> {
+        self.pending_worktree_pick.take()
+    }
+
+    /// Take whether the user activated the peek strip's `Session` return control.
+    pub fn take_return_to_session(&mut self) -> bool {
+        std::mem::take(&mut self.pending_return_to_session)
     }
 
     /// Record whether the open file or diff is hidden behind the terminal.
@@ -2351,6 +2441,18 @@ impl ExplorerPane {
         self.branches.take_request()
     }
 
+    /// Supply non-missing sibling worktrees by local branch name for the
+    /// branch switcher.
+    pub fn set_branch_worktree_hints(&mut self, hints: HashMap<String, BranchWorktreeHint>) {
+        self.branches.set_worktree_hints(hints);
+    }
+
+    /// The worktree path requested by activating a branch already checked out
+    /// in another non-missing worktree, if any.
+    pub fn take_branch_worktree_jump(&mut self) -> Option<PathBuf> {
+        self.branches.take_worktree_jump()
+    }
+
     /// Take what the workbench answered for the branch list.
     pub fn apply_branch_reply(&mut self, reply: BranchReply) {
         self.branches.apply_reply(reply);
@@ -2665,6 +2767,20 @@ impl ExplorerPane {
         file.unsaved.discarded();
     }
 
+    #[cfg(test)]
+    pub(crate) fn edit_text_for_test(&mut self, text: &str) -> bool {
+        let Some(file) = self.file.as_mut() else {
+            return false;
+        };
+        let Some(editing) = file.editing.as_mut() else {
+            return false;
+        };
+        editing.editor.document_mut().text_mut().push_str(text);
+        editing.editor.note_document_changed();
+        file.unsaved.edited(!text.is_empty());
+        true
+    }
+
     /// The user answered the unsaved-changes dialog.
     pub fn answer_prompt(&mut self, choice: Choice) {
         if choice == Choice::Cancel {
@@ -2855,6 +2971,18 @@ impl ExplorerPane {
     /// Continue the commit section of the pane this one replaces.
     pub(crate) fn adopt_history(&mut self, history: CommitHistory) {
         self.history = history;
+    }
+
+    /// The worktrees section for the pane of another root: keeps collapsed
+    /// state and dragged height share while clearing the old list.
+    pub(crate) fn detach_worktree_section(&mut self) -> WorktreeSection {
+        self.worktree_section.clear_list();
+        std::mem::take(&mut self.worktree_section)
+    }
+
+    /// Continue the worktrees section of the pane this one replaces.
+    pub(crate) fn adopt_worktree_section(&mut self, section: WorktreeSection) {
+        self.worktree_section = section;
     }
 
     /// Install a retained file view in this pane, whose root is the new one.
@@ -4040,6 +4168,10 @@ impl ExplorerPane {
                 branch_ids: git_open.then(|| BranchIds::new(self.ui_scope)),
                 branch_notice: self.branches.notice().map(str::to_owned),
                 discard_notice,
+                peek: self.peek_info.as_ref(),
+                worktree_notice: self.worktree_notice.as_deref(),
+                session_root: self.session_root.as_deref().or(self.root.as_deref()),
+                viewed_root: self.root.as_deref(),
             };
             let mut discard = (git_open && self.discard_ready).then(|| DiscardFrame {
                 state: &mut self.discards,
@@ -4071,6 +4203,7 @@ impl ExplorerPane {
                     discard: discard.as_mut(),
                     history: Some(&mut self.history),
                 },
+                Some(&mut self.worktree_section),
             );
             if let Some(frame) = frame.as_mut() {
                 frame.overlays_ui(ui.ctx());
@@ -4085,6 +4218,15 @@ impl ExplorerPane {
         }
         if result.discard_notice_dismissed {
             self.discards.dismiss_result();
+        }
+        if result.worktree_notice_dismissed {
+            self.worktree_notice = None;
+        }
+        if let Some(pick) = result.worktree_pick.take() {
+            self.pending_worktree_pick = Some(pick);
+        }
+        if result.return_to_session {
+            self.pending_return_to_session = true;
         }
         let asked = std::mem::take(&mut result.sync);
         if !asked.is_empty() {
@@ -4579,6 +4721,7 @@ fn local_git_body(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn explorer_card_ui(
     ui: &mut Ui,
     view: &ExplorerCardView<'_>,
@@ -4587,6 +4730,7 @@ fn explorer_card_ui(
     layout: &theme::Layout,
     mut ops: Option<&mut OpsFrame<'_>>,
     git_frame: GitFrame<'_, '_>,
+    worktrees: Option<&mut WorktreeSection>,
 ) -> ExplorerCardResult {
     let GitFrame { discard, history } = git_frame;
     let mut result = ExplorerCardResult::default();
@@ -4629,12 +4773,7 @@ fn explorer_card_ui(
                 header.detached,
                 header.commit_abbrev.as_deref(),
             );
-            let (head, shown_name) = repos_aside_texts(
-                &raw_head,
-                header.is_linked_worktree,
-                header.directory_name.as_deref(),
-            );
-            if head.is_empty() && shown_name.is_none() {
+            if raw_head.is_empty() {
                 None
             } else {
                 let hover = source_control_head_hover(
@@ -4643,7 +4782,12 @@ fn explorer_card_ui(
                     header.commit_abbrev.as_deref(),
                     header.commit_subject.as_deref(),
                 );
-                Some((head, hover, shown_name))
+                let linked_hover = header.is_linked_worktree.then(|| {
+                    linked_worktree_folder(true, header.directory_name.as_deref())
+                        .map(|folder| linked_worktree_hover(&folder))
+                        .unwrap_or_else(|| "Linked worktree".to_owned())
+                });
+                Some((raw_head, hover, linked_hover))
             }
         })
     } else {
@@ -4652,7 +4796,7 @@ fn explorer_card_ui(
             .map(|(name, full)| (name.clone(), full.clone(), None))
     };
     theme::section_label(&mut left, if git_open { "REPOS" } else { "EXPLORER" });
-    if let Some((text, hover, shown_name)) = aside {
+    if let Some((text, hover, linked_hover)) = aside {
         let name_width = root_name_width(
             left.min_rect().right(),
             content.right(),
@@ -4672,7 +4816,7 @@ fn explorer_card_ui(
                     name_rect,
                     &text,
                     &hover,
-                    shown_name.as_deref(),
+                    linked_hover.as_deref(),
                     scope,
                     view.branch_ids.as_ref(),
                 );
@@ -4707,7 +4851,24 @@ fn explorer_card_ui(
     }
     theme::paint_card_border(ui, card_rect, layout);
 
-    // The sync strip is one 24-point row directly under the header.
+    // The 24px peek strip sits directly under the header in both EXPLORER and
+    // REPOS (above the sync strip in REPOS, above the file tree in EXPLORER).
+    let wt_ids = WorktreeSectionIds::new(scope);
+    let peek_height = if view.peek.is_some() {
+        worktree_section::PEEK_STRIP_HEIGHT
+    } else {
+        0.0
+    };
+    if let Some(peek) = view.peek {
+        let row = egui::Rect::from_min_size(
+            egui::pos2(card_rect.left() + 1.0, header_rect.bottom()),
+            egui::vec2((card_rect.width() - 2.0).max(1.0), peek_height),
+        );
+        result.return_to_session =
+            worktree_section::peek_strip_ui(ui, row, peek, git_open, &wt_ids);
+    }
+
+    // The sync strip is one 24-point row under the header (and peek strip, if any).
     let sync_ids = SyncIds::new(scope);
     let strip_height = if view.sync.is_some() {
         git_sync_view::STRIP_HEIGHT
@@ -4718,7 +4879,7 @@ fn explorer_card_ui(
         let row = egui::Rect::from_min_size(
             egui::pos2(
                 card_rect.left() + git_sync_view::STRIP_PADDING,
-                header_rect.bottom(),
+                header_rect.bottom() + peek_height,
             ),
             egui::vec2(
                 card_rect.width() - 2.0 * git_sync_view::STRIP_PADDING,
@@ -4731,7 +4892,10 @@ fn explorer_card_ui(
         result.sync_menu = strip.menu;
     }
     let body_rect = egui::Rect::from_min_max(
-        egui::pos2(card_rect.left(), header_rect.bottom() + strip_height),
+        egui::pos2(
+            card_rect.left(),
+            header_rect.bottom() + peek_height + strip_height,
+        ),
         card_rect.max,
     );
     let content_rect = body_rect.shrink2(egui::vec2(8.0, 4.0));
@@ -4757,6 +4921,10 @@ fn explorer_card_ui(
         );
         body.add_space(4.0);
     }
+    if let Some(text) = view.worktree_notice {
+        result.worktree_notice_dismissed =
+            worktree_section::worktree_notice_ui(&mut body, &wt_ids, text);
+    }
     if let (Some(ids), Some(text)) = (view.branch_ids.as_ref(), view.branch_notice.as_deref()) {
         result.branch_notice_dismissed = branch_switcher::notice_ui(&mut body, ids, text);
     }
@@ -4779,7 +4947,23 @@ fn explorer_card_ui(
         if let Some(frame) = ops.as_deref_mut() {
             frame.ops.notice_ui(&mut body, scope);
         }
-        explorer_tree_body_ui(&mut body, view, scope, layout, ops, &mut result);
+        if let Some(worktrees) = worktrees.filter(|section| section.should_show()) {
+            let rect = body.available_rect_before_wrap();
+            let tree_rect = worktrees.tree_rect(rect);
+            let mut upper = body.new_child(UiBuilder::new().max_rect(tree_rect));
+            upper.set_clip_rect(tree_rect.intersect(body.clip_rect()));
+            explorer_tree_body_ui(&mut upper, view, scope, layout, ops, &mut result);
+            let (_, pick) = worktrees.section_ui(
+                &mut body,
+                rect,
+                &wt_ids,
+                view.session_root,
+                view.viewed_root,
+            );
+            result.worktree_pick = pick;
+        } else {
+            explorer_tree_body_ui(&mut body, view, scope, layout, ops, &mut result);
+        }
     }
     result
 }
@@ -5279,7 +5463,8 @@ fn row_click(ui: &Ui, frame: Option<&mut OpsFrame<'_>>, index: usize) -> Option<
     }
 }
 
-/// Paint the head line and the linked-worktree name of the git view. With
+/// Paint the head line of the git view, preceded by a separate hover-only
+/// linked-worktree icon when the checkout is a linked worktree. With
 /// `control` the head is the control that opens the branch list, and its
 /// rectangle and activation are returned.
 fn paint_repos_aside_ui(
@@ -5287,103 +5472,71 @@ fn paint_repos_aside_ui(
     clip: egui::Rect,
     head: &str,
     head_hover: &str,
-    shown_name: Option<&str>,
+    linked_hover: Option<&str>,
     scope: egui::Id,
     control: Option<&BranchIds>,
 ) -> Option<HeadControl> {
     let head = sanitize_display(head, 160);
-    let shown = shown_name
-        .map(|name| sanitize_display(name, 160))
-        .filter(|name| !name.is_empty());
+    if head.is_empty() {
+        return None;
+    }
     // With a control the tooltip belongs to it: `Switch branch` first, then
     // the existing hover text.
     let label_hover = |hover: &'_ str| control.is_none().then_some(hover.to_owned());
     // The control's hover fill goes behind the text painted before it.
     let backing = ui.painter().add(egui::Shape::Noop);
-    let head_control = |ui: &mut Ui, text_rect: egui::Rect| {
-        let ids = control?;
-        if text_rect.width() < 1.0 {
-            return None;
-        }
-        Some(head_control_ui(
-            ui, text_rect, clip, ids, head_hover, backing,
-        ))
-    };
-    let Some(name) = shown else {
-        if head.is_empty() {
-            return None;
-        }
-        let text_rect = paint_clipped_label(
-            ui,
-            clip,
-            clip.left(),
-            &head,
-            clip.width(),
-            scope.with("source-control-head"),
-            label_hover(head_hover).as_deref(),
-        );
-        return head_control(ui, text_rect);
-    };
-    let gap = 4.0;
-    let icon = theme::LINKED_WORKTREE_ICON;
-    let mut head_w = if head.is_empty() {
-        0.0
-    } else {
-        mono_width(ui, &head)
-    };
-    let mut name_w = mono_width(ui, &name);
-    let leading = if head_w > 0.0 { gap } else { 0.0 };
-    let block = leading + icon + gap;
-    let overflow = (head_w + block + name_w - clip.width()).max(0.0);
-    if overflow > 0.0 {
-        let name_cut = overflow.min((name_w - 1.0).max(0.0));
-        name_w -= name_cut;
-        head_w = (head_w - (overflow - name_cut)).max(0.0);
-    }
     let mut x = clip.left();
-    let mut control_result = None;
-    if head_w >= 1.0 && !head.is_empty() {
-        let text_rect = paint_clipped_label(
-            ui,
-            clip,
-            x,
-            &head,
-            head_w,
-            scope.with("source-control-head"),
-            label_hover(head_hover).as_deref(),
-        );
-        control_result = head_control(ui, text_rect);
-        x += head_w + gap;
+    let mut min_hit_left = None;
+    if let Some(linked_hover) = linked_hover {
+        let icon = theme::LINKED_WORKTREE_ICON;
+        let gap = 6.0;
+        if x + icon <= clip.right() {
+            let icon_rect = egui::Rect::from_center_size(
+                egui::pos2(x + icon * 0.5, clip.center().y),
+                egui::vec2(icon, icon),
+            );
+            theme::paint_icon(
+                &ui.painter().with_clip_rect(clip),
+                icon_rect,
+                theme::IconGlyph::LinkedWorktree,
+                theme::TEXT_TERTIARY,
+            );
+            let hover_rect = egui::Rect::from_center_size(
+                icon_rect.center(),
+                egui::vec2(icon, clip.height().min(24.0)),
+            );
+            ui.interact(hover_rect, scope.with("linked-worktree"), Sense::hover())
+                .on_hover_text(sanitize_display(linked_hover, 600));
+            min_hit_left = Some(icon_rect.right() + 1.0);
+            x += icon + gap;
+        }
     }
-    if x + icon > clip.right() {
-        return control_result;
+    let head_w = (clip.right() - x).max(0.0);
+    if head_w < 1.0 {
+        return None;
     }
-    let icon_rect = egui::Rect::from_center_size(
-        egui::pos2(x + icon * 0.5, clip.center().y),
-        egui::vec2(icon, icon),
+    let text_rect = paint_clipped_label(
+        ui,
+        clip,
+        x,
+        &head,
+        head_w,
+        scope.with("source-control-head"),
+        label_hover(head_hover).as_deref(),
     );
-    theme::paint_icon(
-        &ui.painter().with_clip_rect(clip),
-        icon_rect,
-        theme::IconGlyph::LinkedWorktree,
-        theme::TEXT_TERTIARY,
-    );
-    x += icon + gap;
-    name_w = name_w.min((clip.right() - x).max(0.0));
-    let hover = linked_worktree_hover(&name);
-    if name_w < 1.0 {
-        ui.interact(icon_rect, scope.with("linked-worktree"), Sense::hover())
-            .on_hover_text(sanitize_display(&hover, 600));
-        return control_result;
+    let ids = control?;
+    if text_rect.width() < 1.0 {
+        return None;
     }
-    let text_rect = paint_clipped_label(ui, clip, x, &name, name_w, scope, None);
-    ui.interact(
-        icon_rect.union(text_rect),
-        scope.with("linked-worktree"),
-        Sense::hover(),
-    )
-    .on_hover_text(sanitize_display(&hover, 600));
-    control_result
+    Some(head_control_ui(
+        ui,
+        text_rect,
+        clip,
+        min_hit_left,
+        ids,
+        head_hover,
+        backing,
+    ))
 }
 
 /// The head line as a keyboard-reachable control named `Switch branch`.
@@ -5391,11 +5544,19 @@ fn head_control_ui(
     ui: &mut Ui,
     text_rect: egui::Rect,
     clip: egui::Rect,
+    min_hit_left: Option<f32>,
     ids: &BranchIds,
     hover: &str,
     backing: egui::layers::ShapeIdx,
 ) -> HeadControl {
-    let hit = branch_switcher::head_hit_rect(text_rect, clip);
+    let mut hit = branch_switcher::head_hit_rect(text_rect, clip);
+    if let Some(min_left) = min_hit_left {
+        if hit.min.x < min_left {
+            let shift = min_left - hit.min.x;
+            hit = hit.translate(egui::vec2(shift, 0.0));
+            hit.max.x = hit.max.x.min(clip.right());
+        }
+    }
     let response = ui.interact(hit, ids.head(), Sense::click());
     if response.hovered() {
         ui.painter().set(
@@ -6587,17 +6748,6 @@ fn root_name_width(
     (name_right - name_left).max(0.0)
 }
 
-fn mono_width(ui: &Ui, text: &str) -> f32 {
-    ui.painter()
-        .layout_no_wrap(
-            text.to_owned(),
-            FontId::monospace(10.5),
-            theme::TEXT_TERTIARY,
-        )
-        .size()
-        .x
-}
-
 /// Paint one ellipsized header string inside `clip`. Returns the text hit rect.
 ///
 /// `hover` attaches the tooltip. Pass `None` when a wider hit target owns it.
@@ -6659,7 +6809,7 @@ fn source_control_head_label(
     }
 }
 
-/// Folder name for the linked-worktree icon, even when it repeats the head.
+/// Folder name for the linked-worktree icon tooltip.
 fn linked_worktree_folder(linked: bool, directory_name: Option<&str>) -> Option<String> {
     if !linked {
         return None;
@@ -6668,38 +6818,6 @@ fn linked_worktree_folder(linked: bool, directory_name: Option<&str>) -> Option<
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .map(str::to_owned)
-}
-
-/// Extra folder name beside a different head. Omitted when it repeats the
-/// visible branch or 8-character id.
-fn source_control_worktree_name(
-    head: &str,
-    linked: bool,
-    directory_name: Option<&str>,
-) -> Option<String> {
-    let name = linked_worktree_folder(linked, directory_name)?;
-    if !head.is_empty() && head == name {
-        return None;
-    }
-    Some(name)
-}
-
-/// Head text and the folder name painted after the worktree icon.
-///
-/// A distinct folder name keeps the head. A folder name that repeats the head
-/// replaces it, so the painter shows the icon and that name only.
-fn repos_aside_texts(
-    head: &str,
-    linked: bool,
-    directory_name: Option<&str>,
-) -> (String, Option<String>) {
-    let folder = linked_worktree_folder(linked, directory_name);
-    let shown = source_control_worktree_name(head, linked, directory_name);
-    if folder.is_some() && shown.is_none() {
-        (String::new(), folder)
-    } else {
-        (head.to_owned(), shown)
-    }
 }
 
 fn linked_worktree_hover(name: &str) -> String {
@@ -7354,6 +7472,12 @@ pub enum RemoteExplorerAction {
     },
     /// A file of a commit is shown at what the commit changed.
     OpenCommitFile(CommitFileOpen),
+    /// User activated a worktree row in the `WORKTREES` section.
+    PickWorktree(WorktreePick),
+    /// User activated the `Session` return button in the peek strip.
+    ReturnToSession,
+    /// User dismissed the worktree-removal notice.
+    DismissWorktreeNotice,
     RetryRoot,
 }
 
@@ -7414,7 +7538,7 @@ impl RemoteExplorerCache {
 }
 
 /// What a remote explorer frame offers beyond the tree: the branch list of
-/// the head line, the file operations and Undo.
+/// the head line, the file operations, Undo, and the worktrees section / peek strip.
 #[derive(Default)]
 pub struct RemoteExplorerExtras<'a> {
     pub branches: Option<&'a mut BranchSwitcher>,
@@ -7423,6 +7547,14 @@ pub struct RemoteExplorerExtras<'a> {
     pub history: Option<&'a mut CommitHistory>,
     /// Undo in the git view, answered by the server.
     pub discards: Option<&'a mut crate::discard_support::RemoteDiscards>,
+    /// Collapsible `WORKTREES` section anchored at the bottom of `EXPLORER`.
+    pub worktrees: Option<&'a mut WorktreeSection>,
+    /// Context for the `24px` peek strip when peeking outside the session root.
+    pub peek: Option<&'a PeekInfo>,
+    /// Dismissible `WARNING_TINT` notice when a peeked remote worktree disappeared.
+    pub worktree_notice: Option<&'a str>,
+    /// Remote session root display path (for the `session` badge in `WORKTREES`).
+    pub session_root: Option<&'a Path>,
 }
 
 /// What the remote explorer needs to offer file operations in one frame.
@@ -7507,6 +7639,10 @@ pub fn remote_explorer_ui_with(
         file_ops,
         history,
         discards,
+        worktrees,
+        peek,
+        worktree_notice,
+        session_root,
     } = extras;
     let card_width = ui.available_width();
 
@@ -7656,6 +7792,7 @@ pub fn remote_explorer_ui_with(
             state.cancel();
         }
     }
+    let viewed_display = PathBuf::from(remote_path_text(root));
     let view = ExplorerCardView {
         git_open,
         show_icon,
@@ -7678,6 +7815,10 @@ pub fn remote_explorer_ui_with(
             .as_ref()
             .and_then(|branches| branches.notice().map(str::to_owned)),
         discard_notice,
+        peek,
+        worktree_notice,
+        session_root: session_root.or(Some(viewed_display.as_path())),
+        viewed_root: Some(viewed_display.as_path()),
     };
     let ops_root = crate::explorer_file_ops::remote_display_path(header_root);
     let ops_selection = projection
@@ -7728,6 +7869,7 @@ pub fn remote_explorer_ui_with(
                 discard: discard.as_mut(),
                 history,
             },
+            worktrees,
         );
         if let Some(frame) = frame.as_mut() {
             frame.overlays_ui(ui.ctx());
@@ -7786,6 +7928,15 @@ pub fn remote_explorer_ui_with(
     }
     if result.retry {
         actions.push(RemoteExplorerAction::RetryRoot);
+    }
+    if result.worktree_notice_dismissed {
+        actions.push(RemoteExplorerAction::DismissWorktreeNotice);
+    }
+    if result.return_to_session {
+        actions.push(RemoteExplorerAction::ReturnToSession);
+    }
+    if let Some(pick) = result.worktree_pick.take() {
+        actions.push(RemoteExplorerAction::PickWorktree(pick));
     }
     if let Some(action) = result.row {
         let index = match action {
@@ -8287,50 +8438,27 @@ mod tests {
     }
 
     #[test]
-    fn source_control_head_uses_branch_or_commit_id_and_linked_label_only() {
+    fn source_control_head_uses_branch_or_commit_id_and_linked_folder_only_for_hover() {
         assert_eq!(source_control_head_label(Some("main"), false, None), "main");
         assert_eq!(
-            source_control_worktree_name("feature", true, Some("linked")).as_deref(),
+            source_control_head_label(Some("feat/worktree-repos-view"), false, None),
+            "feat/worktree-repos-view"
+        );
+        assert_eq!(
+            linked_worktree_folder(true, Some("linked")).as_deref(),
             Some("linked")
         );
         assert_eq!(
-            source_control_worktree_name("feature", true, Some("feature")),
-            None
+            linked_worktree_folder(true, Some("feature")).as_deref(),
+            Some("feature")
         );
-        assert_eq!(
-            repos_aside_texts("feature", true, Some("feature")),
-            (String::new(), Some("feature".to_owned()))
-        );
-        assert_eq!(
-            source_control_worktree_name("main", false, Some("main")),
-            None
-        );
+        assert_eq!(linked_worktree_folder(false, Some("main")), None);
+        assert_eq!(linked_worktree_folder(true, Some("  ")), None);
         assert_eq!(
             source_control_head_label(None, true, Some("fb16d0ee")),
             "fb16d0ee"
         );
         assert!(!source_control_head_label(None, true, Some("fb16d0ee")).contains("Detached HEAD"));
-        assert_eq!(
-            source_control_worktree_name("fb16d0ee", true, Some("linked")).as_deref(),
-            Some("linked")
-        );
-        assert_eq!(
-            source_control_worktree_name("fb16d0ee", true, Some("fb16d0ee")),
-            None
-        );
-        assert_eq!(
-            repos_aside_texts("fb16d0ee", true, Some("fb16d0ee")),
-            (String::new(), Some("fb16d0ee".to_owned()))
-        );
-        assert_eq!(
-            repos_aside_texts("feature", true, Some("linked")),
-            ("feature".to_owned(), Some("linked".to_owned()))
-        );
-        assert_eq!(
-            repos_aside_texts("main", false, Some("main")),
-            ("main".to_owned(), None)
-        );
-        assert_eq!(source_control_worktree_name("", false, Some("nope")), None);
         let hover = linked_worktree_hover("linked");
         assert!(hover.contains("linked"));
         assert!(hover.contains("linked worktree"));
@@ -8357,7 +8485,7 @@ mod tests {
             source_control_head_hover(&linked, true, Some("fb16d0eeabcd"), Some("Fix the header"));
         assert_eq!(linked, "fb16d0ee");
         assert_eq!(
-            source_control_worktree_name(&linked, true, Some("linked")).as_deref(),
+            linked_worktree_folder(true, Some("linked")).as_deref(),
             Some("linked")
         );
         assert!(linked_hover.contains("Fix the header"));
@@ -8448,19 +8576,74 @@ mod tests {
             1,
             "head line must be painted once, not repeated in the body: {git_text}"
         );
-        assert!(git_text.contains("linked"), "{git_text}");
+        assert!(
+            !git_text.contains("linked"),
+            "linked worktree header must not append folder name: {git_text}"
+        );
         assert!(!git_text.contains(" · "), "{git_text}");
         assert!(git_text.contains("Changes"), "{git_text}");
         assert!(git_text.contains("notes.txt"), "{git_text}");
+        let branch_shape = git
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.job.text.contains("feature") => Some(text),
+                _ => None,
+            })
+            .expect("branch name");
+        let attached_mark = header_circles(&git)
+            .into_iter()
+            .find(|circle| {
+                circle.center.x < branch_shape.pos.x
+                    && branch_shape.pos.x - circle.center.x < 22.0
+                    && (circle.center.y - (branch_shape.pos.y + branch_shape.galley.size().y * 0.5))
+                        .abs()
+                        < 10.0
+            })
+            .expect("linked worktree icon immediately before branch name");
+        let icon_moved = vec![egui::Event::PointerMoved(attached_mark.center)];
+        let _ = render(&mut pane, 900.0, 620.0, icon_moved.clone());
+        let _ = render(&mut pane, 900.0, 620.0, icon_moved);
+        let icon_hover = output_text(&render(&mut pane, 900.0, 620.0, Vec::new()));
+        assert!(
+            icon_hover.contains("linked worktree") && icon_hover.contains("linked"),
+            "icon hover must say linked worktree and include folder name: {icon_hover}"
+        );
+        assert!(
+            !icon_hover.contains(SWITCH_BRANCH),
+            "icon hover must stay separate from Switch branch: {icon_hover}"
+        );
+        let branch_at = branch_shape.pos + branch_shape.galley.size() * 0.5;
+        let branch_moved = vec![egui::Event::PointerMoved(branch_at)];
+        let _ = render(&mut pane, 900.0, 620.0, Vec::new());
+        let _ = render(&mut pane, 900.0, 620.0, branch_moved.clone());
+        let _ = render(&mut pane, 900.0, 620.0, branch_moved);
+        let branch_hover = output_text(&render(&mut pane, 900.0, 620.0, Vec::new()));
+        assert!(
+            branch_hover.contains(SWITCH_BRANCH),
+            "branch hover must show Switch branch: {branch_hover}"
+        );
+        assert!(
+            !branch_hover.contains("is a linked worktree"),
+            "branch hover must not become linked-worktree hover: {branch_hover}"
+        );
 
         pane.git_header.detached = true;
         pane.git_header.branch = None;
         pane.git_header.commit_abbrev = Some("fb16d0ee".to_owned());
         pane.git_header.commit_subject = Some("Fix the header".to_owned());
-        let detached = render(&mut pane, 900.0, 620.0, Vec::new());
+        let detached = render(
+            &mut pane,
+            900.0,
+            620.0,
+            vec![egui::Event::PointerMoved(egui::pos2(1.0, 600.0))],
+        );
         let detached_text = output_text(&detached);
         assert_eq!(detached_text.matches("fb16d0ee").count(), 1);
-        assert!(detached_text.contains("linked"), "{detached_text}");
+        assert!(
+            !detached_text.contains("linked"),
+            "detached linked worktree header must not append folder name: {detached_text}"
+        );
         assert!(!detached_text.contains(" · "), "{detached_text}");
         assert!(!detached_text.contains("Detached HEAD"), "{detached_text}");
         assert!(!detached_text.contains("feature"), "{detached_text}");
@@ -8475,12 +8658,41 @@ mod tests {
         let egui::Shape::Text(id_text) = &id_shape.shape else {
             unreachable!("commit id");
         };
+        let detached_mark = header_circles(&detached)
+            .into_iter()
+            .find(|circle| {
+                circle.center.x < id_text.pos.x
+                    && id_text.pos.x - circle.center.x < 22.0
+                    && (circle.center.y - (id_text.pos.y + id_text.galley.size().y * 0.5)).abs()
+                        < 10.0
+            })
+            .expect("linked worktree icon immediately before detached commit id");
+        let detached_icon_moved = vec![egui::Event::PointerMoved(detached_mark.center)];
+        let _ = render(&mut pane, 900.0, 620.0, detached_icon_moved.clone());
+        let _ = render(&mut pane, 900.0, 620.0, detached_icon_moved);
+        let detached_icon_hover = output_text(&render(&mut pane, 900.0, 620.0, Vec::new()));
+        assert!(
+            detached_icon_hover.contains("linked worktree")
+                && detached_icon_hover.contains("linked"),
+            "detached icon hover must say linked worktree and include folder: {detached_icon_hover}"
+        );
+        assert!(
+            !detached_icon_hover.contains("Fix the header")
+                && !detached_icon_hover.contains(SWITCH_BRANCH),
+            "detached icon hover must stay separate from commit subject and Switch branch: {detached_icon_hover}"
+        );
+
         let id_at = id_text.pos + id_text.galley.size() * 0.5;
         let moved = vec![egui::Event::PointerMoved(id_at)];
+        let _ = render(&mut pane, 900.0, 620.0, Vec::new());
         let _ = render(&mut pane, 900.0, 620.0, moved.clone());
         let _ = render(&mut pane, 900.0, 620.0, moved);
         let hovered = render(&mut pane, 900.0, 620.0, Vec::new());
         let hovered_text = output_text(&hovered);
+        assert!(
+            hovered_text.contains(SWITCH_BRANCH),
+            "hover must show Switch branch: {hovered_text}"
+        );
         assert!(
             hovered_text.contains("Fix the header"),
             "hover must show the commit subject: {hovered_text}"
@@ -8561,8 +8773,8 @@ mod tests {
     }
 
     #[test]
-    fn attached_linked_worktree_header_uses_the_folder_name_not_the_branch() {
-        if crate::isolated_home::isolated("explorer_view::tests::attached_linked_worktree_header_uses_the_folder_name_not_the_branch") {
+    fn linked_worktree_header_shows_leading_icon_and_keeps_folder_name_in_icon_tooltip() {
+        if crate::isolated_home::isolated("explorer_view::tests::linked_worktree_header_shows_leading_icon_and_keeps_folder_name_in_icon_tooltip") {
             return;
         }
         let temp = tempfile::tempdir().unwrap();
@@ -8631,13 +8843,18 @@ mod tests {
         pane.source_control_open = true;
         let ctx = egui::Context::default();
         theme::install(&ctx);
+        ctx.style_mut_of(egui::Theme::Dark, |style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
         pane.set_ui_scope(egui::Id::unique("folder-name-header"));
-        let mut render = |pane: &mut ExplorerPane| {
+        let mut render = |pane: &mut ExplorerPane, events: Vec<egui::Event>| {
             let raw = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
                     egui::vec2(900.0, 620.0),
                 )),
+                events,
                 ..Default::default()
             };
             let mut output = ctx.run_ui(raw, |ui| {
@@ -8646,29 +8863,33 @@ mod tests {
             output.textures_delta.clear();
             output
         };
-        let attached = render(&mut pane);
+        let attached = render(&mut pane, Vec::new());
         let attached_text = output_text(&attached);
         assert!(attached_text.contains("feature"), "{attached_text}");
         assert!(
-            attached_text.contains("checkout-dir"),
-            "header name must be the folder, not the branch: {attached_text}"
+            !attached_text.contains("checkout-dir"),
+            "header must not append the folder name after the branch: {attached_text}"
         );
         assert!(!attached_text.contains(" · "), "{attached_text}");
-        let name = attached
+        let branch = attached
             .shapes
             .iter()
             .find_map(|clipped| match &clipped.shape {
-                egui::Shape::Text(text) if text.galley.job.text.contains("checkout-dir") => {
-                    Some(text)
-                }
+                egui::Shape::Text(text) if text.galley.job.text.contains("feature") => Some(text),
                 _ => None,
             })
-            .expect("folder name");
+            .expect("branch name");
+        let attached_mark = header_circles(&attached)
+            .into_iter()
+            .find(|circle| circle.center.x < branch.pos.x && branch.pos.x - circle.center.x < 22.0)
+            .expect("worktree icon immediately before branch name");
+        let moved = vec![egui::Event::PointerMoved(attached_mark.center)];
+        let _ = render(&mut pane, moved.clone());
+        let _ = render(&mut pane, moved);
+        let icon_hover = output_text(&render(&mut pane, Vec::new()));
         assert!(
-            header_circles(&attached).iter().any(|circle| {
-                circle.center.x < name.pos.x && name.pos.x - circle.center.x < 18.0
-            }),
-            "folder name needs the worktree icon"
+            icon_hover.contains("checkout-dir") && icon_hover.contains("linked worktree"),
+            "icon hover must identify checkout-dir as a linked worktree: {icon_hover}"
         );
 
         run_git(&linked, &["checkout", "-q", "--detach"]);
@@ -8691,18 +8912,39 @@ mod tests {
             ..ExplorerGitChrome::default()
         });
         pane.source_control_open = true;
-        let detached = render(&mut pane);
+        let detached = render(
+            &mut pane,
+            vec![egui::Event::PointerMoved(egui::pos2(1.0, 600.0))],
+        );
         let detached_text = output_text(&detached);
         let id = visible_commit_id(detached_meta.commit_abbrev.as_deref());
         assert_eq!(id.chars().count(), 8);
         assert!(detached_text.contains(&id), "{detached_text}");
-        assert!(detached_text.contains("checkout-dir"), "{detached_text}");
+        assert!(
+            !detached_text.contains("checkout-dir"),
+            "detached header must not append folder name: {detached_text}"
+        );
         assert!(!detached_text.contains("Detached HEAD"), "{detached_text}");
         assert!(!detached_text.contains(" · "), "{detached_text}");
+        let id_shape = detached
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.job.text.contains(&id) => Some(text),
+                _ => None,
+            })
+            .expect("commit id");
+        assert!(
+            header_circles(&detached)
+                .iter()
+                .any(|circle| circle.center.x < id_shape.pos.x
+                    && id_shape.pos.x - circle.center.x < 22.0),
+            "detached linked worktree needs leading worktree icon before commit id"
+        );
     }
 
     #[test]
-    fn matching_worktree_name_still_shows_the_icon() {
+    fn matching_worktree_name_keeps_icon_and_switch_branch_separate() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("workspace-root");
         fs::create_dir(&root).unwrap();
@@ -8749,7 +8991,7 @@ mod tests {
                 .into_iter()
                 .find(|circle| {
                     circle.center.x < text.pos.x
-                        && text.pos.x - circle.center.x < 20.0
+                        && text.pos.x - circle.center.x < 22.0
                         && (circle.center.y - (text.pos.y + text.galley.size().y * 0.5)).abs()
                             < 10.0
                 })
@@ -8786,6 +9028,10 @@ mod tests {
             "{attached_hover}"
         );
         assert!(attached_hover.contains("feature"), "{attached_hover}");
+        assert!(
+            !attached_hover.contains(SWITCH_BRANCH),
+            "icon hover must not carry Switch branch: {attached_hover}"
+        );
         let name_at = attached
             .shapes
             .iter()
@@ -8795,17 +9041,20 @@ mod tests {
                 }
                 _ => None,
             })
-            .expect("folder name");
+            .expect("branch name");
         let name_moved = vec![egui::Event::PointerMoved(name_at)];
         let _ = render(&mut pane, Vec::new());
         let _ = render(&mut pane, name_moved.clone());
         let _ = render(&mut pane, name_moved);
         let name_hover = output_text(&render(&mut pane, Vec::new()));
         assert!(
-            name_hover.contains("is a linked worktree"),
-            "name hover: {name_hover}"
+            name_hover.contains(SWITCH_BRANCH),
+            "branch hover must show Switch branch even when folder matches branch: {name_hover}"
         );
-        assert!(name_hover.contains("feature"), "{name_hover}");
+        assert!(
+            !name_hover.contains("is a linked worktree"),
+            "branch hover must stay separate from icon hover: {name_hover}"
+        );
 
         pane.apply_git_chrome(ExplorerGitChrome {
             header: GitHeader {
@@ -8838,6 +9087,30 @@ mod tests {
         );
         assert!(detached_hover.contains("fb16d0ee"), "{detached_hover}");
 
+        let id_at = detached
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.job.text.contains("fb16d0ee") => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .expect("commit id");
+        let id_moved = vec![egui::Event::PointerMoved(id_at)];
+        let _ = render(&mut pane, Vec::new());
+        let _ = render(&mut pane, id_moved.clone());
+        let _ = render(&mut pane, id_moved);
+        let id_hover = output_text(&render(&mut pane, Vec::new()));
+        assert!(
+            id_hover.contains(SWITCH_BRANCH) && id_hover.contains("Fix the header"),
+            "detached id hover must show Switch branch and commit subject: {id_hover}"
+        );
+        assert!(
+            !id_hover.contains("is a linked worktree"),
+            "detached id hover must not carry linked-worktree text: {id_hover}"
+        );
+
         pane.apply_git_chrome(ExplorerGitChrome {
             header: GitHeader {
                 show_icon: true,
@@ -8866,7 +9139,7 @@ mod tests {
     }
 
     #[test]
-    fn linked_worktree_name_has_an_icon_and_a_non_linked_checkout_does_not() {
+    fn linked_worktree_has_leading_icon_without_folder_text_and_non_linked_does_not() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("workspace-root");
         fs::create_dir(&root).unwrap();
@@ -8913,47 +9186,12 @@ mod tests {
         let linked = render(&mut pane, Vec::new());
         let linked_text = output_text(&linked);
         assert!(linked_text.contains("fb16d0ee"), "{linked_text}");
-        assert!(linked_text.contains("feat-git-repos"), "{linked_text}");
+        assert!(
+            !linked_text.contains("feat-git-repos"),
+            "detached linked header must not append folder name: {linked_text}"
+        );
         assert!(!linked_text.contains(" · "), "{linked_text}");
         assert!(!linked_text.contains("Detached HEAD"), "{linked_text}");
-        let name = linked
-            .shapes
-            .iter()
-            .find_map(|clipped| match &clipped.shape {
-                egui::Shape::Text(text) if text.galley.job.text.contains("feat-git-repos") => {
-                    Some(text)
-                }
-                _ => None,
-            })
-            .expect("worktree name");
-        let circles = header_circles(&linked);
-        let mark = circles
-            .iter()
-            .find(|circle| {
-                circle.center.x < name.pos.x
-                    && name.pos.x - circle.center.x < 18.0
-                    && (circle.center.y - (name.pos.y + name.galley.size().y * 0.5)).abs() < 10.0
-            })
-            .expect("icon immediately before the worktree name");
-        assert!(
-            mark.radius < 1.2,
-            "worktree mark is the small glyph, not a status dot"
-        );
-
-        let name_at = name.pos + name.galley.size() * 0.5;
-        let moved = vec![egui::Event::PointerMoved(name_at)];
-        let _ = render(&mut pane, moved.clone());
-        let _ = render(&mut pane, moved);
-        let name_hover = output_text(&render(&mut pane, Vec::new()));
-        assert!(
-            name_hover.contains("feat-git-repos"),
-            "name hover includes the worktree name: {name_hover}"
-        );
-        assert!(
-            name_hover.contains("is a linked worktree"),
-            "name hover says it is a linked worktree: {name_hover}"
-        );
-
         let id = linked
             .shapes
             .iter()
@@ -8962,6 +9200,37 @@ mod tests {
                 _ => None,
             })
             .expect("commit id");
+        let circles = header_circles(&linked);
+        let mark = circles
+            .iter()
+            .find(|circle| {
+                circle.center.x < id.pos.x
+                    && id.pos.x - circle.center.x < 22.0
+                    && (circle.center.y - (id.pos.y + id.galley.size().y * 0.5)).abs() < 10.0
+            })
+            .expect("icon immediately before the detached commit id");
+        assert!(
+            mark.radius < 1.2,
+            "worktree mark is the small glyph, not a status dot"
+        );
+
+        let moved = vec![egui::Event::PointerMoved(mark.center)];
+        let _ = render(&mut pane, moved.clone());
+        let _ = render(&mut pane, moved);
+        let icon_hover = output_text(&render(&mut pane, Vec::new()));
+        assert!(
+            icon_hover.contains("feat-git-repos"),
+            "icon hover includes the worktree folder name: {icon_hover}"
+        );
+        assert!(
+            icon_hover.contains("is a linked worktree"),
+            "icon hover says it is a linked worktree: {icon_hover}"
+        );
+        assert!(
+            !icon_hover.contains("Fix the header") && !icon_hover.contains(SWITCH_BRANCH),
+            "icon hover must stay separate from commit subject and Switch branch: {icon_hover}"
+        );
+
         let id_at = id.pos + id.galley.size() * 0.5;
         let id_moved = vec![egui::Event::PointerMoved(id_at)];
         let _ = render(&mut pane, Vec::new());
@@ -8969,12 +9238,83 @@ mod tests {
         let _ = render(&mut pane, id_moved);
         let id_hover = output_text(&render(&mut pane, Vec::new()));
         assert!(
+            id_hover.contains(SWITCH_BRANCH),
+            "commit-id hover includes Switch branch: {id_hover}"
+        );
+        assert!(
             id_hover.contains("Fix the header"),
             "commit-id hover keeps the subject: {id_hover}"
         );
         assert!(
             !id_hover.contains("is a linked worktree"),
             "commit-id hover must not become the worktree hover: {id_hover}"
+        );
+
+        // Attached linked worktree with distinct folder name shows only icon + branch.
+        pane.apply_git_chrome(ExplorerGitChrome {
+            header: GitHeader {
+                show_icon: true,
+                branch: Some("feat/worktree-repos-view".to_owned()),
+                detached: false,
+                commit_abbrev: None,
+                commit_subject: None,
+                is_linked_worktree: true,
+                directory_name: Some("feat-worktree-repos-view".to_owned()),
+            },
+            ..ExplorerGitChrome::default()
+        });
+        let attached = render(
+            &mut pane,
+            vec![egui::Event::PointerMoved(egui::pos2(1.0, 600.0))],
+        );
+        let attached_text = output_text(&attached);
+        assert_eq!(attached_text.matches("feat/worktree-repos-view").count(), 1);
+        assert!(
+            !attached_text.contains("feat-worktree-repos-view"),
+            "attached linked header must never append folder name: {attached_text}"
+        );
+        let branch = attached
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text)
+                    if text.galley.job.text.contains("feat/worktree-repos-view") =>
+                {
+                    Some(text)
+                }
+                _ => None,
+            })
+            .expect("branch");
+        let attached_mark = header_circles(&attached)
+            .into_iter()
+            .find(|circle| {
+                circle.center.x < branch.pos.x
+                    && branch.pos.x - circle.center.x < 22.0
+                    && (circle.center.y - (branch.pos.y + branch.galley.size().y * 0.5)).abs()
+                        < 10.0
+            })
+            .expect("icon immediately before branch name");
+        let moved = vec![egui::Event::PointerMoved(attached_mark.center)];
+        let _ = render(&mut pane, moved.clone());
+        let _ = render(&mut pane, moved);
+        let attached_icon_hover = output_text(&render(&mut pane, Vec::new()));
+        assert!(
+            attached_icon_hover.contains("feat-worktree-repos-view")
+                && attached_icon_hover.contains("is a linked worktree"),
+            "{attached_icon_hover}"
+        );
+        assert!(!attached_icon_hover.contains(SWITCH_BRANCH));
+        let branch_moved = vec![egui::Event::PointerMoved(
+            branch.pos + branch.galley.size() * 0.5,
+        )];
+        let _ = render(&mut pane, Vec::new());
+        let _ = render(&mut pane, branch_moved.clone());
+        let _ = render(&mut pane, branch_moved);
+        let branch_hover = output_text(&render(&mut pane, Vec::new()));
+        assert!(branch_hover.contains(SWITCH_BRANCH), "{branch_hover}");
+        assert!(
+            !branch_hover.contains("is a linked worktree"),
+            "{branch_hover}"
         );
 
         pane.apply_git_chrome(ExplorerGitChrome {
@@ -12693,5 +13033,302 @@ mod tests {
         pane.set_preview_hidden(true);
         pane.close_document_inside(&deleted);
         assert!(pane.take_close_ready());
+    }
+
+    #[test]
+    fn worktree_section_omitted_for_single_or_non_git_and_never_shown_in_repos() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("README.md"), "hello\n").unwrap();
+        let mut pane = ExplorerPane::new(temp.path(), RootGeneration::INITIAL);
+        let mut log = DiagnosticLog::new();
+        wait_for_root(&mut pane, &mut log);
+        let root = pane.root().unwrap().to_path_buf();
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        pane.set_ui_scope(egui::Id::unique("wt-explorer-omission"));
+        let mut render = |pane: &mut ExplorerPane, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(320.0, 560.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| {
+                pane.tree_ui(ui, &mut log, &theme::Layout::for_window(900.0, 620.0));
+            });
+            output.textures_delta.clear();
+            output
+        };
+
+        // Non-git (empty worktree list): no WORKTREES section.
+        let out = render(&mut pane, Vec::new());
+        assert!(!output_text(&out).contains("WORKTREES"));
+
+        // Single worktree: still no WORKTREES section.
+        pane.worktree_section_mut()
+            .set_items(vec![crate::worktree::WorktreeSectionItem {
+                path: root.clone(),
+                folder: "made".to_owned(),
+                head: Some("main".to_owned()),
+                detached: false,
+                is_main: true,
+                missing: false,
+                counts: crate::open_workspace::CountsState::Ready(
+                    made_remote::git::ChangeCounts::default(),
+                ),
+            }]);
+        let out = render(&mut pane, Vec::new());
+        assert!(!output_text(&out).contains("WORKTREES"));
+
+        // Two worktrees in EXPLORER: WORKTREES (2) appears and clicking the linked row emits a pick.
+        let sibling = temp.path().join("subagent-auth");
+        pane.worktree_section_mut().set_items(vec![
+            crate::worktree::WorktreeSectionItem {
+                path: root.clone(),
+                folder: "made".to_owned(),
+                head: Some("main".to_owned()),
+                detached: false,
+                is_main: true,
+                missing: false,
+                counts: crate::open_workspace::CountsState::Ready(
+                    made_remote::git::ChangeCounts::default(),
+                ),
+            },
+            crate::worktree::WorktreeSectionItem {
+                path: sibling.clone(),
+                folder: "subagent-auth".to_owned(),
+                head: Some("feat/auth".to_owned()),
+                detached: false,
+                is_main: false,
+                missing: false,
+                counts: crate::open_workspace::CountsState::Ready(made_remote::git::ChangeCounts {
+                    conflicted: 0,
+                    staged: 1,
+                    modified: 2,
+                    untracked: 0,
+                }),
+            },
+        ]);
+        pane.set_session_root(Some(root.clone()));
+        let out = render(&mut pane, Vec::new());
+        let text = output_text(&out);
+        assert!(
+            text.contains("WORKTREES (2)"),
+            "EXPLORER shows WORKTREES: {text}"
+        );
+        assert!(text.contains("subagent-auth"), "{text}");
+
+        // Click `subagent-auth` row -> emits WorktreePick(sibling).
+        let row_pos = text_positions(&out)
+            .into_iter()
+            .find(|(label, _)| label.contains("subagent-auth"))
+            .expect("subagent-auth row must be painted")
+            .1
+            + egui::vec2(6.0, 4.0);
+        let _ = render(&mut pane, vec![egui::Event::PointerMoved(row_pos)]);
+        for pressed in [true, false] {
+            let _ = render(
+                &mut pane,
+                vec![egui::Event::PointerButton {
+                    pos: row_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+        assert_eq!(
+            pane.take_worktree_pick(),
+            Some(WorktreePick(sibling)),
+            "clicking non-active worktree row must emit WorktreePick"
+        );
+
+        // Switching to REPOS never renders WORKTREES.
+        pane.git_header.show_icon = true;
+        pane.git_header.branch = Some("main".to_owned());
+        pane.source_control_open = true;
+        let repos_out = render(&mut pane, Vec::new());
+        let repos_text = output_text(&repos_out);
+        assert!(repos_text.contains("REPOS"), "{repos_text}");
+        assert!(
+            !repos_text.contains("WORKTREES"),
+            "REPOS must never show WORKTREES: {repos_text}"
+        );
+    }
+
+    #[test]
+    fn worktree_peek_strip_and_removal_notice_render_in_both_explorer_and_repos() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("main.rs"), "fn main() {}\n").unwrap();
+        let mut pane = ExplorerPane::new(temp.path(), RootGeneration::INITIAL);
+        let mut log = DiagnosticLog::new();
+        wait_for_root(&mut pane, &mut log);
+
+        pane.git_header.show_icon = true;
+        pane.git_header.branch = Some("feat/auth".to_owned());
+        pane.git_status = Some(GitStatusSnapshot {
+            groups: Vec::new(),
+            folders: Default::default(),
+            sync: Some(made_remote::git::SyncInfo {
+                branch: Some("feat/auth".to_owned()),
+                upstream: Some("origin/feat/auth".to_owned()),
+                upstream_present: true,
+                ahead: 1,
+                behind: 0,
+                sync_remote: Some("origin".to_owned()),
+                remote_count: 1,
+                ..Default::default()
+            }),
+        });
+        pane.set_sync_state(
+            SyncTabState {
+                known: true,
+                supported: true,
+                ..Default::default()
+            },
+            false,
+        );
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        pane.set_ui_scope(egui::Id::unique("wt-peek-and-notice"));
+        let ids = pane.worktree_section_ids();
+        let mut render = |pane: &mut ExplorerPane, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(320.0, 560.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| {
+                pane.tree_ui(ui, &mut log, &theme::Layout::for_window(900.0, 620.0));
+            });
+            output.textures_delta.clear();
+            output
+        };
+
+        // Without peek info, no peek strip is painted (0px height).
+        let base_exp = render(&mut pane, Vec::new());
+        assert!(ctx.read_response(ids.peek_return()).is_none());
+        let base_file_y = text_positions(&base_exp)
+            .into_iter()
+            .find(|(t, _)| t.contains("main.rs"))
+            .expect("tree row painted")
+            .1
+            .y;
+
+        // With peek info in EXPLORER: 24px strip appears directly below header, pushing tree down 24px.
+        pane.set_peek_info(Some(PeekInfo {
+            viewed_folder: "subagent-auth".to_owned(),
+            session_worktree_folder: "made".to_owned(),
+            session_root_name: "made".to_owned(),
+            session_root_path: PathBuf::from("/work/made"),
+            session_is_subdirectory: false,
+        }));
+        let peek_exp = render(&mut pane, Vec::new());
+        let peek_exp_text = output_text(&peek_exp);
+        assert!(
+            peek_exp_text.contains("Outside session (made)"),
+            "EXPLORER peek strip copy: {peek_exp_text}"
+        );
+        let peek_file_y = text_positions(&peek_exp)
+            .into_iter()
+            .find(|(t, _)| t.contains("main.rs"))
+            .expect("tree row painted")
+            .1
+            .y;
+        assert!(
+            (peek_file_y - base_file_y - worktree_section::PEEK_STRIP_HEIGHT).abs() < 1.5,
+            "peek strip must occupy 24px above tree: base={base_file_y} peek={peek_file_y}"
+        );
+
+        // In REPOS: peek strip sits directly below header AND above sync strip.
+        pane.source_control_open = true;
+        let peek_repos = render(&mut pane, Vec::new());
+        let _ = render(&mut pane, Vec::new());
+        let peek_repos_text = output_text(&peek_repos);
+        assert!(
+            peek_repos_text.contains("Outside session (made)"),
+            "REPOS peek strip copy: {peek_repos_text}"
+        );
+        let sync_ids = SyncIds::new(pane.ui_scope);
+        let peek_rect = ctx
+            .read_response(ids.peek_return())
+            .expect("peek return button in REPOS")
+            .rect;
+        let sync_rect = ctx
+            .read_response(sync_ids.strip())
+            .expect("sync strip in REPOS")
+            .rect;
+        assert!(
+            peek_rect.bottom() <= sync_rect.top() + 0.5,
+            "peek strip ({peek_rect:?}) must be above sync strip ({sync_rect:?})"
+        );
+
+        // Clicking `Session` return button sets take_return_to_session().
+        let _ = render(
+            &mut pane,
+            vec![egui::Event::PointerMoved(peek_rect.center())],
+        );
+        for pressed in [true, false] {
+            let _ = render(
+                &mut pane,
+                vec![egui::Event::PointerButton {
+                    pos: peek_rect.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+        assert!(
+            pane.take_return_to_session(),
+            "activating Session button must emit return_to_session"
+        );
+        assert!(!pane.take_return_to_session(), "consumed once");
+
+        // Dismissible WARNING_TINT removal notice appears in both REPOS and EXPLORER, and clears on dismiss.
+        let notice = "Worktree subagent-auth was removed — returned to session.";
+        pane.set_worktree_notice(Some(notice.to_owned()));
+        let repos_notice = render(&mut pane, Vec::new());
+        assert!(
+            output_text(&repos_notice).contains("was removed"),
+            "notice must show in REPOS"
+        );
+        pane.source_control_open = false;
+        let exp_notice = render(&mut pane, Vec::new());
+        let _ = render(&mut pane, Vec::new());
+        assert!(
+            output_text(&exp_notice).contains("was removed"),
+            "notice must persist into EXPLORER"
+        );
+        let dismiss_rect = ctx
+            .read_response(ids.notice_dismiss())
+            .expect("dismiss button for removal notice")
+            .rect;
+        let _ = render(
+            &mut pane,
+            vec![egui::Event::PointerMoved(dismiss_rect.center())],
+        );
+        for pressed in [true, false] {
+            let _ = render(
+                &mut pane,
+                vec![egui::Event::PointerButton {
+                    pos: dismiss_rect.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+        assert!(
+            pane.worktree_notice().is_none(),
+            "dismissing removal notice must clear it"
+        );
     }
 }

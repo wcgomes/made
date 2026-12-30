@@ -620,6 +620,7 @@ impl Diagnostics {
             worktree_reason: worktree
                 .and_then(|metadata| metadata.reason.clone())
                 .map(|value| sanitize_display(&value, 1024)),
+            viewed_worktree: None,
             plugin_version: report
                 .plugin_version
                 .map(|value| sanitize_display(&value, 128)),
@@ -830,6 +831,8 @@ pub struct DiagnosticsSnapshot {
     pub worktree_is_linked: bool,
     /// Why worktree metadata is unknown or unavailable.
     pub worktree_reason: Option<String>,
+    /// Currently peeked sibling worktree path when viewing outside the session root.
+    pub viewed_worktree: Option<PathBuf>,
     /// Plugin package version.
     pub plugin_version: Option<String>,
     /// OpenCode version.
@@ -1305,6 +1308,13 @@ impl DiagnosticsSnapshot {
         );
         if let Some(reason) = &self.worktree_reason {
             push_line(&mut text, "worktree reason", reason);
+        }
+        if let Some(viewed) = &self.viewed_worktree {
+            push_line(
+                &mut text,
+                "viewed worktree",
+                &sanitize_display(&viewed.display().to_string(), 4096),
+            );
         }
         // The plugin and protocol belong to the session-channel owner.
         let owner = crate::integrations::session_channel_label(crate::integrations::PRODUCT)

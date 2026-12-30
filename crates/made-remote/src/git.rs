@@ -1070,6 +1070,40 @@ impl GitRunner {
             .map_err(io::Error::from)
     }
 
+    /// Run one hardened read command with a caller-supplied wall-clock
+    /// deadline, clamped to this runner's own deadline if shorter. Used by
+    /// bounded multi-read operations (such as sibling worktree change counts)
+    /// so a single slow git call cannot exceed the total budget.
+    pub(crate) fn read_bytes_by(
+        &self,
+        command: GitCommand,
+        directory: &Path,
+        deadline: Instant,
+    ) -> Result<Vec<u8>, GitRunError> {
+        let use_current_dir = matches!(command, GitCommand::Status);
+        let effective = match self.limits.deadline {
+            Some(limit) => deadline.min(Instant::now() + limit),
+            None => deadline,
+        };
+        if Instant::now() >= effective {
+            return Err(GitRunError::Deadline);
+        }
+        let overrides = if command.compares_working_tree() {
+            self.filter_overrides(directory, use_current_dir, Some(effective))?
+        } else {
+            Vec::new()
+        };
+        let run = Run::read(command, &[], self.limits.max_output_bytes);
+        self.spawn(
+            &run,
+            &overrides,
+            directory,
+            use_current_dir,
+            Some(effective),
+        )
+        .map(|output| output.stdout)
+    }
+
     fn run(&self, command: GitCommand, directory: &Path) -> Result<String, GitRunError> {
         self.execute(command, directory, false)
             .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
@@ -2458,7 +2492,8 @@ impl PillKind {
 }
 
 /// Whole-working-tree change counts with the `Grouped changes` classification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChangeCounts {
     /// Rows of `Merge Changes`.
     pub conflicted: usize,

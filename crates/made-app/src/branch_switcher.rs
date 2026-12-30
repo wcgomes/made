@@ -14,7 +14,8 @@
 //! list and the write goes on. When it finishes with a refusal while the list
 //! is closed, the refusal is kept once as a notice for the explorer card.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 
 use eframe::egui::{
     self, Align, CornerRadius, FontId, Rect, RichText, ScrollArea, Sense, Ui, UiBuilder,
@@ -88,6 +89,18 @@ impl RowKey {
     fn remote_label(remote: &str, name: &str) -> String {
         format!("{remote}/{name}")
     }
+}
+
+/// Another non-missing worktree of the same repository that already has a
+/// local branch checked out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchWorktreeHint {
+    /// Top-level path of that worktree.
+    pub path: PathBuf,
+    /// Folder name of that worktree for tooltips.
+    pub folder: String,
+    /// Whether that worktree contains the workspace's session root.
+    pub is_session: bool,
 }
 
 /// What the workbench is asked to run for the list.
@@ -233,6 +246,11 @@ pub struct BranchSwitcher {
     /// A refusal that arrived while the list was closed.
     notice: Option<String>,
     requests: VecDeque<BranchRequest>,
+    /// Non-missing sibling worktrees indexed by their checked-out local branch.
+    worktree_hints: HashMap<String, BranchWorktreeHint>,
+    /// Worktree path requested when activating a branch checked out in another
+    /// non-missing worktree.
+    worktree_jump: Option<PathBuf>,
     opened_frame: Option<u64>,
 }
 
@@ -281,6 +299,8 @@ impl BranchSwitcher {
             message: None,
             notice: None,
             requests: VecDeque::new(),
+            worktree_hints: HashMap::new(),
+            worktree_jump: None,
             opened_frame: None,
         }
     }
@@ -370,6 +390,47 @@ impl BranchSwitcher {
     /// Hide the notice.
     pub fn dismiss_notice(&mut self) {
         self.notice = None;
+    }
+
+    /// Supply non-missing sibling worktrees by local branch name.
+    pub fn set_worktree_hints(&mut self, hints: HashMap<String, BranchWorktreeHint>) {
+        self.worktree_hints = hints;
+    }
+
+    /// The worktree path requested by activating a branch already checked out
+    /// in another non-missing worktree, if any.
+    pub fn take_worktree_jump(&mut self) -> Option<PathBuf> {
+        self.worktree_jump.take()
+    }
+
+    /// The non-missing sibling worktree hint that applies to `key`, if any.
+    pub fn worktree_hint(&self, key: &RowKey) -> Option<&BranchWorktreeHint> {
+        let list = self.branches()?;
+        match key {
+            RowKey::Local(name) => {
+                if list.current.as_deref() == Some(name.as_str()) {
+                    None
+                } else {
+                    self.worktree_hints.get(name)
+                }
+            }
+            RowKey::Remote { remote, name } => {
+                if list.current.as_deref() == Some(name.as_str()) {
+                    return None;
+                }
+                let expected_upstream = format!("refs/remotes/{remote}/{name}");
+                let tracks_remote = list.locals.iter().any(|local| {
+                    local.name == *name
+                        && local.upstream.as_deref() == Some(expected_upstream.as_str())
+                });
+                if tracks_remote {
+                    self.worktree_hints.get(name)
+                } else {
+                    None
+                }
+            }
+            RowKey::Create => None,
+        }
     }
 
     /// The next read or write the workbench should run.
@@ -620,14 +681,24 @@ impl BranchSwitcher {
                 let current = self.rows().iter().any(|row| row.current && row.key == *key);
                 if current {
                     self.close();
+                } else if let Some(hint) = self.worktree_hint(key).cloned() {
+                    self.worktree_jump = Some(hint.path);
+                    self.close();
                 } else {
                     self.start(BranchWrite::Switch { name: name.clone() });
                 }
             }
-            RowKey::Remote { remote, name } => self.start(BranchWrite::SwitchRemote {
-                remote: remote.clone(),
-                name: name.clone(),
-            }),
+            RowKey::Remote { remote, name } => {
+                if let Some(hint) = self.worktree_hint(key).cloned() {
+                    self.worktree_jump = Some(hint.path);
+                    self.close();
+                } else {
+                    self.start(BranchWrite::SwitchRemote {
+                        remote: remote.clone(),
+                        name: name.clone(),
+                    });
+                }
+            }
             RowKey::Create => {
                 self.message = None;
                 self.creating = Some(Creating {
@@ -1006,7 +1077,8 @@ impl BranchSwitcher {
             }
         }
 
-        // The right side: busy state, the confirmation, or the trash.
+        // The right side: busy state, the confirmation, or the trash and worktree cue.
+        let hint = self.worktree_hint(key).cloned();
         let mut right = rect.right() - 4.0;
         let slot = Rect::from_center_size(
             egui::pos2(rect.right() - 4.0 - 12.0, rect.center().y),
@@ -1021,7 +1093,7 @@ impl BranchSwitcher {
             && !self.shared_busy;
         let trash_reveal = row_button_reveal(ui, id.with("trash"), show_trash);
         let confirm_reveal = row_button_reveal(ui, id.with("confirm"), asked && !own);
-        if !show_trash {
+        if !show_trash && (own || asked || hint.is_none()) {
             fade_row_glyph(ui, slot, theme::IconGlyph::Trash, trash_reveal);
         }
         if !asked || own {
@@ -1116,6 +1188,47 @@ impl BranchSwitcher {
             right = slot.left() - 4.0;
         }
 
+        if let Some(hint) = hint.as_ref().filter(|_| !own && !asked) {
+            let cue_color = if disabled {
+                theme::TEXT_DISABLED
+            } else {
+                theme::TEXT_TERTIARY
+            };
+            let cue_label = if hint.is_session { "session" } else { "view" };
+            let galley = ui.painter().layout_no_wrap(
+                cue_label.to_owned(),
+                FontId::proportional(10.5),
+                cue_color,
+            );
+            let icon_size = theme::LINKED_WORKTREE_ICON;
+            let icon_gap = 3.0;
+            let cue_right = if show_trash {
+                right
+            } else {
+                rect.right() - 8.0
+            };
+            let text_x = cue_right - galley.size().x;
+            let icon_x = text_x - icon_gap - icon_size;
+            if icon_x >= text_left + 8.0 {
+                let icon_rect = Rect::from_center_size(
+                    egui::pos2(icon_x + icon_size * 0.5, rect.center().y),
+                    egui::vec2(icon_size, icon_size),
+                );
+                theme::paint_icon(
+                    ui.painter(),
+                    icon_rect,
+                    theme::IconGlyph::LinkedWorktree,
+                    cue_color,
+                );
+                ui.painter().galley(
+                    egui::pos2(text_x, rect.center().y - galley.size().y / 2.0),
+                    galley,
+                    cue_color,
+                );
+                right = icon_x - 6.0;
+            }
+        }
+
         let text = match &confirming {
             Some(question) if question.force => format!("Delete {} anyway?", row.label),
             Some(_) => format!("Delete {}?", row.label),
@@ -1138,7 +1251,10 @@ impl BranchSwitcher {
                 shown(remote, 400)
             ),
             _ if asked => format!("Delete the branch {hover_name}"),
-            _ => hover_name.clone(),
+            _ => match hint.as_ref() {
+                Some(hint) => format!("{hover_name}\n{}", worktree_hint_tooltip(hint)),
+                None => hover_name.clone(),
+            },
         };
         response.widget_info(|| {
             egui::WidgetInfo::labeled(
@@ -1146,6 +1262,9 @@ impl BranchSwitcher {
                 !disabled,
                 if row.current {
                     format!("{hover_name}, {CURRENT_TOOLTIP}")
+                } else if let Some(hint) = hint.as_ref().filter(|_| !asked) {
+                    let cue = if hint.is_session { "session" } else { "view" };
+                    format!("{hover_name}, {cue} worktree {}", shown(&hint.folder, 400))
                 } else {
                     hover_name.clone()
                 },
@@ -1232,6 +1351,15 @@ impl BranchSwitcher {
     }
 }
 
+fn worktree_hint_tooltip(hint: &BranchWorktreeHint) -> String {
+    let folder = shown(&hint.folder, 400);
+    if hint.is_session {
+        format!("Checked out in session worktree {folder} — activate to view that worktree")
+    } else {
+        format!("Checked out in worktree {folder} — activate to view that worktree")
+    }
+}
+
 /// Whether the keyboard is on a delete button of the row `key`.
 fn on_delete_button(ctx: &egui::Context, ids: &BranchIds, key: &RowKey) -> bool {
     ctx.memory(|memory| {
@@ -1302,4 +1430,788 @@ pub(crate) fn notice_ui(ui: &mut Ui, ids: &BranchIds, text: &str) -> bool {
         .on_hover_text(text.to_owned());
     ui.add_space(4.0);
     action.activated
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::worktree::{BranchList, BranchListRead, BranchReply, LocalBranch, RemoteBranch};
+    use made_explorer::root_switch::RootGeneration;
+
+    fn make_ctx() -> egui::Context {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        ctx.style_mut_of(egui::Theme::Dark, |style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
+        ctx
+    }
+
+    fn output_text(output: &egui::FullOutput) -> String {
+        fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut parts = Vec::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut parts);
+        }
+        parts.join("\n")
+    }
+
+    fn text_shapes(output: &egui::FullOutput) -> Vec<(&str, Rect)> {
+        fn collect<'a>(shape: &'a egui::Shape, out: &mut Vec<(&'a str, Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    let rect = Rect::from_min_size(text.pos, text.galley.size());
+                    out.push((text.galley.job.text.as_str(), rect));
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn small_circles(output: &egui::FullOutput) -> Vec<egui::epaint::CircleShape> {
+        fn collect(shape: &egui::Shape, out: &mut Vec<egui::epaint::CircleShape>) {
+            match shape {
+                egui::Shape::Circle(circle) if circle.radius < 1.2 => out.push(*circle),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn render_popup_at(
+        ctx: &egui::Context,
+        switcher: &mut BranchSwitcher,
+        ids: &BranchIds,
+        time: Option<f64>,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400.0, 500.0),
+            )),
+            time,
+            events,
+            ..Default::default()
+        };
+        let anchor = Rect::from_min_size(egui::pos2(16.0, 12.0), egui::vec2(120.0, 24.0));
+        let mut output = ctx.run_ui(raw, |ui| {
+            switcher.popup_ui(ui.ctx(), ids, anchor, 280.0);
+        });
+        output.textures_delta.clear();
+        output
+    }
+
+    fn render_popup(
+        ctx: &egui::Context,
+        switcher: &mut BranchSwitcher,
+        ids: &BranchIds,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        render_popup_at(ctx, switcher, ids, None, events)
+    }
+
+    fn settle_popup(
+        ctx: &egui::Context,
+        switcher: &mut BranchSwitcher,
+        ids: &BranchIds,
+    ) -> egui::FullOutput {
+        let _ = render_popup(ctx, switcher, ids, Vec::new());
+        render_popup(ctx, switcher, ids, Vec::new())
+    }
+
+    fn open_with_list(list: BranchList) -> BranchSwitcher {
+        let mut switcher = BranchSwitcher::new();
+        switcher.open();
+        assert_eq!(switcher.take_request(), Some(BranchRequest::List));
+        switcher.apply_reply(BranchReply::List {
+            generation: RootGeneration::INITIAL,
+            epoch: 0,
+            read: BranchListRead::Ready(list),
+        });
+        switcher
+    }
+
+    fn sample_list() -> BranchList {
+        BranchList {
+            current: Some("subagent-auth".to_owned()),
+            locals: vec![
+                LocalBranch {
+                    name: "subagent-auth".to_owned(),
+                    upstream: Some("refs/remotes/origin/subagent-auth".to_owned()),
+                },
+                LocalBranch {
+                    name: "feat/worktree-repos-view".to_owned(),
+                    upstream: Some("refs/remotes/origin/feat/worktree-repos-view".to_owned()),
+                },
+                LocalBranch {
+                    name: "main".to_owned(),
+                    upstream: Some("refs/remotes/origin/main".to_owned()),
+                },
+                LocalBranch {
+                    name: "stale-wt".to_owned(),
+                    upstream: None,
+                },
+                LocalBranch {
+                    name: "untracked-wt".to_owned(),
+                    upstream: None,
+                },
+            ],
+            remotes: vec![
+                RemoteBranch {
+                    remote: "origin".to_owned(),
+                    name: "feat/worktree-repos-view".to_owned(),
+                },
+                RemoteBranch {
+                    remote: "origin".to_owned(),
+                    name: "main".to_owned(),
+                },
+                RemoteBranch {
+                    remote: "origin".to_owned(),
+                    name: "subagent-auth".to_owned(),
+                },
+                RemoteBranch {
+                    remote: "origin".to_owned(),
+                    name: "untracked-wt".to_owned(),
+                },
+                RemoteBranch {
+                    remote: "origin".to_owned(),
+                    name: "brand-new".to_owned(),
+                },
+            ],
+        }
+    }
+
+    fn sample_hints() -> HashMap<String, BranchWorktreeHint> {
+        let mut hints = HashMap::new();
+        hints.insert(
+            "main".to_owned(),
+            BranchWorktreeHint {
+                path: PathBuf::from("/work/made"),
+                folder: "made".to_owned(),
+                is_session: true,
+            },
+        );
+        hints.insert(
+            "feat/worktree-repos-view".to_owned(),
+            BranchWorktreeHint {
+                path: PathBuf::from("/work/wt/feat-worktree-repos-view"),
+                folder: "feat-worktree-repos-view".to_owned(),
+                is_session: false,
+            },
+        );
+        hints.insert(
+            "untracked-wt".to_owned(),
+            BranchWorktreeHint {
+                path: PathBuf::from("/work/wt/untracked-wt"),
+                folder: "untracked-wt".to_owned(),
+                is_session: false,
+            },
+        );
+        hints
+    }
+
+    fn widget_rect(ctx: &egui::Context, id: egui::Id) -> Rect {
+        ctx.read_response(id)
+            .unwrap_or_else(|| panic!("missing widget {id:?}"))
+            .rect
+    }
+
+    fn click_at(
+        ctx: &egui::Context,
+        switcher: &mut BranchSwitcher,
+        ids: &BranchIds,
+        pos: egui::Pos2,
+    ) {
+        let _ = render_popup(ctx, switcher, ids, vec![egui::Event::PointerMoved(pos)]);
+        let _ = render_popup(
+            ctx,
+            switcher,
+            ids,
+            vec![
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+    }
+
+    #[test]
+    fn local_and_tracked_remote_rows_show_view_and_session_cues_with_tooltips() {
+        let ctx = make_ctx();
+        let ids = BranchIds::new(egui::Id::unique("wt-cues"));
+        let mut switcher = open_with_list(sample_list());
+        switcher.set_worktree_hints(sample_hints());
+
+        let output = settle_popup(&ctx, &mut switcher, &ids);
+        let texts = text_shapes(&output);
+        let circles = small_circles(&output);
+
+        let local_feat = widget_rect(
+            &ctx,
+            ids.row(&RowKey::Local("feat/worktree-repos-view".to_owned())),
+        );
+        let local_main = widget_rect(&ctx, ids.row(&RowKey::Local("main".to_owned())));
+        let local_stale = widget_rect(&ctx, ids.row(&RowKey::Local("stale-wt".to_owned())));
+        let local_current = widget_rect(&ctx, ids.row(&RowKey::Local("subagent-auth".to_owned())));
+        let remote_feat = widget_rect(
+            &ctx,
+            ids.row(&RowKey::Remote {
+                remote: "origin".to_owned(),
+                name: "feat/worktree-repos-view".to_owned(),
+            }),
+        );
+        let remote_main = widget_rect(
+            &ctx,
+            ids.row(&RowKey::Remote {
+                remote: "origin".to_owned(),
+                name: "main".to_owned(),
+            }),
+        );
+        let remote_untracked = widget_rect(
+            &ctx,
+            ids.row(&RowKey::Remote {
+                remote: "origin".to_owned(),
+                name: "untracked-wt".to_owned(),
+            }),
+        );
+        let remote_current = widget_rect(
+            &ctx,
+            ids.row(&RowKey::Remote {
+                remote: "origin".to_owned(),
+                name: "subagent-auth".to_owned(),
+            }),
+        );
+
+        let row_has_cue = |row_rect: Rect, cue_word: &str| -> Option<Rect> {
+            texts
+                .iter()
+                .find(|(text, rect)| *text == cue_word && row_rect.contains(rect.center()))
+                .map(|(_, rect)| *rect)
+        };
+        let row_has_fork_before = |row_rect: Rect, cue_rect: Rect| -> bool {
+            circles.iter().any(|c| {
+                row_rect.contains(c.center)
+                    && c.center.x < cue_rect.left()
+                    && cue_rect.left() - c.center.x < 18.0
+            })
+        };
+
+        let feat_cue = row_has_cue(local_feat, "view")
+            .expect("non-current local branch in worktree_hints must show 'view' cue");
+        assert!(
+            row_has_fork_before(local_feat, feat_cue),
+            "local 'view' cue needs leading linked-worktree icon"
+        );
+
+        let main_cue = row_has_cue(local_main, "session")
+            .expect("session worktree branch must show 'session' cue");
+        assert!(
+            row_has_fork_before(local_main, main_cue),
+            "local 'session' cue needs leading linked-worktree icon"
+        );
+
+        assert!(
+            row_has_cue(local_stale, "view").is_none()
+                && row_has_cue(local_stale, "session").is_none(),
+            "missing/prunable worktree branch not in worktree_hints must show no cue"
+        );
+        assert!(
+            row_has_cue(local_current, "view").is_none()
+                && row_has_cue(local_current, "session").is_none(),
+            "current branch must never show a worktree cue"
+        );
+
+        let remote_feat_cue = row_has_cue(remote_feat, "view")
+            .expect("tracked remote row whose local branch is in worktree_hints must show 'view'");
+        assert!(row_has_fork_before(remote_feat, remote_feat_cue));
+
+        let remote_main_cue = row_has_cue(remote_main, "session").expect(
+            "tracked remote row whose local branch is in session worktree must show 'session'",
+        );
+        assert!(row_has_fork_before(remote_main, remote_main_cue));
+
+        assert!(
+            row_has_cue(remote_untracked, "view").is_none()
+                && row_has_cue(remote_untracked, "session").is_none(),
+            "remote row whose local branch does NOT track it must show no cue"
+        );
+        assert!(
+            row_has_cue(remote_current, "view").is_none()
+                && row_has_cue(remote_current, "session").is_none(),
+            "remote row tracking current branch must show no cue"
+        );
+
+        // Hovering a hinted local row shows a tooltip naming the folder and saying activating it views that worktree.
+        let moved = vec![egui::Event::PointerMoved(egui::pos2(
+            local_feat.left() + 60.0,
+            local_feat.center().y,
+        ))];
+        let _ = render_popup(&ctx, &mut switcher, &ids, moved.clone());
+        let _ = render_popup(&ctx, &mut switcher, &ids, moved);
+        let tip = output_text(&render_popup(&ctx, &mut switcher, &ids, Vec::new()));
+        assert!(
+            tip.contains("feat-worktree-repos-view"),
+            "tooltip must name worktree folder: {tip}"
+        );
+        assert!(
+            tip.to_lowercase().contains("view") && tip.to_lowercase().contains("worktree"),
+            "tooltip must state activating it views that worktree: {tip}"
+        );
+
+        // Hovering a hinted tracked-remote row also shows the worktree tooltip.
+        let moved_remote = vec![egui::Event::PointerMoved(egui::pos2(
+            remote_main.left() + 60.0,
+            remote_main.center().y,
+        ))];
+        let _ = render_popup(&ctx, &mut switcher, &ids, Vec::new());
+        let _ = render_popup(&ctx, &mut switcher, &ids, moved_remote.clone());
+        let _ = render_popup(&ctx, &mut switcher, &ids, moved_remote);
+        let remote_tip = output_text(&render_popup(&ctx, &mut switcher, &ids, Vec::new()));
+        assert!(
+            remote_tip.contains("made"),
+            "remote row tooltip must name session worktree folder: {remote_tip}"
+        );
+        assert!(
+            remote_tip.to_lowercase().contains("view")
+                && remote_tip.to_lowercase().contains("worktree"),
+            "remote row tooltip must state activating it views that worktree: {remote_tip}"
+        );
+    }
+
+    #[test]
+    fn cue_shifts_left_of_trash_on_hover_and_hides_during_delete_confirm() {
+        let ctx = make_ctx();
+        let ids = BranchIds::new(egui::Id::unique("wt-hover-confirm"));
+        let mut switcher = open_with_list(sample_list());
+        switcher.set_worktree_hints(sample_hints());
+
+        let key = RowKey::Local("feat/worktree-repos-view".to_owned());
+        let rest_out = settle_popup(&ctx, &mut switcher, &ids);
+        let row_rect = widget_rect(&ctx, ids.row(&key));
+        let rest_cue = text_shapes(&rest_out)
+            .into_iter()
+            .find(|(text, rect)| *text == "view" && row_rect.contains(rect.center()))
+            .expect("cue at rest")
+            .1;
+
+        // Hover the row so the trash button appears.
+        let hover_pos = egui::pos2(row_rect.left() + 50.0, row_rect.center().y);
+        let _ = render_popup(
+            &ctx,
+            &mut switcher,
+            &ids,
+            vec![egui::Event::PointerMoved(hover_pos)],
+        );
+        let hover_out = render_popup(
+            &ctx,
+            &mut switcher,
+            &ids,
+            vec![egui::Event::PointerMoved(hover_pos)],
+        );
+        let trash_rect = widget_rect(&ctx, ids.trash(&key));
+        let hover_cue = text_shapes(&hover_out)
+            .into_iter()
+            .find(|(text, rect)| *text == "view" && row_rect.contains(rect.center()))
+            .expect("cue still visible beside trash on hover")
+            .1;
+        assert!(
+            hover_cue.right() < trash_rect.left(),
+            "cue {:?} must sit strictly left of trash button {:?}",
+            hover_cue,
+            trash_rect
+        );
+        assert!(
+            hover_cue.right() < rest_cue.right(),
+            "cue must shift left when trash appears: hover={hover_cue:?} rest={rest_cue:?}"
+        );
+
+        // Activate trash to enter inline delete confirmation: cue must hide.
+        click_at(&ctx, &mut switcher, &ids, trash_rect.center());
+        assert!(switcher.is_confirming(&key));
+        let confirm_out = render_popup(&ctx, &mut switcher, &ids, Vec::new());
+        let confirm_texts = text_shapes(&confirm_out);
+        assert!(
+            confirm_texts
+                .iter()
+                .any(|(t, r)| t.contains("Delete") && row_rect.contains(r.center())),
+            "confirmation text must appear on the row"
+        );
+        assert!(
+            !confirm_texts
+                .iter()
+                .any(|(t, r)| (*t == "view" || *t == "session") && row_rect.contains(r.center())),
+            "cue must hide while delete confirmation is showing"
+        );
+
+        // Cancel delete confirmation: cue returns.
+        let cancel_rect = widget_rect(&ctx, ids.cancel(&key));
+        click_at(&ctx, &mut switcher, &ids, cancel_rect.center());
+        assert!(!switcher.is_confirming(&key));
+        let restored = render_popup(&ctx, &mut switcher, &ids, Vec::new());
+        assert!(
+            text_shapes(&restored)
+                .iter()
+                .any(|(t, r)| *t == "view" && row_rect.contains(r.center())),
+            "cue must return after cancelling delete confirmation"
+        );
+    }
+
+    #[test]
+    fn activating_hinted_local_or_tracked_remote_emits_worktree_jump_without_git_switch() {
+        let ctx = make_ctx();
+        let ids = BranchIds::new(egui::Id::unique("wt-activate-local"));
+        let mut switcher = open_with_list(sample_list());
+        switcher.set_worktree_hints(sample_hints());
+
+        let _ = render_popup(&ctx, &mut switcher, &ids, Vec::new());
+        let feat_row = widget_rect(
+            &ctx,
+            ids.row(&RowKey::Local("feat/worktree-repos-view".to_owned())),
+        );
+        click_at(
+            &ctx,
+            &mut switcher,
+            &ids,
+            egui::pos2(feat_row.left() + 50.0, feat_row.center().y),
+        );
+        assert!(
+            !switcher.is_open(),
+            "activating hinted local row closes list"
+        );
+        assert_eq!(
+            switcher.take_worktree_jump(),
+            Some(PathBuf::from("/work/wt/feat-worktree-repos-view"))
+        );
+        assert_eq!(
+            switcher.take_worktree_jump(),
+            None,
+            "take_worktree_jump consumes once"
+        );
+        assert_eq!(
+            switcher.take_request(),
+            None,
+            "must NOT start git switch for hinted local branch"
+        );
+
+        // Activating a tracked remote row whose local branch is in session worktree jumps to session worktree.
+        let ids_remote = BranchIds::new(egui::Id::unique("wt-activate-remote"));
+        let mut switcher = open_with_list(sample_list());
+        switcher.set_worktree_hints(sample_hints());
+        let _ = render_popup(&ctx, &mut switcher, &ids_remote, Vec::new());
+        let remote_main = widget_rect(
+            &ctx,
+            ids_remote.row(&RowKey::Remote {
+                remote: "origin".to_owned(),
+                name: "main".to_owned(),
+            }),
+        );
+        click_at(
+            &ctx,
+            &mut switcher,
+            &ids_remote,
+            egui::pos2(remote_main.left() + 50.0, remote_main.center().y),
+        );
+        assert!(
+            !switcher.is_open(),
+            "activating hinted remote row closes list"
+        );
+        assert_eq!(
+            switcher.take_worktree_jump(),
+            Some(PathBuf::from("/work/made"))
+        );
+        assert_eq!(
+            switcher.take_request(),
+            None,
+            "must NOT start SwitchRemote for hinted tracked remote branch"
+        );
+    }
+
+    #[test]
+    fn missing_worktree_branch_and_untracked_remote_fall_through_to_normal_switch() {
+        let ctx = make_ctx();
+        let ids = BranchIds::new(egui::Id::unique("wt-fallthrough"));
+        let mut switcher = open_with_list(sample_list());
+        switcher.set_worktree_hints(sample_hints());
+
+        let _ = render_popup(&ctx, &mut switcher, &ids, Vec::new());
+        let stale_row = widget_rect(&ctx, ids.row(&RowKey::Local("stale-wt".to_owned())));
+        click_at(
+            &ctx,
+            &mut switcher,
+            &ids,
+            egui::pos2(stale_row.left() + 50.0, stale_row.center().y),
+        );
+        assert_eq!(switcher.take_worktree_jump(), None);
+        assert_eq!(
+            switcher.take_request(),
+            Some(BranchRequest::Write(BranchWrite::Switch {
+                name: "stale-wt".to_owned()
+            }))
+        );
+
+        // Untracked remote row whose local name happens to be in worktree_hints still runs SwitchRemote.
+        let ids2 = BranchIds::new(egui::Id::unique("wt-fallthrough-remote"));
+        let mut switcher = open_with_list(sample_list());
+        switcher.set_worktree_hints(sample_hints());
+        let _ = render_popup(&ctx, &mut switcher, &ids2, Vec::new());
+        let remote_untracked = widget_rect(
+            &ctx,
+            ids2.row(&RowKey::Remote {
+                remote: "origin".to_owned(),
+                name: "untracked-wt".to_owned(),
+            }),
+        );
+        click_at(
+            &ctx,
+            &mut switcher,
+            &ids2,
+            egui::pos2(remote_untracked.left() + 50.0, remote_untracked.center().y),
+        );
+        assert_eq!(switcher.take_worktree_jump(), None);
+        assert_eq!(
+            switcher.take_request(),
+            Some(BranchRequest::Write(BranchWrite::SwitchRemote {
+                remote: "origin".to_owned(),
+                name: "untracked-wt".to_owned(),
+            }))
+        );
+    }
+
+    #[test]
+    fn confirming_delete_on_hinted_branch_still_starts_branch_delete() {
+        let ctx = make_ctx();
+        let ids = BranchIds::new(egui::Id::unique("wt-delete-hinted"));
+        let mut switcher = open_with_list(sample_list());
+        switcher.set_worktree_hints(sample_hints());
+
+        let key = RowKey::Local("feat/worktree-repos-view".to_owned());
+        let mut t = 1.0;
+        let _ = render_popup_at(&ctx, &mut switcher, &ids, Some(t), Vec::new());
+        let row_rect = widget_rect(&ctx, ids.row(&key));
+        let hover_pos = egui::pos2(row_rect.left() + 50.0, row_rect.center().y);
+        t += 0.05;
+        let _ = render_popup_at(
+            &ctx,
+            &mut switcher,
+            &ids,
+            Some(t),
+            vec![egui::Event::PointerMoved(hover_pos)],
+        );
+        t += 0.05;
+        let _ = render_popup_at(
+            &ctx,
+            &mut switcher,
+            &ids,
+            Some(t),
+            vec![egui::Event::PointerMoved(hover_pos)],
+        );
+        let trash_rect = widget_rect(&ctx, ids.trash(&key));
+        t += 0.05;
+        let _ = render_popup_at(
+            &ctx,
+            &mut switcher,
+            &ids,
+            Some(t),
+            vec![egui::Event::PointerMoved(trash_rect.center())],
+        );
+        t += 0.05;
+        let _ = render_popup_at(
+            &ctx,
+            &mut switcher,
+            &ids,
+            Some(t),
+            vec![
+                egui::Event::PointerButton {
+                    pos: trash_rect.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: trash_rect.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(switcher.is_confirming(&key));
+
+        // Advance synthetic frame time across arming delay so confirm button arms.
+        for _ in 0..16 {
+            t += 0.04;
+            let _ = render_popup_at(&ctx, &mut switcher, &ids, Some(t), Vec::new());
+        }
+        let confirm_rect = widget_rect(&ctx, ids.confirm(&key));
+        t += 0.04;
+        let _ = render_popup_at(
+            &ctx,
+            &mut switcher,
+            &ids,
+            Some(t),
+            vec![egui::Event::PointerMoved(confirm_rect.center())],
+        );
+        t += 0.04;
+        let _ = render_popup_at(
+            &ctx,
+            &mut switcher,
+            &ids,
+            Some(t),
+            vec![
+                egui::Event::PointerButton {
+                    pos: confirm_rect.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: confirm_rect.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+
+        assert_eq!(switcher.take_worktree_jump(), None);
+        assert_eq!(
+            switcher.take_request(),
+            Some(BranchRequest::Write(BranchWrite::Delete {
+                name: "feat/worktree-repos-view".to_owned(),
+            }))
+        );
+    }
+
+    #[test]
+    fn keyboard_focus_shifts_cue_left_of_trash_and_enter_emits_jump() {
+        let ctx = make_ctx();
+        let ids = BranchIds::new(egui::Id::unique("wt-keyboard-jump"));
+        let mut switcher = open_with_list(sample_list());
+        switcher.set_worktree_hints(sample_hints());
+
+        // Settle initial popup frames so index 0 (current branch) has focus;
+        // ArrowDown then moves to index 1 (feat/worktree-repos-view).
+        let _ = settle_popup(&ctx, &mut switcher, &ids);
+        let _ = render_popup(
+            &ctx,
+            &mut switcher,
+            &ids,
+            vec![egui::Event::Key {
+                key: egui::Key::ArrowDown,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let focused_out = settle_popup(&ctx, &mut switcher, &ids);
+        let key = RowKey::Local("feat/worktree-repos-view".to_owned());
+        let row_rect = widget_rect(&ctx, ids.row(&key));
+        let trash_rect = widget_rect(&ctx, ids.trash(&key));
+        let cue_rect = text_shapes(&focused_out)
+            .into_iter()
+            .find(|(text, rect)| *text == "view" && row_rect.contains(rect.center()))
+            .expect("focused hinted row keeps cue visible beside trash")
+            .1;
+        assert!(
+            cue_rect.right() < trash_rect.left(),
+            "focused row cue {:?} must sit left of trash {:?}",
+            cue_rect,
+            trash_rect
+        );
+
+        let _ = render_popup(
+            &ctx,
+            &mut switcher,
+            &ids,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(!switcher.is_open());
+        assert_eq!(
+            switcher.take_worktree_jump(),
+            Some(PathBuf::from("/work/wt/feat-worktree-repos-view"))
+        );
+        assert_eq!(switcher.take_request(), None);
+    }
+
+    #[test]
+    fn current_branch_in_hints_never_shows_cue_or_emits_jump() {
+        let ctx = make_ctx();
+        let ids = BranchIds::new(egui::Id::unique("wt-current-in-hints"));
+        let mut switcher = open_with_list(sample_list());
+        let mut hints = sample_hints();
+        hints.insert(
+            "subagent-auth".to_owned(),
+            BranchWorktreeHint {
+                path: PathBuf::from("/work/wt/subagent-auth"),
+                folder: "subagent-auth".to_owned(),
+                is_session: false,
+            },
+        );
+        switcher.set_worktree_hints(hints);
+
+        let out = settle_popup(&ctx, &mut switcher, &ids);
+        let current_rect = widget_rect(&ctx, ids.row(&RowKey::Local("subagent-auth".to_owned())));
+        assert!(
+            !text_shapes(&out).iter().any(
+                |(t, r)| (*t == "view" || *t == "session") && current_rect.contains(r.center())
+            ),
+            "current branch must not show cue even if present in hints map"
+        );
+        click_at(
+            &ctx,
+            &mut switcher,
+            &ids,
+            egui::pos2(current_rect.left() + 50.0, current_rect.center().y),
+        );
+        assert!(!switcher.is_open());
+        assert_eq!(switcher.take_worktree_jump(), None);
+        assert_eq!(switcher.take_request(), None);
+    }
 }

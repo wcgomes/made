@@ -20,9 +20,10 @@ use made_remote::{
         FileVersionWire, GitRead, GrokEventKind, GrokSessionEvent, GrokSessionInfo,
         GrokSessionSnapshot, Identity, LinkAnswer, LinkBytes, MediaState, Operation, OwningRoot,
         PreviewKind, ProtocolError, RemotePath, ReplyProgress, SaveFailure, SaveWire, SyncState,
-        WireEnvelope, WriteState, CLOSE_TIMEOUT, MAX_BRANCH_WIRE_BYTES, MAX_CHUNK_BYTES,
-        MAX_DIR_WATCHES, MAX_HISTORY_WIRE_BYTES, MAX_IN_FLIGHT, MAX_QUEUED_CHUNKS, MAX_TREE_DEPTH,
-        MAX_TREE_ROWS, MAX_WIRE_TEXT_BYTES, RPC_BOUND, RPC_TIMEOUT, WRITE_POLL_INTERVAL,
+        WireEnvelope, WorktreeCountEntry, WriteState, CLOSE_TIMEOUT, MAX_BRANCH_WIRE_BYTES,
+        MAX_CHUNK_BYTES, MAX_DIR_WATCHES, MAX_HISTORY_WIRE_BYTES, MAX_IN_FLIGHT, MAX_QUEUED_CHUNKS,
+        MAX_TREE_DEPTH, MAX_TREE_ROWS, MAX_WIRE_TEXT_BYTES, RPC_BOUND, RPC_TIMEOUT,
+        WRITE_POLL_INTERVAL,
     },
     sanitize::sanitize_display,
 };
@@ -174,9 +175,28 @@ pub enum DiffDue {
 enum Purpose {
     User,
     Follow(RootSource),
+    Peek,
+    ReturnToSession,
     Shell,
     Resnapshot,
+    WorktreeRefresh,
+    ValidatePeek,
 }
+
+/// One non-bare remote worktree tracked for the explorer's `WORKTREES` section.
+/// Keeps the exact server-side POSIX [`RemotePath`] alongside the shared UI
+/// [`crate::worktree::WorktreeSectionItem`] so client code never resolves
+/// remote paths through the host filesystem.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteWorktree {
+    pub remote_path: RemotePath,
+    pub item: crate::worktree::WorktreeSectionItem,
+}
+
+/// Low-frequency periodic refresh cadence for sibling worktrees and change
+/// counts while an active focused SSH workspace shows `EXPLORER`.
+pub const REMOTE_WORKTREE_REFRESH_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(10);
 
 /// What the server's companion helper can do beyond the read-only surface,
 /// from its `Capabilities` reply. A flag the helper never sent is false, so an
@@ -199,6 +219,8 @@ pub struct RemoteFeatures {
     pub git_discard: bool,
     /// Reading the commit list, a commit's files and their diffs.
     pub git_history: bool,
+    /// Reading bounded whole-working-tree change counts for sibling worktrees.
+    pub git_worktrees: bool,
     /// Reading a local image of a rendered document.
     pub document_image: bool,
     /// Resolving a relative link of a rendered document.
@@ -218,6 +240,7 @@ impl RemoteFeatures {
             git_branch_delete: capabilities.git_branch_delete,
             git_discard: capabilities.git_discard,
             git_history: capabilities.git_history,
+            git_worktrees: capabilities.git_worktrees,
             document_image: capabilities.document_image,
             link_resolve: capabilities.link_resolve,
             sync: capabilities.sync,
@@ -757,6 +780,11 @@ pub enum RemoteResult {
     Branches(BranchListRead),
     /// The commit list or a commit's files, with what was asked.
     History(HistoryQuery, HistoryRead),
+    /// Bounded whole-working-tree change counts for sibling worktrees.
+    WorktreeCounts {
+        entries: Vec<WorktreeCountEntry>,
+        truncated: bool,
+    },
     /// The phase of the branch write the server runs.
     BranchWrite(BranchWritePhase),
     /// The phase of the sync operation the server runs.
@@ -800,6 +828,34 @@ struct Pending {
 pub struct RemoteWorkspace {
     identity: Identity,
     root: RemotePath,
+    /// Owning session root tracked independently of any active worktree peek
+    /// and retained across `disconnect()` / `reattach()`.
+    session_root: RemotePath,
+    /// Source of the owning session root (for Diagnostics & return-to-session).
+    session_source: RootSource,
+    /// Hold `session_root` across disconnect/reattach resnapshot until the owning
+    /// source (or a higher-precedence live source) reports in the new epoch.
+    resnapshot_session_hold: bool,
+    /// Active viewed-worktree override (`Some` while peeking a sibling worktree).
+    peek_root: Option<RemotePath>,
+    /// Last known git view of `session_root`, preserved while peeking a sibling.
+    session_git_view: Option<RemoteGitView>,
+    /// Non-bare worktrees reported by the current repository's `WorktreeList`.
+    worktrees: Vec<RemoteWorktree>,
+    /// Last worktree-list read failure reason, kept until the next success.
+    worktrees_failed: Option<String>,
+    /// Earliest instant an automatic worktree-list refresh may retry after failure.
+    worktrees_retry_after: Option<Instant>,
+    /// In-flight standalone `GitRead::WorktreeList` request id.
+    worktree_list_in_flight: Option<u64>,
+    /// In-flight `Operation::WorktreeCountsRead` request id.
+    worktree_counts_in_flight: Option<u64>,
+    /// A worktree list arrived before helper capabilities were known.
+    worktree_counts_pending: bool,
+    /// Cached counts by normalized remote POSIX path for the current repo.
+    worktree_counts_cache: HashMap<RemotePath, CountsState>,
+    /// Dismissible notice shown when a peeked remote worktree disappears.
+    worktree_notice: Option<String>,
     connection: ConnectionState,
     integration: IntegrationState,
     next_request: u64,
@@ -818,9 +874,9 @@ pub struct RemoteWorkspace {
     follow_request: Option<u64>,
     /// The root asked for last while another one is being selected: one change
     /// is answered before the next is sent.
-    next_root: Option<(RemotePath, RootSource)>,
+    next_root: Option<(RemotePath, RootSource, Purpose)>,
     /// The root that was being selected when the connection was lost.
-    lost_root: Option<(RemotePath, RootSource)>,
+    lost_root: Option<(RemotePath, RootSource, Purpose)>,
     /// The server is at a later root generation than this tab.
     server_ahead: bool,
     /// The resnapshot waits for a root to be selected again.
@@ -1036,6 +1092,19 @@ impl RemoteWorkspace {
         Ok(Self {
             identity,
             launch: root.clone(),
+            session_root: root.clone(),
+            session_source: RootSource::Launch,
+            resnapshot_session_hold: false,
+            peek_root: None,
+            session_git_view: None,
+            worktrees: Vec::new(),
+            worktrees_failed: None,
+            worktrees_retry_after: None,
+            worktree_list_in_flight: None,
+            worktree_counts_in_flight: None,
+            worktree_counts_pending: false,
+            worktree_counts_cache: HashMap::new(),
+            worktree_notice: None,
             root,
             connection: ConnectionState::Connected,
             integration: IntegrationState::Unknown,
@@ -1162,6 +1231,66 @@ impl RemoteWorkspace {
     pub fn root(&self) -> &RemotePath {
         &self.root
     }
+    /// Owning remote session root, preserved across worktree peeks and disconnects.
+    pub fn session_root(&self) -> &RemotePath {
+        &self.session_root
+    }
+    /// Root source of the owning session root.
+    pub fn session_source(&self) -> RootSource {
+        self.session_source
+    }
+    /// Currently peeked sibling worktree path, if viewing outside the session root.
+    pub fn peek_root(&self) -> Option<&RemotePath> {
+        self.peek_root.as_ref()
+    }
+    /// Git view of the owning session root (preserved while peeking a sibling).
+    pub fn session_git_view(&self) -> Option<&RemoteGitView> {
+        if self.peek_root.is_some() {
+            self.session_git_view.as_ref()
+        } else {
+            self.projection.git_view.as_ref()
+        }
+    }
+    /// Non-bare worktrees reported by the current repository's `WorktreeList`.
+    pub fn worktrees(&self) -> &[RemoteWorktree] {
+        &self.worktrees
+    }
+    /// Shared UI items for `WorktreeSection`.
+    pub fn worktree_section_items(&self) -> Vec<crate::worktree::WorktreeSectionItem> {
+        self.worktrees.iter().map(|wt| wt.item.clone()).collect()
+    }
+    /// Failure reason of the last worktree list read, if any.
+    pub fn worktrees_failed(&self) -> Option<&str> {
+        self.worktrees_failed.as_deref()
+    }
+    /// Earliest instant an automatic worktree-list refresh may retry after failure.
+    pub fn worktrees_retry_after(&self) -> Option<Instant> {
+        self.worktrees_retry_after
+    }
+    /// Dismissible notice shown when a peeked remote worktree disappeared.
+    pub fn worktree_notice(&self) -> Option<&str> {
+        self.worktree_notice.as_deref()
+    }
+    /// Dismiss any active worktree-removal notice.
+    pub fn dismiss_worktree_notice(&mut self) {
+        self.worktree_notice = None;
+    }
+    /// Resolve a UI display path back to its exact listed remote POSIX path
+    /// without touching the host filesystem.
+    pub fn remote_worktree_path(&self, display: &std::path::Path) -> Option<RemotePath> {
+        if let Some(found) = self
+            .worktrees
+            .iter()
+            .find(|wt| wt.item.path.as_os_str() == display.as_os_str())
+        {
+            return Some(found.remote_path.clone());
+        }
+        let session_display = crate::explorer_view::remote_path_text(&self.session_root);
+        if display.as_os_str() == std::ffi::OsStr::new(&session_display) {
+            return Some(self.session_root.clone());
+        }
+        None
+    }
     pub fn launch_directory(&self) -> &RemotePath {
         &self.launch
     }
@@ -1247,6 +1376,7 @@ impl RemoteWorkspace {
                 | Operation::DiffRead { .. }
                 | Operation::BranchRead
                 | Operation::HistoryRead { .. }
+                | Operation::WorktreeCountsRead
                 | Operation::BranchWriteStart { .. }
                 | Operation::BranchWriteStatus { .. }
                 | Operation::SyncStart { .. }
@@ -1279,6 +1409,7 @@ impl RemoteWorkspace {
                 | Operation::Preview { .. }
                 | Operation::Refresh { .. }
                 | Operation::GitRead { .. }
+                | Operation::WorktreeCountsRead
                 | Operation::DocumentOpen { .. }
                 | Operation::MediaRead { .. }
                 | Operation::DocumentImageRead { owner: None, .. }
@@ -1322,6 +1453,21 @@ impl RemoteWorkspace {
                     save_id: None,
                 });
             }
+        }
+        if features.git_worktrees {
+            if std::mem::take(&mut self.worktree_counts_pending)
+                || (self.worktrees.len() > 1
+                    && self
+                        .worktrees
+                        .iter()
+                        .any(|wt| !wt.item.missing && wt.item.counts == CountsState::Pending))
+            {
+                let _ = self.request_worktree_counts();
+            }
+        } else {
+            self.worktree_counts_pending = false;
+            self.worktree_counts_cache.clear();
+            self.apply_viewed_worktree_status_counts();
         }
     }
 
@@ -2643,6 +2789,9 @@ impl RemoteWorkspace {
                     None
                 }
             }
+            Operation::WorktreeCountsResult { entries, truncated } => {
+                Some(RemoteResult::WorktreeCounts { entries, truncated })
+            }
             Operation::BranchWriteStarted { write_id, fresh } => {
                 Some(RemoteResult::BranchWrite(if fresh {
                     BranchWritePhase::Running { write_id }
@@ -3023,7 +3172,11 @@ impl RemoteWorkspace {
         let previous = self.codex_directory().cloned();
         self.projection.codex = Some(snapshot);
         self.projection.revision = self.projection.revision.wrapping_add(1);
-        if self.codex_directory() != previous.as_ref() {
+        let cleared_hold = self.resnapshot_session_hold && self.session_source == RootSource::Codex;
+        if cleared_hold {
+            self.resnapshot_session_hold = false;
+        }
+        if self.codex_directory() != previous.as_ref() || cleared_hold {
             self.codex_rejected = None;
             if self.close_state == CloseState::Open {
                 self.follow()?;
@@ -3063,7 +3216,12 @@ impl RemoteWorkspace {
             _ => {}
         }
         self.projection.revision = self.projection.revision.wrapping_add(1);
-        if self.antigravity_directory() != previous.as_ref() {
+        let cleared_hold =
+            self.resnapshot_session_hold && self.session_source == RootSource::Antigravity;
+        if cleared_hold {
+            self.resnapshot_session_hold = false;
+        }
+        if self.antigravity_directory() != previous.as_ref() || cleared_hold {
             self.antigravity_rejected = None;
             if self.close_state == CloseState::Open {
                 self.follow()?;
@@ -3110,7 +3268,13 @@ impl RemoteWorkspace {
         if directory.is_none() {
             self.claude_rejected = None;
         }
-        if directory == self.claude_root
+        let cleared_hold = self.resnapshot_session_hold
+            && self.session_source == RootSource::Claude
+            && (directory.is_some() || self.projection.claude.is_some());
+        if cleared_hold {
+            self.resnapshot_session_hold = false;
+        }
+        if (directory == self.claude_root && !cleared_hold)
             || retrying
             || (directory.is_some() && directory == self.claude_rejected)
         {
@@ -3147,6 +3311,8 @@ impl RemoteWorkspace {
         self.lose_actions(ErrorCode::SessionLost);
         self.discards.abandon(true);
         self.connection = ConnectionState::Disconnected;
+        self.resnapshot_session_hold = self.session_root != self.launch
+            && (self.peek_root.is_some() || self.session_source == RootSource::Shell);
         self.integration = IntegrationState::Unknown;
         let selecting = self.selecting_root();
         if let Some(lost) = self.next_root.take().or(selecting) {
@@ -3160,6 +3326,9 @@ impl RemoteWorkspace {
         self.pending.clear();
         self.outbox.clear();
         self.follow_request = None;
+        self.worktree_list_in_flight = None;
+        self.worktree_counts_in_flight = None;
+        self.worktree_counts_pending = false;
         self.projection.root_state = Freshness::Stale;
         for directory in self.projection.directories.values_mut() {
             directory.freshness = Freshness::Stale;
@@ -3244,6 +3413,8 @@ impl RemoteWorkspace {
         self.lose_actions(ErrorCode::SessionLost);
         self.discards.abandon(true);
         self.connection = ConnectionState::Disconnected;
+        self.resnapshot_session_hold = self.session_root != self.launch
+            && (self.peek_root.is_some() || self.session_source == RootSource::Shell);
         self.integration = IntegrationState::Unknown;
         self.projection.root_state = Freshness::Unavailable(code);
         self.projection.requested_root = None;
@@ -3364,6 +3535,12 @@ impl RemoteWorkspace {
         if self.follow_request == Some(request_id) {
             self.follow_request = None;
         }
+        if self.worktree_list_in_flight == Some(request_id) {
+            self.worktree_list_in_flight = None;
+        }
+        if self.worktree_counts_in_flight == Some(request_id) {
+            self.worktree_counts_in_flight = None;
+        }
         match &pending.request.operation {
             Operation::List { path } => {
                 if let Some(directory) = self.projection.directories.get_mut(path) {
@@ -3471,6 +3648,8 @@ impl RemoteWorkspace {
         self.outbox
             .retain(|request| declares_root(&request.operation));
         self.follow_request = None;
+        self.worktree_list_in_flight = None;
+        self.worktree_counts_in_flight = None;
     }
 
     /// Ten-second RPC deadlines are driven by the UI's nonblocking timer, as
@@ -4052,21 +4231,21 @@ impl RemoteWorkspace {
         if let Some(directory) = self.grok_root.as_ref() {
             return Ok((directory.clone(), RootSource::Grok));
         }
-        Ok((
-            self.shell
-                .clone()
-                .or_else(|| self.selection.clone())
-                .unwrap_or_else(|| self.launch.clone()),
-            if self.shell.is_some() {
-                RootSource::Shell
-            } else {
-                if self.selection.is_some() {
-                    RootSource::Selection
-                } else {
-                    RootSource::Launch
-                }
-            },
-        ))
+        if let Some(shell) = self.shell.as_ref() {
+            return Ok((shell.clone(), RootSource::Shell));
+        }
+        if let Some(selection) = self.selection.as_ref() {
+            return Ok((selection.clone(), RootSource::Selection));
+        }
+        // After a transport disconnect clears transient shell/agent root state,
+        // keep the previously authoritative `session_root` until the owning
+        // source (or another live source) reports in the new epoch, so
+        // resnapshot `Unavailable` replies from unrelated integrations never
+        // clobber `session_root`, active peeks, or removal notices.
+        if self.resnapshot_session_hold {
+            return Ok((self.session_root.clone(), self.session_source));
+        }
+        Ok((self.launch.clone(), RootSource::Launch))
     }
     pub fn follow(&mut self) -> Result<(), ProtocolError> {
         match self.candidate() {
@@ -4081,18 +4260,44 @@ impl RemoteWorkspace {
                     ) =>
             {
                 self.projection.source = source;
+                self.session_source = source;
             }
             Ok((path, source)) => {
-                if path != self.root
+                if self.peek_root.is_some() {
+                    if path == self.session_root {
+                        // Same session root report or disconnect fallback to the
+                        // same shell cwd preserves the active peek.
+                        self.session_source = source;
+                        self.projection.source = source;
+                        return Ok(());
+                    }
+                    // Distinct session root: clear peek and follow it.
+                    self.peek_root = None;
+                    if path == self.root
+                        && self.projection.root_state == Freshness::Current
+                        && self.follow_request.is_none()
+                    {
+                        self.session_root = path;
+                        self.session_source = source;
+                        self.projection.source = source;
+                        self.session_git_view = self.projection.git_view.clone();
+                        self.worktree_notice = None;
+                        return Ok(());
+                    }
+                    self.transition(path, source)?;
+                } else if path != self.root
                     || self.projection.root_state != Freshness::Current
                     || self.follow_request.is_some()
                 {
                     self.transition(path, source)?;
                 } else {
+                    self.session_root = path;
+                    self.session_source = source;
                     self.projection.source = source;
                 }
             }
             Err(_) => {
+                self.peek_root = None;
                 self.abandon_all_pending();
                 self.clear_root_projection();
                 self.projection.root_state = Freshness::Unavailable(ErrorCode::Unavailable);
@@ -4115,17 +4320,20 @@ impl RemoteWorkspace {
 
     /// The folder a TUI that exited at `now` leaves the tab in: the root its
     /// follow stood on (also when the TUI's own end of follow just moved the
-    /// tab off it), the one it was moving the tab to, or else the current root.
+    /// tab off it), the one it was moving the tab to, or else the session root.
     pub fn tui_exit_directory(&self, now: Instant) -> RemotePath {
         if let Some((root, at)) = &self.tui_released {
             if now.saturating_duration_since(*at) <= TUI_RELEASE_GRACE {
                 return root.clone();
             }
         }
+        if self.peek_root.is_some() {
+            return self.session_root.clone();
+        }
         self.projection
             .requested_root
             .clone()
-            .unwrap_or_else(|| self.root.clone())
+            .unwrap_or_else(|| self.session_root.clone())
     }
 
     /// End everything a TUI that exited established for this tab: its roots
@@ -4157,17 +4365,291 @@ impl RemoteWorkspace {
         self.follow()
     }
 
+    /// Switch the viewed remote root to a non-missing worktree top-level path
+    /// reported by the current repository's `GitRead::WorktreeList`, or
+    /// restore the tracked remote `session_root` (including subdirectories)
+    /// when selecting the worktree containing `session_root`.
+    ///
+    /// Returns `Ok(None)` when the requested worktree is already viewed.
+    /// Rejects any path not listed by the current repository's worktree list
+    /// (and any missing worktree) with [`ProtocolError::Path`].
+    pub fn peek_worktree(&mut self, path: RemotePath) -> Result<Option<u64>, ProtocolError> {
+        if self.session_root.is_within(&path) {
+            return if self.peek_root.is_some() {
+                self.return_to_session()
+            } else {
+                Ok(None)
+            };
+        }
+        let listed = self
+            .worktrees
+            .iter()
+            .any(|wt| !wt.item.missing && wt.remote_path == path);
+        if !listed {
+            return Err(ProtocolError::Path);
+        }
+        if self.peek_root.as_ref() == Some(&path)
+            && self.root == path
+            && self.follow_request.is_none()
+        {
+            return Ok(None);
+        }
+        if self.peek_root.is_none() {
+            if let Some(view) = self.projection.git_view.clone() {
+                self.session_git_view = Some(view);
+            }
+        }
+        self.worktree_notice = None;
+        let source = self.session_source;
+        self.transition_with_purpose(path, source, Purpose::Peek)
+            .map(Some)
+    }
+
+    /// Clear any active viewed-worktree override and restore the exact tracked
+    /// remote `session_root` (including any subdirectory).
+    pub fn return_to_session(&mut self) -> Result<Option<u64>, ProtocolError> {
+        if self.peek_root.is_none()
+            && self.root == self.session_root
+            && self.follow_request.is_none()
+        {
+            return Ok(None);
+        }
+        self.worktree_notice = None;
+        self.peek_root = None;
+        let session = self.session_root.clone();
+        let source = self.session_source;
+        self.transition_with_purpose(session, source, Purpose::ReturnToSession)
+            .map(Some)
+    }
+
+    /// Trigger a bounded standalone `GitRead::WorktreeList` refresh (and
+    /// subsequent `WorktreeCountsRead` when the helper supports it). Respects
+    /// single-in-flight and the 30-second failure backoff. Returns `true` when
+    /// a request was enqueued.
+    pub fn refresh_worktrees(&mut self, now: Instant) -> bool {
+        if self.connection != ConnectionState::Connected
+            || self.close_state != CloseState::Open
+            || self.projection.root_state != Freshness::Current
+            || self.follow_request.is_some()
+            || !self.projection.git_root_known
+            || self.worktree_list_in_flight.is_some()
+            || self.worktree_counts_in_flight.is_some()
+        {
+            return false;
+        }
+        if self
+            .projection
+            .git
+            .iter()
+            .any(|g| g.command == GitRead::WorktreeList && g.freshness == Freshness::Loading)
+        {
+            return false;
+        }
+        if self
+            .worktrees_retry_after
+            .is_some_and(|retry_at| now < retry_at)
+        {
+            return false;
+        }
+        match self.enqueue(
+            Operation::GitRead {
+                command: GitRead::WorktreeList,
+            },
+            None,
+            Purpose::WorktreeRefresh,
+        ) {
+            Ok(id) => {
+                self.worktree_list_in_flight = Some(id);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Enqueue `Operation::WorktreeCountsRead` when supported by the companion
+    /// helper (`Capabilities::git_worktrees == true`) and none is in flight.
+    fn request_worktree_counts(&mut self) -> bool {
+        if self.connection != ConnectionState::Connected
+            || self.close_state != CloseState::Open
+            || self.projection.root_state != Freshness::Current
+            || self.follow_request.is_some()
+            || self.worktree_counts_in_flight.is_some()
+            || !self.features.is_some_and(|f| f.git_worktrees)
+        {
+            return false;
+        }
+        match self.enqueue(
+            Operation::WorktreeCountsRead,
+            None,
+            Purpose::WorktreeRefresh,
+        ) {
+            Ok(id) => {
+                self.worktree_counts_in_flight = Some(id);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn validate_peek_root(&mut self) {
+        if self.connection != ConnectionState::Connected || self.follow_request.is_some() {
+            return;
+        }
+        let Some(peek) = self.peek_root.clone() else {
+            return;
+        };
+        if self
+            .pending
+            .values()
+            .any(|p| matches!(p.purpose, Purpose::ValidatePeek))
+        {
+            return;
+        }
+        let _ = self.enqueue(
+            Operation::RootValidate { path: peek },
+            None,
+            Purpose::ValidatePeek,
+        );
+    }
+
+    fn auto_return_from_removed_peek(
+        &mut self,
+        removed: RemotePath,
+        resync: bool,
+    ) -> Result<(), ProtocolError> {
+        let folder = remote_folder_name(&removed);
+        self.peek_root = None;
+        self.worktree_notice = Some(format!(
+            "Worktree {folder} was removed — returned to session."
+        ));
+        if resync {
+            self.resync = true;
+        }
+        let session = self.session_root.clone();
+        let source = self.session_source;
+        self.transition_with_purpose(session, source, Purpose::ReturnToSession)?;
+        Ok(())
+    }
+
+    fn apply_worktree_list(&mut self, data: &[u8]) -> Result<(), ProtocolError> {
+        self.worktrees_failed = None;
+        self.worktrees_retry_after = None;
+        let porcelain = String::from_utf8_lossy(data);
+        let bare_main = made_remote::git::first_worktree_is_bare(&porcelain);
+        let older_helper = self.features.is_some_and(|f| !f.git_worktrees);
+        let mut seen = HashSet::new();
+        let mut items = Vec::new();
+        for (index, entry) in made_remote::git::parse_worktree_entries(&porcelain)
+            .into_iter()
+            .enumerate()
+        {
+            let Some(remote_path) = remote_path_from_worktree_entry(&entry.path) else {
+                continue;
+            };
+            if !seen.insert(remote_path.clone()) {
+                continue;
+            }
+            let Some(display) = crate::open_workspace::remote_key(&remote_path) else {
+                continue;
+            };
+            let mut item = crate::worktree::WorktreeSectionItem::from_entry(
+                &entry,
+                display,
+                index == 0 && !bare_main,
+                entry.missing,
+            );
+            if !older_helper && !entry.missing {
+                if let Some(cached) = self.worktree_counts_cache.get(&remote_path).copied() {
+                    item.counts = cached;
+                }
+            }
+            items.push(RemoteWorktree { remote_path, item });
+        }
+        self.worktrees = items;
+        if older_helper {
+            self.apply_viewed_worktree_status_counts();
+        }
+        if let Some(peek) = self.peek_root.clone() {
+            let still_present = self
+                .worktrees
+                .iter()
+                .any(|wt| !wt.item.missing && wt.remote_path == peek);
+            if !still_present {
+                self.auto_return_from_removed_peek(peek, false)?;
+                return Ok(());
+            }
+        }
+        if self.worktrees.len() > 1 {
+            match self.features {
+                Some(features) if features.git_worktrees => {
+                    let _ = self.request_worktree_counts();
+                }
+                Some(_) => {
+                    // Older companion helper: never send `WorktreeCountsRead`.
+                    self.apply_viewed_worktree_status_counts();
+                }
+                None => {
+                    self.worktree_counts_pending = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Older companion helper fallback: populate the currently viewed
+    /// worktree's count from the existing remote status snapshot and omit
+    /// counts for non-viewed siblings without error.
+    fn apply_viewed_worktree_status_counts(&mut self) {
+        let viewed_top = self
+            .projection
+            .git_view
+            .as_ref()
+            .filter(|view| view.has_status)
+            .map(|view| {
+                let counts = remote_git_view_counts(view);
+                (view.toplevel.clone(), counts)
+            });
+        for wt in &mut self.worktrees {
+            let is_viewed = match &viewed_top {
+                Some((Some(top), _)) => wt.remote_path == *top,
+                Some((None, _)) => self.root.is_within(&wt.remote_path),
+                None => false,
+            };
+            if is_viewed && !wt.item.missing {
+                if let Some((_, counts)) = &viewed_top {
+                    wt.item.counts = CountsState::Ready(*counts);
+                }
+            } else {
+                wt.item.counts = CountsState::Pending;
+            }
+        }
+    }
+
     fn transition(&mut self, path: RemotePath, source: RootSource) -> Result<u64, ProtocolError> {
-        if follows_tui(self.projection.source) && !follows_tui(source) && path != self.root {
-            self.tui_released = Some((self.root.clone(), Instant::now()));
+        self.transition_with_purpose(path, source, Purpose::Follow(source))
+    }
+
+    fn transition_with_purpose(
+        &mut self,
+        path: RemotePath,
+        source: RootSource,
+        purpose: Purpose,
+    ) -> Result<u64, ProtocolError> {
+        if matches!(purpose, Purpose::Follow(_))
+            && follows_tui(self.projection.source)
+            && !follows_tui(source)
+            && path != self.root
+        {
+            self.tui_released = Some((self.session_root.clone(), Instant::now()));
         }
         // The server is at another generation once it took a change, and what
         // is sent before its answer is refused: the next one waits for it, and
         // only the last one asked for is sent.
-        if let (Some(id), Some((selecting, _))) = (self.selecting_sent(), self.selecting_root()) {
-            self.next_root = (selecting != path).then(|| (path.clone(), source));
+        if let (Some(id), Some((selecting, _, _))) = (self.selecting_sent(), self.selecting_root())
+        {
+            self.next_root = (selecting != path).then(|| (path.clone(), source, purpose));
             if let Some(pending) = self.pending.get_mut(&id).filter(|_| selecting == path) {
-                pending.purpose = Purpose::Follow(source);
+                pending.purpose = purpose;
             }
             self.projection.source = source;
             self.projection.requested_root = Some(path);
@@ -4191,18 +4673,22 @@ impl RemoteWorkspace {
         let id = self.enqueue(
             Operation::RootSelect { path: path.clone() },
             Some(&path),
-            Purpose::Follow(source),
+            purpose,
         )?;
         self.follow_request = Some(id);
         Ok(id)
     }
     /// The root that is being selected.
-    fn selecting_root(&self) -> Option<(RemotePath, RootSource)> {
+    fn selecting_root(&self) -> Option<(RemotePath, RootSource, Purpose)> {
         let pending = self.pending.get(&self.follow_request?)?;
         match (&pending.request.operation, pending.purpose) {
-            (Operation::RootSelect { path }, Purpose::Follow(source)) => {
-                Some((path.clone(), source))
+            (Operation::RootSelect { path }, purpose @ Purpose::Follow(source)) => {
+                Some((path.clone(), source, purpose))
             }
+            (
+                Operation::RootSelect { path },
+                purpose @ (Purpose::Peek | Purpose::ReturnToSession),
+            ) => Some((path.clone(), self.session_source, purpose)),
             _ => None,
         }
     }
@@ -4215,10 +4701,10 @@ impl RemoteWorkspace {
 
     /// Select the root asked for while the last one was. Whether there is one.
     fn select_next_root(&mut self) -> Result<bool, ProtocolError> {
-        let Some((path, source)) = self.next_root.take() else {
+        let Some((path, source, purpose)) = self.next_root.take() else {
             return Ok(false);
         };
-        self.transition(path, source)?;
+        self.transition_with_purpose(path, source, purpose)?;
         Ok(true)
     }
 
@@ -4233,10 +4719,23 @@ impl RemoteWorkspace {
         if !std::mem::take(&mut self.server_ahead) || self.root_refusals >= MAX_ROOT_REFUSALS {
             return Ok(false);
         }
-        let here = (self.root.clone(), self.projection.source);
-        let (path, source) = match (original, purpose) {
+        let here = (
+            self.root.clone(),
+            self.projection.source,
+            if self.peek_root.is_some() {
+                Purpose::Peek
+            } else {
+                Purpose::Follow(self.session_source)
+            },
+        );
+        let (path, source, next_purpose) = match (original, purpose) {
             (Operation::RootSelect { path }, Purpose::Follow(source)) => {
-                let refused = (path.clone(), source);
+                let refused = (path.clone(), source, Purpose::Follow(source));
+                self.follow_request = None;
+                self.next_root.take().unwrap_or(refused)
+            }
+            (Operation::RootSelect { path }, p @ (Purpose::Peek | Purpose::ReturnToSession)) => {
+                let refused = (path.clone(), self.session_source, p);
                 self.follow_request = None;
                 self.next_root.take().unwrap_or(refused)
             }
@@ -4250,7 +4749,7 @@ impl RemoteWorkspace {
             _ => return Ok(false),
         };
         self.root_refusals += 1;
-        self.transition(path, source)?;
+        self.transition_with_purpose(path, source, next_purpose)?;
         Ok(true)
     }
 
@@ -4960,6 +5459,17 @@ impl RemoteWorkspace {
                     self.follow_request = None;
                     self.root_refusals = 0;
                     self.projection.source = source;
+                    self.session_source = source;
+                    if self.session_root != *path {
+                        self.session_root = path.clone();
+                        self.session_git_view = None;
+                        self.worktrees.clear();
+                        self.worktree_counts_cache.clear();
+                        self.worktrees_failed = None;
+                        self.worktrees_retry_after = None;
+                        self.worktree_notice = None;
+                    }
+                    self.peek_root = None;
                     if source == RootSource::Selection {
                         self.selection = Some(path.clone());
                     }
@@ -4967,6 +5477,35 @@ impl RemoteWorkspace {
                         self.projection.root_state = Freshness::Current;
                         let resync = std::mem::take(&mut self.resync);
                         // The root has changed, whatever has no room yet.
+                        let snapshot = if resync { Purpose::Resnapshot } else { purpose };
+                        self.snapshot_when_room(snapshot)?;
+                        self.check_reported_shell();
+                    }
+                }
+                Purpose::Peek => {
+                    self.follow_request = None;
+                    self.root_refusals = 0;
+                    self.projection.source = self.session_source;
+                    self.peek_root = Some(path.clone());
+                    if !self.select_next_root()? {
+                        self.projection.root_state = Freshness::Current;
+                        let resync = std::mem::take(&mut self.resync);
+                        let snapshot = if resync { Purpose::Resnapshot } else { purpose };
+                        self.snapshot_when_room(snapshot)?;
+                        self.check_reported_shell();
+                    }
+                }
+                Purpose::ValidatePeek => {
+                    // The peeked worktree still exists; the earlier error was transient.
+                }
+                Purpose::ReturnToSession => {
+                    self.follow_request = None;
+                    self.root_refusals = 0;
+                    self.peek_root = None;
+                    self.projection.source = self.session_source;
+                    if !self.select_next_root()? {
+                        self.projection.root_state = Freshness::Current;
+                        let resync = std::mem::take(&mut self.resync);
                         let snapshot = if resync { Purpose::Resnapshot } else { purpose };
                         self.snapshot_when_room(snapshot)?;
                         self.check_reported_shell();
@@ -4989,11 +5528,21 @@ impl RemoteWorkspace {
                     if matches!(original, Operation::RootSelect { .. }) {
                         self.clear_root_projection();
                         self.selection = Some(path.clone());
+                        self.session_root = path.clone();
+                        self.session_source = RootSource::Selection;
+                        self.peek_root = None;
+                        self.session_git_view = None;
+                        self.worktrees.clear();
+                        self.worktree_counts_cache.clear();
+                        self.worktrees_failed = None;
+                        self.worktrees_retry_after = None;
+                        self.worktree_notice = None;
                         self.projection.source = RootSource::Selection;
                         self.projection.root_state = Freshness::Current;
                         self.snapshot_root(purpose)?;
                     }
                 }
+                Purpose::WorktreeRefresh => {}
             },
             RemoteResult::Listing {
                 path,
@@ -5100,20 +5649,47 @@ impl RemoteWorkspace {
                 }
             }
             RemoteResult::Git { command, data } => {
-                if let Some(git) = self
-                    .projection
-                    .git
-                    .iter_mut()
-                    .find(|g| &g.command == command)
-                {
-                    git.data.clone_from(data);
-                    git.freshness = Freshness::Current;
+                if matches!(purpose, Purpose::WorktreeRefresh) {
+                    if *command == GitRead::WorktreeList {
+                        self.worktree_list_in_flight = None;
+                        self.apply_worktree_list(data)?;
+                    }
+                } else {
+                    if let Some(git) = self
+                        .projection
+                        .git
+                        .iter_mut()
+                        .find(|g| &g.command == command)
+                    {
+                        git.data.clone_from(data);
+                        git.freshness = Freshness::Current;
+                    }
+                    if *command == GitRead::ShowToplevel && !trim_git_line(data).is_empty() {
+                        self.projection.git_root_known = true;
+                    }
+                    self.update_git_view()?;
+                    self.settle_git_dirty();
+                    if *command == GitRead::WorktreeList {
+                        self.apply_worktree_list(data)?;
+                    }
                 }
-                if *command == GitRead::ShowToplevel && !trim_git_line(data).is_empty() {
-                    self.projection.git_root_known = true;
+            }
+            RemoteResult::WorktreeCounts { entries, .. } => {
+                self.worktree_counts_in_flight = None;
+                for entry in entries {
+                    let state = match entry.counts {
+                        Some(counts) => CountsState::Ready(counts),
+                        None => CountsState::Failed,
+                    };
+                    self.worktree_counts_cache.insert(entry.path.clone(), state);
+                    if let Some(wt) = self
+                        .worktrees
+                        .iter_mut()
+                        .find(|wt| wt.remote_path == entry.path)
+                    {
+                        wt.item.counts = state;
+                    }
                 }
-                self.update_git_view()?;
-                self.settle_git_dirty();
             }
             RemoteResult::Session(snapshot) => {
                 if snapshot.revision < self.session_revision {
@@ -5128,6 +5704,9 @@ impl RemoteWorkspace {
                     self.projection.sessions = Some(snapshot.clone());
                     self.projection.session_state = Freshness::Current;
                     self.projection.integration_error = None;
+                    if matches!(self.session_source, RootSource::Session | RootSource::View) {
+                        self.resnapshot_session_hold = false;
+                    }
                     self.follow()?;
                 }
             }
@@ -5139,6 +5718,11 @@ impl RemoteWorkspace {
                     self.grok_revision = snapshot.revision;
                     self.grok_hooks_ready = Some(snapshot.hooks_ready);
                     self.projection.grok = Some(snapshot.clone());
+                    let cleared_hold =
+                        self.resnapshot_session_hold && self.session_source == RootSource::Grok;
+                    if cleared_hold {
+                        self.resnapshot_session_hold = false;
+                    }
                     match grok_newest_session(snapshot) {
                         Some(session)
                             if self.grok_newest.as_deref() != Some(session.session_id.as_str()) =>
@@ -5151,7 +5735,9 @@ impl RemoteWorkspace {
                                 self.follow()?;
                             }
                         }
-                        None if snapshot.sessions.is_empty() && self.grok_newest.is_some() => {
+                        None if snapshot.sessions.is_empty()
+                            && (self.grok_newest.is_some() || cleared_hold) =>
+                        {
                             // No owned session remains; the shell fallback returns.
                             self.grok_newest = None;
                             self.grok_root = None;
@@ -5302,8 +5888,47 @@ impl RemoteWorkspace {
                             self.follow()?;
                         }
                     }
+                    Purpose::Resnapshot | Purpose::ValidatePeek
+                        if self.peek_root.is_some()
+                            && matches!(
+                                code,
+                                ErrorCode::Unavailable
+                                    | ErrorCode::Unauthorized
+                                    | ErrorCode::InvalidRequest
+                            ) =>
+                    {
+                        self.follow_request = None;
+                        if let Some(removed) = self.peek_root.clone() {
+                            self.auto_return_from_removed_peek(removed, true)?;
+                        }
+                    }
+                    Purpose::ValidatePeek => {
+                        // Transient failure (e.g. Timeout/Busy) during peek
+                        // validation must not mark the root unavailable.
+                        self.follow_request = None;
+                    }
+                    Purpose::Peek
+                        if matches!(
+                            code,
+                            ErrorCode::Unavailable
+                                | ErrorCode::Unauthorized
+                                | ErrorCode::InvalidRequest
+                        ) =>
+                    {
+                        self.follow_request = None;
+                        let removed = match original {
+                            Operation::RootSelect { path } => Some(path.clone()),
+                            _ => self.peek_root.clone(),
+                        };
+                        if let Some(removed) = removed {
+                            self.auto_return_from_removed_peek(removed, false)?;
+                        }
+                    }
                     _ => {
                         self.follow_request = None;
+                        if matches!(purpose, Purpose::ReturnToSession) {
+                            self.peek_root = None;
+                        }
                         if !self.select_next_root()? {
                             self.projection.root_state = Freshness::Unavailable(*code);
                             self.projection.root_gone = self.launch_missing
@@ -5329,6 +5954,9 @@ impl RemoteWorkspace {
                     }
                     if path == &self.root {
                         self.close_preview()?;
+                        if self.peek_root.is_some() && *code == ErrorCode::Unavailable {
+                            self.validate_peek_root();
+                        }
                     }
                 }
                 Operation::Preview { .. } | Operation::Refresh { .. } => {
@@ -5346,26 +5974,55 @@ impl RemoteWorkspace {
                     }
                 }
                 Operation::GitRead { command } => {
-                    if let Some(git) = self
-                        .projection
-                        .git
-                        .iter_mut()
-                        .find(|g| &g.command == command)
-                    {
-                        git.freshness = Freshness::Unavailable(*code);
+                    if matches!(purpose, Purpose::WorktreeRefresh) {
+                        if *command == GitRead::WorktreeList {
+                            self.worktree_list_in_flight = None;
+                            self.worktrees_failed = Some(remote_worktree_error_reason(*code));
+                            self.worktrees_retry_after =
+                                Some(Instant::now() + crate::worktree::WORKTREE_LIST_RETRY_AFTER);
+                            if self.peek_root.is_some() && *code == ErrorCode::Unavailable {
+                                self.validate_peek_root();
+                            }
+                        }
+                    } else {
+                        if let Some(git) = self
+                            .projection
+                            .git
+                            .iter_mut()
+                            .find(|g| &g.command == command)
+                        {
+                            git.freshness = Freshness::Unavailable(*code);
+                        }
+                        self.update_git_view()?;
+                        self.settle_git_dirty();
+                        if *command == GitRead::WorktreeList && self.projection.git_root_known {
+                            self.worktrees_failed = Some(remote_worktree_error_reason(*code));
+                            self.worktrees_retry_after =
+                                Some(Instant::now() + crate::worktree::WORKTREE_LIST_RETRY_AFTER);
+                            if self.peek_root.is_some() && *code == ErrorCode::Unavailable {
+                                self.validate_peek_root();
+                            }
+                        }
                     }
-                    self.update_git_view()?;
-                    self.settle_git_dirty();
+                }
+                Operation::WorktreeCountsRead => {
+                    self.worktree_counts_in_flight = None;
                 }
                 Operation::SessionState => {
                     self.set_integration(IntegrationState::Unavailable);
                     self.projection.integration_error = Some(*code);
+                    if matches!(self.session_source, RootSource::Session | RootSource::View) {
+                        self.resnapshot_session_hold = false;
+                    }
                     self.follow()?;
                 }
                 Operation::GrokState => {
                     // A failed Grok read is honest: the projection goes away
                     // without touching the independent OpenCode integration.
                     self.clear_grok();
+                    if self.session_source == RootSource::Grok {
+                        self.resnapshot_session_hold = false;
+                    }
                     self.follow()?;
                 }
                 Operation::Focus { .. } => {
@@ -5566,7 +6223,58 @@ impl RemoteWorkspace {
             freshness,
             has_status,
         });
+        if has_status {
+            if self.peek_root.is_none() {
+                self.session_git_view = self.projection.git_view.clone();
+            }
+            if self.features.is_some_and(|f| !f.git_worktrees) {
+                self.apply_viewed_worktree_status_counts();
+            }
+        }
         Ok(())
+    }
+}
+
+fn remote_path_from_worktree_entry(raw: &std::path::Path) -> Option<RemotePath> {
+    let text = raw.to_str()?;
+    let trimmed = text.trim_end_matches('/');
+    let normalized = if trimmed.is_empty() && text.starts_with('/') {
+        "/"
+    } else {
+        trimmed
+    };
+    RemotePath::new(normalized.as_bytes().to_vec()).ok()
+}
+
+fn remote_folder_name(path: &RemotePath) -> String {
+    let text = crate::explorer_view::remote_path_text(path);
+    text.rsplit('/')
+        .find(|part| !part.is_empty())
+        .unwrap_or(&text)
+        .to_owned()
+}
+
+fn remote_git_view_counts(view: &RemoteGitView) -> made_remote::git::ChangeCounts {
+    let mut counts = made_remote::git::ChangeCounts::default();
+    for group in &view.groups {
+        match group.title {
+            crate::worktree::GROUP_MERGE => counts.conflicted += group.rows.len(),
+            crate::worktree::GROUP_STAGED => counts.staged += group.rows.len(),
+            crate::worktree::GROUP_CHANGES => counts.modified += group.rows.len(),
+            crate::worktree::GROUP_UNTRACKED => counts.untracked += group.rows.len(),
+            _ => {}
+        }
+    }
+    counts
+}
+
+fn remote_worktree_error_reason(code: ErrorCode) -> String {
+    match code {
+        ErrorCode::Timeout => "Worktree list read timed out.".to_owned(),
+        ErrorCode::Unavailable => "Git worktree list unavailable.".to_owned(),
+        ErrorCode::Unauthorized => "Remote worktree path not authorized.".to_owned(),
+        ErrorCode::SessionLost => "SSH connection lost.".to_owned(),
+        _ => "Could not read remote worktrees.".to_owned(),
     }
 }
 
@@ -7385,5 +8093,848 @@ mod tests {
         // Disconnected workspaces must not schedule a wake.
         ws.connection = ConnectionState::Disconnected;
         assert_eq!(ws.next_git_reconcile_in(), None);
+    }
+
+    fn remote_ws_at(root: &str) -> RemoteWorkspace {
+        let identity = Identity {
+            authority: AuthorityId([9; 16]),
+            tab: made_remote::protocol::TabCapability::random().unwrap(),
+            epoch: 1,
+            generation: 1,
+        };
+        let mut ws = RemoteWorkspace::new(identity, RemotePath::new(root).unwrap()).unwrap();
+        ws.connection = ConnectionState::Connected;
+        ws.projection.root_state = Freshness::Current;
+        ws
+    }
+
+    fn complete_git_refresh(
+        ws: &mut RemoteWorkspace,
+        toplevel: &str,
+        branch: &str,
+        worktree_porcelain: &str,
+        status_porcelain: &[u8],
+    ) {
+        let mut cmds = Vec::new();
+        while let Some(cmd) = ws.next_command() {
+            cmds.push(cmd);
+        }
+        for cmd in cmds {
+            let reply_op = match &cmd.operation {
+                Operation::GitRead { command } => {
+                    let bytes: Vec<u8> = match command {
+                        GitRead::ShowToplevel => format!("{toplevel}\n").into_bytes(),
+                        GitRead::Branch => format!("{branch}\n").into_bytes(),
+                        GitRead::GitDir => format!("{toplevel}/.git\n").into_bytes(),
+                        GitRead::CommonDir => "/srv/made/.git\n".as_bytes().to_vec(),
+                        GitRead::WorktreeList => worktree_porcelain.as_bytes().to_vec(),
+                        GitRead::CommitId => b"abc12345\n".to_vec(),
+                        GitRead::CommitSubject => b"test commit\n".to_vec(),
+                        GitRead::Status => status_porcelain.to_vec(),
+                    };
+                    Operation::GitResult {
+                        command: *command,
+                        offset: 0,
+                        data: Chunk::new(bytes).unwrap(),
+                        done: true,
+                    }
+                }
+                Operation::List { path } => Operation::Listed {
+                    path: path.clone(),
+                    entries: Vec::new(),
+                    truncated: false,
+                    done: true,
+                },
+                Operation::Watch { path } | Operation::WatchDir { path } => {
+                    Operation::Changed { path: path.clone() }
+                }
+                Operation::SessionState => Operation::SessionSnapshot {
+                    snapshot: made_bridge::state::SessionSnapshot {
+                        revision: 1,
+                        active_session_id: None,
+                        tabs_enabled: false,
+                        view_directory: None,
+                        sessions: Vec::new(),
+                    },
+                },
+                Operation::GrokState => Operation::Error {
+                    code: ErrorCode::Unavailable,
+                },
+                _ => continue,
+            };
+            let _ = ws.accept(WireEnvelope::new(
+                cmd.identity.clone(),
+                cmd.request_id,
+                reply_op,
+            ));
+        }
+    }
+
+    #[test]
+    fn remote_worktree_list_counts_peek_confinement_and_subdirectory_return() {
+        let mut ws = remote_ws_at("/srv/made/crates/made-app");
+        let mut caps = Capabilities::new(
+            made_remote::protocol::RemoteTarget::LinuxX64,
+            crate::APP_VERSION,
+        );
+        caps.git_worktrees = true;
+        caps.editing = true;
+        let features = RemoteFeatures::from_capabilities(&caps);
+        assert!(features.git_worktrees);
+        ws.set_features(features);
+
+        let porcelain = "\
+worktree /srv/made
+HEAD 1111111111111111111111111111111111111111
+branch refs/heads/main
+
+worktree /srv/wt/subagent-auth
+HEAD 2222222222222222222222222222222222222222
+branch refs/heads/feat/subagent-auth
+
+worktree /srv/wt/gone
+HEAD 3333333333333333333333333333333333333333
+branch refs/heads/stale
+prunable gitdir file points to non-existent location
+";
+        ws.refresh_git().unwrap();
+        complete_git_refresh(&mut ws, "/srv/made", "main", porcelain, b"");
+
+        assert_eq!(ws.worktrees().len(), 3);
+        assert_eq!(
+            ws.session_root(),
+            &RemotePath::new("/srv/made/crates/made-app").unwrap()
+        );
+        assert!(ws.peek_root().is_none());
+
+        // `WorktreeCountsRead` must have been enqueued when `features.git_worktrees` is true.
+        let counts_cmd = ws
+            .next_command()
+            .expect("WorktreeCountsRead should be enqueued");
+        assert!(matches!(
+            counts_cmd.operation,
+            Operation::WorktreeCountsRead
+        ));
+        ws.accept(WireEnvelope::new(
+            counts_cmd.identity.clone(),
+            counts_cmd.request_id,
+            Operation::WorktreeCountsResult {
+                entries: vec![
+                    made_remote::protocol::WorktreeCountEntry {
+                        path: RemotePath::new("/srv/made").unwrap(),
+                        counts: Some(made_remote::git::ChangeCounts::default()),
+                    },
+                    made_remote::protocol::WorktreeCountEntry {
+                        path: RemotePath::new("/srv/wt/subagent-auth").unwrap(),
+                        counts: Some(made_remote::git::ChangeCounts {
+                            conflicted: 0,
+                            staged: 1,
+                            modified: 2,
+                            untracked: 1,
+                        }),
+                    },
+                ],
+                truncated: false,
+            },
+        ))
+        .unwrap();
+        assert_eq!(
+            ws.worktrees()[1].item.counts,
+            CountsState::Ready(made_remote::git::ChangeCounts {
+                conflicted: 0,
+                staged: 1,
+                modified: 2,
+                untracked: 1,
+            })
+        );
+
+        // Confinement: unlisted path and missing worktree are rejected.
+        assert_eq!(
+            ws.peek_worktree(RemotePath::new("/srv/etc").unwrap()),
+            Err(ProtocolError::Path)
+        );
+        assert_eq!(
+            ws.peek_worktree(RemotePath::new("/srv/wt/gone").unwrap()),
+            Err(ProtocolError::Path)
+        );
+
+        // Peek listed non-missing sibling worktree.
+        let sibling = RemotePath::new("/srv/wt/subagent-auth").unwrap();
+        let peek_id = ws
+            .peek_worktree(sibling.clone())
+            .unwrap()
+            .expect("peek starts RootSelect");
+        let select_cmd = ws.next_command().expect("RootSelect enqueued");
+        assert_eq!(select_cmd.request_id, peek_id);
+        assert_eq!(
+            select_cmd.operation,
+            Operation::RootSelect {
+                path: sibling.clone()
+            }
+        );
+        ws.accept_root(made_remote::protocol::RootResolution {
+            identity: select_cmd.identity.clone(),
+            request_id: select_cmd.request_id,
+            generation: 2,
+            result: Ok(sibling.clone()),
+        })
+        .unwrap();
+        assert_eq!(ws.root(), &sibling);
+        assert_eq!(ws.peek_root(), Some(&sibling));
+        assert_eq!(
+            ws.session_root(),
+            &RemotePath::new("/srv/made/crates/made-app").unwrap()
+        );
+        assert_eq!(
+            ws.session_git_view().and_then(|v| v.branch.as_deref()),
+            Some("main")
+        );
+
+        // Same-root shell cwd report preserves active peek.
+        let same_session = RemotePath::new("/srv/made/crates/made-app").unwrap();
+        let id = ws.identity().clone();
+        let val_id = ws.report_shell_cwd(&id, same_session.clone()).unwrap();
+        while let Some(cmd) = ws.next_command() {
+            if cmd.request_id == val_id {
+                ws.accept_root(made_remote::protocol::RootResolution {
+                    identity: cmd.identity.clone(),
+                    request_id: cmd.request_id,
+                    generation: cmd.identity.generation,
+                    result: Ok(same_session.clone()),
+                })
+                .unwrap();
+            }
+        }
+        assert_eq!(ws.peek_root(), Some(&sibling));
+        assert_eq!(ws.root(), &sibling);
+
+        // Selecting the worktree containing the session subdirectory restores the exact subdirectory.
+        let ret_id = ws
+            .peek_worktree(RemotePath::new("/srv/made").unwrap())
+            .unwrap()
+            .expect("return starts RootSelect");
+        let ret_cmd = ws.next_command().expect("RootSelect to session subdir");
+        assert_eq!(ret_cmd.request_id, ret_id);
+        assert_eq!(
+            ret_cmd.operation,
+            Operation::RootSelect {
+                path: same_session.clone()
+            }
+        );
+        ws.accept_root(made_remote::protocol::RootResolution {
+            identity: ret_cmd.identity.clone(),
+            request_id: ret_cmd.request_id,
+            generation: 3,
+            result: Ok(same_session.clone()),
+        })
+        .unwrap();
+        assert!(ws.peek_root().is_none());
+        assert_eq!(ws.root(), &same_session);
+        assert_eq!(ws.session_root(), &same_session);
+    }
+
+    #[test]
+    fn older_companion_helper_omits_counts_read_and_shows_viewed_worktree_count() {
+        let mut ws = remote_ws_at("/srv/made");
+        let mut caps = Capabilities::new(made_remote::protocol::RemoteTarget::LinuxX64, "0.1.0");
+        caps.git_worktrees = false;
+        let features = RemoteFeatures::from_capabilities(&caps);
+        assert!(!features.git_worktrees);
+        ws.set_features(features);
+
+        let porcelain = "\
+worktree /srv/made
+HEAD 1111111111111111111111111111111111111111
+branch refs/heads/main
+
+worktree /srv/wt/subagent-auth
+HEAD 2222222222222222222222222222222222222222
+branch refs/heads/feat/subagent-auth
+";
+        ws.refresh_git().unwrap();
+        complete_git_refresh(
+            &mut ws,
+            "/srv/made",
+            "main",
+            porcelain,
+            b" M a.rs\0?? b.rs\0",
+        );
+
+        // Must NOT send `WorktreeCountsRead` to an older helper.
+        while let Some(cmd) = ws.next_command() {
+            assert!(
+                !matches!(cmd.operation, Operation::WorktreeCountsRead),
+                "older companion helper must never be sent WorktreeCountsRead"
+            );
+        }
+        assert!(ws.worktrees_failed().is_none());
+        assert_eq!(ws.worktrees().len(), 2);
+        // Currently viewed worktree shows its count (2) from status snapshot.
+        assert_eq!(
+            ws.worktrees()[0].item.counts,
+            CountsState::Ready(made_remote::git::ChangeCounts {
+                conflicted: 0,
+                staged: 0,
+                modified: 1,
+                untracked: 1,
+            })
+        );
+        // Non-viewed sibling omits count without error.
+        assert_eq!(ws.worktrees()[1].item.counts, CountsState::Pending);
+    }
+
+    #[test]
+    fn disconnect_and_reattach_preserves_session_root_and_auto_returns_on_deleted_peek() {
+        let mut ws = remote_ws_at("/srv/made");
+        let porcelain = "\
+worktree /srv/made
+HEAD 1111111111111111111111111111111111111111
+branch refs/heads/main
+
+worktree /srv/wt/subagent-auth
+HEAD 2222222222222222222222222222222222222222
+branch refs/heads/feat/subagent-auth
+";
+        ws.refresh_git().unwrap();
+        complete_git_refresh(&mut ws, "/srv/made", "main", porcelain, b"");
+
+        let sibling = RemotePath::new("/srv/wt/subagent-auth").unwrap();
+        ws.peek_worktree(sibling.clone()).unwrap();
+        let select_cmd = ws.next_command().unwrap();
+        ws.accept_root(made_remote::protocol::RootResolution {
+            identity: select_cmd.identity.clone(),
+            request_id: select_cmd.request_id,
+            generation: 2,
+            result: Ok(sibling.clone()),
+        })
+        .unwrap();
+        while ws.next_command().is_some() {}
+
+        // Disconnect keeps session_root, peek_root, and last worktrees list intact.
+        ws.disconnect();
+        assert_eq!(ws.session_root(), &RemotePath::new("/srv/made").unwrap());
+        assert_eq!(ws.peek_root(), Some(&sibling));
+        assert_eq!(ws.worktrees().len(), 2);
+
+        // Reattach validates the peeked worktree; server reports it removed (`Unavailable`).
+        ws.reattach(2).unwrap();
+        let validate_cmd = ws.next_command().expect("RootValidate on reattach");
+        assert_eq!(
+            validate_cmd.operation,
+            Operation::RootValidate {
+                path: sibling.clone()
+            }
+        );
+        ws.accept_root(made_remote::protocol::RootResolution {
+            identity: validate_cmd.identity.clone(),
+            request_id: validate_cmd.request_id,
+            generation: validate_cmd.identity.generation,
+            result: Err(ErrorCode::Unavailable),
+        })
+        .unwrap();
+
+        // Automatically returns to `/srv/made` with the removal notice.
+        assert!(ws.peek_root().is_none());
+        assert_eq!(
+            ws.worktree_notice(),
+            Some("Worktree subagent-auth was removed — returned to session.")
+        );
+        let return_cmd = ws
+            .next_command()
+            .expect("RootSelect back to session root after removed peek");
+        assert_eq!(
+            return_cmd.operation,
+            Operation::RootSelect {
+                path: RemotePath::new("/srv/made").unwrap()
+            }
+        );
+        ws.accept_root(made_remote::protocol::RootResolution {
+            identity: return_cmd.identity.clone(),
+            request_id: return_cmd.request_id,
+            generation: 3,
+            result: Ok(RemotePath::new("/srv/made").unwrap()),
+        })
+        .unwrap();
+        assert_eq!(ws.root(), &RemotePath::new("/srv/made").unwrap());
+    }
+
+    #[test]
+    fn worktree_list_failure_backs_off_30s_and_retains_last_list() {
+        let mut ws = remote_ws_at("/srv/made");
+        let porcelain = "\
+worktree /srv/made
+HEAD 1111111111111111111111111111111111111111
+branch refs/heads/main
+
+worktree /srv/wt/subagent-auth
+HEAD 2222222222222222222222222222222222222222
+branch refs/heads/feat/subagent-auth
+";
+        ws.refresh_git().unwrap();
+        complete_git_refresh(&mut ws, "/srv/made", "main", porcelain, b"");
+        while ws.next_command().is_some() {}
+
+        let t0 = Instant::now();
+        assert!(ws.refresh_worktrees(t0));
+        let cmd = ws.next_command().expect("WorktreeList refresh");
+        assert_eq!(
+            cmd.operation,
+            Operation::GitRead {
+                command: GitRead::WorktreeList
+            }
+        );
+        ws.accept(WireEnvelope::new(
+            cmd.identity.clone(),
+            cmd.request_id,
+            Operation::Error {
+                code: ErrorCode::Unavailable,
+            },
+        ))
+        .unwrap();
+        assert_eq!(ws.worktrees().len(), 2, "previous list stays visible");
+        assert!(ws.worktrees_failed().is_some());
+        assert!(
+            !ws.refresh_worktrees(t0 + Duration::from_secs(10)),
+            "must wait 30s before automatic retry"
+        );
+        assert!(
+            ws.refresh_worktrees(
+                t0 + crate::worktree::WORKTREE_LIST_RETRY_AFTER + Duration::from_secs(1)
+            ),
+            "must retry after 30s backoff"
+        );
+    }
+
+    #[test]
+    fn distinct_session_follow_clears_peek_and_missing_worktree_list_entry_auto_returns() {
+        let mut ws = remote_ws_at("/srv/made");
+        let porcelain_two = "\
+worktree /srv/made
+HEAD 1111111111111111111111111111111111111111
+branch refs/heads/main
+
+worktree /srv/wt/subagent-auth
+HEAD 2222222222222222222222222222222222222222
+branch refs/heads/feat/subagent-auth
+";
+        ws.refresh_git().unwrap();
+        complete_git_refresh(&mut ws, "/srv/made", "main", porcelain_two, b"");
+        while ws.next_command().is_some() {}
+
+        let sibling = RemotePath::new("/srv/wt/subagent-auth").unwrap();
+        ws.peek_worktree(sibling.clone()).unwrap();
+        let select_cmd = ws.next_command().unwrap();
+        ws.accept_root(made_remote::protocol::RootResolution {
+            identity: select_cmd.identity.clone(),
+            request_id: select_cmd.request_id,
+            generation: 2,
+            result: Ok(sibling.clone()),
+        })
+        .unwrap();
+        complete_git_refresh(
+            &mut ws,
+            "/srv/wt/subagent-auth",
+            "feat/subagent-auth",
+            porcelain_two,
+            b"",
+        );
+        while ws.next_command().is_some() {}
+        assert_eq!(ws.peek_root(), Some(&sibling));
+
+        // Worktree disappears in a subsequent `GitRead::WorktreeList` refresh -> auto-returns with notice.
+        let porcelain_one = "\
+worktree /srv/made
+HEAD 1111111111111111111111111111111111111111
+branch refs/heads/main
+";
+        assert!(ws.refresh_worktrees(Instant::now()));
+        let wt_cmd = ws.next_command().expect("WorktreeList refresh");
+        ws.accept(WireEnvelope::new(
+            wt_cmd.identity.clone(),
+            wt_cmd.request_id,
+            Operation::GitResult {
+                command: GitRead::WorktreeList,
+                offset: 0,
+                data: Chunk::new(porcelain_one.as_bytes().to_vec()).unwrap(),
+                done: true,
+            },
+        ))
+        .unwrap();
+        assert!(ws.peek_root().is_none());
+        assert_eq!(
+            ws.worktree_notice(),
+            Some("Worktree subagent-auth was removed — returned to session.")
+        );
+        let ret_cmd = ws.next_command().expect("RootSelect back to session root");
+        assert_eq!(
+            ret_cmd.operation,
+            Operation::RootSelect {
+                path: RemotePath::new("/srv/made").unwrap()
+            }
+        );
+        ws.accept_root(made_remote::protocol::RootResolution {
+            identity: ret_cmd.identity.clone(),
+            request_id: ret_cmd.request_id,
+            generation: 3,
+            result: Ok(RemotePath::new("/srv/made").unwrap()),
+        })
+        .unwrap();
+        complete_git_refresh(&mut ws, "/srv/made", "main", porcelain_two, b"");
+        while ws.next_command().is_some() {}
+
+        // Peek again, then report a distinct session directory via shell cwd -> clears peek and follows.
+        ws.peek_worktree(sibling.clone()).unwrap();
+        let peek_cmd = ws.next_command().unwrap();
+        ws.accept_root(made_remote::protocol::RootResolution {
+            identity: peek_cmd.identity.clone(),
+            request_id: peek_cmd.request_id,
+            generation: 4,
+            result: Ok(sibling.clone()),
+        })
+        .unwrap();
+        while ws.next_command().is_some() {}
+        assert_eq!(ws.peek_root(), Some(&sibling));
+
+        let other = RemotePath::new("/srv/other").unwrap();
+        let id = ws.identity().clone();
+        let val_id = ws.report_shell_cwd(&id, other.clone()).unwrap();
+        let val_cmd = ws.next_command().unwrap();
+        assert_eq!(val_cmd.request_id, val_id);
+        ws.accept_root(made_remote::protocol::RootResolution {
+            identity: val_cmd.identity.clone(),
+            request_id: val_cmd.request_id,
+            generation: val_cmd.identity.generation,
+            result: Ok(other.clone()),
+        })
+        .unwrap();
+        assert!(ws.peek_root().is_none());
+        let follow_cmd = ws.next_command().expect("RootSelect to /srv/other");
+        assert_eq!(
+            follow_cmd.operation,
+            Operation::RootSelect {
+                path: other.clone()
+            }
+        );
+        ws.accept_root(made_remote::protocol::RootResolution {
+            identity: follow_cmd.identity.clone(),
+            request_id: follow_cmd.request_id,
+            generation: 5,
+            result: Ok(other.clone()),
+        })
+        .unwrap();
+        assert_eq!(ws.root(), &other);
+        assert_eq!(ws.session_root(), &other);
+        assert!(ws.peek_root().is_none());
+    }
+
+    #[test]
+    fn live_connected_deletion_of_peeked_remote_worktree_validates_and_auto_returns() {
+        let main = RemotePath::new("/srv/made").unwrap();
+        let sibling = RemotePath::new("/srv/wt/subagent-auth").unwrap();
+        let mut ws = remote_ws_at("/srv/made");
+        let porcelain = "\
+worktree /srv/made
+HEAD 1111111111111111111111111111111111111111
+branch refs/heads/main
+
+worktree /srv/wt/subagent-auth
+HEAD 2222222222222222222222222222222222222222
+branch refs/heads/feat/subagent-auth
+";
+        ws.refresh_git().unwrap();
+        complete_git_refresh(&mut ws, "/srv/made", "main", porcelain, b"");
+        while ws.next_command().is_some() {}
+
+        ws.peek_worktree(sibling.clone()).unwrap();
+        let peek_cmd = ws.next_command().unwrap();
+        ws.accept_root(made_remote::protocol::RootResolution {
+            identity: peek_cmd.identity.clone(),
+            request_id: peek_cmd.request_id,
+            generation: 2,
+            result: Ok(sibling.clone()),
+        })
+        .unwrap();
+        complete_git_refresh(
+            &mut ws,
+            "/srv/wt/subagent-auth",
+            "feat/subagent-auth",
+            porcelain,
+            b"",
+        );
+        while ws.next_command().is_some() {}
+        assert_eq!(ws.peek_root(), Some(&sibling));
+
+        // Subagent deletes `/srv/wt/subagent-auth` on server while connected:
+        // next WorktreeList returns Error(Unavailable) -> client queues RootValidate(sibling).
+        let now = Instant::now();
+        assert!(ws.refresh_worktrees(now + Duration::from_secs(11)));
+        let list_cmd = ws.next_command().unwrap();
+        ws.accept(WireEnvelope::new(
+            list_cmd.identity,
+            list_cmd.request_id,
+            Operation::Error {
+                code: ErrorCode::Unavailable,
+            },
+        ))
+        .unwrap();
+        let validate_cmd = ws
+            .next_command()
+            .expect("must validate peek root after Unavailable");
+        assert_eq!(
+            validate_cmd.operation,
+            Operation::RootValidate {
+                path: sibling.clone()
+            }
+        );
+
+        // Server confirms peeked worktree is gone -> auto-return to session_root with notice.
+        ws.accept(WireEnvelope::new(
+            validate_cmd.identity,
+            validate_cmd.request_id,
+            Operation::Error {
+                code: ErrorCode::Unavailable,
+            },
+        ))
+        .unwrap();
+        assert!(ws.peek_root().is_none());
+        assert_eq!(
+            ws.worktree_notice(),
+            Some("Worktree subagent-auth was removed — returned to session.")
+        );
+        let return_cmd = ws.next_command().expect("RootSelect back to /srv/made");
+        assert_eq!(return_cmd.operation, Operation::RootSelect { path: main });
+    }
+
+    #[test]
+    fn reattach_after_cd_preserves_session_root_peek_and_removal_notice_on_unavailable_agents() {
+        let repo = RemotePath::new("/srv/made").unwrap();
+        let sibling = RemotePath::new("/srv/wt/subagent-auth").unwrap();
+        let mut ws = remote_ws_at("/srv/home");
+
+        // User `cd`s from `/srv/home` into `/srv/made`.
+        let id = ws.identity().clone();
+        let _ = ws.report_shell_cwd(&id, repo.clone()).unwrap();
+        let val = ws.next_command().unwrap();
+        ws.accept_root(made_remote::protocol::RootResolution {
+            identity: val.identity,
+            request_id: val.request_id,
+            generation: 1,
+            result: Ok(repo.clone()),
+        })
+        .unwrap();
+        let sel = ws.next_command().unwrap();
+        ws.accept_root(made_remote::protocol::RootResolution {
+            identity: sel.identity,
+            request_id: sel.request_id,
+            generation: 2,
+            result: Ok(repo.clone()),
+        })
+        .unwrap();
+        let porcelain = "\
+worktree /srv/made
+HEAD 1111111111111111111111111111111111111111
+branch refs/heads/main
+
+worktree /srv/wt/subagent-auth
+HEAD 2222222222222222222222222222222222222222
+branch refs/heads/feat/subagent-auth
+";
+        complete_git_refresh(&mut ws, "/srv/made", "main", porcelain, b"");
+        while ws.next_command().is_some() {}
+        assert_eq!(ws.session_root(), &repo);
+
+        // Peek `subagent-auth`.
+        ws.peek_worktree(sibling.clone()).unwrap();
+        let peek_cmd = ws.next_command().unwrap();
+        ws.accept_root(made_remote::protocol::RootResolution {
+            identity: peek_cmd.identity,
+            request_id: peek_cmd.request_id,
+            generation: 3,
+            result: Ok(sibling.clone()),
+        })
+        .unwrap();
+        complete_git_refresh(
+            &mut ws,
+            "/srv/wt/subagent-auth",
+            "feat/subagent-auth",
+            porcelain,
+            b"",
+        );
+        while ws.next_command().is_some() {}
+        assert_eq!(ws.peek_root(), Some(&sibling));
+
+        // Disconnect (clears `self.shell`) and reattach; SessionState/GrokState reply Unavailable
+        // before a fresh ShellCwd arrives. Neither `session_root` nor `peek_root` may be clobbered.
+        ws.disconnect();
+        ws.reattach(2).unwrap();
+        ws.begin_resnapshot().unwrap();
+        let mut cmds = Vec::new();
+        while let Some(c) = ws.next_command() {
+            cmds.push(c);
+        }
+        for c in cmds {
+            match c.operation {
+                Operation::RootValidate { .. } => {
+                    ws.accept_root(made_remote::protocol::RootResolution {
+                        identity: c.identity,
+                        request_id: c.request_id,
+                        generation: 3,
+                        result: Ok(sibling.clone()),
+                    })
+                    .unwrap();
+                }
+                Operation::SessionState | Operation::GrokState => {
+                    ws.accept(WireEnvelope::new(
+                        c.identity,
+                        c.request_id,
+                        Operation::Error {
+                            code: ErrorCode::Unavailable,
+                        },
+                    ))
+                    .unwrap();
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(ws.session_root(), &repo, "session_root must stay /srv/made");
+        assert_eq!(
+            ws.peek_root(),
+            Some(&sibling),
+            "peek_root must not be dropped to /srv/home on Unavailable agent reply"
+        );
+    }
+
+    #[test]
+    fn reattach_agent_owned_session_preserves_root_and_peek_across_unrelated_unavailable_and_timeout(
+    ) {
+        let repo = RemotePath::new("/srv/made").unwrap();
+        let sibling = RemotePath::new("/srv/wt/subagent-auth").unwrap();
+        let mut ws = remote_ws_at("/srv/home");
+
+        // Claude Code owns `session_root` at `/srv/made` (distinct from `/srv/home` launch).
+        ws.set_claude_root(Some(repo.clone())).unwrap();
+        let sel = ws.next_command().unwrap();
+        ws.accept_root(made_remote::protocol::RootResolution {
+            identity: sel.identity,
+            request_id: sel.request_id,
+            generation: 2,
+            result: Ok(repo.clone()),
+        })
+        .unwrap();
+        let porcelain = "\
+worktree /srv/made
+HEAD 1111111111111111111111111111111111111111
+branch refs/heads/main
+
+worktree /srv/wt/subagent-auth
+HEAD 2222222222222222222222222222222222222222
+branch refs/heads/feat/subagent-auth
+";
+        complete_git_refresh(&mut ws, "/srv/made", "main", porcelain, b"");
+        while ws.next_command().is_some() {}
+        assert_eq!(ws.session_root(), &repo);
+        assert_eq!(ws.session_source(), RootSource::Claude);
+
+        // Peek sibling worktree.
+        ws.peek_worktree(sibling.clone()).unwrap();
+        let peek_cmd = ws.next_command().unwrap();
+        ws.accept_root(made_remote::protocol::RootResolution {
+            identity: peek_cmd.identity,
+            request_id: peek_cmd.request_id,
+            generation: 3,
+            result: Ok(sibling.clone()),
+        })
+        .unwrap();
+        complete_git_refresh(
+            &mut ws,
+            "/srv/wt/subagent-auth",
+            "feat/subagent-auth",
+            porcelain,
+            b"",
+        );
+        while ws.next_command().is_some() {}
+        assert_eq!(ws.peek_root(), Some(&sibling));
+
+        // Transient Timeout on ValidatePeek triggered by User WorktreeList
+        // Unavailable must not mark root_state Unavailable.
+        ws.refresh_git().unwrap();
+        let mut wt_cmd = None;
+        while let Some(c) = ws.next_command() {
+            if matches!(
+                c.operation,
+                Operation::GitRead {
+                    command: GitRead::WorktreeList
+                }
+            ) {
+                wt_cmd = Some(c);
+            }
+        }
+        let wt_cmd = wt_cmd.expect("WorktreeList queued by refresh_git");
+        ws.accept(WireEnvelope::new(
+            wt_cmd.identity,
+            wt_cmd.request_id,
+            Operation::Error {
+                code: ErrorCode::Unavailable,
+            },
+        ))
+        .unwrap();
+        let val_peek = ws
+            .next_command()
+            .expect("User WorktreeList Unavailable must trigger ValidatePeek");
+        assert_eq!(
+            val_peek.operation,
+            Operation::RootValidate {
+                path: sibling.clone()
+            }
+        );
+        ws.accept(WireEnvelope::new(
+            val_peek.identity,
+            val_peek.request_id,
+            Operation::Error {
+                code: ErrorCode::Timeout,
+            },
+        ))
+        .unwrap();
+        assert_eq!(ws.projection().root_state, Freshness::Current);
+        assert_eq!(ws.peek_root(), Some(&sibling));
+
+        // Disconnect and reattach: `sync_remote_claude()` ticks `set_claude_root(None)`
+        // before `ClaudeSnapshot` arrives, and unrelated GrokState & SessionState reply
+        // Unavailable. `session_root` and `peek_root` must stay intact.
+        ws.disconnect();
+        ws.reattach(2).unwrap();
+        ws.set_claude_root(None).unwrap();
+        ws.begin_resnapshot().unwrap();
+        let mut cmds = Vec::new();
+        while let Some(c) = ws.next_command() {
+            cmds.push(c);
+        }
+        for c in cmds {
+            match c.operation {
+                Operation::RootValidate { .. } => {
+                    ws.accept_root(made_remote::protocol::RootResolution {
+                        identity: c.identity,
+                        request_id: c.request_id,
+                        generation: 3,
+                        result: Ok(sibling.clone()),
+                    })
+                    .unwrap();
+                }
+                Operation::SessionState | Operation::GrokState => {
+                    ws.accept(WireEnvelope::new(
+                        c.identity,
+                        c.request_id,
+                        Operation::Error {
+                            code: ErrorCode::Unavailable,
+                        },
+                    ))
+                    .unwrap();
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(ws.session_root(), &repo);
+        assert_eq!(ws.session_source(), RootSource::Claude);
+        assert_eq!(ws.peek_root(), Some(&sibling));
     }
 }
