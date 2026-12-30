@@ -401,6 +401,14 @@ impl RemoteFileView {
         self.anchor = anchor;
     }
 
+    /// The line a read-only text file is to open at, once it is shown.
+    pub fn take_read_only_line(&mut self) -> Option<usize> {
+        if self.editing.is_some() {
+            return None;
+        }
+        self.line.take()
+    }
+
     /// Go to `line` of the source, counted from one, as soon as it is there.
     pub fn go_to_line(&mut self, line: usize) {
         self.set_doc_mode(DocMode::Source);
@@ -583,6 +591,11 @@ impl RemoteFileView {
         match (kind, version) {
             (PreviewKind::Text, Some(version)) => {
                 self.read_only_text = !writable;
+                if !writable && !dirty {
+                    self.editing = None;
+                    self.unsaved.discarded();
+                    return Outcome::None;
+                }
                 if dirty {
                     let same = self.editing.as_ref().is_some_and(|editing| {
                         (editing.version.size, editing.version.hash) == (version.size, version.hash)
@@ -1435,6 +1448,7 @@ mod tests {
             document,
             target,
             owner,
+            ..
         } = &request.operation
         else {
             panic!("a read")

@@ -513,9 +513,11 @@ fn events() -> Vec<Event> {
                     name: "review".into(),
                     description: "d".into(),
                     hint: Some("h".into()),
+                    aliases: vec![Text::from("r")],
                 })
                 .into(),
         ),
+        Event::OnlyThere(vec![Text::from("hidden")]),
         Event::Servers(servers()),
         Event::ServerRefused {
             server: "s".into(),
@@ -692,19 +694,20 @@ fn event_number(event: &Event) -> usize {
         Event::Options(_) => 17,
         Event::OptionRefused { .. } => 18,
         Event::Commands(_) => 19,
-        Event::Servers(_) => 20,
-        Event::ServerRefused { .. } => 21,
-        Event::Context(_) => 22,
-        Event::Cost(_) => 23,
-        Event::Compacting(_) => 24,
-        Event::Suggestion(_) => 25,
-        Event::Points(_) => 26,
-        Event::Preview { .. } => 27,
-        Event::Restorable(_) => 28,
-        Event::Rewound(_) => 29,
-        Event::Branched(_) => 30,
-        Event::Earlier { .. } => 31,
-        Event::Made { .. } => 32,
+        Event::OnlyThere(_) => 20,
+        Event::Servers(_) => 21,
+        Event::ServerRefused { .. } => 22,
+        Event::Context(_) => 23,
+        Event::Cost(_) => 24,
+        Event::Compacting(_) => 25,
+        Event::Suggestion(_) => 26,
+        Event::Points(_) => 27,
+        Event::Preview { .. } => 28,
+        Event::Restorable(_) => 29,
+        Event::Rewound(_) => 30,
+        Event::Branched(_) => 31,
+        Event::Earlier { .. } => 32,
+        Event::Made { .. } => 33,
     }
 }
 
@@ -742,7 +745,7 @@ fn assert_all(numbers: impl Iterator<Item = usize>, count: usize) {
 
 #[test]
 fn every_event_arrives_as_it_was_sent() {
-    assert_all(events().iter().map(event_number), 33);
+    assert_all(events().iter().map(event_number), 34);
     for event in events() {
         let arrived = there_and_back(&event);
         // The lengths of everything, and with items and requests all of it.

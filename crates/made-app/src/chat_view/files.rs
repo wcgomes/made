@@ -186,6 +186,85 @@ pub trait FarFiles: Send + Sync {
     fn look(&self, paths: &[PathBuf]) -> Option<Vec<FileLook>>;
     /// The content of an image.
     fn read(&self, path: &Path) -> Option<Vec<u8>>;
+    /// Whether it reads files of this computer, not another one.
+    fn is_local(&self) -> bool {
+        false
+    }
+}
+
+/// The files of a local conversation: only inside the workspace root, the
+/// supported TUI roots, or folders allowed read-only for this Made session.
+pub struct LocalFiles {
+    root: PathBuf,
+    shared: crate::tab_mode::TabModes,
+}
+
+impl LocalFiles {
+    pub fn new(root: PathBuf, shared: crate::tab_mode::TabModes) -> Self {
+        Self { root, shared }
+    }
+
+    fn folder_allowed(&self, folder: &Path) -> bool {
+        let root = std::fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
+        if folder.starts_with(&root) {
+            return true;
+        }
+        let tui_roots = crate::outside::local_tui_roots();
+        if crate::outside::under_any(folder, &tui_roots) {
+            return true;
+        }
+        self.shared.outside_local(folder) == Some(true)
+    }
+
+    fn allowed(&self, canonical: &Path) -> bool {
+        if self.folder_allowed(canonical) {
+            return true;
+        }
+        canonical
+            .parent()
+            .is_some_and(|folder| self.folder_allowed(folder))
+    }
+}
+
+impl FarFiles for LocalFiles {
+    fn look(&self, paths: &[PathBuf]) -> Option<Vec<FileLook>> {
+        let looks = paths
+            .iter()
+            .map(|path| {
+                let canonical = std::fs::canonicalize(path).ok();
+                let target = canonical.as_deref().unwrap_or(path.as_path());
+                match std::fs::metadata(target) {
+                    Ok(known) if known.is_file() => {
+                        let media =
+                            matches!(classify(target), Some(MediaKind::Image(_) | MediaKind::Svg));
+                        if media
+                            && !canonical
+                                .as_deref()
+                                .is_some_and(|canonical| self.allowed(canonical))
+                        {
+                            FileLook::Refused
+                        } else {
+                            FileLook::Here(known.len(), known.modified().ok())
+                        }
+                    }
+                    _ => FileLook::Gone,
+                }
+            })
+            .collect();
+        Some(looks)
+    }
+
+    fn read(&self, path: &Path) -> Option<Vec<u8>> {
+        let canonical = std::fs::canonicalize(path).ok()?;
+        if !self.allowed(&canonical) {
+            return None;
+        }
+        super::images::read(&canonical)
+    }
+
+    fn is_local(&self) -> bool {
+        true
+    }
 }
 
 /// The files that were looked for.
@@ -199,6 +278,12 @@ pub(super) struct Files {
 }
 
 impl Files {
+    /// Whether the files are those of this computer, whether read directly or
+    /// through the local gate.
+    pub(super) fn local(&self) -> bool {
+        self.far.as_ref().is_none_or(|far| far.is_local())
+    }
+
     /// What is known of `path`. It is looked for when that was long ago.
     pub(super) fn look(&mut self, path: &Path, now: f64) -> FileLook {
         let known = self.known.get(path).copied();

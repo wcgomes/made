@@ -368,8 +368,8 @@ pub fn resolve_file(guard: &PathGuard, document: &Path, target: &FileRef) -> Res
             let Some(folder) = document.parent() else {
                 return Resolution::OutsideRoot;
             };
-            match guard.resolve_existing(folder) {
-                Ok(folder) => folder,
+            match guard.resolve_read_existing(folder) {
+                Ok(folder) => folder.path,
                 Err(error) => return map_error(&error),
             }
         }
@@ -382,13 +382,13 @@ pub fn resolve_file(guard: &PathGuard, document: &Path, target: &FileRef) -> Res
     for segment in target.path.split('/').filter(|s| !s.is_empty()) {
         candidate.push(segment);
     }
-    if !guard.contains(&candidate) {
+    if !guard.contains_read(&candidate) {
         return Resolution::OutsideRoot;
     }
-    match guard.resolve_existing(&candidate) {
-        Ok(resolved) => match fs::metadata(&resolved) {
-            Ok(metadata) if metadata.is_dir() => Resolution::Folder(resolved),
-            Ok(_) => Resolution::File(resolved),
+    match guard.resolve_read_existing(&candidate) {
+        Ok(target) => match fs::metadata(&target.path) {
+            Ok(metadata) if metadata.is_dir() => Resolution::Folder(target.path),
+            Ok(_) => Resolution::File(target.path),
             Err(_) => Resolution::Unreadable,
         },
         Err(error) => map_error(&error),

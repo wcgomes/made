@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::Write;
 
+use made_explorer::paths::PathGuard;
 use made_explorer::preview::{
     Preview, PreviewKind, PreviewLoader, BINARY_SNIFF_LEN, PREVIEW_SIZE_LIMIT,
 };
@@ -291,6 +292,25 @@ fn preview_variants_do_not_offer_content_for_non_text_results() {
     };
     assert!(!preview.is_text());
     assert!(preview.text().is_none());
+}
+
+#[test]
+fn a_granted_read_only_root_previews_text_but_never_makes_it_writable() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    let outside = temp.path().join("outside");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    let file = outside.join("note.txt");
+    fs::write(&file, "outside\n").unwrap();
+    let guard = PathGuard::new(&root).unwrap();
+    let loader = PreviewLoader::from_guard(guard.clone(), RootGeneration::INITIAL);
+    assert_eq!(loader.load(&file).kind(), PreviewKind::Forbidden);
+    guard.add_read_root(&outside).unwrap();
+    let preview = loader.load(&file);
+    assert_eq!(preview.kind(), PreviewKind::Text);
+    assert_eq!(preview.text(), Some("outside\n"));
+    assert!(!preview.is_writable());
 }
 
 #[test]

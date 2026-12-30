@@ -308,6 +308,50 @@ fn a_document_looks_as_in_the_file_view() {
     }
 }
 
+/// The color of `part` in the text that has it.
+fn color_of(items: &[Item], part: &str) -> Color32 {
+    let found = items
+        .iter()
+        .find_map(|item| Some((item, item.text.find(part)?)));
+    let (item, at) = found.unwrap_or_else(|| panic!("{part} is painted"));
+    let mut end = 0;
+    let own = item.colors.iter().find(|(length, _)| {
+        end += length;
+        at < end
+    });
+    own.expect("a color").1
+}
+
+#[test]
+fn headings_and_inline_code_of_an_answer_have_colors_of_their_own() {
+    let text = "### Title\n\nwords `code` **strong** [link `within`](https://example.com)\n\n\
+                - point\n\n| Head |\n|---|\n| **cell** |\n\n\
+                <table><tr><th>Side</th><td>value</td></tr></table>\n";
+    let mut bench = Bench::empty();
+    bench.document = Document::new();
+    bench.append(text);
+    bench.settle();
+    let color = |part: &str| color_of(&bench.items, part);
+    let (heading, code) = (color("Title"), color("code"));
+    assert_ne!(heading, theme::TEXT_PRIMARY);
+    assert_ne!(code, theme::TEXT_PRIMARY);
+    assert_ne!(heading, code);
+    for part in ["words", "strong", "point", "cell", "Side", "value"] {
+        assert_eq!(color(part), theme::TEXT_PRIMARY, "{part}");
+    }
+    assert_eq!(color("within"), theme::ACCENT);
+    assert_eq!(color("Head"), theme::TEXT_SECONDARY);
+
+    // What the agent thought stays quiet.
+    let mut quiet = Bench::empty();
+    quiet.document.make_quiet();
+    quiet.append(text);
+    quiet.settle();
+    for part in ["Title", "words", "code"] {
+        assert_eq!(color_of(&quiet.items, part), theme::TEXT_TERTIARY, "{part}");
+    }
+}
+
 #[test]
 fn only_what_is_on_screen_is_laid_out_and_painted() {
     let mut bench = Bench::new(&SECTION.repeat(400));

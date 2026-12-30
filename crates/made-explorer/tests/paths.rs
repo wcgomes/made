@@ -153,6 +153,52 @@ fn explicitly_granted_roots_extend_the_allowlist() {
 }
 
 #[test]
+fn read_only_roots_open_for_reading_but_never_for_writing() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = make_root(&temp);
+    let outside = temp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    let file = outside.join("note.txt");
+    fs::write(&file, "note").unwrap();
+
+    let guard = PathGuard::new(&root).unwrap();
+    assert!(guard.resolve_existing(&file).is_err());
+    assert!(guard.resolve_read_existing(&file).is_err());
+
+    let granted = guard.add_read_root(&outside).unwrap();
+    assert_eq!(granted, fs::canonicalize(&outside).unwrap());
+    assert!(guard.contains_read(&fs::canonicalize(&file).unwrap()));
+    let opened = guard.resolve_read_existing(&file).unwrap();
+    assert!(opened.read_only);
+    assert_eq!(opened.path, fs::canonicalize(&file).unwrap());
+    // Writes and creation still go only through the writable roots.
+    assert!(guard.resolve_existing(&file).is_err());
+    assert!(guard.resolve_for_create(outside.join("new.txt")).is_err());
+    let created = guard
+        .resolve_read_for_create(outside.join("new.txt"))
+        .unwrap();
+    assert_eq!(
+        created.path,
+        fs::canonicalize(&outside).unwrap().join("new.txt")
+    );
+    assert!(created.read_only);
+    // Clones share the read-only grant, but not with detached request guards.
+    assert!(
+        guard
+            .clone()
+            .resolve_read_existing(&file)
+            .unwrap()
+            .read_only
+    );
+    assert!(guard.detached().resolve_read_existing(&file).is_err());
+    // A file inside the root stays writable despite the read grant.
+    let inside = root.join("inside.txt");
+    fs::write(&inside, "inside").unwrap();
+    let opened = guard.resolve_read_existing(&inside).unwrap();
+    assert!(!opened.read_only);
+}
+
+#[test]
 fn invalid_granted_root_is_typed() {
     let temp = tempfile::tempdir().unwrap();
     let root = make_root(&temp);

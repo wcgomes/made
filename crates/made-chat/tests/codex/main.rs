@@ -89,6 +89,30 @@ fn offered(chat: &Chat) -> Vec<String> {
 }
 
 #[test]
+fn an_unnamed_conversation_uses_its_preview_and_then_its_new_name() {
+    let mut chat = Chat::start(|open| open.conversation = Some(THREAD.into()));
+    chat.greet();
+    let asked = chat.expect("thread/resume");
+    chat.begin_thread(
+        &asked,
+        json!({ "status": { "type": "idle" }, "name": null, "preview": "First prompt" }),
+    );
+    chat.lists();
+    let page = chat.expect("thread/turns/list");
+    chat.answer(&page, json!({ "data": [], "nextCursor": null }));
+    chat.idle(Outcome::None);
+    assert_eq!(chat.conversation.title().unwrap().as_str(), "First prompt");
+    chat.say(
+        "thread/name/updated",
+        json!({ "threadName": "Named later" }),
+    );
+    chat.until(|chat| {
+        chat.title()
+            .is_some_and(|title| title.as_str() == "Named later")
+    });
+}
+
+#[test]
 fn a_new_conversation_runs_as_published_and_has_its_name_once_used() {
     let mut chat = Chat::start(|_| {});
     assert_eq!(
@@ -1720,6 +1744,66 @@ fn what_was_in_use_before_a_switch_is_set_before_anything_is_sent() {
         Some("on-request/workspace-write".into())
     );
     assert!(permission.refused().is_some());
+}
+
+#[test]
+fn skill_names_and_descriptions_are_trimmed() {
+    let mut chat = Chat::new();
+    chat.peer
+        .say(&json!({ "method": "skills/changed", "params": {} }));
+    let asked = chat.expect("skills/list");
+    let long = "word ".repeat(100);
+    chat.answer(
+        &asked,
+        json!({ "data": [{ "cwd": "/work", "errors": [], "skills": [
+            {
+                "name": "  tidy  ", "path": "/skills/tidy/SKILL.md",
+                "description": "  Tidy\n up  ", "enabled": true,
+            },
+            {
+                "name": "two words", "path": "/skills/bad/SKILL.md",
+                "description": "No", "enabled": true,
+            },
+            {
+                "name": "tidy", "path": "/skills/other/SKILL.md",
+                "description": "Second", "enabled": true,
+            },
+            {
+                "name": "long", "path": "/skills/long/SKILL.md",
+                "description": long, "enabled": true,
+            },
+        ] }] }),
+    );
+    chat.until(|conversation| {
+        conversation
+            .commands()
+            .iter()
+            .any(|command| command.name.as_str() == "long")
+    });
+    let commands = chat.conversation.commands();
+    let names: Vec<_> = commands
+        .iter()
+        .map(|command| (command.name.as_str(), command.kind))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("compact", CommandKind::Command),
+            ("review", CommandKind::Command),
+            ("tidy", CommandKind::Skill),
+            ("long", CommandKind::Skill),
+        ]
+    );
+    let find = |name: &str| {
+        commands
+            .iter()
+            .find(|command| command.name.as_str() == name)
+            .unwrap()
+    };
+    assert_eq!(find("tidy").description.as_str(), "Tidy up");
+    let long = find("long").description.as_str();
+    assert!(long.chars().count() <= 300 && long.chars().count() > 250);
+    assert!(!long.contains('\n'));
 }
 
 #[test]

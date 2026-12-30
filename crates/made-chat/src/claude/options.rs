@@ -3,6 +3,7 @@
 use serde_json::Value;
 
 use super::tools::{flag, list, string};
+use crate::options::{tidy_description, tidy_hint, usable_name};
 use crate::{AgentOption, Command, CommandKind, OptionKind, OptionValue, Text, ValueId};
 
 /// The modes with Claude Code's names for them, in the order of its interface.
@@ -212,7 +213,20 @@ pub(super) const TERMINAL: [&str; 4] = ["doctor", "color", "focus", "reload-plug
 pub(super) struct Catalog {
     commands: Vec<Value>,
     skills: Vec<String>,
+    slash: Vec<String>,
     terminal: Vec<String>,
+}
+
+fn aliases_of(command: &Value) -> Vec<&str> {
+    list(command, "aliases")
+        .iter()
+        .filter_map(Value::as_str)
+        .filter_map(usable_name)
+        .collect()
+}
+
+fn is_hidden(name: &str, aliases: &[&str]) -> bool {
+    HIDDEN.contains(&name) || aliases.iter().any(|alias| HIDDEN.contains(alias))
 }
 
 impl Catalog {
@@ -225,25 +239,34 @@ impl Catalog {
         let names = |key: &str| {
             list(begin, key)
                 .iter()
-                .filter_map(|name| name.as_str().map(str::to_owned))
+                .filter_map(Value::as_str)
+                .filter_map(usable_name)
+                .map(str::to_owned)
                 .collect()
         };
         self.skills = names("skills");
+        self.slash = names("slash_commands");
         self.terminal = names("terminal_slash_commands");
+    }
+
+    fn is_terminal(&self, name: &str, aliases: &[&str]) -> bool {
+        let known = |name: &str| {
+            TERMINAL.contains(&name) || self.terminal.iter().any(|known| known == name)
+        };
+        known(name) || aliases.iter().any(|alias| known(alias))
     }
 
     pub(super) fn commands(&self) -> Vec<Command> {
         self.commands
             .iter()
             .filter_map(|command| {
-                let name = string(command, "name").filter(|name| !name.is_empty())?;
-                let is_terminal =
-                    TERMINAL.contains(&name) || self.terminal.iter().any(|known| known == name);
-                if HIDDEN.contains(&name) || is_terminal {
+                let name = string(command, "name").and_then(usable_name)?;
+                let aliases = aliases_of(command);
+                if is_hidden(name, &aliases) || self.is_terminal(name, &aliases) {
                     return None;
                 }
-                let is_skill =
-                    self.skills.iter().any(|skill| skill == name) || !flag(command, "builtin");
+                let is_skill = self.skills.iter().any(|skill| skill == name)
+                    || (self.slash.iter().all(|slash| slash != name) && !flag(command, "builtin"));
                 Some(Command {
                     id: name.into(),
                     kind: if is_skill {
@@ -252,12 +275,40 @@ impl Catalog {
                         CommandKind::Command
                     },
                     name: name.into(),
-                    description: string(command, "description").unwrap_or_default().into(),
-                    hint: string(command, "argumentHint")
-                        .filter(|hint| !hint.is_empty())
-                        .map(Text::from),
+                    description: tidy_description(
+                        string(command, "description").unwrap_or_default(),
+                    ),
+                    hint: string(command, "argumentHint").and_then(tidy_hint),
+                    aliases: aliases.into_iter().map(Text::from).collect(),
                 })
             })
             .collect()
+    }
+
+    /// What works only in the agent's own interface, names and aliases both.
+    pub(super) fn only_there(&self) -> Vec<Text> {
+        let mut names: Vec<String> = Vec::new();
+        let mut add = |name: &str| {
+            if !name.is_empty() && !names.iter().any(|known| known == name) {
+                names.push(name.to_owned());
+            }
+        };
+        for command in &self.commands {
+            let Some(name) = string(command, "name").and_then(usable_name) else {
+                continue;
+            };
+            let aliases = aliases_of(command);
+            if is_hidden(name, &aliases) || !self.is_terminal(name, &aliases) {
+                continue;
+            }
+            add(name);
+            for alias in aliases {
+                add(alias);
+            }
+        }
+        for name in &self.terminal {
+            add(name);
+        }
+        names.into_iter().map(Text::from).collect()
     }
 }

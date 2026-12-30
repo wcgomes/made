@@ -3,6 +3,7 @@
 use serde_json::{json, Value};
 
 use super::{list, string, Agent, Change};
+use crate::options::{tidy_description, tidy_hint, usable_name};
 use crate::{AgentOption, Command, OptionKind, OptionValue, Text, ValueId};
 
 /// The settings as the agent last told them.
@@ -193,17 +194,24 @@ pub(super) fn commands(agent: &dyn Agent, commands: &[Value]) -> Vec<Command> {
     commands
         .iter()
         .filter_map(|command| {
-            let name = string(command, "name")?;
+            let name = string(command, "name").and_then(usable_name)?;
+            let kind = if string(command, "name") == Some(name) {
+                agent.command(command)?
+            } else {
+                let mut command = command.clone();
+                command["name"] = name.into();
+                agent.command(&command)?
+            };
             Some(Command {
                 id: name.into(),
-                kind: agent.command(command)?,
+                kind,
                 name: name.into(),
-                description: string(command, "description").unwrap_or_default().into(),
+                description: tidy_description(string(command, "description").unwrap_or_default()),
                 hint: command
                     .get("input")
                     .and_then(|input| string(input, "hint"))
-                    .filter(|hint| !hint.is_empty())
-                    .map(Text::from),
+                    .and_then(tidy_hint),
+                aliases: Vec::new(),
             })
         })
         .collect()

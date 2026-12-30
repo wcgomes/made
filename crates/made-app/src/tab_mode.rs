@@ -94,6 +94,14 @@ struct State {
     /// What the last chat with each agent showed about all of them: the
     /// version, or in fixed words why there can be none.
     known: HashMap<(Host, &'static str), Result<String, String>>,
+    /// Read-only outside-workspace folders answered for this Made session:
+    /// local canonical folders and remote server folders, and whether each
+    /// was allowed or declined.
+    outside_local: HashMap<PathBuf, bool>,
+    outside_remote: HashMap<(AuthorityId, Vec<u8>), bool>,
+    /// Bumped when a local outside-folder answer changes, so open local panes
+    /// know to take the allowed folders into their read-only roots.
+    outside_local_revision: u64,
 }
 
 /// How the chat of a new branch begins.
@@ -155,6 +163,9 @@ impl TabModes {
                 ending: Vec::new(),
                 closing: 0,
                 known: HashMap::new(),
+                outside_local: HashMap::new(),
+                outside_remote: HashMap::new(),
+                outside_local_revision: 0,
             }),
             closed: Condvar::new(),
             store,
@@ -222,6 +233,84 @@ impl TabModes {
             }
             _ => Ok(()),
         }
+    }
+
+    /// The remembered read-only outside-folder answer for a local canonical
+    /// folder, if the user answered for this Made session. An answer covers
+    /// every subfolder.
+    pub(crate) fn outside_local(&self, folder: &Path) -> Option<bool> {
+        let state = self.state();
+        state
+            .outside_local
+            .iter()
+            .filter(|(known, _)| folder.starts_with(known))
+            .max_by_key(|(known, _)| known.components().count())
+            .map(|(_, allow)| *allow)
+    }
+
+    /// Every local folder allowed read-only during this Made session.
+    pub(crate) fn allowed_local_outside(&self) -> Vec<PathBuf> {
+        self.state()
+            .outside_local
+            .iter()
+            .filter(|(_, allow)| **allow)
+            .map(|(folder, _)| folder.clone())
+            .collect()
+    }
+
+    /// Remember the user's answer for a local outside folder until Made ends.
+    pub(crate) fn remember_outside_local(&self, folder: &Path, allow: bool) {
+        let mut state = self.state();
+        state.outside_local.insert(folder.to_path_buf(), allow);
+        state.outside_local_revision = state.outside_local_revision.wrapping_add(1);
+    }
+
+    /// Changes whenever a local outside-folder answer changes.
+    pub(crate) fn outside_local_revision(&self) -> u64 {
+        self.state().outside_local_revision
+    }
+
+    /// The remembered read-only outside-folder answer for a folder on this
+    /// clone's server, if the user answered for this Made session. An answer
+    /// covers every subfolder.
+    pub(crate) fn outside_remote(&self, folder: &[u8]) -> Option<bool> {
+        let host = self.host?;
+        let folder = made_remote::protocol::RemotePath::new(folder.to_vec()).ok()?;
+        let state = self.state();
+        state
+            .outside_remote
+            .iter()
+            .filter(|((other, known), _)| {
+                *other == host
+                    && made_remote::protocol::RemotePath::new(known.clone())
+                        .is_ok_and(|known| folder == known || folder.is_within(&known))
+            })
+            .max_by_key(|((_, known), _)| known.len())
+            .map(|(_, allow)| *allow)
+    }
+
+    /// Remember the user's answer for a folder on this clone's server until
+    /// Made ends.
+    pub(crate) fn remember_outside_remote(&self, folder: &[u8], allow: bool) {
+        let Some(host) = self.host else {
+            return;
+        };
+        self.state()
+            .outside_remote
+            .insert((host, folder.to_vec()), allow);
+    }
+
+    /// Every folder allowed read-only on this clone's server this session.
+    pub(crate) fn allowed_remote_outside(&self) -> Vec<Vec<u8>> {
+        let Some(host) = self.host else {
+            return Vec::new();
+        };
+        self.state()
+            .outside_remote
+            .iter()
+            .filter(|((other, _), allow)| *other == host && **allow)
+            .map(|((_, folder), _)| folder.clone())
+            .collect()
     }
 
     /// Keeps a conversation that began in the chat when the session list could

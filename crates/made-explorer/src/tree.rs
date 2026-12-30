@@ -441,6 +441,12 @@ impl TreeModel {
         &self.guard
     }
 
+    /// Grants a folder read-only for previews, leaving writes confined to the
+    /// root.
+    pub fn add_read_root(&self, root: impl AsRef<Path>) -> Result<PathBuf, PathError> {
+        self.guard.add_read_root(root)
+    }
+
     /// Switches to a new root and generation, discarding all cached state.
     ///
     /// The new generation must be strictly greater than the current one so a

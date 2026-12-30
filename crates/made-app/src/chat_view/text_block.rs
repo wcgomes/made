@@ -11,7 +11,7 @@ use eframe::egui::{
     Rect, Sense, TextFormat, Ui,
 };
 
-use super::escape::Shown;
+use super::escape::{cut, Shown};
 use super::numbered::{self, LABEL_ROOM};
 use crate::diff_view::{marker_color, text_color, CellKind};
 use crate::rendered_view::document::folded;
@@ -108,6 +108,8 @@ pub(super) struct TextBlock {
     text: String,
     marks: Vec<Range<usize>>,
     colors: Colors,
+    /// Parts with a ground of their own, in order and apart.
+    grounds: Colors,
     /// Parts that are code, in order and apart.
     code: Vec<Range<usize>>,
     /// Words that stand for an image, in order and apart.
@@ -144,6 +146,7 @@ impl TextBlock {
             text: String::new(),
             marks: Vec::new(),
             colors: Vec::new(),
+            grounds: Vec::new(),
             code: Vec::new(),
             labels: Vec::new(),
             lines: Vec::new(),
@@ -208,6 +211,8 @@ impl TextBlock {
             .checked_sub(1)
             .map_or(0, |last| self.lines[last].range.end);
         self.text.truncate(end);
+        cut(&mut self.colors, end);
+        cut(&mut self.grounds, end);
         self.lines.truncate(count);
         self.broken = self.broken.min(count);
         let kept = self
@@ -225,6 +230,22 @@ impl TextBlock {
     /// Gives parts of the text a color. Escapes keep theirs.
     pub(super) fn color(&mut self, colors: Colors) {
         self.colors = colors;
+    }
+
+    /// Adds whole lines with colors of their own: that of parts of their text,
+    /// and of the ground of parts.
+    pub(super) fn push_colored(&mut self, text: &str, colors: Colors, grounds: Colors) {
+        self.push(text);
+        let start = self.text.len() - text.len();
+        let moved =
+            |(part, color): (Range<usize>, Color32)| (part.start + start..part.end + start, color);
+        self.colors.extend(colors.into_iter().map(moved));
+        self.grounds.extend(grounds.into_iter().map(moved));
+    }
+
+    #[cfg(test)]
+    pub(super) fn tones(&self) -> (&Colors, &Colors) {
+        (&self.colors, &self.grounds)
     }
 
     /// Shows parts of the text as code. It is not laid out yet.
@@ -587,6 +608,16 @@ impl TextBlock {
                 let cursor = egui::text::CCursor::new(count(end));
                 galley.pos_from_cursor(cursor).left()
             };
+            let ground = self
+                .grounds
+                .partition_point(|(part, _)| part.end <= row.range.start);
+            let grounds = self.grounds[ground..].iter();
+            for (part, color) in grounds.take_while(|(part, _)| part.start < row.range.end) {
+                let from = left + x(part.start.max(row.range.start));
+                let to = left + x(part.end.min(row.range.end));
+                let ground = Rect::from_x_y_ranges(from..=to, top..=top + row_height);
+                painter.rect_filled(ground, CornerRadius::ZERO, *color);
+            }
             let code = self
                 .code
                 .partition_point(|part| part.end <= row.range.start);

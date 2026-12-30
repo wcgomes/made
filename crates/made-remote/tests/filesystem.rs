@@ -70,6 +70,59 @@ fn outside_root_never_reaches_a_preview() {
     let outside = remote(&fs::canonicalize(temp.path()).unwrap().join("secret")).unwrap();
     assert_eq!(service.preview(&outside), Err(ErrorCode::Unauthorized));
 }
+#[test]
+fn a_granted_outside_folder_reads_read_only_and_never_saves() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    let outside = temp.path().join("outside");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("note.txt"), "outside\n").unwrap();
+    let root = canonical_remote(&root);
+    let folder = canonical_remote(&outside);
+    let note = remote(&fs::canonicalize(outside.join("note.txt")).unwrap()).unwrap();
+    let service = Filesystem::new(&root, 1).unwrap();
+    assert_eq!(
+        service.preview_with_grant(&note, Some(&folder)).unwrap()[0],
+        Operation::PreviewResult {
+            path: note.clone(),
+            kind: PreviewKind::Text,
+            offset: 0,
+            data: Chunk::new(b"outside\n".to_vec()).unwrap(),
+            done: true,
+        }
+    );
+    let document = service.document_with_grant(&note, Some(&folder)).unwrap();
+    let Operation::DocumentResult {
+        version, writable, ..
+    } = &document[0]
+    else {
+        panic!("a document result");
+    };
+    assert!(!writable, "an outside file is read-only");
+    let save = made_remote::filesystem::PendingSave {
+        path: note.clone(),
+        expected: version.unwrap(),
+        overwrite: true,
+        owner: None,
+        total: 6,
+        bytes: b"changed".to_vec(),
+    };
+    assert!(matches!(
+        service.save(&save),
+        SaveWire::Failed {
+            reason: SaveFailure::OutsideRoot
+        }
+    ));
+    assert_eq!(
+        fs::read_to_string(outside.join("note.txt")).unwrap(),
+        "outside\n"
+    );
+    // The grant belongs only to this request; a later read without it is
+    // still refused.
+    assert_eq!(service.preview(&note), Err(ErrorCode::Unauthorized));
+}
+
 fn canonical_remote(path: &Path) -> RemotePath {
     remote(&fs::canonicalize(path).unwrap()).unwrap()
 }

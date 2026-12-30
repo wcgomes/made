@@ -41,6 +41,8 @@ pub struct State {
     pub active: Vec<String>,
     pub models: Vec<Value>,
     pub providers: Vec<Value>,
+    pub commands: Vec<Value>,
+    pub skills: Vec<Value>,
     pub permissions: Vec<Value>,
     pub forms: Vec<Value>,
     pub inbox: Vec<Value>,
@@ -79,6 +81,31 @@ impl Server {
                 "id": SESSION, "title": "Rain", "location": { "directory": FOLDER },
             }),
             models: vec![model("big/one", &["low", "high"]), model("small", &[])],
+            commands: vec![
+                json!({ "name": "init", "description": "guided AGENTS.md setup" }),
+                json!({
+                    "name": "review",
+                    "description": "review changes [commit|branch|pr], defaults to uncommitted",
+                }),
+                json!({
+                    "name": "goal",
+                    "description": "keep working until an objective is met [pause|resume|clear]",
+                }),
+                json!({
+                    "name": "automation",
+                    "description": "create an automation, or list, update, pause, resume and delete this project's automations",
+                }),
+            ],
+            skills: vec![
+                json!({
+                    "id": "review", "name": "review", "description": "Review the result",
+                    "path": "skill://review/SKILL.md", "content": "Review carefully.",
+                }),
+                json!({
+                    "id": "pdf", "name": "pdf", "description": "PDF",
+                    "path": "skill://pdf/SKILL.md", "content": "Read PDFs.",
+                }),
+            ],
             version: "2.6.7".into(),
             pid: std::process::id(),
             ..State::default()
@@ -153,7 +180,7 @@ impl Server {
             stream
                 .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
                 .ok()?;
-            send(&mut stream, "server.connected", &json!({}));
+            send_event(&mut stream, "evt_1", FOLDER, "server.connected", &json!({}));
             state.streams.push(stream);
             state.streams_begun += 1;
             return None;
@@ -252,8 +279,8 @@ impl Server {
                 { "id": "plan", "name": "Plan", "mode": "primary" },
                 { "id": "general", "name": "General", "mode": "subagent" },
             ])),
-            "/api/command" => data(json!([{ "name": "review", "description": "Reviews" }])),
-            "/api/skill" => data(json!([{ "id": "pdf", "name": "pdf", "description": "PDF" }])),
+            "/api/command" => data(json!(state.commands.clone())),
+            "/api/skill" => data(json!(state.skills.clone())),
             "/api/experimental/job" => data(json!(state.jobs)),
             _ if asked.method == "GET" => (404, json!({ "message": "nothing here" })),
             _ => (204, Value::Null),
@@ -262,19 +289,24 @@ impl Server {
 
     /// The service reports something of a session.
     pub fn says(&self, kind: &str, data: Value) {
+        self.says_with_id("evt_1", kind, data);
+    }
+
+    /// The service reports something of a session with an event identifier.
+    pub fn says_with_id(&self, id: &str, kind: &str, data: Value) {
         let mut data = data;
         if kind != "form.created" && data["sessionID"].is_null() {
             data["sessionID"] = SESSION.into();
         }
         for stream in &mut self.state().streams {
-            send(stream, kind, &data);
+            send_event(stream, id, FOLDER, kind, &data);
         }
     }
 
     /// The service reports something of a folder.
     pub fn says_of(&self, folder: &str, kind: &str, data: Value) {
         for stream in &mut self.state().streams {
-            send_of(stream, folder, kind, &data);
+            send_event(stream, "evt_1", folder, kind, &data);
         }
     }
 
@@ -339,13 +371,9 @@ fn respond(stream: &mut TcpStream, status: u16, body: &Value) -> Option<()> {
     stream.write_all(head.as_bytes()).ok()
 }
 
-fn send(stream: &mut TcpStream, kind: &str, data: &Value) {
-    send_of(stream, FOLDER, kind, data);
-}
-
-fn send_of(stream: &mut TcpStream, folder: &str, kind: &str, data: &Value) {
+fn send_event(stream: &mut TcpStream, id: &str, folder: &str, kind: &str, data: &Value) {
     let event = json!({
-        "id": "evt_1", "type": kind, "location": { "directory": folder }, "data": data,
+        "id": id, "type": kind, "location": { "directory": folder }, "data": data,
     });
     let text = format!(": heartbeat\n\ndata: {event}\n\n");
     let _ = write!(stream, "{:x}\r\n{text}\r\n", text.len());

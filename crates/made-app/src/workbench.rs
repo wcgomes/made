@@ -12,6 +12,7 @@ mod chat_ui;
 mod files;
 mod remote_chat;
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
@@ -477,6 +478,10 @@ struct RemoteTab {
     host_fingerprint: Option<String>,
     approved_fingerprint: Option<String>,
     host_retry: Option<OpenRetry>,
+    /// The last reattach found this tab's remote session gone or expired. A
+    /// fresh session needs an explicit user action; a manual Reconnect still
+    /// asks for the same one.
+    session_gone: bool,
     snapshot_gate: crate::remote_session::SnapshotGate,
     companion_spawn_requested: bool,
     client: Option<made_remote::client::RemoteClient>,
@@ -850,6 +855,7 @@ impl RemoteTab {
             host_fingerprint: None,
             approved_fingerprint: None,
             host_retry: None,
+            session_gone: false,
             snapshot_gate: crate::remote_session::SnapshotGate::default(),
             companion_spawn_requested: false,
             client: None,
@@ -1396,6 +1402,11 @@ pub struct Workbench {
     conversations: Vec<crate::browser::Conversation>,
     /// Whether the agent runs in the terminal or the chat, and the chat.
     pub(crate) modes: Modes,
+    /// Outside-workspace files waiting for the user's read-only allowance.
+    outside_prompts: VecDeque<crate::outside::OutsidePrompt>,
+    /// The local outside-folder revision and explorer generation last copied
+    /// into the local explorer's read-only roots.
+    local_read_roots_synced: (u64, u64),
 }
 
 /// `now` with the conversation used last first: one that was not there
@@ -1634,6 +1645,7 @@ impl Workbench {
             host_fingerprint: None,
             approved_fingerprint: None,
             host_retry: None,
+            session_gone: false,
             snapshot_gate: crate::remote_session::SnapshotGate::default(),
             companion_spawn_requested: false,
             client: None,
@@ -1885,6 +1897,8 @@ impl Workbench {
             desktop_view: crate::desktop::DesktopView::default(),
             conversations: Vec::new(),
             modes: Modes::new(modes, mode),
+            outside_prompts: VecDeque::new(),
+            local_read_roots_synced: (u64::MAX, u64::MAX),
         };
 
         if let Some(error) = path_error {
@@ -4247,6 +4261,28 @@ impl Workbench {
         self.start_reconnect()
     }
 
+    /// The last reattach found the tab's session gone or expired. Reconnect
+    /// keeps asking for it; starting a replacement is the user's own action.
+    pub fn remote_can_start_new_session(&self) -> bool {
+        self.remote.as_ref().is_some_and(|remote| {
+            remote.attached_once
+                && remote.session_gone
+                && matches!(remote.phase, RemotePhase::Failed)
+        })
+    }
+
+    /// Open a fresh remote session for a tab whose own session is gone.
+    pub fn start_new_remote_session(&mut self) -> bool {
+        if !self.remote_can_start_new_session() {
+            return false;
+        }
+        self.begin_new_session();
+        self.remote.as_ref().is_some_and(|remote| {
+            matches!(remote.phase, RemotePhase::Connecting)
+                && remote.session_open == crate::remote_session::SessionOpen::New
+        })
+    }
+
     /// One reconnect attempt: a fresh probe revalidates the host's trust, and
     /// the attach that follows is a reattach of the same remote session, never
     /// a new child. Reconnect starts it on the user's word, the silent
@@ -4797,6 +4833,7 @@ impl Workbench {
         let card_open = self.document_url_card().is_some();
         let mut link = None;
         let mut raw = None;
+        let document_ready = self.remote_preview.document.is_some();
         let result = if let Some(file) = self.remote_file.as_mut() {
             // A text file on a helper that cannot save says so, in words that
             // name no program.
@@ -4813,6 +4850,11 @@ impl Workbench {
                 .as_ref()
                 .map_or(0, |key| key.revision);
             file.sync_markup(self.remote_preview.document.as_ref(), revision);
+            let read_only_line = if document_ready {
+                file.take_read_only_line()
+            } else {
+                None
+            };
             let (editor, media, markup) = file.all_parts();
             crate::explorer_view::file_view_card_ui(
                 ui,
@@ -4823,6 +4865,7 @@ impl Workbench {
                     file_size,
                     read_only_label,
                     interactive,
+                    read_only_line,
                     paste: &paste,
                     notice: notice.as_ref(),
                     media,
@@ -4954,10 +4997,11 @@ impl Workbench {
         match answer {
             LinkAnswer::File { path } if &path == document => file.scroll_to(fragment),
             // A document kept open after the root changed: the file view opens
-            // only files of the current root.
-            LinkAnswer::File { path } | LinkAnswer::Folder { path }
-                if !remote.workspace.opens(&path) =>
-            {
+            // only files of the current root or an allowed read-only folder.
+            LinkAnswer::File { path } if !remote.workspace.can_read(&path) => {
+                self.set_notice(crate::explorer_view::LINK_OUTSIDE_FOLDER);
+            }
+            LinkAnswer::Folder { path } if !remote.workspace.opens(&path) => {
                 self.set_notice(crate::explorer_view::LINK_OUTSIDE_FOLDER);
             }
             LinkAnswer::File { path } => {
@@ -6451,11 +6495,14 @@ impl Workbench {
         }
         // A failure belongs to the client that observed it. One that arrives
         // after its client was released, or after those frames ended the
-        // attempt, is not the failure of whatever runs now.
+        // attempt, is not the failure of whatever runs now. A classified
+        // failure still wins when the same end released the client.
+        let classified = failure.kind() != made_platform::ssh::SshFailureKind::Io;
         if self
             .remote
             .as_ref()
             .is_none_or(|remote| remote.client.is_none())
+            && !classified
         {
             if let Some(remote) = self.remote.as_ref() {
                 remote.failures.take_tail();
@@ -6702,6 +6749,10 @@ impl Workbench {
         let silent = remote.silent_loss();
         remote.secret.failed(Some(error.class));
         remote.prompt = None;
+        remote.lost = None;
+        if error.class == crate::remote_session::SshFailureClass::SessionUnavailable {
+            remote.session_gone = remote.attached_once;
+        }
         crate::credential_cache::wipe_in_place(&mut remote.prompt_draft);
         // A pre-attach failure cannot supply a tree. Project a bounded
         // unavailable Explorer state instead of leaving it loading forever.
@@ -6992,6 +7043,11 @@ impl Workbench {
                                 ),
                             );
                             remote.workspace.set_watch_dirs(capabilities.watch_dirs);
+                            if capabilities.outside_read {
+                                remote
+                                    .workspace
+                                    .add_read_roots(capabilities.tui_roots.clone());
+                            }
                             remote.start_shell = Some(capabilities.start_shell);
                             if self.terminal_target.agent().is_some() {
                                 Self::note_server_abilities(
@@ -7600,6 +7656,7 @@ impl Workbench {
             remote.failures = crate::ssh_servers::SshFailureSlot::default();
             remote.attach_request = None;
             remote.capabilities_request = None;
+            remote.id_map.clear();
             // BEGIN remote-path (AIA-02)
             remote.claude_supported = None;
             remote.claude_state_request = None;
@@ -7733,6 +7790,7 @@ impl Workbench {
         let epoch = remote.client.as_ref().map(|client| client.identity().epoch);
         // The companion attempt authenticated.
         remote.secret.authenticated();
+        remote.session_gone = false;
         let attached = match open {
             crate::remote_session::SessionOpen::New if !remote.attached_once => remote
                 .workspace
@@ -7752,13 +7810,10 @@ impl Workbench {
                 .project_unavailable(made_remote::protocol::ErrorCode::Unavailable);
             return;
         }
-        let silent = remote
-            .reconnect
-            .as_ref()
-            .is_some_and(|reconnect| reconnect.state == ReconnectState::Attempting);
         remote.attached_once = true;
         remote.phase = RemotePhase::Ready;
         remote.shell_start = ShellStart::Idle;
+        remote.session_gone = false;
         // BEGIN remote-path (AIA-02)
         // The companion's own OpenCode capability for this attach feeds the
         // diagnostics row. Attach never depends on the reply.
@@ -7779,15 +7834,23 @@ impl Workbench {
             return;
         };
         let target = self.terminal_target;
-        // A silent reattach keeps the pane of the lost attachment, its input
-        // closed, so the last screen stays until the resnapshot replaces it.
-        let kept = if silent { self.terminal.take() } else { None };
+        // A reattach keeps the pane of the lost attachment so the last screen
+        // stays until the resnapshot replaces it; a new session gets a fresh
+        // pane.
+        let keep_terminal = open == crate::remote_session::SessionOpen::Reattach
+            && (!self.is_outside_terminal() || self.modes.is_behind());
+        let kept = if keep_terminal {
+            self.terminal.take()
+        } else {
+            None
+        };
         // The chat has no terminal, except the one that works behind it.
         if !self.is_outside_terminal() || self.modes.is_behind() {
             let mut pane = kept.unwrap_or_else(|| {
                 let (rows, cols) = remote_open_size(open, self.terminal.as_ref());
                 TerminalPane::open_remote(target, rows, cols)
             });
+            pane.pause_input();
             pane.attach_remote_transport(Box::new(client.terminal_transport()));
             self.terminal = Some(pane);
         }
@@ -9418,6 +9481,28 @@ impl Workbench {
                 "ignored {kind}{code} from non-current connection {connection} (current {current})"
             ),
         );
+    }
+
+    /// Copy the supported TUIs' root folders and the folders this session
+    /// allowed read-only into the local explorer, so rendered documents can
+    /// read and follow them too.
+    pub(crate) fn sync_local_read_roots(&mut self) {
+        let revision = self.modes.shared.outside_local_revision();
+        let generation = self
+            .explorer
+            .as_ref()
+            .map_or(u64::MAX, |pane| pane.generation().get());
+        if self.local_read_roots_synced == (revision, generation) {
+            return;
+        }
+        self.local_read_roots_synced = (revision, generation);
+        let mut roots = crate::outside::local_tui_roots();
+        roots.extend(self.modes.shared.allowed_local_outside());
+        if let Some(explorer) = self.explorer.as_mut() {
+            for root in &roots {
+                let _ = explorer.allow_read_root(root);
+            }
+        }
     }
 
     fn switch_root(&mut self, root: PathBuf, generation: RootGeneration, origin: RootSwitchOrigin) {
@@ -11648,6 +11733,43 @@ mod tests {
         assert!(has(false, plain) && !has(false, native));
         assert!(has(true, native) && !has(true, plain));
         assert!(!has(true, crate::theme::BG_TERMINAL));
+    }
+
+    /// The agents tell a title late or never. Until then the tab has the words
+    /// that the conversation began with.
+    #[test]
+    fn a_chat_without_a_title_is_named_by_its_first_message() {
+        use crate::integrations::{ANTIGRAVITY, CLAUDE_CODE, CODEX, GROK, OPENCODE};
+        if crate::isolated_home::isolated(
+            "workbench::tests::a_chat_without_a_title_is_named_by_its_first_message",
+        ) {
+            return;
+        }
+        let (temp, mut bench, _writes) = browser_workbench();
+        let ctx = egui::Context::default();
+        for agent in [CLAUDE_CODE, CODEX, OPENCODE, GROK, ANTIGRAVITY] {
+            bench.terminal_target = TerminalTarget::Tui(agent);
+            let own = agent.descriptor().label;
+            let says = bench.pretend_chat(temp.path(), None, None);
+            assert_eq!(crate::ui::workspace_tab_label(&bench), own);
+            for (id, words) in [("u1", "Fix the parser"), ("u2", "And the lexer")] {
+                says.say(made_chat::Event::Item(made_chat::Item::new(
+                    id,
+                    made_chat::ItemKind::User(made_chat::UserMessage {
+                        text: words.into(),
+                        ..Default::default()
+                    }),
+                    made_chat::ItemState::Done,
+                )));
+            }
+            bench.tick(&ctx);
+            let label = crate::ui::workspace_tab_label(&bench);
+            assert_eq!(label, "Fix the parser", "{own}");
+            says.say(made_chat::Event::Title("Parser fix".into()));
+            bench.tick(&ctx);
+            let label = crate::ui::workspace_tab_label(&bench);
+            assert_eq!(label, "Parser fix", "{own}");
+        }
     }
 
     /// Where the text shape whose job contains `needle` is painted.
@@ -14310,6 +14432,8 @@ mod tests {
             config_failure: None,
             diag: Diagnostics::unavailable("grok running probe"),
             modes: Modes::new(TabModes::default(), TabMode::Terminal),
+            outside_prompts: VecDeque::new(),
+            local_read_roots_synced: (u64::MAX, u64::MAX),
             metrics: Metrics::new(),
             integration: IntegrationState::new(None, cwd),
             follow: None,
@@ -19359,17 +19483,18 @@ mod tests {
                 bench.workbench.process_remote_file();
                 if let Some(frame) = frame {
                     match &frame.operation {
-                        Operation::Preview { path } | Operation::Refresh { path } => bench.reply(
-                            &frame,
-                            Operation::PreviewResult {
-                                path: path.clone(),
-                                kind: PreviewKind::Text,
-                                offset: 0,
-                                data: Chunk::new(original.as_bytes().to_vec()).unwrap(),
-                                done: true,
-                            },
-                        ),
-                        Operation::DocumentOpen { path } => bench.reply(
+                        Operation::Preview { path, .. } | Operation::Refresh { path, .. } => bench
+                            .reply(
+                                &frame,
+                                Operation::PreviewResult {
+                                    path: path.clone(),
+                                    kind: PreviewKind::Text,
+                                    offset: 0,
+                                    data: Chunk::new(original.as_bytes().to_vec()).unwrap(),
+                                    done: true,
+                                },
+                            ),
+                        Operation::DocumentOpen { path, .. } => bench.reply(
                             &frame,
                             Operation::DocumentResult {
                                 path: path.clone(),
@@ -19481,7 +19606,7 @@ mod tests {
                     };
                     let answer = match &frame.operation {
                         Operation::RootValidate { path } => Some(root_result(&frame, path)),
-                        Operation::Preview { path } | Operation::Refresh { path } => {
+                        Operation::Preview { path, .. } | Operation::Refresh { path, .. } => {
                             Some(Operation::PreviewResult {
                                 path: path.clone(),
                                 kind: made_remote::protocol::PreviewKind::Binary,
@@ -19490,7 +19615,7 @@ mod tests {
                                 done: true,
                             })
                         }
-                        Operation::MediaRead { path } => {
+                        Operation::MediaRead { path, .. } => {
                             *media += 1;
                             Some(Operation::MediaResult {
                                 path: path.clone(),
@@ -20118,7 +20243,7 @@ mod tests {
                                 },
                             );
                         }
-                        Operation::Preview { path } => bench.reply(
+                        Operation::Preview { path, .. } => bench.reply(
                             &frame,
                             Operation::PreviewResult {
                                 path: path.clone(),
@@ -20234,7 +20359,7 @@ mod tests {
                 bench.workbench.process_remote_file();
                 if let Some(frame) = frame {
                     match &frame.operation {
-                        Operation::DocumentOpen { path } => bench.reply(
+                        Operation::DocumentOpen { path, .. } => bench.reply(
                             &frame,
                             Operation::DocumentResult {
                                 path: path.clone(),
@@ -20337,7 +20462,7 @@ mod tests {
                 bench.workbench.process_remote_file();
                 if let Some(frame) = frame {
                     match &frame.operation {
-                        Operation::DocumentOpen { path } => bench.reply(
+                        Operation::DocumentOpen { path, .. } => bench.reply(
                             &frame,
                             Operation::DocumentResult {
                                 path: path.clone(),
@@ -20827,7 +20952,7 @@ mod tests {
                 .start_remote_file(remote_path("/home/vscode/notes.txt"));
             pump_until(&mut bench, |bench, frame| {
                 if let Some(frame) = frame {
-                    if let Operation::Preview { path } | Operation::Refresh { path } =
+                    if let Operation::Preview { path, .. } | Operation::Refresh { path, .. } =
                         &frame.operation
                     {
                         bench.reply(
@@ -23077,7 +23202,7 @@ mod tests {
                             self.held_reads.as_mut().unwrap().push(frame.clone());
                             return;
                         }
-                        Operation::Preview { path } | Operation::Refresh { path } => {
+                        Operation::Preview { path, .. } | Operation::Refresh { path, .. } => {
                             let found = text(path, &self.files);
                             Operation::PreviewResult {
                                 path: path.clone(),
@@ -23090,7 +23215,7 @@ mod tests {
                                 done: true,
                             }
                         }
-                        Operation::DocumentOpen { path } => {
+                        Operation::DocumentOpen { path, .. } => {
                             let found = text(path, &self.files);
                             Operation::DocumentResult {
                                 path: path.clone(),
@@ -23313,7 +23438,10 @@ mod tests {
                             .is_some_and(|file| {
                                 file.path() == &at(name)
                                     && loaded
-                                    && (file.is_editing() || !can_edit || file.doc_mode().is_none())
+                                    && (file.is_editing()
+                                        || file.read_only_text()
+                                        || !can_edit
+                                        || file.doc_mode().is_none())
                                     && file.rendered_view().is_none_or(|view| {
                                         file.doc_mode() != Some(DocMode::Rendered)
                                             || (view.document().is_some() && !view.is_parsing())
@@ -24780,7 +24908,7 @@ mod tests {
                         .collect::<Vec<_>>()
                 };
                 let of_a = id_of(
-                    &|operation| matches!(operation, Operation::Preview { path } | Operation::DocumentOpen { path } if path == &at("a.md")),
+                    &|operation| matches!(operation, Operation::Preview { path, .. } | Operation::DocumentOpen { path, .. } if path == &at("a.md")),
                 );
                 assert_eq!(of_a.len(), 2);
                 let watches = id_of(&|operation| matches!(operation, Operation::Watch { .. }));
@@ -25312,6 +25440,86 @@ mod tests {
                     bench.workbench.remote_detail(),
                     Some(SshFailureClass::SessionUnavailable.detail())
                 );
+            }
+
+            /// A gone session stops the silent phase at once and offers the
+            /// explicit fresh-session action without Reconnect replacing it.
+            #[test]
+            fn a_gone_session_offers_a_new_session_only_by_explicit_action() {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::a_gone_session_offers_a_new_session_only_by_explicit_action") {
+                    return;
+                }
+                let (mut bench, _attach) = attached_bench("shell");
+                let t0 = Instant::now();
+                lose(&mut bench);
+                bench.workbench.poll_reconnect(t0);
+                assert_eq!(attempts(&bench), 1);
+                bench.workbench.apply_attempt_error(
+                    AttemptError {
+                        class: SshFailureClass::SessionUnavailable,
+                        detail: SshFailureClass::SessionUnavailable.detail().to_owned(),
+                        fingerprint: None,
+                    },
+                    OpenRetry::Companion,
+                );
+                bench.workbench.poll_reconnect(secs(t0, 0.1));
+                assert!(card(&bench));
+                assert_eq!(attempts(&bench), 1, "no retry after the session is gone");
+                assert_eq!(
+                    bench.workbench.remote_detail(),
+                    Some(SshFailureClass::SessionUnavailable.detail())
+                );
+                assert!(bench.workbench.remote_can_start_new_session());
+                let ctx = egui::Context::default();
+                crate::theme::install(&ctx);
+                let text = ui_text(&workbench_frame(
+                    &ctx,
+                    &mut bench.workbench,
+                    900.0,
+                    Vec::new(),
+                ));
+                assert!(text.contains("Reconnect"), "{text}");
+                assert!(text.contains("Start new session"), "{text}");
+                let before = bench
+                    .workbench
+                    .remote
+                    .as_ref()
+                    .unwrap()
+                    .workspace
+                    .identity()
+                    .clone();
+                assert!(bench.workbench.start_new_remote_session());
+                let remote = bench.workbench.remote.as_ref().unwrap();
+                assert_eq!(remote.session_open, crate::remote_session::SessionOpen::New);
+                assert_ne!(remote.workspace.identity().tab, before.tab);
+                assert_eq!(attempts(&bench), 2);
+                assert!(!bench.workbench.remote_can_start_new_session());
+                // A transient failure of the explicit replacement keeps the
+                // action available instead of losing the user's request.
+                bench.workbench.apply_attempt_error(
+                    AttemptError {
+                        class: SshFailureClass::Timeout,
+                        detail: SshFailureClass::Timeout.detail().to_owned(),
+                        fingerprint: None,
+                    },
+                    OpenRetry::Probe,
+                );
+                assert!(bench.workbench.remote_can_start_new_session());
+                assert!(bench.workbench.start_new_remote_session());
+                assert_eq!(attempts(&bench), 3);
+            }
+
+            /// The lost remote process is never replaced by Reconnect.
+            #[test]
+            fn the_declared_new_session_is_explicit_and_only_from_a_gone_failure() {
+                if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::silent_reconnect::the_declared_new_session_is_explicit_and_only_from_a_gone_failure") {
+                    return;
+                }
+                let (mut bench, _attach) = attached_bench("shell");
+                bench.workbench.fail_remote_transport();
+                assert!(!bench.workbench.remote_can_start_new_session());
+                assert!(!bench.workbench.start_new_remote_session());
+                assert!(bench.workbench.remote.as_ref().unwrap().attached_once);
             }
 
             /// Spec SSH-07 `The budget refills only after 30 s attached`: a loss
