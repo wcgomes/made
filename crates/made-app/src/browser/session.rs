@@ -31,9 +31,14 @@ pub(super) struct Local {
     pub(super) started: Arc<Mutex<Option<Started>>>,
 }
 
-/// The program of a running browser; `None` when the CLI looked for one.
+/// How a running browser started. The CLI starts it again, too, when a command
+/// names another look.
 #[derive(Debug, Clone)]
-pub(super) struct Started(Option<PathBuf>);
+pub(super) struct Started {
+    /// `None` when the CLI looked for one.
+    program: Option<PathBuf>,
+    scheme: Option<SystemTheme>,
+}
 
 /// How a command of the CLI ended.
 pub(super) struct Output {
@@ -55,6 +60,14 @@ impl Launcher {
         match &self.place {
             Place::Local(local) => local.folder.is_alive(),
             Place::Server(browser) => browser.process().is_some(),
+        }
+    }
+
+    /// Whether its commands reach it now.
+    pub(super) fn is_reachable(&self) -> bool {
+        match &self.place {
+            Place::Local(_) => true,
+            Place::Server(browser) => browser.is_connected(),
         }
     }
 
@@ -147,8 +160,22 @@ impl Launcher {
     }
 
     fn env_of(&self, local: &Local) -> Vec<(OsString, OsString)> {
-        let executable = local.executable(self.failed.load(Ordering::Acquire));
-        local.folder.env(self.density, executable.as_deref(), &[])
+        let started = local.started(self.failed.load(Ordering::Acquire));
+        let program = started.program.as_deref();
+        let mut env = local.folder.env(self.density, program, &[]);
+        env.extend(started.scheme.map(|scheme| {
+            let scheme = scheme::word(scheme);
+            ("AGENT_BROWSER_COLOR_SCHEME".into(), scheme.into())
+        }));
+        env
+    }
+
+    /// The look that the browser's pages have until they are told another.
+    /// Chrome's own, where it was given none, is light.
+    pub(super) fn scheme(&self) -> SystemTheme {
+        self.local()
+            .and_then(|local| lock(&local.started).as_ref()?.scheme)
+            .unwrap_or(SystemTheme::Light)
     }
 
     /// The variables that make the CLI use this browser and no other.
@@ -179,14 +206,16 @@ impl Launcher {
 }
 
 impl Local {
-    fn executable(&self, failed: bool) -> Option<PathBuf> {
+    fn started(&self, failed: bool) -> Started {
         let mut started = lock(&self.started);
         if failed || !self.folder.is_alive() {
             *started = None;
         }
         started
-            .get_or_insert_with(|| Started(self.chrome.executable()))
-            .0
+            .get_or_insert_with(|| Started {
+                program: self.chrome.executable(),
+                scheme: scheme::system(),
+            })
             .clone()
     }
 

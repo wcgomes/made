@@ -181,7 +181,7 @@ impl Bench {
         let authority = snapshot.server().id();
         let mut remote = RemoteTab::connecting(snapshot, remote_path(&folder)).unwrap();
         remote.claude = true;
-        let tab = Workbench::start_with(
+        let mut tab = Workbench::start_with(
             PRODUCT,
             None,
             None,
@@ -200,6 +200,8 @@ impl Bench {
                 mode,
             },
         );
+        let modes = tab.modes.shared.clone();
+        tab.share_modes(&modes);
         let mut bench = Self {
             tab,
             ctx: Default::default(),
@@ -973,6 +975,23 @@ fn the_files_of_the_chat_are_those_of_the_server() {
             file.path() == &remote_path(&guide) && !file.is_editing() && file.read_only_text()
         })
     });
+    // A link of the document to a folder without an answer asks too.
+    let link = |tab: &mut Workbench, target: &str| {
+        let target = made_remote::protocol::LinkBytes::new(target.as_bytes()).unwrap();
+        let outside = made_remote::protocol::LinkAnswer::OutsideRoot;
+        tab.apply_remote_link(&remote_path(&guide), &target, outside, None);
+    };
+    link(&mut bench.tab, "../elsewhere/linked.md");
+    let prompt = bench.tab.outside_prompt_view().expect("asks about a link");
+    assert!(prompt.path.ends_with("/elsewhere/linked.md"));
+    bench.tab.answer_outside_prompt(false);
+    link(&mut bench.tab, "nested/escapes.md");
+    assert!(bench.tab.outside_prompt_view().is_none());
+    assert!(bench
+        .tab
+        .notice()
+        .unwrap()
+        .contains("outside the workspace"));
     bench.tab.carry_out(open(second.to_str().unwrap(), None));
     assert!(bench.tab.outside_prompt_view().is_none());
     bench.until("the subfolder file", |tab| {
@@ -1021,6 +1040,100 @@ fn the_files_of_the_chat_are_those_of_the_server() {
             chat.page_failure(Path::new(page)) == Some(why)
         });
     }
+    bench.close();
+}
+
+/// Folders with answers of their own beside each other and below each other, by
+/// name, by a link and for the images of the chat.
+#[test]
+fn links_and_images_of_the_server_follow_the_answers_of_the_user() {
+    if runs_elsewhere("links_and_images_of_the_server_follow_the_answers_of_the_user") {
+        return;
+    }
+    let mut bench = Bench::chatting();
+    bench.until("the folder", |tab| {
+        let workspace = &tab.remote.as_ref().unwrap().workspace;
+        workspace.connection() == crate::remote_workspace::ConnectionState::Connected
+            && workspace.outside_read()
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(temp.path()).unwrap();
+    std::fs::create_dir_all(base.join("n/private")).unwrap();
+    std::fs::create_dir_all(base.join("m")).unwrap();
+    std::fs::write(base.join("secret.md"), "secret\n").unwrap();
+    let mut link = std::process::Command::new("ln");
+    link.arg("-s")
+        .args([base.join("secret.md"), base.join("n/escape.md")]);
+    assert!(link.status().unwrap().success());
+    let [guide, private, other] = ["n/guide.md", "n/private/c.png", "m/other.md"].map(|name| {
+        let file = base.join(name);
+        std::fs::write(&file, "# Text\n").unwrap();
+        file
+    });
+    let open = |bench: &mut Bench, path: &Path| {
+        bench.tab.carry_out(ChatIntent::OpenFile {
+            path: path.to_path_buf(),
+            line: None,
+        });
+    };
+    let shows = |bench: &mut Bench, path: &Path| {
+        let path = remote_path(path);
+        bench.until("the file", |tab| {
+            let file = tab.remote_file.as_ref();
+            file.is_some_and(|file| file.path() == &path && file.read_only_text())
+        });
+    };
+    let follow = |bench: &mut Bench, raw: &str| {
+        bench.tab.pending_notice = None;
+        let link = crate::rendered_view::LinkActivation::Notice(String::new());
+        bench.tab.follow_remote_link(link, Some(raw));
+        bench.until("the answer", |tab| {
+            !tab.remote.as_ref().unwrap().workspace.link_pending()
+        });
+    };
+
+    open(&mut bench, &private);
+    bench.tab.answer_outside_prompt(false);
+    open(&mut bench, &guide);
+    bench.tab.answer_outside_prompt(true);
+    shows(&mut bench, &guide);
+
+    // A refused folder below the allowed one.
+    follow(&mut bench, "private/c.png");
+    assert!(bench.tab.notice().unwrap().contains("declined"));
+    assert!(bench.tab.outside_prompt_view().is_none());
+    shows(&mut bench, &guide);
+    let files = bench.tab.server_files().unwrap();
+    let paths = [guide.clone(), private.clone()];
+    let asks = thread::spawn(move || (files.look(&paths).unwrap(), files.read(&paths[1])));
+    bench.until("the files", |_| asks.is_finished());
+    let (looks, read) = asks.join().unwrap();
+    assert!(matches!(looks[0], FileLook::Here(..)));
+    assert_eq!((looks[1], read), (FileLook::Refused, None));
+
+    // Another folder is asked about once, and then its files open.
+    follow(&mut bench, "../m/other.md");
+    assert!(bench.tab.outside_prompt_view().is_some());
+    bench.tab.answer_outside_prompt(true);
+    shows(&mut bench, &other);
+    open(&mut bench, &guide);
+    shows(&mut bench, &guide);
+    follow(&mut bench, "../m/other.md");
+    assert_eq!(bench.tab.notice(), None);
+    assert!(bench.tab.outside_prompt_view().is_none());
+    shows(&mut bench, &other);
+
+    // A symlink out of an allowed folder is no question.
+    open(&mut bench, &guide);
+    shows(&mut bench, &guide);
+    follow(&mut bench, "escape.md");
+    assert!(bench
+        .tab
+        .notice()
+        .unwrap()
+        .contains("outside the workspace"));
+    assert!(bench.tab.outside_prompt_view().is_none());
+    shows(&mut bench, &guide);
     bench.close();
 }
 

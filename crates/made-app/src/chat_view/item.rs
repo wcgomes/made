@@ -1023,8 +1023,9 @@ impl Body {
         }
     }
 
-    /// The control that copies an answer stands below the last one before the
-    /// user speaks again. The others have it while they are pointed at.
+    /// The last answer before the user speaks again has a line of its own for
+    /// the control that copies it and for its time. Both show while the answer
+    /// is pointed at, and the line is kept so that nothing moves then.
     fn set_copy(&mut self, item: &Item, last: bool) {
         let wanted = last && is_answer(item);
         let is_copy = |part: &Part| matches!(part.content, Content::CopyAnswer);
@@ -2896,13 +2897,13 @@ fn paint_when(ui: &Ui, words: &str, place: Rect, own_line: bool) {
 }
 
 /// The control that copies `text`, all of the answer in `whole` as the agent
-/// wrote it. One that does not `stay` shows while the answer is pointed at.
+/// wrote it. It shows while the answer is pointed at or the keyboard is on it.
 fn paint_copy_answer(
     ui: &Ui,
     text: &str,
     whole: Rect,
     place: Rect,
-    stays: bool,
+    own_line: bool,
     id: Id,
     cx: &mut Cx<'_>,
 ) {
@@ -2914,11 +2915,11 @@ fn paint_copy_answer(
         ui.ctx().request_repaint_after(Duration::from_millis(1250));
     }
     let lit = response.hovered() || focused;
-    if !stays && !lit && !ui.rect_contains_pointer(whole) {
+    if !lit && !ui.rect_contains_pointer(whole) {
         return;
     }
     let radius = CornerRadius::same(7);
-    if lit || !stays {
+    if lit || !own_line {
         ui.painter().rect_filled(place, radius, kit::SOFT);
     }
     let copied = ui.ctx().data(|data| data.get_temp::<f64>(id));

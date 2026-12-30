@@ -17,6 +17,7 @@ pub(super) enum Task {
     Forward,
     Reload,
     Viewport(u32, u32),
+    Scheme(SystemTheme),
     CopySelection,
     /// Copy, then delete what was copied.
     CutSelection,
@@ -55,6 +56,7 @@ impl Task {
                     density.to_string(),
                 ]
             }
+            Self::Scheme(scheme) => &["set", "media", scheme::word(*scheme)],
             Self::Elements(_) => &["eval", feedback::ELEMENTS_SCRIPT, "--json"],
             Self::NewTab => &["tab", "new"],
             Self::Locate | Self::CheckStart => &["get", "url"],
@@ -140,6 +142,9 @@ impl TaskRunner {
                 if !task.is_navigation() && !self.launcher.is_alive() {
                     // Any command would start a browser that just closed.
                     lock(&self.shared.page).dialog = None;
+                    if let Task::Scheme(look) = task {
+                        self.settle_scheme(look, false);
+                    }
                     continue;
                 }
                 if task == Task::EndFailed {
@@ -166,9 +171,22 @@ impl TaskRunner {
                 if let (Task::Viewport(width, height), Ok(_)) = (&task, &result) {
                     lock(&self.shared.sizing).settle((*width, *height));
                 }
+                if let Task::Scheme(look) = task {
+                    self.settle_scheme(look, result.is_ok());
+                }
                 self.finish(&task, result);
             }
         }
+    }
+
+    fn settle_scheme(&self, look: SystemTheme, done: bool) {
+        let shown = {
+            let page = lock(&self.shared.page);
+            let shown = page.tabs.iter().find(|tab| tab.active);
+            shown.map(|tab| tab.id.clone())
+        };
+        let mut scheme = lock(&self.shared.scheme);
+        scheme.settle(look, done, shown.as_deref(), Instant::now());
     }
 
     pub(super) fn run_task(&self, task: &Task) -> Result<String, String> {
@@ -289,6 +307,8 @@ impl TaskRunner {
                     self.launcher.failed.store(false, Ordering::Release);
                 }
             }
+            // A question that nobody reported may be what kept it.
+            Task::Scheme(_) if result.is_err() => self.look_for_dialog(),
             Task::AnswerDialog(_) | Task::DismissDialog => {
                 lock(&self.shared.page).dialog = None;
                 // One dialog may follow another.

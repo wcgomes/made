@@ -87,7 +87,7 @@ The primary-screen terminal card paints `BG_TERMINAL_GLASS` (160/255) as its sol
 
 The card of a chat is darker than the Explorer by the user's choice, in the neutral tone of the terminal: green and blue tones muddied the colors behind the window, and below about 40% the hint in the message field falls under 4.5:1 over a light desktop (computed over an assumed material, not measured).
 
-The colors of text in a chat answer are few by the user's choice of 2026-12-29, among pictures of the real app: soft blue headings and soft cyan inline code. Inline code in mint read as links; coral read as errors; amber bold text was heavy and means a warning elsewhere; mint list marks were tried and refused. Contract: CV-04 in [`specs/chat-view.md`](../../specs/chat-view.md).
+The colors of text in a chat answer are few by the user's choice of 2026-12-29, among pictures of the real app: soft cyan inline code, and since 2026-12-30 nothing else (the soft blue headings chosen with it did not please in use). Inline code in mint read as links; coral read as errors; amber bold text was heavy and means a warning elsewhere; mint list marks were tried and refused. Contract: CV-04 in [`specs/chat-view.md`](../../specs/chat-view.md).
 
 Never stack the same translucent glass fill twice. On the primary screen the terminal card owns the only glass layer in the terminal surface: the body adds no second translucent fill, and there is no session strip. A card+body double composite raises effective alpha from 160/255 to ~219/255 and creates a visible seam; overlays must be opaque or absent. In alternate-screen TUI mode (`ALT_SCREEN`, used by OpenCode/vim/less) the terminal card, body, and chrome switch to opaque `BG_TERMINAL` 255/255.
 

@@ -19,8 +19,8 @@ use super::{
 };
 use crate::{
     Branching, ChatError, CommandKind, Connection, EscapeTwice, Event, Function, ImageLimits, Open,
-    OwnCommand, OwnFunctions, Question, QuestionOption, Server, ServerId, ServerState, Text,
-    ToolUse, Waker, Written,
+    OwnCommand, OwnFunctions, PlanStep, Question, QuestionOption, Server, ServerId, ServerState,
+    StepState, Text, ToolUse, Waker, Written,
 };
 
 /// The oldest version whose messages the connection was made for.
@@ -102,6 +102,11 @@ impl Agent for Antigravity {
         ("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
     }
 
+    /// Before it, the command and the agent contend for the same write locks.
+    fn usage_needed(&self) -> &'static str {
+        "1.6.5"
+    }
+
     fn usage_model(&self, model: &str) -> bool {
         let model = model.to_ascii_lowercase();
         model.starts_with("gemini-") || model.starts_with("claude-") || model.starts_with("gpt-oss")
@@ -168,6 +173,7 @@ impl Agent for Antigravity {
                 (ToolUse::Delegate(role.into()), &[])
             }
             "ask_question" => return Role::Question(questions(input)),
+            "update_steps" => return Role::Steps(steps(input)),
             _ => return calls::role(call, name),
         };
         Role::Tool {
@@ -327,6 +333,20 @@ fn servers(text: &str) -> Option<Vec<Server>> {
         Some(Server::new(row[0].as_str(), state))
     };
     rows.map(server).collect()
+}
+
+/// The list of tasks of a call.
+fn steps(input: &Value) -> Vec<PlanStep> {
+    let step = |step: &Value| PlanStep {
+        text: string(step, "title").unwrap_or_default().into(),
+        state: match string(step, "status") {
+            Some("in_progress") => StepState::Running,
+            Some("done" | "completed") => StepState::Done,
+            Some("cancelled" | "skipped") => StepState::Dropped,
+            _ => StepState::Open,
+        },
+    };
+    list(input, "steps").iter().map(step).collect()
 }
 
 /// The questions of a call. A form with fields follows, except in the history.

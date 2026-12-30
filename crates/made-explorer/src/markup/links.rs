@@ -357,31 +357,10 @@ pub enum Resolution {
 /// [`PathGuard::resolve_existing`] then rejects symlink escapes.
 #[must_use]
 pub fn resolve_file(guard: &PathGuard, document: &Path, target: &FileRef) -> Resolution {
-    let mut candidate = match target.base {
-        PathBase::Root => guard.root().to_path_buf(),
-        PathBase::Document => {
-            let document = if document.is_absolute() {
-                document.to_path_buf()
-            } else {
-                guard.root().join(document)
-            };
-            let Some(folder) = document.parent() else {
-                return Resolution::OutsideRoot;
-            };
-            match guard.resolve_read_existing(folder) {
-                Ok(folder) => folder.path,
-                Err(error) => return map_error(&error),
-            }
-        }
+    let candidate = match named_path(guard, document, target) {
+        Ok(candidate) => candidate,
+        Err(resolution) => return resolution,
     };
-    for _ in 0..target.up {
-        if !candidate.pop() {
-            return Resolution::OutsideRoot;
-        }
-    }
-    for segment in target.path.split('/').filter(|s| !s.is_empty()) {
-        candidate.push(segment);
-    }
     if !guard.contains_read(&candidate) {
         return Resolution::OutsideRoot;
     }
@@ -393,6 +372,49 @@ pub fn resolve_file(guard: &PathGuard, document: &Path, target: &FileRef) -> Res
         },
         Err(error) => map_error(&error),
     }
+}
+
+/// The canonical path of the regular file that a target answered with
+/// [`Resolution::OutsideRoot`] names, for the question whether to open it.
+/// Nothing of the file is read.
+#[must_use]
+pub fn outside_file(guard: &PathGuard, document: &Path, target: &FileRef) -> Option<PathBuf> {
+    let candidate = named_path(guard, document, target).ok()?;
+    let canonical = fs::canonicalize(candidate).ok()?;
+    fs::metadata(&canonical)
+        .ok()?
+        .is_file()
+        .then_some(canonical)
+}
+
+/// Where a relative target of `document` points, before it is looked up.
+fn named_path(guard: &PathGuard, document: &Path, target: &FileRef) -> Result<PathBuf, Resolution> {
+    let mut candidate = match target.base {
+        PathBase::Root => guard.root().to_path_buf(),
+        PathBase::Document => {
+            let document = if document.is_absolute() {
+                document.to_path_buf()
+            } else {
+                guard.root().join(document)
+            };
+            let Some(folder) = document.parent() else {
+                return Err(Resolution::OutsideRoot);
+            };
+            match guard.resolve_read_existing(folder) {
+                Ok(folder) => folder.path,
+                Err(error) => return Err(map_error(&error)),
+            }
+        }
+    };
+    for _ in 0..target.up {
+        if !candidate.pop() {
+            return Err(Resolution::OutsideRoot);
+        }
+    }
+    for segment in target.path.split('/').filter(|s| !s.is_empty()) {
+        candidate.push(segment);
+    }
+    Ok(candidate)
 }
 
 fn map_error(error: &PathError) -> Resolution {

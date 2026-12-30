@@ -1633,41 +1633,47 @@ fn typing_during_the_save_of_save_all_says_why_the_application_stays_open() {
     if !bash_available() {
         return;
     }
-    let temp = tempfile::tempdir().unwrap();
-    let a = workspace(temp.path(), "a", &[("big.txt", b"alpha\n")]);
-    let mut app = AppHarness::empty(1280.0, 800.0);
-    let id = workspace_with_unsaved_edits(&mut app, &a, "one");
-    app.request_window_close();
-    app.settle();
-    app.click(quit_prompt_action_id("save-all"));
-    assert!(
-        app.explorer(id).save_in_flight(),
-        "the save is still being written"
-    );
+    for _ in 0..20 {
+        let temp = tempfile::tempdir().unwrap();
+        let a = workspace(temp.path(), "a", &[("big.txt", b"alpha\n")]);
+        let mut app = AppHarness::empty(1280.0, 800.0);
+        let id = workspace_with_unsaved_edits(&mut app, &a, "one");
+        app.request_window_close();
+        app.settle();
+        app.click(quit_prompt_action_id("save-all"));
+        let saving = app.explorer(id).save_in_flight();
 
-    // The document gets text while it is: the prompt keeps the keyboard, but
-    // nothing else may be assumed about where an edit comes from.
-    let editor = app.explorer(id).editor_id();
-    app.ctx.memory_mut(|memory| memory.request_focus(editor));
-    app.type_text("!");
-    assert_eq!(app.explorer(id).editor_text(), Some("alpha\none!"));
-    app.pump_until(|app| !app.explorer(id).save_in_flight());
-    app.settle();
+        // The document gets text while it is: the prompt keeps the keyboard, but
+        // nothing else may be assumed about where an edit comes from.
+        let editor = app.explorer(id).editor_id();
+        app.ctx.memory_mut(|memory| memory.request_focus(editor));
+        app.type_text("!");
+        if !saving || app.explorer(id).editor_text() != Some("alpha\none!") {
+            // The save ended before the text was typed: nothing was unsaved.
+            app.settle();
+            assert!(app.window_closed(), "a finished save closes the window");
+            continue;
+        }
+        app.pump_until(|app| !app.explorer(id).save_in_flight());
+        app.settle();
 
-    assert!(
-        !app.window_closed(),
-        "the edit made during the save is unsaved"
-    );
-    assert!(app.explorer(id).has_unsaved_edits());
-    assert!(
-        app.model.quit_prompt_open() && !app.model.quit_is_saving(),
-        "the prompt is back"
-    );
-    let note = app
-        .model
-        .quit_note()
-        .expect("the prompt says what happened");
-    assert!(note.contains("big.txt"), "{note:?}");
-    let text = output_text(&app.settle());
-    assert!(text.contains("while it was being saved"), "{text:?}");
+        assert!(
+            !app.window_closed(),
+            "the edit made during the save is unsaved"
+        );
+        assert!(app.explorer(id).has_unsaved_edits());
+        assert!(
+            app.model.quit_prompt_open() && !app.model.quit_is_saving(),
+            "the prompt is back"
+        );
+        let note = app
+            .model
+            .quit_note()
+            .expect("the prompt says what happened");
+        assert!(note.contains("big.txt"), "{note:?}");
+        let text = output_text(&app.settle());
+        assert!(text.contains("while it was being saved"), "{text:?}");
+        return;
+    }
+    panic!("every save ended before the text was typed");
 }

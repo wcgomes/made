@@ -297,3 +297,112 @@ fn what_happens_now_has_the_time_and_a_history_only_its_own() {
     let times: Vec<_> = chat.items(None).iter().map(|item| item.at).collect();
     assert_eq!(times, [None, at(3), at(20), at(30)]);
 }
+
+fn steps(id: &str, texts: &[&str]) -> Item {
+    let step = |text: &&str| PlanStep {
+        text: (*text).into(),
+        state: StepState::Open,
+    };
+    let plan = Plan {
+        text: Text::default(),
+        steps: texts.iter().map(step).collect(),
+    };
+    Item::new(id, ItemKind::Plan(plan), ItemState::Done)
+}
+
+fn steps_of(chat: &Conversation, id: &str) -> usize {
+    match &chat.item(&id.into()).unwrap().kind {
+        ItemKind::Plan(plan) => plan.steps.len(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Some agents tell the whole list again with every change.
+#[test]
+fn an_answer_has_one_task_list_which_later_ones_renew() {
+    let user = |id: &str| {
+        let message = UserMessage {
+            text: "Go".into(),
+            ..UserMessage::default()
+        };
+        Item::new(id, ItemKind::User(message), ItemState::Done)
+    };
+    let told = || {
+        vec![
+            user("u1"),
+            steps("p1", &["a"]),
+            answer("x", "x", ItemState::Done),
+            steps("p2", &["a", "b"]),
+            user("u2"),
+            steps("p3", &["c"]),
+        ]
+    };
+    let mut live = Conversation::new();
+    for item in told() {
+        live.apply(Event::Item(item));
+    }
+    let change = live.apply(Event::Item(steps("p4", &["c", "d", "e"])));
+    assert_eq!(what(&change), [("p3", What::Replaced)]);
+    assert_eq!(ids(&live, None), ["u1", "p1", "x", "u2", "p3"]);
+    assert_eq!((steps_of(&live, "p1"), steps_of(&live, "p3")), (2, 3));
+
+    let mut stored = Conversation::new();
+    stored.apply(Event::History {
+        parent: None,
+        items: vec![user("u3")],
+        more: true,
+    });
+    stored.load_older(None);
+    stored.apply(Event::Older {
+        parent: None,
+        items: told(),
+        more: false,
+    });
+    assert_eq!(ids(&stored, None), ["u1", "p1", "x", "u2", "p3", "u3"]);
+    assert_eq!(steps_of(&stored, "p1"), 2);
+}
+
+#[test]
+fn an_answer_that_two_pages_share_has_its_newest_task_list() {
+    let mut chat = Conversation::new();
+    chat.apply(Event::History {
+        parent: None,
+        items: vec![answer("y", "y", ItemState::Done), steps("p2", &["a", "b"])],
+        more: true,
+    });
+    for (items, more) in [
+        (
+            vec![steps("p1", &["a"]), answer("x", "x", ItemState::Done)],
+            true,
+        ),
+        (vec![steps("p0", &["z"])], false),
+    ] {
+        chat.load_older(None);
+        chat.apply(Event::Older {
+            parent: None,
+            items,
+            more,
+        });
+    }
+    assert_eq!(ids(&chat, None), ["x", "y", "p2"]);
+    assert_eq!(steps_of(&chat, "p2"), 2);
+}
+
+#[test]
+fn a_task_list_goes_on_after_its_end_and_a_failed_call_leaves_it() {
+    let mut chat = Conversation::new();
+    chat.apply(Event::Item(steps("p1", &["a"])));
+    let mut next = steps("p2", &["a", "b"]);
+    next.state = ItemState::Running;
+    chat.apply(Event::Item(next));
+    assert_eq!(ids(&chat, None), ["p1"]);
+    assert_eq!(steps_of(&chat, "p1"), 2);
+    assert_eq!(chat.items(None)[0].state, ItemState::Running);
+    chat.apply(Event::Item(Item::new(
+        "p2",
+        ItemKind::Tool(Box::new(Tool::new(ToolUse::Other("todos".into())))),
+        ItemState::Failed,
+    )));
+    assert_eq!(ids(&chat, None), ["p1", "p2"]);
+    assert_eq!(steps_of(&chat, "p1"), 2);
+}

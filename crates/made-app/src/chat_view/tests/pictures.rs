@@ -83,6 +83,53 @@ pub(super) fn context(split: bool) -> Event {
     }))
 }
 
+/// The quota of a plan, or one that is used up and goes on with credits.
+fn quota(paid: bool) -> Event {
+    let now = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    let window = |id: &str, label: &str, minutes, left, after: u64| made_chat::UsageWindow {
+        id: id.into(),
+        label: label.into(),
+        duration_minutes: minutes,
+        resets_at: Some(now + after),
+        remaining_percent: Some(left),
+    };
+    let short = if paid { 0.0 } else { 100.0 };
+    let mut windows = vec![
+        window("short", "5 hours", Some(300), short, 15_000),
+        window(
+            "week",
+            "Weekly",
+            Some(10_080),
+            if paid { 14.0 } else { 62.0 },
+            450_000,
+        ),
+    ];
+    windows.push(if paid {
+        let name = "claude-opus-with-a-long-name \u{b7} Weekly";
+        window("model", name, Some(10_080), 3.0, 450_000)
+    } else {
+        window("month", "Monthly", None, 45.0, 1_990_000)
+    });
+    Event::ProviderUsage(Some(made_chat::ProviderUsage {
+        provider: if paid { "Anthropic" } else { "OpenCode Go" }.into(),
+        plan: paid.then(|| "Max".into()),
+        windows,
+        balance: paid.then(|| made_chat::UsageBalance {
+            amount: "12.50".into(),
+            unit: "USD".into(),
+            kind: made_chat::UsageBilling::ExtraCredits,
+        }),
+        billing: paid.then_some(made_chat::UsageBilling::ExtraCredits),
+        fallback_enabled: paid.then_some(true),
+        triggered_windows: if paid {
+            vec!["short".into()]
+        } else {
+            Vec::new()
+        },
+        stale: false,
+    }))
+}
+
 pub(super) fn commands() -> Event {
     let command = |id: &str, name: &str, details: &str, aliases: &[&str]| made_chat::Command {
         id: id.into(),
@@ -875,6 +922,10 @@ fn scene(name: &str, bench: &mut Bench) {
             bench.enter();
             bench.write("/re");
         }
+        "known command" => {
+            bench.enter();
+            bench.write("/review the parser and @src/main.rs");
+        }
         "attached" => {
             bench.view.attach_image(picture(300, 200));
             bench.view.attach_image(picture(120, 300));
@@ -901,6 +952,13 @@ fn scene(name: &str, bench: &mut Bench) {
             let chip = bench.at("Image #2").center();
             bench.frame(vec![egui::Event::PointerMoved(chip)]);
             bench.frames(2);
+        }
+        "usage" | "usage-paid" => {
+            bench.wait(1.0);
+            bench.say(context(false));
+            bench.say(quota(name == "usage-paid"));
+            bench.frames(2);
+            bench.press("Provider usage");
         }
         "context" | "context-plain" => {
             bench.wait(1.0);
@@ -1207,7 +1265,7 @@ fn many_tasks() -> Vec<Task> {
     tasks.collect()
 }
 
-const SCENES: [&str; 91] = [
+const SCENES: [&str; 94] = [
     "block-live",
     "block-done",
     "block-open",
@@ -1231,6 +1289,8 @@ const SCENES: [&str; 91] = [
     "failed",
     "references",
     "context",
+    "usage",
+    "usage-paid",
     "context-plain",
     "when-panel",
     "back-commands",
@@ -1291,6 +1351,7 @@ const SCENES: [&str; 91] = [
     "tasks",
     "subagent",
     "commands",
+    "known command",
     "attached",
     "options",
     "confirm",

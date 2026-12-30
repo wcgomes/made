@@ -2596,7 +2596,7 @@ fn a_service_is_started_when_none_runs() {
     let script = |version: &str| {
         let text = format!(
             "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'opencode v{version}'; exit; fi\n\
-             echo \"$*\" >> '{0}/started'\nmv '{1}' '{2}'\nsleep 2\ntouch '{0}/outlived'\n",
+             echo \"$* $OPENCODE_FLAGS\" >> '{0}/started'\nmv '{1}' '{2}'\nsleep 2\ntouch '{0}/outlived'\n",
             state.path().display(),
             ready.display(),
             file.display(),
@@ -2614,7 +2614,7 @@ fn a_service_is_started_when_none_runs() {
         .unwrap()
         .close(Duration::from_secs(5));
     let started = std::fs::read_to_string(folder.join("started")).unwrap();
-    assert_eq!(started, "serve --service\n");
+    assert_eq!(started, "serve --service todo\n");
     let until = std::time::Instant::now() + Duration::from_secs(10);
     while !folder.join("outlived").exists() {
         assert!(std::time::Instant::now() < until, "it was stopped");
@@ -2831,4 +2831,148 @@ fn go_quota_uses_the_effective_model_and_disappears_on_provider_change() {
     user.until("old quota cleared", |user| {
         user.conversation.provider_usage().is_none()
     });
+}
+
+const LIMITS: &str = "/api/experimental/usage/limits";
+
+/// A service whose Go is paid by an account, in the workspace `org_1`.
+fn with_an_account_of_go() -> Server {
+    let server = Server::new();
+    let mut state = server.state();
+    let mut go = model("go-model", &[]);
+    go["providerID"] = "opencode-go".into();
+    state.models.insert(0, go);
+    state.providers.push(json!({
+        "id": "opencode-go",
+        "name": "OpenCode Go",
+        "integrationID": "opencode",
+        "settings": {"baseURL": "https://opencode.ai/inference/go/openai/v1"},
+        "headers": {"x-opencode-org-id": "org_1"}
+    }));
+    drop(state);
+    server
+}
+
+fn tell_limits(server: &Server, workspace: &str, rolling: u8) {
+    let window = |percent: u8| json!({"percent": percent, "resetsAt": 1_798_621_259_000_u64});
+    let go = json!({"rolling": window(rolling), "weekly": window(8), "monthly": window(5)});
+    let answer = json!({"data": {"workspace": {"id": workspace}, "go": go, "budgets": []}});
+    let mut state = server.state();
+    state.answers.insert(format!("GET {LIMITS}"), (200, answer));
+}
+
+fn rolling_left(user: &User) -> Option<f64> {
+    user.conversation.provider_usage()?.windows[0].remaining_percent
+}
+
+/// The service tells these itself, also one that Made did not start.
+#[test]
+fn go_quota_of_an_account_needs_no_plugin() {
+    let server = with_an_account_of_go();
+    tell_limits(&server, "org_1", 0);
+    let mut user = fresh(&server);
+    user.until("Go quota", |user| {
+        user.conversation.provider_usage().is_some()
+    });
+    let usage = user.conversation.provider_usage().unwrap();
+    let left = usage.windows.iter().map(|window| window.remaining_percent);
+    assert!(left.eq([Some(100.0), Some(92.0), Some(95.0)]));
+
+    // Another workspace pays from now on.
+    server.state().providers.last_mut().unwrap()["headers"]["x-opencode-org-id"] = "org_2".into();
+    tell_limits(&server, "org_2", 30);
+    server.says_of(FOLDER, "provider.updated", json!({}));
+    user.until("old workspace cleared", |user| rolling_left(user).is_none());
+    user.until("quota of the new workspace", |user| {
+        rolling_left(user) == Some(70.0)
+    });
+
+    let changed = user
+        .conversation
+        .set_option(OptionKind::Model, &"acme/small".into())
+        .unwrap();
+    user.act(changed);
+    user.until("old quota cleared", |user| {
+        user.conversation.provider_usage().is_none()
+    });
+}
+
+#[test]
+fn a_late_go_quota_is_not_told_of_the_next_model() {
+    let server = with_an_account_of_go();
+    tell_limits(&server, "org_1", 10);
+    server.state().held.push(format!("GET {LIMITS}"));
+    let mut user = fresh(&server);
+    server.wait_for("GET", LIMITS);
+    let choose = |user: &mut User, model: &str| {
+        let changed = user
+            .conversation
+            .set_option(OptionKind::Model, &model.into())
+            .unwrap();
+        user.act(changed);
+    };
+    choose(&mut user, "acme/small");
+    server.state().held.clear();
+    std::thread::sleep(Duration::from_millis(300));
+    tell_limits(&server, "org_1", 40);
+    choose(&mut user, "opencode-go/go-model");
+    user.until("Go quota", |user| rolling_left(user).is_some());
+    assert_eq!(rolling_left(&user), Some(60.0));
+    let told = user.count(|event| matches!(event, Event::ProviderUsage(Some(_))));
+    assert_eq!(told, 1, "not the late one");
+}
+
+#[test]
+fn a_service_without_the_limits_shows_no_go_quota() {
+    let server = with_an_account_of_go();
+    let mut user = fresh(&server);
+    // It asks again only once it has the first answer.
+    wait_for_more(&server, "GET", LIMITS, 1);
+    user.until_idle();
+    assert!(user.conversation.provider_usage().is_none());
+}
+
+#[test]
+fn a_task_list_shows_as_steps_and_later_ones_renew_it() {
+    let server = Server::new();
+    let mut user = fresh(&server);
+    server.says("session.step.started", step("m2"));
+    for (call, state) in [("c1", "in_progress"), ("c2", "completed")] {
+        let todos = json!([
+            { "content": "red", "status": state, "priority": "high" },
+            { "content": "blue", "status": "cancelled", "priority": "low" },
+        ]);
+        let started = tool("m2", call, json!({ "name": "todowrite" }));
+        server.says("session.tool.input.started", started);
+        let input = tool("m2", call, json!({ "input": { "todos": todos } }));
+        server.says("session.tool.called", input);
+        let content = json!([{ "type": "text", "text": "[]" }]);
+        let done = tool("m2", call, json!({ "content": content, "metadata": {} }));
+        server.says("session.tool.success", done);
+    }
+    let steps = |user: &User| -> Vec<Vec<StepState>> {
+        let items = user.conversation.items(None).iter();
+        let plans = items.map(|item| match &item.kind {
+            ItemKind::Plan(plan) => plan.steps.iter().map(|step| step.state).collect(),
+            other => panic!("{other:?}"),
+        });
+        plans.collect()
+    };
+    user.until("the list", |user| {
+        steps(user) == [[StepState::Done, StepState::Dropped]]
+    });
+
+    let todos = json!([{ "content": "green", "status": "pending" }]);
+    let input = tool("m2", "c3", json!({ "name": "todowrite" }));
+    server.says("session.tool.input.started", input);
+    let input = tool("m2", "c3", json!({ "input": { "todos": todos } }));
+    server.says("session.tool.called", input);
+    let error = json!({ "error": { "type": "unknown", "message": "No" } });
+    server.says("session.tool.failed", tool("m2", "c3", error));
+    user.until("the failure", |user| {
+        user.conversation.items(None).len() == 2
+    });
+    let items = user.conversation.items(None);
+    assert_eq!(items[1].state, ItemState::Failed);
+    assert!(matches!(&items[0].kind, ItemKind::Plan(plan) if plan.steps.len() == 2));
 }

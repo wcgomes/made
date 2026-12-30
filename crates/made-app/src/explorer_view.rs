@@ -24,7 +24,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -35,7 +35,7 @@ use eframe::egui::{
 };
 use made_explorer::document::{Document, PreparedSave};
 use made_explorer::highlight::Highlighter;
-use made_explorer::markup::links::Resolution;
+use made_explorer::markup::links::{outside_file, resolve_file, Resolution};
 use made_explorer::media::{self, MediaKind, MediaLoader};
 use made_explorer::paths::{PathError, PathGuard};
 use made_explorer::preview::{Preview, PreviewKind, PreviewLoader};
@@ -65,10 +65,13 @@ use crate::git_sync::SyncTabState;
 use crate::git_sync_view::{self, SyncCardView, SyncIds, SyncRequest, SyncUi};
 use crate::media_view::{MediaView, SvgMode};
 use crate::offload::Offloaded;
-use crate::rendered_images::{root_reader, DocumentImages, ImageService};
+use crate::rendered_images::{
+    root_reader, DocumentImages, ImageFailure, ImageService, LocalReader,
+};
 use crate::rendered_view::pool::Pool;
 use crate::rendered_view::{DocMode, LinkActivation, MarkupKind, RenderedParams, RenderedView};
 use crate::sanitize::sanitize_display;
+use crate::tab_mode::TabModes;
 use crate::theme;
 use crate::unsaved::{Choice, Effect, Intent, Notice, NoticeAction, SaveOutcome, UnsavedEdits};
 use crate::wake::AppWake;
@@ -896,7 +899,7 @@ struct LinkLookup {
     /// The file view the link is in.
     serial: u64,
     fragment: Option<String>,
-    result: Receiver<Resolution>,
+    result: Receiver<(Resolution, Option<PathBuf>)>,
 }
 
 /// The rendered face of the open Markdown or HTML file, local or of a server.
@@ -1050,6 +1053,23 @@ impl std::fmt::Debug for RetainedFileView {
             .field("dirty", &self.file.is_dirty())
             .finish_non_exhaustive()
     }
+}
+
+/// Reads the images of `document`: those inside the root of `guard`, and those
+/// of folders allowed read-only that the user did not decline.
+fn image_reader(guard: PathGuard, document: PathBuf, answers: Arc<Mutex<TabModes>>) -> LocalReader {
+    let read = root_reader(guard.clone(), document.clone());
+    Arc::new(move |target| {
+        if let Resolution::File(path) = resolve_file(&guard, &document, target) {
+            let known = answers.lock().unwrap_or_else(PoisonError::into_inner);
+            let answers = known.clone();
+            drop(known);
+            if !guard.contains(&path) && crate::outside::declined_local(&answers, &path) {
+                return Err(ImageFailure::OutsideRoot);
+            }
+        }
+        read(target)
+    })
 }
 
 /// Whether deleting `path` (the file or a folder above it) would throw away the
@@ -1406,6 +1426,8 @@ pub struct ExplorerPane {
     native_backdrop_applied: bool,
     source_control_open: bool,
     source_control_opened: bool,
+    /// The git view returns once this root is known to be a git worktree.
+    source_control_pending: bool,
     fs_activity: bool,
     git_header: GitHeader,
     git_status: Option<GitStatusSnapshot>,
@@ -1426,6 +1448,10 @@ pub struct ExplorerPane {
     link_notice: Option<String>,
     /// A heading to scroll to once the file a link opened is shown.
     pending_anchor: Option<(PathBuf, String)>,
+    outside_link: Option<(PathBuf, Option<String>)>,
+    /// What the user answered about folders outside the root. Those who read
+    /// the images of a document look here every time.
+    outside_answers: Arc<Mutex<TabModes>>,
     /// The line to show of the file that is being opened.
     pending_line: Option<(PathBuf, usize)>,
     /// A relative link being resolved on a worker.
@@ -1544,6 +1570,7 @@ impl ExplorerPane {
             native_backdrop_applied: false,
             source_control_open: false,
             source_control_opened: false,
+            source_control_pending: false,
             fs_activity: false,
             git_header: GitHeader::default(),
             git_status: None,
@@ -1557,6 +1584,8 @@ impl ExplorerPane {
             modal_card: false,
             link_notice: None,
             pending_anchor: None,
+            outside_link: None,
+            outside_answers: Arc::default(),
             pending_line: None,
             link_lookup: None,
             link_pool: Arc::new(Pool::new("made-link-lookup", 1)),
@@ -2298,6 +2327,20 @@ impl ExplorerPane {
         self.pending_line = Some((path, line));
     }
 
+    /// Open `path` and scroll its rendered face to the heading `anchor`.
+    pub(crate) fn open_preview_at_anchor(&mut self, path: PathBuf, anchor: String) {
+        self.open_preview(path.clone());
+        self.pending_anchor = Some((path, anchor));
+    }
+
+    /// Follow what the user answers about folders outside.
+    pub(crate) fn set_outside_answers(&mut self, answers: &TabModes) {
+        *self
+            .outside_answers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = answers.clone();
+    }
+
     /// Grant `root` read-only for previews of this pane and its open file.
     pub(crate) fn allow_read_root(&mut self, root: &Path) -> bool {
         self.tree
@@ -2617,7 +2660,11 @@ impl ExplorerPane {
                 let mut view = RenderedView::new(kind);
                 view.set_images(DocumentImages::new(
                     ImageService::shared(),
-                    root_reader(session.owner.clone(), session.unsaved.path().to_path_buf()),
+                    image_reader(
+                        session.owner.clone(),
+                        session.unsaved.path().to_path_buf(),
+                        Arc::clone(&self.outside_answers),
+                    ),
                 ));
                 session.markup = Some(MarkupSession {
                     view,
@@ -2938,9 +2985,11 @@ impl ExplorerPane {
             media.retarget(canonical.clone());
         }
         if let Some(markup) = file.markup.as_mut() {
-            markup
-                .view
-                .set_image_reader(root_reader(file.owner.clone(), canonical.clone()));
+            markup.view.set_image_reader(image_reader(
+                file.owner.clone(),
+                canonical.clone(),
+                Arc::clone(&self.outside_answers),
+            ));
         }
         self.preview.path = Some(canonical);
         true
@@ -3132,10 +3181,12 @@ impl ExplorerPane {
                 let (sender, result) = mpsc::sync_channel(1);
                 let wake = self.wake.clone();
                 let started = Pool::submit(&self.link_pool, 0, move || {
-                    let resolution =
-                        made_explorer::markup::links::resolve_file(&guard, &document, &target);
+                    let resolution = resolve_file(&guard, &document, &target);
+                    let outside = (resolution == Resolution::OutsideRoot)
+                        .then(|| outside_file(&guard, &document, &target))
+                        .flatten();
                     // The link may have been replaced by another one.
-                    drop(sender.send(resolution));
+                    drop(sender.send((resolution, outside)));
                     wake.wake();
                 });
                 if started {
@@ -3164,13 +3215,13 @@ impl ExplorerPane {
         if lookup.serial != self.view_serial {
             return;
         }
-        let resolution = match lookup.result.try_recv() {
-            Ok(resolution) => resolution,
+        let (resolution, outside) = match lookup.result.try_recv() {
+            Ok(answer) => answer,
             Err(mpsc::TryRecvError::Empty) => {
                 self.link_lookup = Some(lookup);
                 return;
             }
-            Err(mpsc::TryRecvError::Disconnected) => Resolution::Unreadable,
+            Err(mpsc::TryRecvError::Disconnected) => (Resolution::Unreadable, None),
         };
         match resolution {
             // A document kept open after the root changed: only what the
@@ -3184,12 +3235,19 @@ impl ExplorerPane {
             {
                 self.link_notice = Some(LINK_OUTSIDE_FOLDER.to_owned());
             }
+            // Opened as by name: what the user declined stays closed.
+            Resolution::File(path) if !self.can_write_path(&path) => {
+                self.outside_link = Some((path, lookup.fragment));
+            }
             Resolution::File(path) => {
                 let anchor = lookup.fragment.map(|name| (path.clone(), name));
                 self.open_preview(path);
                 self.pending_anchor = anchor;
             }
             Resolution::Folder(path) => self.reveal_folder(&path),
+            Resolution::OutsideRoot if outside.is_some() => {
+                self.outside_link = outside.map(|path| (path, lookup.fragment));
+            }
             Resolution::OutsideRoot => {
                 self.link_notice =
                     Some("This link points outside the workspace and was not opened.".to_owned());
@@ -3201,6 +3259,12 @@ impl ExplorerPane {
                 self.link_notice = Some("The linked file could not be read.".to_owned());
             }
         }
+    }
+
+    /// The existing file outside the workspace that a link names, with its
+    /// fragment. The user is asked before it is read, unless an answer is known.
+    pub(crate) fn take_outside_link(&mut self) -> Option<(PathBuf, Option<String>)> {
+        self.outside_link.take()
     }
 
     /// Whether a link revealed a folder the explorer should show.
@@ -3222,6 +3286,7 @@ impl ExplorerPane {
         };
         self.reveal_requested = true;
         self.source_control_open = false;
+        self.source_control_pending = false;
         self.branches.close();
         let mut chain = Vec::new();
         let mut current = folder.parent();
@@ -3821,6 +3886,9 @@ impl ExplorerPane {
             self.source_control_open = false;
             self.branches.close();
             self.discards.cancel();
+        } else if std::mem::take(&mut self.source_control_pending) {
+            self.source_control_open = true;
+            self.source_control_opened = true;
         }
         self.git_header = chrome.header;
         self.git_status = chrome.status;
@@ -4055,6 +4123,16 @@ impl ExplorerPane {
     /// The ids of the sync controls.
     pub fn sync_ids(&self) -> SyncIds {
         SyncIds::new(self.ui_scope)
+    }
+
+    /// Whether the git view shows, or returns when the repository is read.
+    pub(crate) fn wants_source_control(&self) -> bool {
+        self.source_control_open || self.source_control_pending
+    }
+
+    /// Show the git view as soon as the root is known to be a git worktree.
+    pub(crate) fn restore_source_control(&mut self) {
+        self.source_control_pending = true;
     }
 
     /// Take the "user just opened source control" edge so the workbench can refresh.
@@ -12678,6 +12756,38 @@ mod tests {
         assert!(!pane.source_control_open(), "the file tree shows");
         assert!(pane.take_reveal_request());
         assert!(!pane.take_reveal_request(), "once");
+    }
+
+    #[test]
+    fn a_link_to_an_existing_file_outside_the_root_is_asked_about() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(temp.path()).unwrap();
+        let root = base.join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(base.join("shared.md"), "# Shared\n").unwrap();
+        let (mut pane, _, _) = pane_with_open_file(&root, "guide.md", "# Guide\n");
+        for (raw, found) in [
+            ("../shared.md#top", true),
+            ("../gone.md", false),
+            ("..", false),
+        ] {
+            let made_explorer::markup::links::TargetKind::File(file) =
+                made_explorer::markup::links::classify(raw).kind
+            else {
+                panic!("{raw} is no path")
+            };
+            pane.follow_link(LinkActivation::File(file));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while pane.link_pending() {
+                assert!(Instant::now() < deadline);
+                pane.poll_link_lookup();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let asked = found.then(|| (base.join("shared.md"), Some("top".to_owned())));
+            assert_eq!(pane.take_outside_link(), asked, "{raw}");
+            assert_eq!(pane.take_link_notice().is_some(), !found, "{raw}");
+            assert_eq!(pane.preview_path(), Some(root.join("guide.md").as_path()));
+        }
     }
 
     /// A link of a document kept open after a root change leads inside its own

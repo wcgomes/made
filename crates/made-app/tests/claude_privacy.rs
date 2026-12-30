@@ -217,6 +217,10 @@ fn read_sources(
 /// The only source of Made that reads a transcript of Claude Code.
 const TRANSCRIPT_READER: &str = "made-chat/claude/transcript.rs";
 
+/// Reads the configuration files that Grok itself names, only to tell whether
+/// the account's plan pays for the model. It touches nothing of Claude Code.
+const GROK_CONFIG_READER: &str = "made-chat/acp/grok/usage.rs";
+
 #[test]
 fn made_claude_code_sources_open_no_listener_connection_or_claude_path() {
     let mut sources = Vec::new();
@@ -261,8 +265,8 @@ fn made_claude_code_sources_open_no_listener_connection_or_claude_path() {
         !name.starts_with("made-chat/opencode") && !name.starts_with("made-chat/codex")
     });
     // One file reads the transcript that Claude Code wrote, for the history
-    // of a conversation that the user opened. It is the only exception, and
-    // the only one of these files that reads any file.
+    // of a conversation that the user opened. Beside it, only the usage of
+    // Grok reads files: the configuration that Grok reports.
     let reader = chat
         .iter()
         .position(|(name, _)| name == TRANSCRIPT_READER)
@@ -285,7 +289,17 @@ fn made_claude_code_sources_open_no_listener_connection_or_claude_path() {
     assert!(chat
         .iter()
         .any(|(name, _)| name == "made-chat/claude/mod.rs"));
+    let (_, grok) = chat
+        .iter()
+        .find(|(name, _)| name == GROK_CONFIG_READER)
+        .expect("the reader of Grok's configuration");
+    let grok = grok.split("#[cfg(test)]").next().unwrap();
+    assert_eq!(grok.matches("File::").count(), 1);
+    assert!(grok.contains("File::open(path)") && !grok.contains("fs::write"));
     for (name, source) in &chat {
+        if name == GROK_CONFIG_READER {
+            continue;
+        }
         for reads in ["std::fs", "fs::", "File::", "read_dir"] {
             assert!(!source.contains(reads), "{name} reads files: {reads}");
         }

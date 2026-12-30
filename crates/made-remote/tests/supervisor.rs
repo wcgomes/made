@@ -3217,7 +3217,7 @@ mod editing {
         }
         let sibling_root = tempfile::tempdir().unwrap();
         let sibling_base = fs::canonicalize(sibling_root.path()).unwrap();
-        let (session, mut stream) = live::Session::start_custom(
+        let (session, mut stream) = live::Session::start_tuned(
             &["--noprofile", "--norc"],
             false,
             |_| {},
@@ -3236,7 +3236,13 @@ mod editing {
                     );
                 }
             },
-            None,
+            // The cap is under test, not how fast this machine reads 64 of them.
+            |supervisor| {
+                supervisor.with_worktree_counts_limits(
+                    Duration::from_secs(25),
+                    MAX_WORKTREE_COUNTS_PAYLOAD_BYTES,
+                )
+            },
         );
 
         let reply = session.ask(&mut stream, 2, Operation::WorktreeCountsRead);
@@ -3430,6 +3436,122 @@ mod editing {
         );
         assert!(began.elapsed() >= Duration::from_secs(3));
         session.close(stream);
+    }
+
+    /// A repository with `siblings` linked worktrees whose `git status` notes
+    /// its start in the returned log, then takes `seconds`.
+    fn slow_counts_session(
+        base: &Path,
+        siblings: usize,
+        seconds: u32,
+    ) -> (live::Session, std::net::TcpStream, PathBuf) {
+        let base = fs::canonicalize(base).unwrap();
+        let log = base.join("status.log");
+        let script = base.join("slow-status-git.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *' status '*) echo started >> '{}'; sleep {seconds} ;; esac\nexec git \"$@\"\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let (session, stream) = live::Session::start_custom(
+            &["--noprofile", "--norc"],
+            false,
+            |_| {},
+            &[],
+            |workspace| {
+                repository_with_hooks(workspace, &marker_for(workspace));
+                for i in 0..siblings {
+                    let wt = base.join(format!("wt-{i}"));
+                    git(
+                        workspace,
+                        &["worktree", "add", "-q", "--detach", wt.to_str().unwrap()],
+                    );
+                }
+            },
+            Some(GitRunner::with_limits(script, GitLimits::BOUNDED)),
+        );
+        (session, stream, log)
+    }
+
+    fn statuses_started(log: &Path) -> usize {
+        fs::read_to_string(log).map_or(0, |text| text.lines().count())
+    }
+
+    fn wait_for_first_status(log: &Path) {
+        let limit = Instant::now() + Duration::from_secs(10);
+        while statuses_started(log) == 0 {
+            assert!(Instant::now() < limit, "the counts never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_diff_is_answered_while_slow_worktree_counts_run() {
+        if crate::isolated_home::isolated(
+            "editing::a_diff_is_answered_while_slow_worktree_counts_run",
+        ) {
+            return;
+        }
+        let base = tempfile::tempdir().unwrap();
+        let (session, mut stream, log) = slow_counts_session(base.path(), 1, 3);
+        let began = Instant::now();
+        session.request(&mut stream, 2, Operation::WorktreeCountsRead);
+        wait_for_first_status(&log);
+        let diff = session.ask(
+            &mut stream,
+            3,
+            Operation::DiffRead {
+                side: DiffSide::WorkingTree,
+                path: path_in(&session, "a.txt"),
+                original: None,
+            },
+        );
+        assert!(
+            matches!(diff.as_slice(), [Operation::DiffResult { .. }, ..]),
+            "{diff:?}"
+        );
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "the diff waited {:?} for the counts",
+            began.elapsed()
+        );
+        let counts = live::reply_to(&mut stream, 2);
+        assert!(
+            matches!(counts.as_slice(), [Operation::WorktreeCountsResult { entries, .. }] if entries.len() == 2),
+            "{counts:?}"
+        );
+        session.close(stream);
+    }
+
+    #[test]
+    fn worktree_counts_stop_once_cancelled_or_under_another_root() {
+        if crate::isolated_home::isolated(
+            "editing::worktree_counts_stop_once_cancelled_or_under_another_root",
+        ) {
+            return;
+        }
+        for select in [false, true] {
+            let base = tempfile::tempdir().unwrap();
+            let (session, mut stream, log) = slow_counts_session(base.path(), 3, 1);
+            session.request(&mut stream, 2, Operation::WorktreeCountsRead);
+            wait_for_first_status(&log);
+            let operation = if select {
+                Operation::RootSelect {
+                    path: path_in(&session, ""),
+                }
+            } else {
+                Operation::Cancel { request_id: 2 }
+            };
+            session.ask(&mut stream, 3, operation);
+            // Long enough for two more of the four worktrees.
+            std::thread::sleep(Duration::from_millis(2_500));
+            assert_eq!(statuses_started(&log), 1, "select: {select}");
+            session.close(stream);
+        }
     }
 }
 

@@ -700,6 +700,21 @@ impl RecentSessions {
         rows
     }
 
+    /// Whether an active row can show before the stored list is there. Of a
+    /// program that makes up names, only a tab knows the title until then.
+    fn has_title(&self, row: &mut SessionRow) -> bool {
+        if !row.key.program.makes_up_names() {
+            return true;
+        }
+        let tab = self.tabs.iter().find(|tab| tab.key == row.key);
+        let Some(title) = tab.and_then(|tab| tab.title.clone()) else {
+            return false;
+        };
+        row.title = title;
+        row.index();
+        true
+    }
+
     /// Put the rows in order. Held rows keep their places unless `now`, and
     /// only say how their sessions stand.
     fn arrange(&mut self, now: bool) {
@@ -711,6 +726,9 @@ impl RecentSessions {
             // One that started has no stored row yet, and one that ended
             // returns there.
             self.due = true;
+        }
+        if !self.loaded {
+            active.retain_mut(|row| self.has_title(row));
         }
         if (self.held.0 || self.held.1) && !now {
             for row in Arc::make_mut(&mut self.rows) {
@@ -1451,6 +1469,54 @@ mod tests {
         sessions.apply_active(report(Vec::new()), NOW);
         assert_eq!(sessions.headings(), [None, None]);
         assert_eq!(rows(&sessions).len(), 4);
+    }
+
+    #[test]
+    fn a_made_up_name_does_not_show_before_the_stored_title() {
+        let claude = |id: &str| ActiveSession {
+            program: SessionProgram::Claude,
+            title: Some("made-43".to_owned()),
+            directory: Some("/work".to_owned()),
+            directory_state: Some(DirectoryState::Ready),
+            ..active(id, Running)
+        };
+        let titles = |sessions: &RecentSessions| -> Vec<String> {
+            let rows = (0..sessions.len()).filter_map(|index| sessions.row(index));
+            rows.map(|row| row.title.clone()).collect()
+        };
+        let mut sessions = RecentSessions::new(PRODUCT);
+        let programs = vec![SessionProgram::Codex, SessionProgram::Claude];
+        sessions.follow(HostId::Local, Availability::Ready(programs));
+        assert!(sessions.take_read().is_some());
+        let codex = ActiveSession {
+            program: SessionProgram::Codex,
+            title: Some("Codex".to_owned()),
+            ..claude("codex")
+        };
+        let mut open = tab("tab", None, false);
+        open.key.program = SessionProgram::Claude;
+        let told = report(vec![claude("a"), claude("tab"), codex]);
+        sessions.apply_active(told, NOW);
+        assert_eq!(titles(&sessions), ["Codex"]);
+        sessions.set_tabs(vec![open]);
+        let mut shown = titles(&sessions);
+        shown.sort();
+        assert_eq!(shown, ["Codex", "From the tab"]);
+
+        let mut list = stored(&["a", "tab"]);
+        for record in &mut list.records {
+            record.program = SessionProgram::Claude;
+        }
+        sessions.apply(Some(list), NOW);
+        let mut shown = titles(&sessions);
+        shown.sort();
+        assert_eq!(shown, ["Codex", "Title a", "Title tab"]);
+        assert_eq!(sessions.active_len(), 3);
+        assert!(sessions.take_read().is_none(), "nothing came or went");
+
+        // Without a stored one, the name is all there is.
+        sessions.apply_active(report(vec![claude("new")]), NOW);
+        assert!(titles(&sessions).contains(&"made-43".to_owned()));
     }
 
     #[test]

@@ -60,6 +60,15 @@ pub enum SessionProgram {
     OpenCode,
 }
 
+impl SessionProgram {
+    /// Whether it reports a name of its own making, such as `made-43`, for a
+    /// running session that nobody named.
+    #[must_use]
+    pub fn makes_up_names(self) -> bool {
+        self == Self::Claude
+    }
+}
+
 /// Whether a session's folder can be opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DirectoryState {

@@ -1332,10 +1332,14 @@ pub enum IconGlyph {
     Forward,
     /// Terminal prompt beside an empty pane: browser and terminal side by side.
     SplitTerminal,
+    /// Speech bubble beside an empty pane: browser and chat side by side.
+    SplitChat,
     /// One empty pane: the browser over the whole area.
     FullPane,
     /// A phone and a screen: the size of a page.
     PageSize,
+    /// A disc, half of it filled: a dark or light page.
+    Contrast,
     /// Simple app-drawn plus: open another workspace.
     Plus,
     /// Outlined panel with a right column: show/hide the explorer.
@@ -1362,8 +1366,8 @@ pub enum IconGlyph {
     Refresh,
     /// Floppy disk outline: save the current document.
     Save,
-    /// Speech bubble: comment on the page.
-    Comment,
+    /// Speech bubble with a pencil: mark what is wrong on the page.
+    Annotate,
     /// Two speech bubbles: the chat of an agent tab.
     Chat,
     /// Two overlapping rounded sheets: copy text to the clipboard.
@@ -2518,6 +2522,24 @@ fn paint_icon_with(
             line(vec![point(0.5, -5.5), point(0.5, 5.5)]);
             line(vec![point(-4.5, -2.0), point(-2.5, 0.0), point(-4.5, 2.0)]);
         }
+        IconGlyph::SplitChat => {
+            let panel = egui::Rect::from_center_size(center, egui::vec2(ICON_GLYPH_WIDTH, 11.0));
+            painter.rect_stroke(panel, CornerRadius::same(2), stroke, StrokeKind::Middle);
+            // The bubble needs more room than the prompt.
+            line(vec![point(2.0, -5.5), point(2.0, 5.5)]);
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    point(-4.9, -2.9),
+                    point(-0.2, -2.9),
+                    point(-0.2, 0.7),
+                    point(-2.2, 0.7),
+                    point(-3.7, 2.7),
+                    point(-3.7, 0.7),
+                    point(-4.9, 0.7),
+                ],
+                stroke,
+            ));
+        }
         IconGlyph::FullPane => {
             let panel = egui::Rect::from_center_size(center, egui::vec2(ICON_GLYPH_WIDTH, 11.0));
             painter.rect_stroke(panel, CornerRadius::same(2), stroke, StrokeKind::Middle);
@@ -2534,6 +2556,18 @@ fn paint_icon_with(
             ]);
             let phone = egui::Rect::from_min_max(point(1.5, -1.5), point(7.0, 6.0));
             painter.rect_stroke(phone, CornerRadius::same(1), stroke, StrokeKind::Middle);
+        }
+        IconGlyph::Contrast => {
+            painter.circle_stroke(center, 6.0, stroke);
+            let half = (0..=12).map(|step| {
+                let angle = std::f32::consts::PI * (step as f32 / 12.0 - 0.5);
+                point(6.0 * angle.cos(), 6.0 * angle.sin())
+            });
+            painter.add(egui::Shape::convex_polygon(
+                half.collect(),
+                color,
+                Stroke::NONE,
+            ));
         }
         IconGlyph::Up => {
             line(vec![point(0.0, 5.5), point(0.0, -5.0)]);
@@ -2595,19 +2629,34 @@ fn paint_icon_with(
                 line(vec![point(2.25, y), point(4.5, y)]);
             }
         }
-        IconGlyph::Comment => {
-            painter.add(egui::Shape::closed_line(
-                vec![
-                    point(-5.5, -4.75),
-                    point(5.5, -4.75),
-                    point(5.5, 2.75),
-                    point(-0.5, 2.75),
-                    point(-3.25, 5.5),
-                    point(-3.25, 2.75),
-                    point(-5.5, 2.75),
-                ],
-                stroke,
-            ));
+        IconGlyph::Annotate => {
+            // The pencil enters at the corner that the bubble leaves open.
+            line(vec![
+                point(0.75, -5.0),
+                point(-6.0, -5.0),
+                point(-6.0, 3.0),
+                point(-3.75, 3.0),
+                point(-3.75, 5.75),
+                point(-1.0, 3.0),
+                point(5.5, 3.0),
+                point(5.5, 0.5),
+            ]);
+            // Along its axis from the tip, and across it.
+            let pencil = [
+                (0.0, 0.0),
+                (2.6, -1.45),
+                (9.0, -1.45),
+                (9.0, 1.45),
+                (2.6, 1.45),
+            ];
+            let turn = std::f32::consts::FRAC_1_SQRT_2;
+            let pencil = pencil.map(|(along, across)| {
+                point(
+                    -0.75 + turn * (along + across),
+                    0.5 + turn * (across - along),
+                )
+            });
+            painter.add(egui::Shape::closed_line(pencil.to_vec(), stroke));
         }
         IconGlyph::Chat => {
             // The front one covers a corner of the one behind.

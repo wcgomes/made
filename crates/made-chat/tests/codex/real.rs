@@ -619,3 +619,33 @@ fn a_branch_opens_beside_the_original() {
 fn a_branch_opens_in_the_shared_server() {
     a_branch_is_a_copy(true);
 }
+
+#[test]
+#[ignore = "uses the installed Codex and its sign-in"]
+fn a_list_of_tasks_is_one_list() {
+    forget_other_agents();
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().canonicalize().unwrap();
+    let mut session = Session::default();
+    let mut chat = Chat::open(&root, None);
+    chat.idle(Outcome::None);
+    chat.ask(
+        "Use your own tool for a list of tasks or todos and keep it up to date: put two tasks on it, \
+         'Think of a fruit' and 'Name the fruit'. Begin and complete the first, then the second, \
+         each with its own call of that tool. Run no command. Then reply with just the fruit.",
+    );
+    chat.until(|chat| chat.id().is_some());
+    session.0 = Some(chat.conversation.id().unwrap().as_str().to_owned());
+    chat.choose("allow");
+    let lists = |chat: &Chat| -> Vec<Vec<StepState>> {
+        let items = chat.conversation.items(None).iter();
+        items
+            .filter_map(|item| match &item.kind {
+                ItemKind::Plan(plan) => Some(plan.steps.iter().map(|step| step.state).collect()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(lists(&chat), [[StepState::Done; 2]]);
+    chat.connection.close(Duration::from_secs(5));
+}

@@ -496,6 +496,46 @@ fn grok_works_in_the_background_and_plans() {
     assert!(!sleeps());
 }
 
+fn keeps_a_list_of_tasks(agent: Agent) {
+    let (folder, _temp) = folder();
+    let (mut chat, _cleanup) = Chat::new(agent, &folder);
+    chat.ask(
+        "Use your own tool for a list of tasks or todos and keep it up to date: put two tasks on it, \
+         'Think of a fruit' and 'Name the fruit'. Begin and complete the first, then the second, \
+         each with its own call of that tool. Run no command. Then reply with just the fruit.",
+    );
+    chat.allow_all();
+    let lists = |chat: &Chat| -> Vec<Vec<StepState>> {
+        let items = chat.conversation.items(None).iter();
+        items
+            .filter_map(|item| match &item.kind {
+                ItemKind::Plan(plan) => Some(plan.steps.iter().map(|step| step.state).collect()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(lists(&chat), [[StepState::Done; 2]]);
+    let id = chat.conversation.id().unwrap().clone();
+    chat.connection.close(Duration::from_secs(5));
+
+    let mut chat = Chat::open(agent, &folder, Some(id));
+    chat.idle(Outcome::None);
+    assert_eq!(lists(&chat), [[StepState::Done; 2]]);
+    chat.connection.close(Duration::from_secs(5));
+}
+
+#[test]
+#[ignore = "uses the installed Grok Build and its sign-in"]
+fn grok_keeps_a_list_of_tasks() {
+    keeps_a_list_of_tasks(Grok);
+}
+
+#[test]
+#[ignore = "uses the installed Antigravity and its sign-in"]
+fn antigravity_keeps_a_list_of_tasks() {
+    keeps_a_list_of_tasks(Antigravity);
+}
+
 #[test]
 #[ignore = "uses the installed Antigravity and its sign-in"]
 fn antigravity_works_in_the_background() {

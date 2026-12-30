@@ -18,6 +18,7 @@ mod options;
 mod requests;
 mod servers;
 mod session;
+mod todos;
 mod tools;
 mod transcript;
 mod usage;
@@ -126,6 +127,8 @@ fn mode(open: &Open) -> Option<&str> {
     option(open, OptionKind::Permission).or_else(|| option(open, OptionKind::Mode))
 }
 
+const TODO_TOOLS: &str = "CLAUDE_CODE_ENABLE_TODO_TOOLS";
+
 /// The program for the conversation that `which` names.
 fn command(open: &Open, which: &[String]) -> Command {
     let mut command = Command::new(&open.program);
@@ -144,6 +147,10 @@ fn command(open: &Open, which: &[String]) -> Command {
         if let Some(value) = value {
             command.args([name, value]);
         }
+    }
+    // Newer models get the tools for a task list only with this.
+    if std::env::var_os(TODO_TOOLS).is_none() {
+        command.env(TODO_TOOLS, "1");
     }
     command
         .current_dir(&open.folder)

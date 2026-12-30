@@ -9,9 +9,9 @@ use serde_json::{Map, Value};
 use super::settings;
 use crate::{
     AnswerText, Diff, FileChange, FileChangeKind, FilePath, Image, ImageSource, Item, ItemId,
-    ItemKind, ItemState, Made, Mention, Notice, NoticeKind, Question, QuestionOption,
-    QuestionRecord, Reply, TaskId, TaskKind, Text, Thinking, Tool, ToolUse, Unknown, UserMessage,
-    Written,
+    ItemKind, ItemState, Made, Mention, Notice, NoticeKind, Plan, PlanStep, Question,
+    QuestionOption, QuestionRecord, Reply, StepState, TaskId, TaskKind, Text, Thinking, Tool,
+    ToolUse, Unknown, UserMessage, Written,
 };
 
 pub(super) fn answer_id(message: &str, ordinal: u64) -> ItemId {
@@ -182,7 +182,13 @@ fn answer(id: &str, message: &Value, folder: &Path) -> Vec<Item> {
                 let kind = ItemKind::Thinking(Thinking { text });
                 Item::new(thinking_id(id, thoughts - 1), kind, state(over))
             }
-            "tool" => call(id, part, folder),
+            "tool" => {
+                let call = call(id, part, folder);
+                if matches!(&call.kind, ItemKind::Plan(plan) if plan.steps.is_empty()) {
+                    continue;
+                }
+                call
+            }
             other => {
                 let id = format!("{id}/part/{index}");
                 Item::new(id, unknown(other), ItemState::Done)
@@ -348,6 +354,15 @@ pub(super) fn call(message: &str, part: &Value, folder: &Path) -> Item {
         };
         return Item::new(id, ItemKind::Question(record), ended);
     }
+    // The list that is on screen changes only once the service took it.
+    let steps: Vec<_> = match (name, ended) {
+        ("todowrite", ItemState::Done) => list(&input["todos"]).iter().map(step).collect(),
+        _ => Vec::new(),
+    };
+    if !steps.is_empty() || name == "todowrite" && ended == ItemState::Running {
+        let text = Text::default();
+        return Item::new(id, ItemKind::Plan(Plan { text, steps }), ended);
+    }
     let mut tool = Tool::new(tool_use(name, input, folder));
     tool.description = text_of(input, "description").filter(|_| name == "shell");
     tool.changes = changes(&state["metadata"]["files"], folder);
@@ -374,6 +389,18 @@ pub(super) fn call(message: &str, part: &Value, folder: &Path) -> Item {
         }
     }
     Item::new(id, ItemKind::Tool(Box::new(tool)), ended)
+}
+
+fn step(todo: &Value) -> PlanStep {
+    PlanStep {
+        text: text_of(todo, "content").unwrap_or_default(),
+        state: match str_of(todo, "status") {
+            Some("completed") => StepState::Done,
+            Some("in_progress") => StepState::Running,
+            Some("cancelled") => StepState::Dropped,
+            _ => StepState::Open,
+        },
+    }
 }
 
 /// What the service says when the user refused a call without a reason.

@@ -381,6 +381,7 @@ impl Session {
             self.request_ended(&id);
         }
         self.pages = None;
+        self.forget_lists();
         self.subagents.clear();
         self.stored.clear();
         self.efforts.clear();

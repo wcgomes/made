@@ -39,9 +39,11 @@ const TAB_WIDTH: egui::Rangef = egui::Rangef {
 pub(crate) const DOT_RADIUS: f32 = 2.5;
 const IN_USE_LABEL: &str = "In use by the agent";
 /// The narrowest toolbar that opens the page in the user's own browser.
-const EXTERNAL_ROOM: f32 = 260.0;
+const EXTERNAL_ROOM: f32 = 288.0;
+/// The narrowest toolbar that offers the page's theme.
+const SCHEME_ROOM: f32 = 260.0;
 /// The narrowest toolbar with these words.
-const IN_USE_LABEL_ROOM: f32 = 410.0;
+const IN_USE_LABEL_ROOM: f32 = 438.0;
 const ADDRESS_HEIGHT: f32 = 26.0;
 const ADDRESS_SELECTION: egui::Color32 = egui::Color32::from_rgb(58, 84, 124);
 const TERMS_URL: &str = "https://www.google.com/chrome/terms/";
@@ -411,14 +413,18 @@ impl Workbench {
             ),
             (
                 "split",
-                theme::IconGlyph::SplitTerminal,
+                if chat {
+                    theme::IconGlyph::SplitChat
+                } else {
+                    theme::IconGlyph::SplitTerminal
+                },
                 beside,
                 BrowserLayout::Split,
             ),
             (
                 "terminal",
                 if chat {
-                    theme::IconGlyph::Comment
+                    theme::IconGlyph::Chat
                 } else {
                     theme::IconGlyph::Terminal
                 },
@@ -512,7 +518,7 @@ impl Workbench {
         let commenting = theme::icon_action_enabled(
             &mut right,
             self.browser_id("comment"),
-            theme::IconGlyph::Comment,
+            theme::IconGlyph::Annotate,
             "Comment on this page",
             false,
             24.0,
@@ -521,6 +527,9 @@ impl Workbench {
         )
         .activated;
         let in_use = self.browser_in_use();
+        if content.width() >= SCHEME_ROOM {
+            self.page_scheme_button(&mut right, page);
+        }
         self.page_size_button(&mut right, page, content.width(), in_use);
         let shown = ui
             .ctx()
@@ -700,6 +709,9 @@ impl Workbench {
                 Some(Ok(Some((width, height)))) => browser.set_viewport(width, height),
                 Some(Err(wait)) => ui.ctx().request_repaint_after(wait),
                 Some(Ok(None)) | None => {}
+            }
+            if let Some(wait) = browser.update_scheme(page) {
+                ui.ctx().request_repaint_after(wait);
             }
         }
         if let Some(image) = self.browser_mut().take_frame() {

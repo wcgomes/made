@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime};
 
+use super::todos::Stored;
 use super::transcript::{data_directory, is_plain, runs_since, Files, Page, Pages};
 use crate::process::start;
 use crate::{
@@ -46,6 +47,7 @@ pub fn watch(
         running: HashMap::new(),
         outlet: Outlet::new(events, waker),
         older: None,
+        todos: None,
         opened: HashMap::new(),
     };
     start("made-chat", move || {
@@ -88,6 +90,8 @@ struct Watching {
     outlet: Outlet,
     /// Where the pages before the first one go on.
     older: Option<Pages>,
+    /// The task lists as far as the file was read for them.
+    todos: Option<Stored>,
     /// The subagents that the user looks at, with the length of their files.
     opened: HashMap<TaskId, Option<u64>>,
     /// Since when the interface runs. What is older ended with another one.
@@ -172,8 +176,11 @@ impl Watching {
         let Some(mut pages) = self.files.conversation(None) else {
             return;
         };
+        pages.know_todos(self.todos.take());
         let mut page = pages.next(&self.files, None);
+        self.todos = pages.take_todos();
         goes_on(&mut page, self.since);
+        // Every task list, so that each is known for the answer it is of.
         for item in page.items {
             self.outlet.send(Event::Item(item));
         }

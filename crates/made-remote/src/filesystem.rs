@@ -35,9 +35,22 @@ pub fn remote(path: &Path) -> Result<RemotePath, ErrorCode> {
 }
 
 /// The supported-TUI root folders on this server user's home, canonical and
-/// bounded for `Capabilities.tui_roots`.
+/// bounded for `Capabilities.tui_roots`. A TUI names its files under the home
+/// as spelled, so with a home reached through a symlink each folder in it is
+/// told in that spelling too.
 pub fn tui_read_roots(home: &Path, environment: &made_platform::Environment) -> Vec<RemotePath> {
-    made_platform::tui_data_roots(home, environment)
+    let mut roots = made_platform::tui_data_roots(home, environment);
+    if let Some(canonical) = std::fs::canonicalize(home)
+        .ok()
+        .filter(|canonical| canonical != home)
+    {
+        let spelled: Vec<_> = roots
+            .iter()
+            .filter_map(|root| Some(home.join(root.strip_prefix(&canonical).ok()?)))
+            .collect();
+        roots.extend(spelled);
+    }
+    roots
         .into_iter()
         .filter_map(|path| remote(&path).ok())
         .take(16)
@@ -481,7 +494,7 @@ impl Filesystem {
         grant: Option<&RemotePath>,
     ) -> Result<Vec<Operation>, ErrorCode> {
         let (guard, root) = self.document_root(document, owner, grant)?;
-        let (state, size, bytes) = match target_of(&guard, &root, document, target) {
+        let (state, size, bytes) = match target_of(&guard, &root, grant, document, target) {
             Ok((_, canonical)) => read_image(&canonical),
             Err(LinkAnswer::OutsideRoot) => return Err(ErrorCode::Unauthorized),
             Err(LinkAnswer::Missing) => (MediaState::Missing, 0, Vec::new()),
@@ -519,7 +532,7 @@ impl Filesystem {
         grant: Option<&RemotePath>,
     ) -> Result<Operation, ErrorCode> {
         let (guard, root) = self.document_root(document, owner, grant)?;
-        let answer = match target_of(&guard, &root, document, target) {
+        let answer = match target_of(&guard, &root, grant, document, target) {
             Ok((path, canonical)) => match std::fs::metadata(canonical) {
                 Ok(metadata) if metadata.is_dir() => LinkAnswer::Folder { path },
                 Ok(metadata) if metadata.is_file() => LinkAnswer::File { path },
@@ -1628,11 +1641,13 @@ fn names_of(path: &RemotePath) -> Vec<Vec<u8>> {
 
 /// Joins `target` to the folder of `document`, or to `root` for a leading
 /// slash, by its bytes: the path as named, and where it is. What leaves the
-/// root by its written form is refused before anything is looked up, so nothing
-/// tells whether it exists.
+/// root and the `grant` by its written form is refused before anything is
+/// looked up, so nothing tells whether it exists. A grant that leads through a
+/// symlink counts in both spellings, and the path is told in that of the grant.
 fn target_of(
     guard: &PathGuard,
     root: &RemotePath,
+    grant: Option<&RemotePath>,
     document: &RemotePath,
     target: &LinkBytes,
 ) -> Result<(RemotePath, PathBuf), LinkAnswer> {
@@ -1677,10 +1692,18 @@ fn target_of(
     }
     full.truncate(full.len() - climbs);
     full.extend(names);
-    let path = joined(&full)?;
+    let mut path = joined(&full)?;
     let native_path = native(&path).map_err(unsupported)?;
-    if !path.is_within(root) && !guard.contains_read(&native_path) {
-        return Err(LinkAnswer::OutsideRoot);
+    if !path.is_within(root) && !grant.is_some_and(|grant| path.is_within(grant)) {
+        let below = |read: &PathBuf| {
+            let read = names_of(&remote(read).ok()?);
+            Some(full.strip_prefix(read.as_slice())?.to_vec())
+        };
+        let below = guard.read_roots().iter().find_map(below);
+        let Some((grant, below)) = grant.zip(below) else {
+            return Err(LinkAnswer::OutsideRoot);
+        };
+        path = joined(&[names_of(grant), below].concat())?;
     }
     let found = guard
         .resolve_read_existing(native_path)

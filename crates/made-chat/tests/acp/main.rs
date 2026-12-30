@@ -1693,6 +1693,39 @@ fn grok_questions_are_answered_by_label_and_in_own_words() {
 }
 
 #[test]
+fn the_steps_of_antigravity_show_as_one_list() {
+    let mut chat = Chat::new(Antigravity);
+    chat.ask("Work");
+    let mut call = |id: &str, status: &str, first: &str, second: &str| {
+        let steps = json!([
+            { "title": "red", "status": first }, { "title": "blue", "status": second },
+        ]);
+        let input = json!({ "steps": steps });
+        chat.update(
+            "tool_call",
+            json!({ "toolCallId": id, "name": "update_steps", "rawInput": input, "status": "in_progress" }),
+        );
+        chat.update(
+            "tool_call_update",
+            json!({ "toolCallId": id, "status": status }),
+        );
+    };
+    call("s1", "completed", "in_progress", "pending");
+    call("s2", "completed", "done", "in_progress");
+    call("s3", "failed", "done", "done");
+    chat.until(|chat| chat.items(None).len() == 3);
+    let items = chat.conversation.items(None);
+    let ItemKind::Plan(list) = &items[1].kind else {
+        panic!("{items:?}")
+    };
+    let states: Vec<_> = list.steps.iter().map(|step| step.state).collect();
+    assert_eq!(states, [StepState::Done, StepState::Running]);
+    assert_eq!(list.steps[0].text, "red".into());
+    // What failed is told, and leaves the list as it was.
+    assert_eq!(items[2].state, ItemState::Failed);
+}
+
+#[test]
 fn a_form_is_answered_field_by_field() {
     let mut chat = Chat::new(Antigravity);
     let asked = chat.ask("Work");

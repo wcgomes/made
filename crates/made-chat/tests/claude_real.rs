@@ -409,6 +409,23 @@ fn background_work_is_watched_and_ends_with_the_connection() {
     assert!(!sleeps());
 }
 
+/// Needs the sign-in of a plan with quotas. It sends no message.
+#[test]
+#[ignore = "uses the installed Claude Code and its sign-in"]
+fn the_quota_of_the_plan_is_told_before_the_first_message() {
+    let (folder, _temp) = folder();
+    let mut chat = Chat::open(&folder, None);
+    chat.until(|chat| {
+        chat.provider_usage()
+            .is_some_and(|usage| !usage.windows.is_empty())
+    });
+    let usage = chat.conversation.provider_usage().unwrap();
+    assert!(usage.plan.is_some());
+    let known = |id: &str| usage.windows.iter().any(|window| window.id == id);
+    assert!(known("five_hour") && known("seven_day"));
+    chat.connection.close(Duration::from_secs(5));
+}
+
 #[test]
 #[ignore = "uses the installed Claude Code"]
 fn a_conversation_that_is_missing_is_not_replaced() {
@@ -754,5 +771,45 @@ fn a_message_that_a_stop_gives_up_comes_back() {
     let shown = chat.story().iter().any(|line| line.contains("kiwi"));
     println!("# shown {shown}, returned {}", failed(&chat.conversation));
     assert_ne!(shown, failed(&chat.conversation));
+    chat.connection.close(Duration::from_secs(5));
+}
+
+#[test]
+#[ignore = "uses the installed Claude Code and its sign-in"]
+fn a_list_of_tasks_is_one_list_also_when_it_is_opened_again() {
+    let (folder, _temp) = folder();
+    let mut chat = Chat::open(&folder, None);
+    chat.idle(Outcome::None);
+    chat.ask_allowing(
+        "Use your own tool for a list of tasks or todos and keep it up to date: put two tasks on it, \
+         'Think of a fruit' and 'Name the fruit'. Begin and complete the first, then the second, \
+         each with its own call of that tool. Run no command. Then reply with just the fruit.",
+    );
+    let lists = |chat: &Chat| -> Vec<Vec<StepState>> {
+        let items = chat.conversation.items(None).iter();
+        items
+            .filter_map(|item| match &item.kind {
+                ItemKind::Plan(plan) => Some(plan.steps.iter().map(|step| step.state).collect()),
+                _ => None,
+            })
+            .collect()
+    };
+    // It may look for the tools of the list first.
+    let shows_calls = |chat: &Chat| {
+        let mut tools = chat.tools().into_iter();
+        tools.any(|item| {
+            matches!(&item.kind, ItemKind::Tool(tool)
+                if matches!(&tool.what, ToolUse::Other(name) if name.starts_with("Task")))
+        })
+    };
+    assert_eq!(lists(&chat), [[StepState::Done; 2]]);
+    assert!(!shows_calls(&chat));
+    let id = chat.conversation.id().unwrap().clone();
+    chat.connection.close(Duration::from_secs(5));
+
+    let mut chat = Chat::open(&folder, Some(id));
+    chat.idle(Outcome::None);
+    assert_eq!(lists(&chat), [[StepState::Done; 2]]);
+    assert!(!shows_calls(&chat));
     chat.connection.close(Duration::from_secs(5));
 }

@@ -29,6 +29,7 @@ use made_remote::{
 };
 
 use crate::remote_discard::{DiscardEvent, DiscardJobs, DiscardPlace};
+use crate::tab_mode::TabModes;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RootSource {
@@ -693,6 +694,8 @@ fn rpc_bound(operation: &Operation) -> Option<std::time::Duration> {
     match operation {
         Operation::Close => Some(CLOSE_TIMEOUT),
         operation if action_kind(operation).is_some() || is_discard(operation) => Some(RPC_BOUND),
+        // The server ends it by itself within `WORKTREE_COUNTS_BUDGET`.
+        Operation::WorktreeCountsRead => Some(RPC_BOUND),
         _ => Some(RPC_TIMEOUT),
     }
 }
@@ -799,6 +802,8 @@ pub enum RemoteResult {
     /// document.
     Link {
         document: RemotePath,
+        /// As it was asked for.
+        target: LinkBytes,
         answer: LinkAnswer,
         fragment: Option<String>,
     },
@@ -886,8 +891,9 @@ pub struct RemoteWorkspace {
     worktree_list_in_flight: Option<u64>,
     /// In-flight `Operation::WorktreeCountsRead` request id.
     worktree_counts_in_flight: Option<u64>,
-    /// A worktree list arrived before helper capabilities were known.
-    worktree_counts_pending: bool,
+    /// The counts of the listed worktrees are to be read, once the worktrees
+    /// are on screen and the helper is known to count them.
+    worktree_counts_due: bool,
     /// Cached counts by normalized remote POSIX path for the current repo.
     worktree_counts_cache: HashMap<RemotePath, CountsState>,
     /// Dismissible notice shown when a peeked remote worktree disappears.
@@ -903,6 +909,10 @@ pub struct RemoteWorkspace {
     /// session. Read operations outside the root carry the matching folder as
     /// their grant; writes never use these.
     read_roots: Vec<RemotePath>,
+    /// What the user answered about folders outside, shared by all tabs.
+    outside_answers: TabModes,
+    /// The folders of the server's agent TUIs, which need no answer.
+    tui_roots: Vec<RemotePath>,
     /// The launch folder was gone when the tab opened.
     launch_missing: bool,
     /// Where the program was started instead. Being there is not a navigation:
@@ -1142,7 +1152,7 @@ impl RemoteWorkspace {
             worktrees_retry_after: None,
             worktree_list_in_flight: None,
             worktree_counts_in_flight: None,
-            worktree_counts_pending: false,
+            worktree_counts_due: false,
             worktree_counts_cache: HashMap::new(),
             worktree_notice: None,
             root,
@@ -1196,6 +1206,8 @@ impl RemoteWorkspace {
             discards: DiscardJobs::default(),
             shell: None,
             read_roots: Vec::new(),
+            outside_answers: TabModes::default(),
+            tui_roots: Vec::new(),
             launch_missing: false,
             stand_in: None,
             selection: None,
@@ -1504,17 +1516,13 @@ impl RemoteWorkspace {
             }
         }
         if features.git_worktrees {
-            if std::mem::take(&mut self.worktree_counts_pending)
-                || (self.worktrees.len() > 1
-                    && self
-                        .worktrees
-                        .iter()
-                        .any(|wt| !wt.item.missing && wt.item.counts == CountsState::Pending))
-            {
-                let _ = self.request_worktree_counts();
-            }
+            self.worktree_counts_due |= self.worktrees.len() > 1
+                && self
+                    .worktrees
+                    .iter()
+                    .any(|wt| !wt.item.missing && wt.item.counts == CountsState::Pending);
         } else {
-            self.worktree_counts_pending = false;
+            self.worktree_counts_due = false;
             self.worktree_counts_cache.clear();
             self.apply_viewed_worktree_status_counts();
         }
@@ -1579,9 +1587,45 @@ impl RemoteWorkspace {
         }
     }
 
+    /// Allow the folders of the server's agent TUIs, whatever the user answers
+    /// about the folders above them.
+    pub(crate) fn set_tui_roots(&mut self, roots: Vec<RemotePath>) {
+        self.add_read_roots(roots.iter().cloned());
+        self.tui_roots = roots;
+    }
+
+    pub(crate) fn tui_roots(&self) -> &[RemotePath] {
+        &self.tui_roots
+    }
+
     /// The read-only outside roots currently allowed for this tab.
-    pub fn read_roots(&self) -> &[RemotePath] {
-        &self.read_roots
+    pub fn read_roots(&self) -> Vec<RemotePath> {
+        self.allowed_roots().cloned().collect()
+    }
+
+    fn allowed_roots(&self) -> impl Iterator<Item = &RemotePath> {
+        self.read_roots.iter().chain(self.session_beside())
+    }
+
+    /// The root of the session while another one is viewed. Its files are then
+    /// outside the root of the server's reads, but still the workspace's.
+    pub(crate) fn session_beside(&self) -> Option<&RemotePath> {
+        (self.root != self.session_root).then_some(&self.session_root)
+    }
+
+    /// Follow what the user answers about folders outside.
+    pub(crate) fn set_outside_answers(&mut self, answers: TabModes) {
+        self.outside_answers = answers;
+    }
+
+    /// Whether the user declined the folder of `path`, which is outside the
+    /// workspace.
+    pub(crate) fn declined(&self, path: &RemotePath) -> bool {
+        !path.is_within(&self.root)
+            && !self
+                .session_beside()
+                .is_some_and(|session| path.is_within(session))
+            && crate::outside::declined_remote(&self.outside_answers, &self.tui_roots, path)
     }
 
     /// Whether the helper can read outside the root with an explicit grant.
@@ -1595,20 +1639,58 @@ impl RemoteWorkspace {
         if !self.features.is_some_and(|features| features.outside_read) {
             return None;
         }
-        self.read_roots
-            .iter()
+        self.allowed_roots()
             .filter(|root| path != *root && path.is_within(root))
             .max_by_key(|root| root.as_bytes().len())
             .cloned()
     }
 
     /// The grant that lets a rendered document read or follow `target`: the
-    /// folder of the document when it is outside the root, or the allowed
-    /// folder of the target when the document is inside the root.
-    fn link_grant(&self, document: &RemotePath, target: &LinkBytes) -> Option<RemotePath> {
-        link_candidate(&self.root, document, target)
-            .and_then(|candidate| self.read_grant_for(&candidate))
-            .or_else(|| self.read_grant_for(document))
+    /// folder of the document when it is outside the root that owns it, or the
+    /// allowed folder of the target when the document is inside that root. One
+    /// grant goes with a request and has to cover a document outside: a folder
+    /// that holds the target as well comes first.
+    fn link_grant(
+        &self,
+        document: &RemotePath,
+        target: &LinkBytes,
+        owner: Option<&OwningRoot>,
+    ) -> Option<RemotePath> {
+        let root = owner.map_or(&self.root, |owner| &owner.path);
+        let candidate = link_candidate(root, document, target);
+        let own = self.read_grant_for(document);
+        if document.is_within(root) {
+            return candidate
+                .and_then(|candidate| self.read_grant_for(&candidate))
+                .or(own);
+        }
+        let own = own?;
+        candidate
+            .and_then(|candidate| {
+                self.allowed_roots()
+                    .filter(|root| {
+                        document != *root && document.is_within(root) && candidate.is_within(root)
+                    })
+                    .max_by_key(|root| root.as_bytes().len())
+                    .cloned()
+            })
+            .or(Some(own))
+    }
+
+    /// Whether the server was asked for the link `target` of `document` with a
+    /// root or a grant that has `path`. It then refuses `path` only because it
+    /// leads out through a symlink.
+    pub(crate) fn link_reaches(
+        &self,
+        document: &RemotePath,
+        target: &LinkBytes,
+        owner: Option<&OwningRoot>,
+        path: &RemotePath,
+    ) -> bool {
+        path.is_within(owner.map_or(&self.root, |owner| &owner.path))
+            || self
+                .link_grant(document, target, owner)
+                .is_some_and(|grant| path.is_within(&grant))
     }
 
     /// Whether `path` can be read: inside the current root or an allowed
@@ -1642,7 +1724,13 @@ impl RemoteWorkspace {
         owner: Option<OwningRoot>,
     ) -> Result<u64, ActionError> {
         self.gate(|features| features.document_image)?;
-        let grant = self.link_grant(&document, &target);
+        let root = owner.as_ref().map_or(&self.root, |owner| &owner.path);
+        if link_candidate(root, &document, &target)
+            .is_some_and(|image| !image.is_within(root) && self.declined(&image))
+        {
+            return Err(ActionError::Rejected(ProtocolError::Path));
+        }
+        let grant = self.link_grant(&document, &target, owner.as_ref());
         self.enqueue_action(Operation::DocumentImageRead {
             document,
             target,
@@ -1688,7 +1776,7 @@ impl RemoteWorkspace {
             owner,
             ..
         } = job.request.clone();
-        let grant = self.link_grant(&document, &target);
+        let grant = self.link_grant(&document, &target, owner.as_ref());
         let sent = self.enqueue_action(Operation::LinkResolve {
             document,
             target,
@@ -3072,6 +3160,7 @@ impl RemoteWorkspace {
         }
         Ok(self.settle_link(id).map(|request| RemoteResult::Link {
             document: request.document,
+            target: request.target,
             answer,
             fragment: request.fragment,
         }))
@@ -3444,7 +3533,7 @@ impl RemoteWorkspace {
         self.follow_request = None;
         self.worktree_list_in_flight = None;
         self.worktree_counts_in_flight = None;
-        self.worktree_counts_pending = false;
+        self.worktree_counts_due = false;
         self.projection.root_state = Freshness::Stale;
         for directory in self.projection.directories.values_mut() {
             directory.freshness = Freshness::Stale;
@@ -3766,6 +3855,8 @@ impl RemoteWorkspace {
         self.follow_request = None;
         self.worktree_list_in_flight = None;
         self.worktree_counts_in_flight = None;
+        // The list is read again, and marks them due again.
+        self.worktree_counts_due = false;
     }
 
     /// Ten-second RPC deadlines are driven by the UI's nonblocking timer, as
@@ -4408,6 +4499,11 @@ impl RemoteWorkspace {
                         return Ok(());
                     }
                     self.transition(path, source)?;
+                } else if path == self.session_root && self.selecting_peek() {
+                    // The same session root again does not take back the
+                    // worktree the user just chose to view.
+                    self.session_source = source;
+                    self.projection.source = source;
                 } else if path != self.root
                     || self.projection.root_state != Freshness::Current
                     || self.follow_request.is_some()
@@ -4488,6 +4584,15 @@ impl RemoteWorkspace {
         self.follow()
     }
 
+    /// The listed worktree that contains `path`. Worktrees nest
+    /// (`.claude/worktrees/<name>`): of several, the innermost one.
+    pub fn worktree_containing(&self, path: &RemotePath) -> Option<&RemoteWorktree> {
+        self.worktrees
+            .iter()
+            .filter(|wt| path.is_within(&wt.remote_path))
+            .max_by_key(|wt| wt.remote_path.as_bytes().len())
+    }
+
     /// Switch the viewed remote root to a non-missing worktree top-level path
     /// reported by the current repository's `GitRead::WorktreeList`, or
     /// restore the tracked remote `session_root` (including subdirectories)
@@ -4497,7 +4602,11 @@ impl RemoteWorkspace {
     /// Rejects any path not listed by the current repository's worktree list
     /// (and any missing worktree) with [`ProtocolError::Path`].
     pub fn peek_worktree(&mut self, path: RemotePath) -> Result<Option<u64>, ProtocolError> {
-        if self.session_root.is_within(&path) {
+        let is_session = match self.worktree_containing(&self.session_root) {
+            Some(worktree) => worktree.remote_path == path,
+            None => self.session_root.is_within(&path),
+        };
+        if is_session {
             return if self.peek_root.is_some() {
                 self.return_to_session()
             } else {
@@ -4589,10 +4698,13 @@ impl RemoteWorkspace {
         }
     }
 
-    /// Enqueue `Operation::WorktreeCountsRead` when supported by the companion
-    /// helper (`Capabilities::git_worktrees == true`) and none is in flight.
-    fn request_worktree_counts(&mut self) -> bool {
-        if self.connection != ConnectionState::Connected
+    /// Enqueue the `Operation::WorktreeCountsRead` a worktree list made due,
+    /// when supported by the companion helper (`Capabilities::git_worktrees ==
+    /// true`) and none is in flight. Only for worktrees on screen in a focused
+    /// window: the server reads every sibling for it.
+    pub fn send_due_worktree_counts(&mut self) -> bool {
+        if !self.worktree_counts_due
+            || self.connection != ConnectionState::Connected
             || self.close_state != CloseState::Open
             || self.projection.root_state != Freshness::Current
             || self.follow_request.is_some()
@@ -4608,6 +4720,7 @@ impl RemoteWorkspace {
         ) {
             Ok(id) => {
                 self.worktree_counts_in_flight = Some(id);
+                self.worktree_counts_due = false;
                 true
             }
             Err(_) => false,
@@ -4635,16 +4748,21 @@ impl RemoteWorkspace {
         );
     }
 
-    fn auto_return_from_removed_peek(
+    /// Return to the session from a worktree that cannot be viewed: `gone`, or
+    /// refused by the server.
+    fn auto_return_from_lost_peek(
         &mut self,
-        removed: RemotePath,
+        lost: RemotePath,
+        gone: bool,
         resync: bool,
     ) -> Result<(), ProtocolError> {
-        let folder = remote_folder_name(&removed);
+        let folder = remote_folder_name(&lost);
         self.peek_root = None;
-        self.worktree_notice = Some(format!(
-            "Worktree {folder} was removed — returned to session."
-        ));
+        self.worktree_notice = Some(if gone {
+            format!("Worktree {folder} was removed — returned to session.")
+        } else {
+            format!("Worktree {folder} could not be opened — returned to session.")
+        });
         if resync {
             self.resync = true;
         }
@@ -4698,22 +4816,17 @@ impl RemoteWorkspace {
                 .iter()
                 .any(|wt| !wt.item.missing && wt.remote_path == peek);
             if !still_present {
-                self.auto_return_from_removed_peek(peek, false)?;
+                self.auto_return_from_lost_peek(peek, true, false)?;
                 return Ok(());
             }
         }
         if self.worktrees.len() > 1 {
             match self.features {
-                Some(features) if features.git_worktrees => {
-                    let _ = self.request_worktree_counts();
-                }
-                Some(_) => {
+                Some(features) if !features.git_worktrees => {
                     // Older companion helper: never send `WorktreeCountsRead`.
                     self.apply_viewed_worktree_status_counts();
                 }
-                None => {
-                    self.worktree_counts_pending = true;
-                }
+                _ => self.worktree_counts_due = true,
             }
         }
         Ok(())
@@ -4730,14 +4843,14 @@ impl RemoteWorkspace {
             .filter(|view| view.has_status)
             .map(|view| {
                 let counts = remote_git_view_counts(view);
-                (view.toplevel.clone(), counts)
+                let top = view.toplevel.clone().or_else(|| {
+                    self.worktree_containing(&self.root)
+                        .map(|wt| wt.remote_path.clone())
+                });
+                (top, counts)
             });
         for wt in &mut self.worktrees {
-            let is_viewed = match &viewed_top {
-                Some((Some(top), _)) => wt.remote_path == *top,
-                Some((None, _)) => self.root.is_within(&wt.remote_path),
-                None => false,
-            };
+            let is_viewed = matches!(&viewed_top, Some((Some(top), _)) if wt.remote_path == *top);
             if is_viewed && !wt.item.missing {
                 if let Some((_, counts)) = &viewed_top {
                     wt.item.counts = CountsState::Ready(*counts);
@@ -4814,6 +4927,14 @@ impl RemoteWorkspace {
             ) => Some((path.clone(), self.session_source, purpose)),
             _ => None,
         }
+    }
+
+    /// Whether the root asked for last is a worktree to view.
+    fn selecting_peek(&self) -> bool {
+        self.next_root
+            .clone()
+            .or_else(|| self.selecting_root())
+            .is_some_and(|(_, _, purpose)| matches!(purpose, Purpose::Peek))
     }
 
     /// The request that selects a root, once it is on its way.
@@ -6021,8 +6142,9 @@ impl RemoteWorkspace {
                             ) =>
                     {
                         self.follow_request = None;
-                        if let Some(removed) = self.peek_root.clone() {
-                            self.auto_return_from_removed_peek(removed, true)?;
+                        if let Some(lost) = self.peek_root.clone() {
+                            let gone = *code == ErrorCode::Unavailable;
+                            self.auto_return_from_lost_peek(lost, gone, true)?;
                         }
                     }
                     Purpose::ValidatePeek => {
@@ -6039,12 +6161,16 @@ impl RemoteWorkspace {
                         ) =>
                     {
                         self.follow_request = None;
-                        let removed = match original {
+                        let lost = match original {
                             Operation::RootSelect { path } => Some(path.clone()),
                             _ => self.peek_root.clone(),
                         };
-                        if let Some(removed) = removed {
-                            self.auto_return_from_removed_peek(removed, false)?;
+                        if let Some(lost) = lost {
+                            // Another code is a folder that is there: refused,
+                            // or answered under another path because git
+                            // recorded it through a symlink.
+                            let gone = *code == ErrorCode::Unavailable;
+                            self.auto_return_from_lost_peek(lost, gone, false)?;
                         }
                     }
                     _ => {
@@ -8330,7 +8456,11 @@ prunable gitdir file points to non-existent location
         );
         assert!(ws.peek_root().is_none());
 
-        // `WorktreeCountsRead` must have been enqueued when `features.git_worktrees` is true.
+        // The list only makes `WorktreeCountsRead` due when `features.git_worktrees`
+        // is true: the owner of the window sends it, once.
+        assert!(ws.next_command().is_none());
+        assert!(ws.send_due_worktree_counts());
+        assert!(!ws.send_due_worktree_counts());
         let counts_cmd = ws
             .next_command()
             .expect("WorktreeCountsRead should be enqueued");
@@ -8484,6 +8614,7 @@ branch refs/heads/feat/subagent-auth
         );
 
         // Must NOT send `WorktreeCountsRead` to an older helper.
+        assert!(!ws.send_due_worktree_counts());
         while let Some(cmd) = ws.next_command() {
             assert!(
                 !matches!(cmd.operation, Operation::WorktreeCountsRead),
@@ -9059,5 +9190,245 @@ branch refs/heads/feat/subagent-auth
         assert_eq!(ws.session_root(), &repo);
         assert_eq!(ws.session_source(), RootSource::Claude);
         assert_eq!(ws.peek_root(), Some(&sibling));
+    }
+    const TWO_WORKTREES: &str = "\
+worktree /srv/made
+HEAD 1111111111111111111111111111111111111111
+branch refs/heads/main
+
+worktree /srv/made/.claude/worktrees/foo
+HEAD 2222222222222222222222222222222222222222
+branch refs/heads/foo
+";
+
+    /// A tab at `root` that has read the list of a repository with a worktree
+    /// inside its main one.
+    fn nested_ws_at(root: &str) -> RemoteWorkspace {
+        let mut ws = remote_ws_at(root);
+        let mut caps = Capabilities::new(
+            made_remote::protocol::RemoteTarget::LinuxX64,
+            crate::APP_VERSION,
+        );
+        caps.git_worktrees = true;
+        caps.outside_read = true;
+        caps.document_image = true;
+        ws.set_features(RemoteFeatures::from_capabilities(&caps));
+        ws.refresh_git().unwrap();
+        complete_git_refresh(&mut ws, root, "main", TWO_WORKTREES, b"");
+        while ws.next_command().is_some() {}
+        ws
+    }
+
+    fn answer_root(
+        ws: &mut RemoteWorkspace,
+        request: &WireEnvelope,
+        generation: u64,
+        result: Result<RemotePath, ErrorCode>,
+    ) -> Result<Option<RemoteResult>, ProtocolError> {
+        ws.accept_root(made_remote::protocol::RootResolution {
+            identity: request.identity.clone(),
+            request_id: request.request_id,
+            generation,
+            result,
+        })
+    }
+
+    #[test]
+    fn a_nested_remote_worktree_and_the_one_around_it_are_told_apart() {
+        let main = RemotePath::new("/srv/made").unwrap();
+        let nested = RemotePath::new("/srv/made/.claude/worktrees/foo").unwrap();
+        let mut ws = nested_ws_at("/srv/made/.claude/worktrees/foo");
+
+        // The session is in the nested one: the outer one is another.
+        assert!(ws.peek_worktree(main.clone()).unwrap().is_some());
+        let select = ws.next_command().unwrap();
+        assert_eq!(
+            select.operation,
+            Operation::RootSelect { path: main.clone() }
+        );
+        answer_root(&mut ws, &select, 2, Ok(main.clone())).unwrap();
+        assert_eq!(ws.peek_root(), Some(&main));
+        while ws.next_command().is_some() {}
+
+        // Its own worktree leads back to it.
+        assert!(ws.peek_worktree(nested.clone()).unwrap().is_some());
+        assert!(ws.peek_root().is_none());
+        let select = ws.next_command().unwrap();
+        assert_eq!(select.operation, Operation::RootSelect { path: nested });
+    }
+
+    #[test]
+    fn worktree_counts_without_an_answer_are_given_up_within_the_rpc_bound() {
+        assert!(made_remote::protocol::WORKTREE_COUNTS_BUDGET < RPC_BOUND);
+        let mut ws = nested_ws_at("/srv/made");
+        assert!(ws.send_due_worktree_counts());
+        ws.expire(Instant::now() + RPC_BOUND).unwrap();
+        ws.worktree_counts_due = true;
+        assert!(ws.send_due_worktree_counts(), "the first one is over");
+    }
+
+    #[test]
+    fn only_a_worktree_that_is_gone_is_said_to_be_removed() {
+        let nested = RemotePath::new("/srv/made/.claude/worktrees/foo").unwrap();
+        let removed = "Worktree foo was removed — returned to session.";
+        let refused = "Worktree foo could not be opened — returned to session.";
+        for (result, notice) in [
+            (Err(ErrorCode::Unavailable), removed),
+            (Err(ErrorCode::Unauthorized), refused),
+            // Git recorded it through a symlink: the server names it otherwise.
+            (Ok(RemotePath::new("/data/made/foo").unwrap()), refused),
+        ] {
+            let mut ws = nested_ws_at("/srv/made");
+            ws.peek_worktree(nested.clone()).unwrap();
+            let select = ws.next_command().unwrap();
+            let _ = answer_root(&mut ws, &select, 2, result);
+            assert_eq!(ws.worktree_notice(), Some(notice));
+            assert_eq!(
+                ws.next_command().unwrap().operation,
+                Operation::RootSelect {
+                    path: RemotePath::new("/srv/made").unwrap()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn the_same_session_root_reported_again_does_not_take_back_a_chosen_worktree() {
+        let main = RemotePath::new("/srv/made").unwrap();
+        let nested = RemotePath::new("/srv/made/.claude/worktrees/foo").unwrap();
+        for sent in [false, true] {
+            let mut ws = nested_ws_at("/srv/made");
+            let peek = ws.peek_worktree(nested.clone()).unwrap().unwrap();
+            let select = sent.then(|| ws.next_command().unwrap());
+            ws.set_claude_root(Some(main.clone())).unwrap();
+            assert_eq!(ws.session_source(), RootSource::Claude);
+            let select = select.unwrap_or_else(|| ws.next_command().unwrap());
+            assert_eq!(select.request_id, peek);
+            answer_root(&mut ws, &select, 2, Ok(nested.clone())).unwrap();
+            assert_eq!(ws.peek_root(), Some(&nested), "sent: {sent}");
+            assert_eq!(ws.root(), &nested);
+            assert!(ws.root_settled(), "nothing leads back to the session");
+
+            // Another session root is still followed.
+            let mut ws = nested_ws_at("/srv/made");
+            ws.peek_worktree(nested.clone()).unwrap();
+            let select = ws.next_command().unwrap();
+            let other = RemotePath::new("/srv/other").unwrap();
+            ws.set_claude_root(Some(other.clone())).unwrap();
+            answer_root(&mut ws, &select, 2, Ok(nested.clone())).unwrap();
+            assert_eq!(
+                ws.next_command().unwrap().operation,
+                Operation::RootSelect { path: other }
+            );
+        }
+    }
+
+    #[test]
+    fn the_grant_of_a_link_covers_a_document_outside_the_root() {
+        let path = |text: &str| RemotePath::new(text).unwrap();
+        let link = |text: &str| LinkBytes::new(text.as_bytes().to_vec()).unwrap();
+        let mut ws = nested_ws_at("/srv/made");
+        ws.set_read_roots(vec![path("/n/sub"), path("/n"), path("/m")]);
+        for (document, target, grant) in [
+            // Both are in `/n`; `/n/sub` alone would not cover the document.
+            ("/n/a.md", "sub/b.md", "/n"),
+            ("/n/sub/b.md", "c.md", "/n/sub"),
+            ("/n/sub/b.md", "../a.md", "/n"),
+            // No folder has both: the document's own.
+            ("/n/a.md", "../m/c.md", "/n"),
+            // The root covers the document by itself.
+            ("/srv/made/a.md", "../../n/sub/b.md", "/n/sub"),
+        ] {
+            assert_eq!(
+                ws.link_grant(&path(document), &link(target), None),
+                Some(path(grant)),
+                "{document} -> {target}"
+            );
+        }
+        // So does the root that owns a document kept open.
+        let owner = OwningRoot {
+            generation: 1,
+            path: path("/old"),
+        };
+        assert_eq!(
+            ws.link_grant(&path("/old/a.md"), &link("../m/c.md"), Some(&owner)),
+            Some(path("/m"))
+        );
+        // And the request with it is one the client may send.
+        ws.read_document_image(path("/n/a.md"), link("sub/b.png"), None)
+            .unwrap();
+    }
+
+    /// The session's own files stay readable while another worktree is viewed,
+    /// and no longer.
+    #[test]
+    fn the_grant_of_the_session_root_ends_with_the_peek_or_the_session() {
+        let path = |text: &str| RemotePath::new(text).unwrap();
+        let main = path("/srv/made");
+        let nested = path("/srv/made/.claude/worktrees/foo");
+        let own = path("/srv/made/a.txt");
+        let given = path("/n/a.txt");
+        let peeking = || {
+            let mut ws = nested_ws_at("/srv/made");
+            ws.add_read_root(path("/n"));
+            ws.peek_worktree(nested.clone()).unwrap();
+            let select = ws.next_command().unwrap();
+            answer_root(&mut ws, &select, 2, Ok(nested.clone())).unwrap();
+            assert_eq!(ws.root(), &nested);
+            assert_eq!(ws.read_grant_for(&own), Some(main.clone()));
+            assert!(ws.read_roots().contains(&main));
+            while ws.next_command().is_some() {}
+            ws
+        };
+
+        // The session moves to another folder.
+        let mut ws = peeking();
+        let other = path("/srv/other");
+        ws.set_claude_root(Some(other.clone())).unwrap();
+        let select = ws.next_command().unwrap();
+        answer_root(&mut ws, &select, 3, Ok(other.clone())).unwrap();
+        assert_eq!(ws.session_root(), &other);
+        assert!(!ws.can_read(&own));
+        assert!(ws.can_read(&given), "the user's grants stay");
+        assert_eq!(ws.read_roots(), [path("/n")]);
+
+        // The peek ends.
+        let mut ws = peeking();
+        ws.return_to_session().unwrap();
+        assert!(ws.can_read(&own), "also on the way back");
+        let select = ws.next_command().unwrap();
+        answer_root(&mut ws, &select, 3, Ok(main.clone())).unwrap();
+        assert!(ws.opens(&own));
+        assert_eq!(ws.read_roots(), [path("/n")]);
+    }
+
+    #[test]
+    fn an_image_of_a_declined_folder_is_not_asked_of_the_server() {
+        let path = |text: &str| RemotePath::new(text).unwrap();
+        let link = |text: &str| LinkBytes::new(text.as_bytes().to_vec()).unwrap();
+        let mut ws = nested_ws_at("/srv/made");
+        let answers = TabModes::default().on(Some(AuthorityId([9; 16])));
+        ws.set_outside_answers(answers.clone());
+        ws.add_read_root(path("/shared"));
+        answers.remember_outside_remote(b"/shared/private", false);
+        answers.remember_outside_remote(b"/shared", true);
+        // The workspace itself is not asked about.
+        answers.remember_outside_remote(b"/srv", false);
+        // Nor are the folders of the agents, below one that was declined.
+        ws.set_tui_roots(vec![path("/home/me/.claude")]);
+        answers.remember_outside_remote(b"/home/me", false);
+        for (document, target, sent) in [
+            ("/shared/guide.md", "p.png", true),
+            ("/shared/guide.md", "private/p.png", false),
+            ("/shared/guide.md", "sub/../private/deep/p.png", false),
+            ("/srv/made/a.md", "../../shared/private/p.png", false),
+            ("/srv/made/a.md", "p.png", true),
+            ("/home/me/.claude/plans/a.md", "p.png", true),
+            ("/home/me/.claude/plans/a.md", "../../p.png", false),
+        ] {
+            let asked = ws.read_document_image(path(document), link(target), None);
+            assert_eq!(asked.is_ok(), sent, "{document} {target}");
+            assert_eq!(ws.next_command().is_some(), sent);
+        }
     }
 }

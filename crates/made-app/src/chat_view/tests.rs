@@ -42,6 +42,7 @@ struct Painted {
     rect: Rect,
     /// The part of it that is not cut off.
     seen: Rect,
+    job: Arc<egui::text::LayoutJob>,
 }
 
 fn texts(output: &egui::FullOutput) -> Vec<Painted> {
@@ -56,6 +57,7 @@ fn texts(output: &egui::FullOutput) -> Vec<Painted> {
                         text: text.galley.job.text.clone(),
                         rect,
                         seen: rect.intersect(clip),
+                        job: text.galley.job.clone(),
                     });
                 }
             }

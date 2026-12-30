@@ -7,7 +7,7 @@ publish.workspace = true
 
 [features]
 default = ["desktop", "desktop-helper"]
-desktop = ["dep:arboard", "dep:image", "dep:raw-window-handle", "dep:objc2", "dep:objc2-app-kit", "dep:velopack", "dep:ureq", "dep:semver", "dep:url", "dep:sha2", "dep:serde", "dep:serde_json", "dep:trash"]
+desktop = ["dep:arboard", "dep:image", "dep:raw-window-handle", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:velopack", "dep:ureq", "dep:semver", "dep:url", "dep:sha2", "dep:serde", "dep:serde_json", "dep:trash"]
 # The `made-desktop` program, which reads the JSON of a batch, and what tells
 # whether its tool can work. The servers' programs need neither.
 desktop-helper = ["dep:serde_json"]
@@ -73,6 +73,12 @@ objc2-app-kit = { version = "0.3.2", default-features = false, optional = true, 
     "NSVisualEffectView",
     "NSWindow",
 ] }
+# The user's choice of a dark or light desktop.
+objc2-foundation = { version = "0.3.2", default-features = false, optional = true, features = [
+    "std",
+    "NSString",
+    "NSUserDefaults",
+] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # Scoped ConPTY descendant cleanup through a kill-on-close Job Object.
@@ -90,6 +96,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Pipes",
+    "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Controls",

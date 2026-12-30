@@ -638,7 +638,10 @@ fn provider_usage_arrives_beside_acp_and_clears_on_model_change() {
         ),
     ] {
         let mut chat = Chat::start_listening(agent, |_| {});
-        let asked = chat.greet();
+        let asked = chat.greet_as(match agent {
+            Grok => "1.0.116",
+            Antigravity => "1.6.5",
+        });
         chat.respond(
             &asked,
             json!({"sessionId":ID,"configOptions":options(agent, model, "low", "default")}),
@@ -687,6 +690,23 @@ fn provider_usage_arrives_beside_acp_and_clears_on_model_change() {
         );
         chat.until(|chat| chat.provider_usage().is_none());
     }
+}
+
+#[test]
+fn antigravity_is_not_asked_for_usage_while_that_would_disturb_it() {
+    let mut chat = Chat::start_listening(Antigravity, |_| {});
+    let asked = chat.greet_as("1.6.4");
+    chat.respond(
+        &asked,
+        json!({"sessionId":ID,"configOptions":options(Antigravity, "gemini-4-neon", "low", "default")}),
+    );
+    chat.idle(Outcome::None);
+    let program = chat.beside();
+    assert_eq!(program.arguments(), ["mcp", "list"]);
+    program.ends("[]", 0);
+    std::thread::sleep(Duration::from_millis(500));
+    let another = chat.listener.as_ref().unwrap().accept();
+    assert!(another.is_err(), "a second program was started");
 }
 
 #[test]

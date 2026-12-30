@@ -189,6 +189,11 @@ impl Finder {
                 command.env(name, config);
             }
         }
+        // Off unless asked for: the tool with which OpenCode keeps a task list.
+        let is_flags = |(key, _): &(OsString, OsString)| key == FLAGS;
+        if !self.environment.iter().any(is_flags) && std::env::var_os(FLAGS).is_none() {
+            command.env(FLAGS, "todo");
+        }
         command.stdout(Stdio::null());
         let child = command.spawn().map_err(|_| Reason::NotStarted)?;
         Ok(Started(Some(child)))
@@ -237,6 +242,9 @@ impl Finder {
         command
     }
 }
+
+/// The experiments of OpenCode that are on.
+const FLAGS: &str = "OPENCODE_FLAGS";
 
 /// Appends the bundled plugin to an inline config without changing other
 /// settings. An unreadable override stays authoritative.

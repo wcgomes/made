@@ -229,6 +229,23 @@ fn a_whole_conversation_with_the_real_program() {
         .close(Duration::from_secs(5));
 }
 
+/// Needs an account with Go, and a model of it in `MADE_OPENCODE_MODEL`. It
+/// sends no message, so no session begins.
+#[test]
+#[ignore = "talks to the installed OpenCode and its account"]
+fn the_quota_of_go_is_told_before_the_first_message() {
+    let program = PathBuf::from(std::env::var_os("MADE_OPENCODE").expect("MADE_OPENCODE"));
+    let folder = tempfile::tempdir().unwrap();
+    let mut user = open(&program, &folder.path().canonicalize().unwrap(), None);
+    user.until_within("the quota", LONG, |user| {
+        user.conversation.provider_usage().is_some()
+    });
+    let usage = user.conversation.provider_usage().unwrap();
+    assert_eq!(usage.provider, "OpenCode Go");
+    assert_eq!(usage.windows.len(), 3);
+    leave(user);
+}
+
 #[test]
 #[ignore = "talks to the installed OpenCode and a model"]
 fn tasks_commands_and_skills_with_the_real_program() {
@@ -710,4 +727,44 @@ fn a_subagent_takes_a_message_of_the_user() {
     assert!(user.lines_of(Some(&task.id)).iter().any(|it| it == sent));
     assert!(!user.lines()[..main].iter().any(|it| it == sent));
     complete(&mut user);
+}
+
+/// The service must have been started by Made: the test starts one when none
+/// runs, for example with `XDG_STATE_HOME` and the like set to new folders.
+#[test]
+#[ignore = "talks to the installed OpenCode and a model"]
+fn a_list_of_tasks_is_one_list_also_when_it_is_opened_again() {
+    let program = PathBuf::from(std::env::var_os("MADE_OPENCODE").expect("MADE_OPENCODE"));
+    let folder = tempfile::tempdir().unwrap();
+    let folder = folder.path().canonicalize().unwrap();
+    let mut user = open(&program, &folder, None);
+    user.say(
+        "Use your own tool for a list of tasks or todos and keep it up to date: put two tasks on it, \
+         'Think of a fruit' and 'Name the fruit'. Begin and complete the first, then the second, \
+         each with its own call of that tool. Run no command. Then reply with just the fruit.",
+    );
+    user.until_within("a session", LONG, |user| user.conversation.id().is_some());
+    let id = user.conversation.id().unwrap().as_str().to_owned();
+    let _session = Session {
+        program: program.clone(),
+        id: id.clone(),
+    };
+    user.until_within("the message", LONG, |user| {
+        user.conversation.queue().is_empty()
+    });
+    assert_eq!(finish(&mut user), Outcome::Completed);
+    let lists = |user: &User| -> Vec<Vec<StepState>> {
+        let items = user.conversation.items(None).iter();
+        items
+            .filter_map(|item| match &item.kind {
+                ItemKind::Plan(plan) => Some(plan.steps.iter().map(|step| step.state).collect()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(lists(&user), [[StepState::Done; 2]]);
+    drop(user);
+
+    let user = open(&program, &folder, Some(&id));
+    assert_eq!(lists(&user), [[StepState::Done; 2]]);
 }

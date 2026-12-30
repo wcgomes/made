@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use super::options::{Catalog, Settings, BYPASS};
 use super::requests::{self, Asked};
 use super::servers;
+use super::todos::{is_of_list, Todos};
 use super::tools::{announced, asked_effort, called, finish, flag, list, string, Ending};
 use super::transcript::{
     first_field, last_field, level, model_of, said, task_state, Files, Page, Pages,
@@ -42,7 +43,6 @@ const IMAGES: ImageLimits = ImageLimits {
 const NAMED_BY: usize = 2000;
 /// How often the output of a background command is asked for while it is open.
 const OUTPUT_EVERY: Duration = Duration::from_secs(1);
-const USAGE_INTERVAL: Duration = Duration::from_secs(60);
 
 mod rewind;
 
@@ -99,6 +99,9 @@ pub(super) fn run(start: Start, outlet: Outlet, process: Process, inbox: Receive
         message: String::new(),
         texts: Vec::new(),
         calls: HashMap::new(),
+        of_list: HashMap::new(),
+        todos: HashMap::new(),
+        stored_lists: HashMap::new(),
         tasks: HashMap::new(),
         current: HashMap::new(),
         followed: HashSet::new(),
@@ -116,7 +119,6 @@ pub(super) fn run(start: Start, outlet: Outlet, process: Process, inbox: Receive
         unproven: None,
         context: None,
         provider_usage: Usage::default(),
-        usage_requested: None,
         servers: Watch::looking(),
     };
     session.greet();
@@ -124,7 +126,9 @@ pub(super) fn run(start: Start, outlet: Outlet, process: Process, inbox: Receive
         if session.servers.due() {
             session.ask(json!({ "subtype": "mcp_status" }), Ours::Servers);
         }
-        let look = session.servers.wait();
+        session.look_at_provider_usage();
+        let look = session.servers.wait().into_iter();
+        let look = look.chain(session.provider_usage.wait()).min();
         let look = look.map(|at| at.saturating_duration_since(Instant::now()));
         let poll = session.polls().then_some(OUTPUT_EVERY);
         let input = match look.into_iter().chain(poll).min() {
@@ -279,6 +283,13 @@ struct Session {
     texts: Vec<Live>,
     /// Calls that have not ended.
     calls: HashMap<String, Item>,
+    /// Those of the task list, with their name and input.
+    of_list: HashMap<String, (String, Value)>,
+    /// The task list of each agent.
+    todos: HashMap<Option<TaskId>, Todos>,
+    /// The list after each call that was stored already when the first one
+    /// came: `todos` has what those did.
+    stored_lists: HashMap<String, ItemKind>,
     tasks: HashMap<TaskId, Known>,
     /// The task that Claude Code means by an identifier now.
     current: HashMap<String, TaskId>,
@@ -304,7 +315,6 @@ struct Session {
     unproven: Option<Unproven>,
     context: Option<ContextUse>,
     provider_usage: Usage,
-    usage_requested: Option<Instant>,
     servers: Watch,
 }
 
@@ -327,7 +337,6 @@ impl Session {
 
     fn greet(&mut self) {
         let previous = std::mem::take(&mut self.provider_usage);
-        self.usage_requested = None;
         if previous.snapshot().is_some() {
             self.tell_provider_usage();
         }
@@ -659,6 +668,10 @@ impl Session {
                     let own = |key| string(applied, key).map(str::to_owned);
                     self.settings.model = own("model").or(self.settings.model.take());
                     self.settings.effort = own("effort");
+                    let address = self.base_address();
+                    if self.provider_usage.address(&body, address.as_deref()) {
+                        self.tell_provider_usage();
+                    }
                     if let Some(model) = string(applied, "model") {
                         self.provider_usage_model(Some(model));
                     }
@@ -827,7 +840,10 @@ impl Session {
                         let item = Item::new(id, announced(name), ItemState::Running);
                         self.calls.insert(id.to_owned(), item.clone());
                         self.last = Some(item.id.clone());
-                        self.put(item);
+                        // A task list shows once it can be read.
+                        if !is_of_list(name) && name != "TodoWrite" {
+                            self.put(item);
+                        }
                     }
                     kind @ ("text" | "thinking") => {
                         let text = string(block, kind).unwrap_or_default();
@@ -918,7 +934,13 @@ impl Session {
                 }
                 let item = of(Item::new(call, called(name, input), ItemState::Running));
                 self.calls.insert(call.to_owned(), item.clone());
-                self.put(item);
+                if is_of_list(name) {
+                    self.know_list(&parent);
+                    let what = (name.to_owned(), input.clone());
+                    self.of_list.insert(call.to_owned(), what);
+                } else {
+                    self.put(item);
+                }
                 continue;
             }
             let kind = said(message, block);
@@ -973,6 +995,12 @@ impl Session {
                         .iter()
                         .find(|about| string(about, "id") == Some(call))
                         .unwrap_or(&Value::Null);
+                    if let Some((name, input)) = self.of_list.remove(call) {
+                        if !flag(block, "is_error") {
+                            self.list_changed((&name, &input), item, block, result);
+                            continue;
+                        }
+                    }
                     self.call_ended(call, item, block, result, about);
                 }
                 continue;
@@ -995,6 +1023,47 @@ impl Session {
                 let item = Item::new(format!("{id}:{index}"), told, ItemState::Done);
                 self.put(item.of(task.clone()));
             }
+        }
+    }
+
+    /// Reads the task list that a resumed conversation already has, before
+    /// the first change to it.
+    fn know_list(&mut self, parent: &Option<TaskId>) {
+        if self.todos.contains_key(parent) {
+            return;
+        }
+        let pages = self.pages.as_mut().filter(|_| parent.is_none());
+        let mut known = Todos::default();
+        if let Some(pages) = pages {
+            let stored = pages.todos();
+            known = stored.todos.clone();
+            self.stored_lists = stored.after.clone();
+        }
+        known.answer_begins();
+        self.todos.insert(parent.clone(), known);
+    }
+
+    pub(super) fn forget_lists(&mut self) {
+        self.of_list.clear();
+        self.todos.clear();
+        self.stored_lists.clear();
+    }
+
+    /// Shows the task list after a call that changed it, in place of the call.
+    fn list_changed(
+        &mut self,
+        (name, input): (&str, &Value),
+        mut item: Item,
+        block: &Value,
+        result: Option<&Value>,
+    ) {
+        let todos = self.todos.entry(item.parent.clone()).or_default();
+        let result = result.unwrap_or(&Value::Null);
+        let stored = self.stored_lists.remove(item.id.as_str());
+        if let Some(kind) = stored.or_else(|| todos.ended(name, input, block, result)) {
+            item.kind = kind;
+            item.state = ItemState::Done;
+            self.put(item);
         }
     }
 
@@ -1102,14 +1171,13 @@ impl Session {
     }
 
     fn ask_provider_usage(&mut self) {
-        if !self.provider_usage.subscription
-            || self
-                .usage_requested
-                .is_some_and(|last| last.elapsed() < USAGE_INTERVAL)
-        {
+        self.provider_usage.want(Instant::now());
+    }
+
+    fn look_at_provider_usage(&mut self) {
+        if !self.provider_usage.ask(Instant::now()) {
             return;
         }
-        self.usage_requested = Some(Instant::now());
         self.ours
             .retain(|_, request| !matches!(request, Ours::ProviderUsage(_)));
         self.ask(
@@ -1118,13 +1186,21 @@ impl Session {
         );
     }
 
+    /// The API address in the environment that the program was started with.
+    fn base_address(&self) -> Option<String> {
+        const NAME: &str = "ANTHROPIC_BASE_URL";
+        let mut given = self.start.open.environment.iter().rev();
+        given
+            .find(|(name, _)| name == NAME)
+            .map(|(_, value)| value.clone())
+            .or_else(|| std::env::var_os(NAME))
+            .map(|address| address.to_string_lossy().into_owned())
+    }
+
     fn provider_usage_model(&mut self, model: Option<&str>) {
         if self.provider_usage.model(model) {
             self.tell_provider_usage();
             if model.is_some() {
-                // A request for the earlier model cannot give this scope's
-                // reading, even if it is still in flight.
-                self.usage_requested = None;
                 self.ask_provider_usage();
             }
         }
@@ -1206,6 +1282,7 @@ impl Session {
                     self.branch = None;
                     self.cut = None;
                     self.pages = None;
+                    self.forget_lists();
                     self.whole = true;
                     // The name went with the conversation, also one that is on
                     // its way.
@@ -1751,6 +1828,9 @@ impl Session {
             self.cut = None;
             self.ask_name(&sent.item);
             self.put(sent.item);
+            if let Some(todos) = self.todos.get_mut(&None) {
+                todos.answer_begins();
+            }
             self.emit(Event::PromptAccepted(sent.prompt));
         }
     }

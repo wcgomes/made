@@ -19,6 +19,8 @@ use crate::sanitize::sanitize_display;
 use crate::theme;
 use crate::worktree::{find_containing_worktree, WorktreeSectionItem};
 
+/// Height of the `Worktrees unavailable` line above the rows.
+const FAILURE_HEIGHT: f32 = 20.0;
 /// Height of the `WORKTREES` section header row.
 pub const HEADER_HEIGHT: f32 = 24.0;
 /// Height of one worktree row.
@@ -333,7 +335,7 @@ impl WorktreeSection {
         }
         let desired = match self.dragged_share {
             Some(share) => share * body_height,
-            None => natural_height(self.items.len()),
+            None => natural_height(self.items.len()) + self.failure_height(),
         };
         clamp_section_height(desired, body_height)
     }
@@ -550,6 +552,15 @@ impl WorktreeSection {
         None
     }
 
+    /// The height of the line that says the list could not be read.
+    fn failure_height(&self) -> f32 {
+        if self.failed.is_some() {
+            FAILURE_HEIGHT
+        } else {
+            0.0
+        }
+    }
+
     fn body_ui(
         &mut self,
         ui: &mut Ui,
@@ -573,7 +584,7 @@ impl WorktreeSection {
                 .on_hover_text(reason);
             ui.advance_cursor_after_rect(Rect::from_min_size(
                 ui.cursor().min,
-                egui::vec2(ui.available_width(), 20.0),
+                egui::vec2(ui.available_width(), FAILURE_HEIGHT),
             ));
         }
         if self.items.is_empty() {

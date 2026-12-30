@@ -153,6 +153,47 @@ fn a_command_can_be_chosen_by_an_alias() {
     assert_eq!(sent[0].text.as_str(), "now");
 }
 
+/// The first parts of the text of the field, each with its color.
+fn colors(bench: &Bench, text: &str) -> Vec<(String, egui::Color32)> {
+    let field = bench.texts.iter().find(|painted| painted.text == text);
+    let sections = &field.expect("the text of the field").job.sections;
+    let part = |section: &egui::text::LayoutSection| {
+        let range = section.byte_range.start.0..section.byte_range.end.0;
+        (text[range].to_owned(), section.format.color)
+    };
+    sections.iter().map(part).collect()
+}
+
+#[test]
+fn a_command_stands_out_in_the_field_when_the_agent_knows_it() {
+    let mut bench = ready();
+    let plain = theme::TEXT_PRIMARY;
+    for (name, rest) in [("review", " the parser"), ("summarize", "")] {
+        let text = format!("/{name}{rest}");
+        bench.write(&text);
+        bench.key(Key::Escape);
+        bench.frames(2);
+        let colors = colors(&bench, &text);
+        assert_eq!(colors[0], ("/".to_owned(), theme::ACCENT), "{text}");
+        assert_eq!(colors[1].0, name);
+        assert!(![plain, theme::ACCENT].contains(&colors[1].1));
+        for (_, color) in &colors[2..] {
+            assert_eq!(*color, plain);
+        }
+        bench.key_with(Key::A, Modifiers::COMMAND);
+        bench.key(Key::Backspace);
+    }
+    for text in ["/unknown thing", "see /review", "/reviews"] {
+        bench.write(text);
+        bench.key(Key::Escape);
+        bench.frames(2);
+        let colors = colors(&bench, text);
+        assert!(colors.iter().all(|(_, color)| *color == plain), "{text}");
+        bench.key_with(Key::A, Modifiers::COMMAND);
+        bench.key(Key::Backspace);
+    }
+}
+
 #[test]
 fn a_command_runs_when_it_is_in_the_list_and_not_otherwise() {
     let mut bench = ready();
