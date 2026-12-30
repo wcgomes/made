@@ -858,25 +858,32 @@ impl PaneBrowser {
     }
 
     /// Give the tab on screen the look that is wanted, unless it has it.
-    pub(crate) fn update_scheme(&self, page: &PageState) {
-        let Some(tab) = page.tabs.iter().find(|tab| tab.active) else {
-            return;
-        };
+    /// Returns when to try again.
+    pub(crate) fn update_scheme(&self, page: &PageState) -> Option<Duration> {
+        let now = Instant::now();
+        let tab = page.tabs.iter().find(|tab| tab.active)?;
+        if !page.running || page.dialog.is_some() {
+            // Its answer comes first, and draws the panel again.
+            return None;
+        }
         let system = self.system_scheme();
         #[cfg(test)]
         if let Some(pretend) = &self.pretend {
-            let look = lock(&pretend.scheme).update(&tab.id, SystemTheme::Light, system);
-            lock(&pretend.looks).extend(look);
-            return;
+            let mut scheme = lock(&pretend.scheme);
+            let look = scheme.update(&tab.id, SystemTheme::Light, system, now);
+            if let Ok(Some(look)) = look {
+                scheme.settle(look, true, now);
+                lock(&pretend.looks).push(look);
+            }
+            return look.err();
         }
-        let Some(browser) = self.browser() else {
-            return;
-        };
+        let browser = self.browser()?;
         let start = browser.launcher.scheme();
-        let look = lock(&browser.shared.scheme).update(&tab.id, start, system);
-        if let Some(look) = look {
+        let look = lock(&browser.shared.scheme).update(&tab.id, start, system, now);
+        if let Ok(Some(look)) = look {
             browser.task(Task::Scheme(look));
         }
+        look.err()
     }
 
     /// Send a pointer or keyboard event to the page.
@@ -1658,6 +1665,25 @@ mod tests {
             let tabs = pane.page().tabs;
             (tabs.len() == 2 && tabs[1].active).then_some(())
         });
+        shows(other);
+        // A tab that was told before gets a later choice too.
+        pane.choose_scheme(SchemeChoice::System);
+        shows(system);
+        let first = pane.page().tabs[0].id.clone();
+        pane.select_tab(&first);
+        until("the first tab", || pane.page().tabs[0].active.then_some(()));
+        shows(system);
+        // One chosen while the page asks something waits for the answer.
+        command(&browser, &["eval", "setTimeout(() => confirm('?'), 0); 1"]);
+        pane.check_dialog();
+        until("the question", || pane.page().dialog.map(|_| ()));
+        lock(&browser.shared.page).dialog = None;
+        pane.choose_scheme(SchemeChoice::Fixed(other));
+        pane.update_scheme(&pane.page());
+        until("the refusal", || {
+            lock(&browser.shared.scheme).has_failed().then_some(())
+        });
+        pane.dismiss_dialog();
         shows(other);
         assert_eq!(browser.launcher.process(), process);
         pane.set_watching(false);

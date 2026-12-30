@@ -14936,7 +14936,7 @@ mod tests {
         for tab in &mut pretend.page.tabs {
             tab.active = !tab.active;
         }
-        assert_eq!(looks(&mut panel), []);
+        assert_eq!(looks(&mut panel), [Light]);
         panel.press("scheme");
         assert!(panel.focused("scheme-Light"));
         panel.press("scheme-Dark");

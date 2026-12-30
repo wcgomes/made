@@ -706,7 +706,9 @@ impl Workbench {
                 Some(Err(wait)) => ui.ctx().request_repaint_after(wait),
                 Some(Ok(None)) | None => {}
             }
-            browser.update_scheme(page);
+            if let Some(wait) = browser.update_scheme(page) {
+                ui.ctx().request_repaint_after(wait);
+            }
         }
         if let Some(image) = self.browser_mut().take_frame() {
             // The agent may set any page size; egui refuses a larger texture.

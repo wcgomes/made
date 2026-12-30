@@ -142,6 +142,9 @@ impl TaskRunner {
                 if !task.is_navigation() && !self.launcher.is_alive() {
                     // Any command would start a browser that just closed.
                     lock(&self.shared.page).dialog = None;
+                    if let Task::Scheme(look) = task {
+                        lock(&self.shared.scheme).settle(look, false, Instant::now());
+                    }
                     continue;
                 }
                 if task == Task::EndFailed {
@@ -167,6 +170,10 @@ impl TaskRunner {
                 let result = self.run_task(&task);
                 if let (Task::Viewport(width, height), Ok(_)) = (&task, &result) {
                     lock(&self.shared.sizing).settle((*width, *height));
+                }
+                if let Task::Scheme(look) = task {
+                    let done = result.is_ok();
+                    lock(&self.shared.scheme).settle(look, done, Instant::now());
                 }
                 self.finish(&task, result);
             }

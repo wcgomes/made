@@ -27,15 +27,24 @@ pub(super) const fn word(scheme: SystemTheme) -> &'static str {
     }
 }
 
+/// How long to wait before a look that could not be given is given again.
+const RETRY: Duration = Duration::from_secs(2);
+
 /// Decides which tab must be told what. A tab that has what Made wants is left
 /// alone: an agent may have set another look in it, which nothing reports.
 #[derive(Debug, Default)]
 pub(crate) struct Scheme {
     choice: SchemeChoice,
-    /// What Made told the tabs. The others have what the browser started with.
+    /// What the tabs took from Made.
     given: HashMap<String, SystemTheme>,
-    /// The user chose, and no tab was told yet.
-    chosen: bool,
+    /// Some tab was told something. Before, all have what the browser started
+    /// with; later that is not known of a tab, as one that the browser command
+    /// opens has the last look given to any.
+    told: bool,
+    /// What a tab is being told.
+    asked: Option<(String, SystemTheme)>,
+    /// When the last one failed.
+    failed: Option<Instant>,
 }
 
 impl Scheme {
@@ -43,32 +52,61 @@ impl Scheme {
         self.choice
     }
 
-    /// The user chose. It holds over what an agent set.
+    /// The user chose. It holds over what an agent set, in every tab.
     pub(crate) fn choose(&mut self, choice: SchemeChoice) {
-        self.choice = choice;
-        self.chosen = true;
-        self.given.clear();
+        *self = Self {
+            choice,
+            told: true,
+            ..Self::default()
+        };
     }
 
     /// What to tell the page of `tab`, on screen now, of a browser that started
-    /// with `start`, while the user's system has `system`.
+    /// with `start`, while the user's system has `system`; or how long to wait.
+    /// [`Self::settle`] takes how it went.
     pub(crate) fn update(
         &mut self,
         tab: &str,
         start: SystemTheme,
         system: Option<SystemTheme>,
-    ) -> Option<SystemTheme> {
+        now: Instant,
+    ) -> Result<Option<SystemTheme>, Duration> {
         let wanted = match self.choice {
             SchemeChoice::Fixed(scheme) => scheme,
             SchemeChoice::System => system.unwrap_or(start),
         };
-        let has = self.given.get(tab).copied().unwrap_or(start);
-        if has == wanted && !self.chosen {
-            return None;
+        let has = match self.given.get(tab) {
+            None if !self.told => Some(start),
+            given => given.copied(),
+        };
+        if has == Some(wanted) || self.asked.is_some() {
+            return Ok(None);
         }
-        self.chosen = false;
-        self.given.insert(tab.to_owned(), wanted);
-        Some(wanted)
+        let since = self.failed.map(|at| now.saturating_duration_since(at));
+        if let Some(wait) = since.and_then(|since| RETRY.checked_sub(since)) {
+            return Err(wait);
+        }
+        self.told = true;
+        self.asked = Some((tab.to_owned(), wanted));
+        Ok(Some(wanted))
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_failed(&self) -> bool {
+        self.failed.is_some()
+    }
+
+    /// The page was told `look`, or could not be: a question of the page or a
+    /// lost connection stands in the way.
+    pub(super) fn settle(&mut self, look: SystemTheme, done: bool, now: Instant) {
+        // Another browser or choice may have taken its place.
+        let Some((tab, look)) = self.asked.take_if(|(_, asked)| *asked == look) else {
+            return;
+        };
+        self.failed = (!done).then_some(now);
+        if done {
+            self.given.insert(tab, look);
+        }
     }
 }
 
@@ -113,25 +151,60 @@ mod tests {
     use super::*;
     use SystemTheme::{Dark, Light};
 
+    /// What the tab is told, which it takes.
+    fn told(scheme: &mut Scheme, tab: &str, system: Option<SystemTheme>) -> Option<SystemTheme> {
+        let now = Instant::now();
+        let look = scheme.update(tab, Dark, system, now).unwrap();
+        if let Some(look) = look {
+            scheme.settle(look, true, now);
+        }
+        look
+    }
+
     #[test]
     fn each_tab_is_told_once_and_an_agents_look_stays() {
         let mut scheme = Scheme::default();
         // It started as the system is.
-        assert_eq!(scheme.update("t1", Dark, Some(Dark)), None);
-        assert_eq!(scheme.update("t1", Dark, None), None);
+        assert_eq!(told(&mut scheme, "t1", Some(Dark)), None);
+        assert_eq!(told(&mut scheme, "t1", None), None);
         // The system changed.
-        assert_eq!(scheme.update("t1", Dark, Some(Light)), Some(Light));
-        assert_eq!(scheme.update("t1", Dark, Some(Light)), None);
-        assert_eq!(scheme.update("t2", Dark, Some(Light)), Some(Light));
-        // A choice holds whatever the system does.
+        assert_eq!(told(&mut scheme, "t1", Some(Light)), Some(Light));
+        assert_eq!(told(&mut scheme, "t1", Some(Light)), None);
+        assert_eq!(told(&mut scheme, "t2", Some(Light)), Some(Light));
+        // And back, with a tab that has the look given last.
+        assert_eq!(told(&mut scheme, "t3", Some(Dark)), Some(Dark));
+        // A choice holds whatever the system does, also where another was given.
         scheme.choose(SchemeChoice::Fixed(Dark));
-        assert_eq!(scheme.update("t2", Dark, Some(Light)), Some(Dark));
-        assert_eq!(scheme.update("t2", Dark, Some(Dark)), None);
-        assert_eq!(scheme.update("t1", Dark, Some(Light)), None);
+        assert_eq!(told(&mut scheme, "t2", Some(Light)), Some(Dark));
+        assert_eq!(told(&mut scheme, "t2", Some(Dark)), None);
+        assert_eq!(told(&mut scheme, "t1", Some(Light)), Some(Dark));
         // The same once more, over what an agent set meanwhile.
         scheme.choose(SchemeChoice::Fixed(Dark));
-        assert_eq!(scheme.update("t2", Dark, Some(Light)), Some(Dark));
+        assert_eq!(told(&mut scheme, "t2", Some(Light)), Some(Dark));
         scheme.choose(SchemeChoice::System);
-        assert_eq!(scheme.update("t2", Dark, Some(Light)), Some(Light));
+        assert_eq!(told(&mut scheme, "t2", Some(Light)), Some(Light));
+    }
+
+    #[test]
+    fn a_look_that_could_not_be_given_is_given_again() {
+        let now = Instant::now();
+        let mut scheme = Scheme::default();
+        scheme.choose(SchemeChoice::Fixed(Light));
+        assert_eq!(scheme.update("t1", Dark, None, now), Ok(Some(Light)));
+        assert_eq!(
+            scheme.update("t1", Dark, None, now),
+            Ok(None),
+            "asked twice"
+        );
+        scheme.settle(Light, false, now);
+        assert_eq!(scheme.update("t1", Dark, None, now), Err(RETRY));
+        let later = now + RETRY + Duration::from_millis(1);
+        assert_eq!(scheme.update("t1", Dark, None, later), Ok(Some(Light)));
+        // The answer to an earlier choice does not count for this one.
+        scheme.choose(SchemeChoice::Fixed(Dark));
+        scheme.settle(Light, true, later);
+        assert_eq!(scheme.update("t1", Dark, None, later), Ok(Some(Dark)));
+        scheme.settle(Dark, true, later);
+        assert_eq!(scheme.update("t1", Dark, None, later), Ok(None));
     }
 }
