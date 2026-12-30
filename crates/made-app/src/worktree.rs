@@ -2523,6 +2523,11 @@ mod tests {
 
     #[test]
     fn explorer_worktree_reads_single_worktree() {
+        if crate::isolated_home::isolated(
+            "worktree::tests::explorer_worktree_reads_single_worktree",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let repo = temp.path().join("single");
         init_repo_with_commit(&repo, "main");
@@ -2549,6 +2554,11 @@ mod tests {
 
     #[test]
     fn explorer_worktree_reads_bare_repo_one_and_two_linked() {
+        if crate::isolated_home::isolated(
+            "worktree::tests::explorer_worktree_reads_bare_repo_one_and_two_linked",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let seed = temp.path().join("seed");
         init_repo_with_commit(&seed, "main");
@@ -2614,6 +2624,11 @@ mod tests {
 
     #[test]
     fn explorer_worktree_reads_multiple_worktrees_and_subdirectory() {
+        if crate::isolated_home::isolated(
+            "worktree::tests::explorer_worktree_reads_multiple_worktrees_and_subdirectory",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let main = temp.path().join("made");
         init_repo_with_commit(&main, "main");
@@ -2679,6 +2694,11 @@ mod tests {
 
     #[test]
     fn explorer_worktree_reads_detached_unborn_and_missing() {
+        if crate::isolated_home::isolated(
+            "worktree::tests::explorer_worktree_reads_detached_unborn_and_missing",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
 
         // Unborn HEAD repository.
@@ -2737,6 +2757,11 @@ mod tests {
 
     #[test]
     fn explorer_worktree_reads_caps_counts_at_64() {
+        if crate::isolated_home::isolated(
+            "worktree::tests::explorer_worktree_reads_caps_counts_at_64",
+        ) {
+            return;
+        }
         assert_eq!(MAX_WORKTREE_COUNTS, 64);
         let temp = tempfile::tempdir().unwrap();
         let main = temp.path().join("main");
@@ -2759,6 +2784,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn explorer_worktree_reads_single_in_flight_and_stale_discard() {
+        if crate::isolated_home::isolated(
+            "worktree::tests::explorer_worktree_reads_single_in_flight_and_stale_discard",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let repo_a = temp.path().join("repo-a");
         let repo_b = temp.path().join("repo-b");
@@ -2817,6 +2847,11 @@ exec git "$@"
     #[cfg(unix)]
     #[test]
     fn explorer_worktree_reads_failure_retries_after_30s() {
+        if crate::isolated_home::isolated(
+            "worktree::tests::explorer_worktree_reads_failure_retries_after_30s",
+        ) {
+            return;
+        }
         assert_eq!(WORKTREE_LIST_RETRY_AFTER, Duration::from_secs(30));
         let temp = tempfile::tempdir().unwrap();
         let repo = temp.path().join("repo");
@@ -2894,18 +2929,14 @@ exec git "$@"
     #[test]
     fn explorer_worktree_reads_watch_discovers_new_sibling_worktree_and_stays_quiet_when_unchanged()
     {
+        if crate::isolated_home::isolated("worktree::tests::explorer_worktree_reads_watch_discovers_new_sibling_worktree_and_stays_quiet_when_unchanged") {
+            return;
+        }
         let tmp = tempfile::tempdir().expect("tempdir");
         let main_dir = tmp.path().join("made");
         init_repo_with_commit(&main_dir, "main");
 
-        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let wake_counter = Arc::clone(&wakes);
-        let ctx = eframe::egui::Context::default();
-        ctx.set_request_repaint_callback(move |_| {
-            wake_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        });
-        let wake = AppWake::new();
-        wake.bind(&ctx);
+        let (wake, wakes) = AppWake::counting();
         let mut reads = ExplorerWorktreeReads::with_wake(GitRunner::new(), wake);
         let g = gate(1);
         assert!(reads.request(g, main_dir.clone()));
@@ -2972,6 +3003,9 @@ exec git "$@"
     #[cfg(unix)]
     #[test]
     fn explorer_worktree_reads_watch_reports_periodic_failure_and_respects_30s_backoff() {
+        if crate::isolated_home::isolated("worktree::tests::explorer_worktree_reads_watch_reports_periodic_failure_and_respects_30s_backoff") {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let repo = temp.path().join("repo");
         init_repo_with_commit(&repo, "main");

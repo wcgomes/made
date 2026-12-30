@@ -94,6 +94,20 @@ impl AppWake {
         let _ = self.shared.ctx.set(ctx.clone());
     }
 
+    /// A bound handle for tests, with the number of frames asked for.
+    #[cfg(test)]
+    pub(crate) fn counting() -> (Self, Arc<std::sync::atomic::AtomicUsize>) {
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&wakes);
+        let ctx = egui::Context::default();
+        ctx.set_request_repaint_callback(move |_| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        let wake = Self::new();
+        wake.bind(&ctx);
+        (wake, wakes)
+    }
+
     /// Make this handle the ambient one of the calling thread until the guard
     /// drops. Nested frames (a workbench inside the app) keep the outer one.
     pub fn enter(&self) -> AmbientGuard {

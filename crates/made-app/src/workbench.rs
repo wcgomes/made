@@ -32192,6 +32192,9 @@ mod tests {
 
         #[test]
         fn worktree_peek_switches_explorer_preserves_session_identity_and_subdirectory() {
+            if crate::isolated_home::isolated("workbench::tests::local_git_header_sync::worktree_peek_switches_explorer_preserves_session_identity_and_subdirectory") {
+                return;
+            }
             let (_tmp, main_dir, sub_dir, sibling_dir) = init_two_worktree_repo();
             let mut wb = local_test_workbench(&sub_dir);
             let ctx = egui::Context::default();
@@ -32247,6 +32250,9 @@ mod tests {
 
         #[test]
         fn worktree_peek_clears_clean_preview_and_preserves_unsaved_edits() {
+            if crate::isolated_home::isolated("workbench::tests::local_git_header_sync::worktree_peek_clears_clean_preview_and_preserves_unsaved_edits") {
+                return;
+            }
             let (_tmp, main_dir, _sub_dir, sibling_dir) = init_two_worktree_repo();
             let mut wb = local_test_workbench(&main_dir);
 
@@ -32295,6 +32301,9 @@ mod tests {
 
         #[test]
         fn session_root_change_clears_peek_while_same_root_heartbeat_preserves_it() {
+            if crate::isolated_home::isolated("workbench::tests::local_git_header_sync::session_root_change_clears_peek_while_same_root_heartbeat_preserves_it") {
+                return;
+            }
             let (_tmp, main_dir, _sub_dir, sibling_dir) = init_two_worktree_repo();
             let other_dir = tempfile::tempdir().expect("other dir");
             let c_other = std::fs::canonicalize(other_dir.path())
@@ -32338,6 +32347,9 @@ mod tests {
         #[test]
         fn deleted_peeked_worktree_auto_returns_with_notice_and_deleted_session_marks_unavailable()
         {
+            if crate::isolated_home::isolated("workbench::tests::local_git_header_sync::deleted_peeked_worktree_auto_returns_with_notice_and_deleted_session_marks_unavailable") {
+                return;
+            }
             let (_tmp, main_dir, _sub_dir, sibling_dir) = init_two_worktree_repo();
             let mut wb = local_test_workbench(&main_dir);
             wb.peek_worktree(sibling_dir.clone());
@@ -32369,6 +32381,11 @@ mod tests {
 
         #[test]
         fn hidden_workspace_does_not_poll_worktrees() {
+            if crate::isolated_home::isolated(
+                "workbench::tests::local_git_header_sync::hidden_workspace_does_not_poll_worktrees",
+            ) {
+                return;
+            }
             let (_tmp, main_dir, _sub_dir, _sibling_dir) = init_two_worktree_repo();
             let mut wb = local_test_workbench(&main_dir);
             let ctx = egui::Context::default();
