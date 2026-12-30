@@ -10737,6 +10737,13 @@ impl Workbench {
             ),
             None => (false, None, None),
         };
+        if !self.branch_ops.is_writing() {
+            if let Some(explorer) = self.explorer.as_mut() {
+                if explorer.worktree_notice() == Some(BRANCH_WRITE_RUNS) {
+                    explorer.set_worktree_notice(None);
+                }
+            }
+        }
         let navigates = return_clicked || pick.is_some() || branch_jump.is_some();
         if navigates && self.branch_ops.is_writing() {
             // The answer of the running write belongs to this pane.
@@ -12066,13 +12073,13 @@ fn diagnostics_log_path(paths: Option<&AppPaths>) -> Option<PathBuf> {
     paths.map(|paths| paths.log_dir.join(DEFAULT_LOG_FILE))
 }
 
-/// An explorer for a local root. Its permanent deletes ask git, with the
-/// hardened read-only reads, whether everything they would remove can be
-/// restored; a remote explorer is not an [`ExplorerPane`] and installs none.
 /// Says why another worktree is not shown yet.
 const BRANCH_WRITE_RUNS: &str =
     "A branch change is still running. Choose the worktree again when it ends.";
 
+/// An explorer for a local root. Its permanent deletes ask git, with the
+/// hardened read-only reads, whether everything they would remove can be
+/// restored; a remote explorer is not an [`ExplorerPane`] and installs none.
 fn local_explorer(root: &Path, generation: RootGeneration, wake: AppWake) -> ExplorerPane {
     let mut explorer = ExplorerPane::with_wake(root, generation, wake);
     let runner = GitRunner::from_env();
@@ -12726,7 +12733,7 @@ mod tests {
         // below it; none beside it, though one ran there.
         for folder in [session.join("sub"), shared.clone()] {
             let far = bench.chat_files(&folder).unwrap();
-            let shown = far.look(&[picture.clone()]).unwrap();
+            let shown = far.look(std::slice::from_ref(&picture)).unwrap();
             assert!(matches!(shown[0], crate::chat_view::FileLook::Here(..)));
             assert_eq!(far.read(&shared.join("b.png")), None);
         }

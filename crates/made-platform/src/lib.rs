@@ -195,6 +195,10 @@ pub fn file_inode(metadata: &std::fs::Metadata) -> Option<u64> {
 #[cfg(feature = "desktop")]
 pub mod image_fetch;
 mod installed_chrome;
+/// Whether watching a folder with all below it takes one subscription here.
+/// Linux needs one for each folder, from a limit that all programs of the user
+/// share: a `node_modules` or `target` in every worktree could use it up.
+pub const WATCHES_TREES: bool = cfg!(any(target_os = "macos", windows));
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "macos")]

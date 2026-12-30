@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 use made_explorer::root_switch::RootGeneration;
 
 use crate::wake::{AppWake, WakingSender};
-use crate::worktree_watch::{Changes, WatcherSlot, WATCHES_CONTENTS};
+use crate::worktree_watch::{Built, Changes, WatcherSlot};
 
 pub use made_remote::git::{
     group_status, is_read_only_git_args, parse_porcelain_v1_z, parse_worktree_entries,
@@ -868,6 +868,8 @@ enum ExplorerStep {
     Read(ExplorerJob),
     /// Ask the watcher what happened.
     Look,
+    /// Use the watcher that was asked for.
+    Adopt(Box<Built>),
     /// Nobody looks at the worktrees any more.
     Unwatch,
 }
@@ -889,12 +891,14 @@ struct ExplorerWorkerState {
     watching: Option<bool>,
     /// The worker tried to watch what `watch` asks for.
     followed: bool,
+    /// The watcher that was asked for.
+    built: Option<Box<Built>>,
     /// The watcher has events.
     events: bool,
     /// The worktree on view changed, as its own status says.
     viewed_changed: bool,
     changes: Changes,
-    /// The last read of changes, and when the next may start.
+    /// The last read of everything, and when the next one of changes may start.
     read_at: Option<Instant>,
     next_read: Option<Instant>,
     backoff_until: Option<(GitGate, Instant)>,
@@ -937,6 +941,9 @@ impl ExplorerWorkerSlot {
                 state.running = Some((job.sequence, job.gate));
                 return Some(ExplorerStep::Read(job));
             }
+            if let Some(built) = state.built.take() {
+                return Some(ExplorerStep::Adopt(built));
+            }
             let Some(watch) = state.watch.clone() else {
                 if state.watching.is_some() {
                     return Some(ExplorerStep::Unwatch);
@@ -956,17 +963,16 @@ impl ExplorerWorkerSlot {
                 state.changes.worktrees.insert(watch.target.clone());
             }
             let now = Instant::now();
-            let mut due = if state.changes.is_empty() {
-                // Without a watcher the list is read, too.
-                let every = match state.watching {
-                    Some(true) => None,
-                    Some(false) => watch.counts_every,
-                    None => Some(watch.counts_every.unwrap_or(WORKTREE_FALLBACK_INTERVAL)),
-                };
-                every.map(|every| state.read_at.unwrap_or(now) + every)
-            } else {
-                Some(state.next_read.unwrap_or(now))
+            // Without a watcher the list is read, too.
+            let every = match state.watching {
+                Some(true) => None,
+                Some(false) => watch.counts_every,
+                None => Some(watch.counts_every.unwrap_or(WORKTREE_FALLBACK_INTERVAL)),
             };
+            // What changes elsewhere must not put it off.
+            let whole = every.map(|every| *state.read_at.get_or_insert(now) + every);
+            let changed = (!state.changes.is_empty()).then(|| state.next_read.unwrap_or(now));
+            let mut due = [whole, changed].into_iter().flatten().min();
             if let (Some(due), Some((gate, until))) = (due.as_mut(), state.backoff_until) {
                 if gate == watch.gate {
                     *due = (*due).max(until);
@@ -974,21 +980,19 @@ impl ExplorerWorkerSlot {
             }
             if due.is_some_and(|due| due <= now) {
                 let mut changes = std::mem::take(&mut state.changes);
-                if changes.is_empty() {
+                if whole.is_some_and(|whole| whole <= now) {
                     changes.list = true;
                     changes.all = watch.counts_every.is_some();
+                    state.read_at = Some(now);
                 }
+                // Not `running`: a request must not take it for its own.
                 let sequence = state.latest_sequence;
-                state.running = Some((sequence, watch.gate));
                 return Some(ExplorerStep::Read(ExplorerJob {
                     sequence,
                     gate: watch.gate,
                     target: watch.target,
                     changes: Some(changes),
                 }));
-            }
-            if state.read_at.is_none() {
-                state.read_at = Some(now);
             }
             state = match due {
                 Some(due) => {
@@ -1011,12 +1015,14 @@ impl ExplorerWorkerSlot {
         self.wake.notify_one();
     }
 
-    /// A read that began at `started` ended.
-    fn note_read(&self, started: Instant) {
+    /// A read that began at `started` ended; `all` counts were read.
+    fn note_read(&self, started: Instant, all: bool) {
         let now = Instant::now();
         let gap = (now - started) * WORKTREE_READ_GAP;
         let mut state = self.lock();
-        state.read_at = Some(now);
+        if all {
+            state.read_at = Some(now);
+        }
         state.next_read = Some(now + gap.min(WORKTREE_FALLBACK_INTERVAL));
     }
 
@@ -1079,7 +1085,7 @@ impl ExplorerWorktreeReads {
             latest_sequence: 0,
             latest_gate: None,
             backoff: None,
-            contents: WATCHES_CONTENTS,
+            contents: made_platform::WATCHES_TREES,
             shared: Arc::new(ExplorerWorkerSlot::default()),
             worker: None,
             sender,
@@ -1265,15 +1271,31 @@ impl ExplorerWorktreeReader {
         while let Some(step) = shared.next() {
             match step {
                 ExplorerStep::Read(job) => {
-                    let guard = RunningGuard(&shared, job.sequence);
+                    let _guard = job
+                        .changes
+                        .is_none()
+                        .then(|| RunningGuard(&shared, job.sequence));
                     let started = Instant::now();
                     let read = self.read(&job);
-                    shared.note_read(started);
-                    drop(guard);
-                    // Last, as a subscription can take seconds on a busy Mac.
+                    let all = job.changes.as_ref().is_none_or(|changes| changes.all);
+                    shared.note_read(started, read && all);
                     if read {
-                        self.follow(&job);
+                        self.follow();
                     }
+                }
+                ExplorerStep::Adopt(built) => {
+                    self.watcher.adopt(*built);
+                    {
+                        // What happened between the read and the subscription
+                        // was not seen.
+                        let mut state = shared.lock();
+                        let counts = state.watch.as_ref().map(|watch| watch.counts_every);
+                        state.changes.list |= counts.is_some();
+                        state.changes.all |= counts.flatten().is_some();
+                        // Also when there is no list to follow now.
+                        state.watching = self.watcher.watcher().map(|watcher| watcher.sees_all());
+                    }
+                    self.follow();
                 }
                 ExplorerStep::Look => {
                     if let Some(watcher) = self.watcher.watcher() {
@@ -1327,34 +1349,38 @@ impl ExplorerWorktreeReader {
         }
     }
 
-    /// Watch the worktrees that were read. What happened between the read and
-    /// a new subscription was not seen, so then they are read once more.
-    fn follow(&mut self, job: &ExplorerJob) {
-        let Some((_, _, items)) = self.last.as_ref() else {
+    /// Watch the worktrees that were read, if they are still on view.
+    fn follow(&mut self) {
+        let watch = self.shared.lock().watch.clone();
+        let Some(watch) = watch else {
+            self.watcher.stop();
             return;
         };
-        let Some(watch) = self.shared.lock().watch.clone() else {
+        let last = self.last.as_ref();
+        let Some((_, _, items)) = last.filter(|(gate, ..)| *gate == watch.gate) else {
             return;
         };
-        if watch.gate != job.gate || watch.target != job.target {
-            return;
-        }
-        // Files matter only while their counts show.
-        let contents = self.contents && watch.counts_every.is_some();
         let shared = Arc::downgrade(&self.shared);
+        let woken = shared.clone();
         let wake: made_explorer::Wake = Arc::new(move || {
-            if let Some(shared) = shared.upgrade() {
+            if let Some(shared) = woken.upgrade() {
                 shared.note_events();
             }
         });
-        let missed = self.watcher.follow(&job.target, items, contents, &wake);
+        // Files matter only while their counts show.
+        let contents = self.contents && watch.counts_every.is_some();
+        self.watcher
+            .follow(&watch.target, items, contents, wake, move |built| {
+                if let Some(shared) = shared.upgrade() {
+                    shared.lock().built = Some(Box::new(built));
+                    shared.wake.notify_one();
+                }
+            });
         let sees = self.watcher.watcher().map(|watcher| watcher.sees_all());
         let mut state = self.shared.lock();
         state.watching = sees;
         // Asked for something else meanwhile: follow that next.
         state.followed = state.watch.as_ref() == Some(&watch);
-        state.changes.list |= missed;
-        state.changes.all |= missed && watch.counts_every.is_some();
     }
 
     /// Whether the read came to its end.
@@ -3298,7 +3324,10 @@ exec git "$@"
                 thread::sleep(Duration::from_millis(700));
                 let _ = self.reads.poll(gate(1));
                 let state = self.reads.shared.lock();
-                let rests = state.followed && state.changes.is_empty() && !state.events;
+                let rests = state.followed
+                    && state.watching.is_some()
+                    && state.changes.is_empty()
+                    && !state.events;
                 drop(state);
                 if rests && self.calls().is_empty() {
                     return;
@@ -3405,5 +3434,90 @@ exec git "$@"
         git(&watched.sibling.clone(), &["switch", "-c", "renamed"]);
         thread::sleep(Duration::from_millis(700));
         assert_eq!(watched.calls(), Vec::<String>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_commit_is_told_when_it_ends_after_its_hooks() {
+        if crate::isolated_home::isolated(
+            "worktree::tests::a_commit_is_told_when_it_ends_after_its_hooks",
+        ) {
+            return;
+        }
+        // No timer helps within the time of the test.
+        let mut watched = Watched::new(false, Some(WORKTREE_FALLBACK_INTERVAL));
+        let sibling = watched.sibling.clone();
+        fs::write(sibling.join("new.rs"), "").unwrap();
+        git(&sibling, &["add", "new.rs"]);
+        let staged = CountsState::Ready(ChangeCounts {
+            staged: 1,
+            ..Default::default()
+        });
+        assert_eq!(watched.told().counts, staged);
+        let hook = sibling.parent().unwrap().join("main/.git/hooks/pre-commit");
+        fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        write_wrapper(&hook, "sleep 1");
+        git(&sibling, &["commit", "-m", "slow"]);
+        assert_eq!(watched.told().counts, untracked(0));
+        git(&sibling, &["reset", "--soft", "HEAD~1"]);
+        assert_eq!(watched.told().counts, staged);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn work_in_one_worktree_does_not_put_off_the_timer_of_the_others() {
+        if crate::isolated_home::isolated(
+            "worktree::tests::work_in_one_worktree_does_not_put_off_the_timer_of_the_others",
+        ) {
+            return;
+        }
+        let mut watched = Watched::new(false, Some(Duration::from_secs(3)));
+        let main = watched.sibling.parent().unwrap().join("main");
+        fs::write(watched.sibling.join("new.rs"), "").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        for step in 0.. {
+            assert!(Instant::now() < deadline, "the edit was never told");
+            fs::write(main.join("busy"), step.to_string()).unwrap();
+            git(&main, &["add", "busy"]);
+            let told = watched.reads.poll(gate(1)).into_iter().any(|update| {
+                matches!(update, ExplorerWorktreeUpdate::List { worktrees, .. }
+                    if worktrees[1].counts == untracked(1))
+            });
+            if told {
+                break;
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edits_beside_a_missing_worktree_are_followed() {
+        if crate::isolated_home::isolated(
+            "worktree::tests::edits_beside_a_missing_worktree_are_followed",
+        ) {
+            return;
+        }
+        let mut watched = Watched::new(made_platform::WATCHES_TREES, Some(Duration::from_secs(4)));
+        let main = watched.sibling.parent().unwrap().join("main");
+        fs::remove_dir_all(&watched.sibling).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !watched.told().missing {
+            assert!(Instant::now() < deadline);
+        }
+        watched.settle();
+        fs::write(main.join("new.rs"), "").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            assert!(Instant::now() < deadline, "the edit was never told");
+            let told = watched.reads.poll(gate(1)).into_iter().any(|update| {
+                matches!(update, ExplorerWorktreeUpdate::List { worktrees, .. }
+                    if worktrees[0].counts == untracked(1))
+            });
+            if told {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 }

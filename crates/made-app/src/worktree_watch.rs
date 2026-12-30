@@ -3,7 +3,7 @@
 //! The metadata of the repository is watched on every system: it is small, and
 //! says when a worktree comes or goes and when one gets a commit, staged files
 //! or another branch. The files of the worktrees are watched only where one
-//! subscription covers a whole tree ([`WATCHES_CONTENTS`]).
+//! subscription covers a whole tree ([`made_platform::WATCHES_TREES`]).
 
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
@@ -12,11 +12,6 @@ use made_explorer::root_switch::RootGeneration;
 use made_explorer::{FsWatcher, Wake};
 
 use crate::worktree::WorktreeSectionItem;
-
-/// Whether a recursive watch is one subscription here. Linux needs one for each
-/// folder, from a limit that all programs of the user share: a `node_modules`
-/// or `target` in every worktree could use it up.
-pub(crate) const WATCHES_CONTENTS: bool = cfg!(any(target_os = "macos", windows));
 
 /// What has to be read again. The list is read each time; it is cheap.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -48,6 +43,10 @@ struct Layout {
     /// The Git directory of each worktree, with its top level.
     git_dirs: Vec<(PathBuf, PathBuf)>,
     tops: Vec<PathBuf>,
+    /// The branch of each worktree that has one.
+    branches: Vec<(String, PathBuf)>,
+    /// There is more than one row, so that counts show.
+    counts: bool,
     contents: bool,
 }
 
@@ -67,13 +66,20 @@ impl Layout {
                 Some((dirs.git_dir, top.clone()))
             })
             .collect();
+        let branches = items
+            .iter()
+            .filter(|item| !item.missing && !item.detached)
+            .filter_map(|item| Some((item.head.clone()?, item.path.clone())))
+            .collect();
         // One worktree shows no counts, so its files do not matter.
-        let contents = contents && tops.len() > 1;
+        let counts = items.len() > 1;
         Some(Self {
             common,
             git_dirs,
             tops,
-            contents,
+            branches,
+            counts,
+            contents: contents && counts,
         })
     }
 
@@ -89,11 +95,14 @@ impl Layout {
             let outer = self.tops.iter().filter(|top| !inner(top));
             targets.extend(outer.map(|top| (top.clone(), true)));
         }
+        // Not where `refs` links to another tree.
+        let branches = made_remote::git::refs_directory(&self.common);
         let metadata = [
-            (self.common.clone(), false),
-            (self.common.join("worktrees"), true),
+            Some((self.common.clone(), false)),
+            Some((self.common.join("worktrees"), true)),
+            branches.map(|refs| (refs.join("heads"), true)),
         ];
-        for (path, below) in metadata {
+        for (path, below) in metadata.into_iter().flatten() {
             let covered = targets
                 .iter()
                 .any(|(known, all)| *all && path.starts_with(known));
@@ -135,6 +144,12 @@ impl Layout {
                         None => changes.list = true,
                     }
                 }
+                // A commit moves its branch last, after its hooks ran.
+                ["refs", "heads", ref branch @ ..] => {
+                    let branch = branch.join("/");
+                    let on = self.branches.iter().find(|(name, _)| *name == branch);
+                    changes.worktrees.extend(on.map(|(_, top)| top.clone()));
+                }
                 [file] if tells_state(file) => match self.worktree_of(&self.common) {
                     Some(top) => {
                         changes.worktrees.insert(top.clone());
@@ -171,6 +186,14 @@ pub(crate) struct WorktreeWatcher {
     targets: Vec<(PathBuf, bool)>,
 }
 
+impl std::fmt::Debug for WorktreeWatcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorktreeWatcher")
+            .field("targets", &self.targets)
+            .finish_non_exhaustive()
+    }
+}
+
 impl WorktreeWatcher {
     /// Watch the repository of `target`, whose worktrees are `items`. Falls
     /// back to its metadata alone when the files cannot be watched.
@@ -198,7 +221,7 @@ impl WorktreeWatcher {
     /// Whether nothing that shows is left to a timer: one worktree has no
     /// counts, and those of several change with their files.
     pub(crate) fn sees_all(&self) -> bool {
-        self.layout.contents || self.layout.tops.len() < 2
+        self.layout.contents || !self.layout.counts
     }
 
     /// What changed since the last call.
@@ -225,54 +248,81 @@ impl WorktreeWatcher {
     }
 }
 
+/// A watcher that was asked for, with what for: `None` when it failed.
+#[derive(Debug)]
+pub(crate) struct Built(Layout, Option<WorktreeWatcher>);
+
 /// The watcher of the repository on view, replaced when its worktrees change.
+/// It starts and ends on threads of its own: a subscription can take seconds on
+/// a busy Mac, and the reads must not wait for it.
 #[derive(Default)]
 pub(crate) struct WatcherSlot {
     watcher: Option<WorktreeWatcher>,
+    building: bool,
     /// What could not be watched as asked, so it is not tried on every read.
     refused: Option<Layout>,
 }
 
 impl WatcherSlot {
     pub(crate) fn stop(&mut self) {
-        *self = Self::default();
+        self.refused = None;
+        if let Some(watcher) = self.watcher.take() {
+            let _ = std::thread::Builder::new()
+                .name("made-worktree-unwatch".to_owned())
+                .spawn(move || drop(watcher));
+        }
     }
 
     pub(crate) fn watcher(&mut self) -> Option<&mut WorktreeWatcher> {
         self.watcher.as_mut()
     }
 
-    /// Watch what `items` need. `true` when the subscriptions changed: what
-    /// happened before them was not seen.
+    /// Watch what `items` need. `built` gets a new watcher, for [`Self::adopt`].
     pub(crate) fn follow(
         &mut self,
         target: &Path,
         items: &[WorktreeSectionItem],
         contents: bool,
-        wake: &Wake,
-    ) -> bool {
+        wake: Wake,
+        built: impl FnOnce(Built) + Send + 'static,
+    ) {
+        if self.building {
+            // Whoever adopts it follows again.
+            return;
+        }
         let Some(layout) = Layout::of(target, items, contents) else {
             self.stop();
-            return false;
+            return;
         };
         if self.refused.as_ref() == Some(&layout) {
-            return false;
+            return;
         }
         if let Some(watcher) = self.watcher.as_mut() {
             if watcher.layout.contents == layout.contents && watcher.targets == layout.targets() {
                 watcher.layout = layout;
-                return false;
+                return;
             }
         }
-        // The old one goes first: both at once would need twice the watches.
-        self.watcher = None;
-        self.watcher = WorktreeWatcher::start(layout.clone(), wake);
-        let granted = self
-            .watcher
+        let old = self.watcher.take();
+        self.building = std::thread::Builder::new()
+            .name("made-worktree-watch".to_owned())
+            .spawn(move || {
+                // First, as both at once would need twice the watches.
+                drop(old);
+                let watcher = WorktreeWatcher::start(layout.clone(), &wake);
+                built(Built(layout, watcher));
+            })
+            .is_ok();
+    }
+
+    /// Use the watcher that was asked for.
+    pub(crate) fn adopt(&mut self, Built(layout, watcher): Built) {
+        self.building = false;
+        let granted = watcher
             .as_ref()
             .is_some_and(|watcher| watcher.layout.contents == layout.contents);
         self.refused = (!granted).then_some(layout);
-        self.watcher.is_some()
+        self.watcher = watcher;
     }
 }
 
@@ -290,8 +340,13 @@ mod tests {
                 (own("foo"), inner.clone()),
                 (own("other"), beside.clone()),
             ],
+            branches: vec![
+                ("main".to_owned(), main.clone()),
+                ("feat/foo".to_owned(), inner.clone()),
+            ],
             tops: vec![main, inner, beside],
             common,
+            counts: true,
             contents,
         }
     }
@@ -315,6 +370,11 @@ mod tests {
         assert_eq!(of("/other"), (true, vec![PathBuf::from("/other")]));
         assert_eq!(of("/r/.git/index"), only("/r"));
         assert_eq!(of("/r/.git/worktrees/other/HEAD"), only("/other"));
+        assert_eq!(of("/r/.git/refs/heads/main"), only("/r"));
+        assert_eq!(
+            of("/r/.git/refs/heads/feat/foo"),
+            only("/r/.claude/worktrees/foo")
+        );
         for list in [
             "/r/.git/worktrees",
             "/r/.git/worktrees/new",
@@ -329,6 +389,8 @@ mod tests {
             "/r/.git/FETCH_HEAD",
             "/r/.git/objects/ab/cd",
             "/r/.git/logs/HEAD",
+            "/r/.git/refs/heads/main.lock",
+            "/r/.git/refs/remotes/origin/main",
             "/r/.git/worktrees/other/logs/HEAD",
             "/elsewhere/a",
         ] {
