@@ -24,7 +24,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -35,7 +35,7 @@ use eframe::egui::{
 };
 use made_explorer::document::{Document, PreparedSave};
 use made_explorer::highlight::Highlighter;
-use made_explorer::markup::links::Resolution;
+use made_explorer::markup::links::{outside_file, resolve_file, Resolution};
 use made_explorer::media::{self, MediaKind, MediaLoader};
 use made_explorer::paths::{PathError, PathGuard};
 use made_explorer::preview::{Preview, PreviewKind, PreviewLoader};
@@ -65,10 +65,13 @@ use crate::git_sync::SyncTabState;
 use crate::git_sync_view::{self, SyncCardView, SyncIds, SyncRequest, SyncUi};
 use crate::media_view::{MediaView, SvgMode};
 use crate::offload::Offloaded;
-use crate::rendered_images::{root_reader, DocumentImages, ImageService};
+use crate::rendered_images::{
+    root_reader, DocumentImages, ImageFailure, ImageService, LocalReader,
+};
 use crate::rendered_view::pool::Pool;
 use crate::rendered_view::{DocMode, LinkActivation, MarkupKind, RenderedParams, RenderedView};
 use crate::sanitize::sanitize_display;
+use crate::tab_mode::TabModes;
 use crate::theme;
 use crate::unsaved::{Choice, Effect, Intent, Notice, NoticeAction, SaveOutcome, UnsavedEdits};
 use crate::wake::AppWake;
@@ -1052,6 +1055,23 @@ impl std::fmt::Debug for RetainedFileView {
     }
 }
 
+/// Reads the images of `document`: those inside the root of `guard`, and those
+/// of folders allowed read-only that the user did not decline.
+fn image_reader(guard: PathGuard, document: PathBuf, answers: Arc<Mutex<TabModes>>) -> LocalReader {
+    let read = root_reader(guard.clone(), document.clone());
+    Arc::new(move |target| {
+        if let Resolution::File(path) = resolve_file(&guard, &document, target) {
+            let known = answers.lock().unwrap_or_else(PoisonError::into_inner);
+            let answers = known.clone();
+            drop(known);
+            if !guard.contains(&path) && crate::outside::declined_local(&answers, &path) {
+                return Err(ImageFailure::OutsideRoot);
+            }
+        }
+        read(target)
+    })
+}
+
 /// Whether deleting `path` (the file or a folder above it) would throw away the
 /// unsaved edits of `file`.
 fn session_loses_edits(file: Option<&FileSession>, path: &Path) -> bool {
@@ -1429,6 +1449,9 @@ pub struct ExplorerPane {
     /// A heading to scroll to once the file a link opened is shown.
     pending_anchor: Option<(PathBuf, String)>,
     outside_link: Option<(PathBuf, Option<String>)>,
+    /// What the user answered about folders outside the root. Those who read
+    /// the images of a document look here every time.
+    outside_answers: Arc<Mutex<TabModes>>,
     /// The line to show of the file that is being opened.
     pending_line: Option<(PathBuf, usize)>,
     /// A relative link being resolved on a worker.
@@ -1562,6 +1585,7 @@ impl ExplorerPane {
             link_notice: None,
             pending_anchor: None,
             outside_link: None,
+            outside_answers: Arc::default(),
             pending_line: None,
             link_lookup: None,
             link_pool: Arc::new(Pool::new("made-link-lookup", 1)),
@@ -2309,6 +2333,14 @@ impl ExplorerPane {
         self.pending_anchor = Some((path, anchor));
     }
 
+    /// Follow what the user answers about folders outside.
+    pub(crate) fn set_outside_answers(&mut self, answers: &TabModes) {
+        *self
+            .outside_answers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = answers.clone();
+    }
+
     /// Grant `root` read-only for previews of this pane and its open file.
     pub(crate) fn allow_read_root(&mut self, root: &Path) -> bool {
         self.tree
@@ -2628,7 +2660,11 @@ impl ExplorerPane {
                 let mut view = RenderedView::new(kind);
                 view.set_images(DocumentImages::new(
                     ImageService::shared(),
-                    root_reader(session.owner.clone(), session.unsaved.path().to_path_buf()),
+                    image_reader(
+                        session.owner.clone(),
+                        session.unsaved.path().to_path_buf(),
+                        Arc::clone(&self.outside_answers),
+                    ),
                 ));
                 session.markup = Some(MarkupSession {
                     view,
@@ -2949,9 +2985,11 @@ impl ExplorerPane {
             media.retarget(canonical.clone());
         }
         if let Some(markup) = file.markup.as_mut() {
-            markup
-                .view
-                .set_image_reader(root_reader(file.owner.clone(), canonical.clone()));
+            markup.view.set_image_reader(image_reader(
+                file.owner.clone(),
+                canonical.clone(),
+                Arc::clone(&self.outside_answers),
+            ));
         }
         self.preview.path = Some(canonical);
         true
@@ -3143,7 +3181,6 @@ impl ExplorerPane {
                 let (sender, result) = mpsc::sync_channel(1);
                 let wake = self.wake.clone();
                 let started = Pool::submit(&self.link_pool, 0, move || {
-                    use made_explorer::markup::links::{outside_file, resolve_file};
                     let resolution = resolve_file(&guard, &document, &target);
                     let outside = (resolution == Resolution::OutsideRoot)
                         .then(|| outside_file(&guard, &document, &target))
@@ -3198,6 +3235,10 @@ impl ExplorerPane {
             {
                 self.link_notice = Some(LINK_OUTSIDE_FOLDER.to_owned());
             }
+            // Opened as by name: what the user declined stays closed.
+            Resolution::File(path) if !self.can_write_path(&path) => {
+                self.outside_link = Some((path, lookup.fragment));
+            }
             Resolution::File(path) => {
                 let anchor = lookup.fragment.map(|name| (path.clone(), name));
                 self.open_preview(path);
@@ -3221,7 +3262,7 @@ impl ExplorerPane {
     }
 
     /// The existing file outside the workspace that a link names, with its
-    /// fragment. The user is asked before it is read.
+    /// fragment. The user is asked before it is read, unless an answer is known.
     pub(crate) fn take_outside_link(&mut self) -> Option<(PathBuf, Option<String>)> {
         self.outside_link.take()
     }

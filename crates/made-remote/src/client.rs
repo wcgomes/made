@@ -2405,16 +2405,21 @@ mod tests {
     #[test]
     fn read_worktree_counts_sends_request_and_accepts_reply() {
         let root = RemotePath::new(b"/project".to_vec()).unwrap();
-        let client = RemoteClient::new(NullStream, identity(), root.clone()).unwrap();
+        let stream = Counting::default();
+        let client =
+            RemoteClient::new(CountingStream(stream.clone(), 0), identity(), root.clone()).unwrap();
         let id = client.read_worktree_counts().unwrap();
+        // The transport thread may take it from the queue at any time: what
+        // counts is that it is written.
+        let mut sent = None;
+        until("the request", || {
+            let frame = stream.sent().into_iter().find(|it| it.request_id == id);
+            sent = frame.map(|frame| frame.operation);
+            sent.is_some()
+        });
+        assert_eq!(sent, Some(Operation::WorktreeCountsRead));
         {
             let mut state = client.state.lock().unwrap();
-            let sent = state
-                .control
-                .iter()
-                .find(|frame| frame.request_id == id)
-                .map(|frame| frame.operation.clone());
-            assert_eq!(sent, Some(Operation::WorktreeCountsRead));
             let identity = state.identity.clone();
             state
                 .receive(WireEnvelope::new(

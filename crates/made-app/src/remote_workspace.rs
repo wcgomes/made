@@ -29,6 +29,7 @@ use made_remote::{
 };
 
 use crate::remote_discard::{DiscardEvent, DiscardJobs, DiscardPlace};
+use crate::tab_mode::TabModes;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RootSource {
@@ -908,6 +909,8 @@ pub struct RemoteWorkspace {
     /// session. Read operations outside the root carry the matching folder as
     /// their grant; writes never use these.
     read_roots: Vec<RemotePath>,
+    /// What the user answered about folders outside, shared by all tabs.
+    outside_answers: TabModes,
     /// The launch folder was gone when the tab opened.
     launch_missing: bool,
     /// Where the program was started instead. Being there is not a navigation:
@@ -1201,6 +1204,7 @@ impl RemoteWorkspace {
             discards: DiscardJobs::default(),
             shell: None,
             read_roots: Vec::new(),
+            outside_answers: TabModes::default(),
             launch_missing: false,
             stand_in: None,
             selection: None,
@@ -1581,8 +1585,33 @@ impl RemoteWorkspace {
     }
 
     /// The read-only outside roots currently allowed for this tab.
-    pub fn read_roots(&self) -> &[RemotePath] {
-        &self.read_roots
+    pub fn read_roots(&self) -> Vec<RemotePath> {
+        self.allowed_roots().cloned().collect()
+    }
+
+    fn allowed_roots(&self) -> impl Iterator<Item = &RemotePath> {
+        self.read_roots.iter().chain(self.session_beside())
+    }
+
+    /// The root of the session while another one is viewed. Its files are then
+    /// outside the root of the server's reads, but still the workspace's.
+    pub(crate) fn session_beside(&self) -> Option<&RemotePath> {
+        (self.root != self.session_root).then_some(&self.session_root)
+    }
+
+    /// Follow what the user answers about folders outside.
+    pub(crate) fn set_outside_answers(&mut self, answers: TabModes) {
+        self.outside_answers = answers;
+    }
+
+    /// Whether the user declined the folder of `path`, which is outside the
+    /// workspace.
+    pub(crate) fn declined(&self, path: &RemotePath) -> bool {
+        !path.is_within(&self.root)
+            && !self
+                .session_beside()
+                .is_some_and(|session| path.is_within(session))
+            && crate::outside::declined_remote(&self.outside_answers, path)
     }
 
     /// Whether the helper can read outside the root with an explicit grant.
@@ -1596,8 +1625,7 @@ impl RemoteWorkspace {
         if !self.features.is_some_and(|features| features.outside_read) {
             return None;
         }
-        self.read_roots
-            .iter()
+        self.allowed_roots()
             .filter(|root| path != *root && path.is_within(root))
             .max_by_key(|root| root.as_bytes().len())
             .cloned()
@@ -1625,8 +1653,7 @@ impl RemoteWorkspace {
         let own = own?;
         candidate
             .and_then(|candidate| {
-                self.read_roots
-                    .iter()
+                self.allowed_roots()
                     .filter(|root| {
                         document != *root && document.is_within(root) && candidate.is_within(root)
                     })
@@ -1634,6 +1661,22 @@ impl RemoteWorkspace {
                     .cloned()
             })
             .or(Some(own))
+    }
+
+    /// Whether the server was asked for the link `target` of `document` with a
+    /// root or a grant that has `path`. It then refuses `path` only because it
+    /// leads out through a symlink.
+    pub(crate) fn link_reaches(
+        &self,
+        document: &RemotePath,
+        target: &LinkBytes,
+        owner: Option<&OwningRoot>,
+        path: &RemotePath,
+    ) -> bool {
+        path.is_within(owner.map_or(&self.root, |owner| &owner.path))
+            || self
+                .link_grant(document, target, owner)
+                .is_some_and(|grant| path.is_within(&grant))
     }
 
     /// Whether `path` can be read: inside the current root or an allowed
@@ -1667,6 +1710,12 @@ impl RemoteWorkspace {
         owner: Option<OwningRoot>,
     ) -> Result<u64, ActionError> {
         self.gate(|features| features.document_image)?;
+        let root = owner.as_ref().map_or(&self.root, |owner| &owner.path);
+        if link_candidate(root, &document, &target)
+            .is_some_and(|image| !image.is_within(root) && self.declined(&image))
+        {
+            return Err(ActionError::Rejected(ProtocolError::Path));
+        }
         let grant = self.link_grant(&document, &target, owner.as_ref());
         self.enqueue_action(Operation::DocumentImageRead {
             document,
@@ -9294,5 +9343,73 @@ branch refs/heads/foo
         // And the request with it is one the client may send.
         ws.read_document_image(path("/n/a.md"), link("sub/b.png"), None)
             .unwrap();
+    }
+
+    /// The session's own files stay readable while another worktree is viewed,
+    /// and no longer.
+    #[test]
+    fn the_grant_of_the_session_root_ends_with_the_peek_or_the_session() {
+        let path = |text: &str| RemotePath::new(text).unwrap();
+        let main = path("/srv/made");
+        let nested = path("/srv/made/.claude/worktrees/foo");
+        let own = path("/srv/made/a.txt");
+        let given = path("/n/a.txt");
+        let peeking = || {
+            let mut ws = nested_ws_at("/srv/made");
+            ws.add_read_root(path("/n"));
+            ws.peek_worktree(nested.clone()).unwrap();
+            let select = ws.next_command().unwrap();
+            answer_root(&mut ws, &select, 2, Ok(nested.clone())).unwrap();
+            assert_eq!(ws.root(), &nested);
+            assert_eq!(ws.read_grant_for(&own), Some(main.clone()));
+            assert!(ws.read_roots().contains(&main));
+            while ws.next_command().is_some() {}
+            ws
+        };
+
+        // The session moves to another folder.
+        let mut ws = peeking();
+        let other = path("/srv/other");
+        ws.set_claude_root(Some(other.clone())).unwrap();
+        let select = ws.next_command().unwrap();
+        answer_root(&mut ws, &select, 3, Ok(other.clone())).unwrap();
+        assert_eq!(ws.session_root(), &other);
+        assert!(!ws.can_read(&own));
+        assert!(ws.can_read(&given), "the user's grants stay");
+        assert_eq!(ws.read_roots(), [path("/n")]);
+
+        // The peek ends.
+        let mut ws = peeking();
+        ws.return_to_session().unwrap();
+        assert!(ws.can_read(&own), "also on the way back");
+        let select = ws.next_command().unwrap();
+        answer_root(&mut ws, &select, 3, Ok(main.clone())).unwrap();
+        assert!(ws.opens(&own));
+        assert_eq!(ws.read_roots(), [path("/n")]);
+    }
+
+    #[test]
+    fn an_image_of_a_declined_folder_is_not_asked_of_the_server() {
+        let path = |text: &str| RemotePath::new(text).unwrap();
+        let link = |text: &str| LinkBytes::new(text.as_bytes().to_vec()).unwrap();
+        let mut ws = nested_ws_at("/srv/made");
+        let answers = TabModes::default().on(Some(AuthorityId([9; 16])));
+        ws.set_outside_answers(answers.clone());
+        ws.add_read_root(path("/shared"));
+        answers.remember_outside_remote(b"/shared/private", false);
+        answers.remember_outside_remote(b"/shared", true);
+        // The workspace itself is not asked about.
+        answers.remember_outside_remote(b"/srv", false);
+        for (document, target, sent) in [
+            ("/shared/guide.md", "p.png", true),
+            ("/shared/guide.md", "private/p.png", false),
+            ("/shared/guide.md", "sub/../private/deep/p.png", false),
+            ("/srv/made/a.md", "../../shared/private/p.png", false),
+            ("/srv/made/a.md", "p.png", true),
+        ] {
+            let asked = ws.read_document_image(path(document), link(target), None);
+            assert_eq!(asked.is_ok(), sent, "{document} {target}");
+            assert_eq!(ws.next_command().is_some(), sent);
+        }
     }
 }

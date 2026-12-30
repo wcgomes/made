@@ -633,6 +633,8 @@ impl Workbench {
             .collect();
         if let Some(remote) = self.remote.as_mut() {
             remote.workspace.add_read_roots(allowed);
+            let answers = self.modes.shared.clone();
+            remote.workspace.set_outside_answers(answers);
         }
     }
 
@@ -2796,6 +2798,7 @@ impl Workbench {
 
     fn grant_local_read(&mut self, folder: &Path) {
         if let Some(explorer) = self.explorer.as_mut() {
+            explorer.set_outside_answers(&self.modes.shared);
             let _ = explorer.allow_read_root(folder);
         }
     }

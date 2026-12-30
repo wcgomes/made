@@ -1163,7 +1163,7 @@ Made MUST let the user open an existing file named by the chat (an image, an art
 
 A canonical path inside one of the supported TUIs' root folders MUST open without a question. The root folders are the user's Antigravity, Claude Code, Codex, Grok Build and OpenCode data/config roots on the owned machine (`~/.gemini`, `~/.claude` or `CLAUDE_CONFIG_DIR`, `~/.codex` or `CODEX_HOME`, `~/.grok` or `GROK_HOME`, and the XDG OpenCode data/config folders), including every descendant.
 
-For any other folder outside the root, Made MUST ask the user before reading or showing any content, naming the folder and saying that the file opens read-only for the session. Allowing that folder MUST open the file and MUST remember the allow for every file under that canonical folder for as long as Made is open, in every local tab; declining MUST remember the refusal for that canonical folder in the same scope and MUST show no content. A remembered allow or refusal MUST NOT be written to disk and MUST NOT extend to another SSH server. On SSH, the answer is remembered per server and folder for as long as Made is open.
+For any other folder outside the root, Made MUST ask the user before reading or showing any content, naming the folder and saying that the file opens read-only for the session. Allowing that folder MUST open the file and MUST remember the allow for every file under that canonical folder for as long as Made is open, in every local tab; declining MUST remember the refusal for that canonical folder in the same scope and MUST show no content. A refusal MUST hold for every way to a file of that folder (its name, a link or an image of a rendered document, an image of the chat), also after a folder above it is allowed. A remembered allow or refusal MUST NOT be written to disk and MUST NOT extend to another SSH server. On SSH, the answer is remembered per server and folder for as long as Made is open.
 
 #### Scenario: Agent image outside the workspace opens
 - Given a local chat whose answer or artifact panel names an existing PNG under an outside folder that the user allows
@@ -1179,6 +1179,11 @@ For any other folder outside the root, Made MUST ask the user before reading or 
 - Given an existing file outside the workspace and outside the TUI roots, in a folder not yet answered for this session
 - When the user activates it and chooses Cancel
 - Then no content is shown and the folder is asked for again only after Made restarts; when the user activates it again after choosing Allow, it opens read-only and later files in that folder open without asking
+
+#### Scenario: A refusal holds below an allowed folder
+- Given the user declined an outside folder and then allowed the folder above it, locally or on a server
+- When a rendered document of the allowed folder links to a file of the declined one or embeds an image of it
+- Then the link gives the same answer as opening the file by name, the image is not shown and no content of the declined folder is read
 
 #### Scenario: Writes outside the workspace stay blocked
 - Given an outside text file opened read-only with an allowed folder

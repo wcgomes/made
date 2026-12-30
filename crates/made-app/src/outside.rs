@@ -10,6 +10,7 @@ use made_platform::{host_platform, Environment, Platform};
 use made_remote::protocol::RemotePath;
 
 use crate::rendered_view::DocMode;
+use crate::tab_mode::TabModes;
 
 /// The root folders of the supported agent TUIs on this machine.
 pub(crate) fn local_tui_roots() -> Vec<PathBuf> {
@@ -32,6 +33,18 @@ pub(crate) fn canonical_folder(path: &Path) -> Option<PathBuf> {
         return Some(canonical);
     }
     canonical.parent().map(Path::to_path_buf)
+}
+
+/// Whether the user declined the folder of an existing local file. That holds
+/// for every way to the file, also below a folder that was allowed later.
+pub(crate) fn declined_local(answers: &TabModes, path: &Path) -> bool {
+    canonical_folder(path).is_some_and(|folder| answers.outside_local(&folder) == Some(false))
+}
+
+/// The same for a file of the server of `answers`.
+pub(crate) fn declined_remote(answers: &TabModes, path: &RemotePath) -> bool {
+    remote_parent(path)
+        .is_some_and(|folder| answers.outside_remote(folder.as_bytes()) == Some(false))
 }
 
 /// What the user is answering about an outside-workspace path.

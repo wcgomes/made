@@ -70,6 +70,65 @@ fn outside_root_never_reaches_a_preview() {
     let outside = remote(&fs::canonicalize(temp.path()).unwrap().join("secret")).unwrap();
     assert_eq!(service.preview(&outside), Err(ErrorCode::Unauthorized));
 }
+/// A home that is a symlink: the grant is told as the home is named, and what
+/// leads out of it stays refused.
+#[test]
+fn a_grant_named_through_a_symlink_covers_the_links_and_images_of_its_documents() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(temp.path()).unwrap();
+    let plans = base.join("real/.claude/plans");
+    fs::create_dir_all(&plans).unwrap();
+    fs::create_dir_all(base.join("root")).unwrap();
+    symlink(base.join("real"), base.join("home")).unwrap();
+    for file in ["a.md", "b.md", "p.png"] {
+        fs::write(plans.join(file), file).unwrap();
+    }
+    fs::write(base.join("real/.claude/top.md"), "top").unwrap();
+    fs::write(base.join("real/secret.md"), "secret").unwrap();
+    symlink(base.join("real/secret.md"), plans.join("escape.md")).unwrap();
+    let service = Filesystem::new(&canonical_remote(&base.join("root")), 1).unwrap();
+    for home in ["home", "real"] {
+        let at = |path: &str| remote(&base.join(home).join(path)).unwrap();
+        let grant = at(".claude");
+        let document = at(".claude/plans/a.md");
+        let link = |target: &str| {
+            let target = LinkBytes::new(target.as_bytes().to_vec()).unwrap();
+            let answer = service.resolve_link_with_grant(&document, &target, None, Some(&grant));
+            let Operation::LinkResolved { answer, .. } = answer.unwrap() else {
+                panic!("LinkResolved");
+            };
+            answer
+        };
+        let file = |path: &str| LinkAnswer::File { path: at(path) };
+        assert_eq!(link("b.md"), file(".claude/plans/b.md"), "{home}");
+        assert_eq!(link("../top.md"), file(".claude/top.md"), "{home}");
+        assert_eq!(
+            link(".."),
+            LinkAnswer::Folder {
+                path: grant.clone()
+            }
+        );
+        for outside in ["../../secret.md", "../../gone.md", "escape.md"] {
+            assert_eq!(link(outside), LinkAnswer::OutsideRoot, "{home} {outside}");
+        }
+
+        let image = |target: &str| {
+            let target = LinkBytes::new(target.as_bytes().to_vec()).unwrap();
+            service.document_image_with_grant(&document, &target, None, Some(&grant))
+        };
+        for named in ["p.png", "../plans/p.png"] {
+            let read = image(named).unwrap();
+            assert!(
+                matches!(&read[..], [Operation::DocumentImageResult { state: MediaState::Loaded, data, .. }]
+                    if data.as_bytes() == b"p.png"),
+                "{home} {named}"
+            );
+        }
+        for outside in ["../../secret.md", "escape.md"] {
+            assert_eq!(image(outside), Err(ErrorCode::Unauthorized), "{home}");
+        }
+    }
+}
 #[test]
 fn a_granted_outside_folder_reads_read_only_and_never_saves() {
     let temp = tempfile::tempdir().unwrap();

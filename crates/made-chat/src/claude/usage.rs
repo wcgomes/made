@@ -348,18 +348,35 @@ fn model_name(name: &str) -> Option<&str> {
     .then_some(name)
 }
 
-/// Whether `name`, such as `Fable` or `Fable 5`, is in the model's identifier.
+/// Whether `name`, such as `Fable` or `Fable 5`, is that of the model's
+/// identifier. A name without a version is that of every version.
 fn is_of(model: Option<&str>, name: &str) -> bool {
-    let words = |text: &str| -> Vec<String> {
-        text.split(|c: char| !c.is_ascii_alphanumeric())
-            .filter(|word| !word.is_empty())
-            .map(str::to_ascii_lowercase)
-            .collect()
+    let Some(((family, version), (words, known))) = model.map(|model| (parts(name), parts(model)))
+    else {
+        return false;
     };
-    model.is_some_and(|model| {
-        let model = words(model);
-        words(name).iter().all(|word| model.contains(word))
-    })
+    family.iter().all(|word| words.contains(word)) && (version.is_empty() || version == known)
+}
+
+/// The words of a model's name or identifier, and its version, without a date
+/// and without zeros at its end: `4` and `4.0` are one.
+fn parts(text: &str) -> (Vec<String>, Vec<u32>) {
+    let (mut words, mut version, mut ended) = (Vec::new(), Vec::new(), false);
+    for part in text.split(|c: char| !c.is_ascii_alphanumeric()) {
+        match part.parse() {
+            Ok(number) if !ended && part.len() < 8 => version.push(number),
+            _ => {
+                ended |= !version.is_empty();
+                if part.bytes().any(|byte| byte.is_ascii_alphabetic()) {
+                    words.push(part.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    while version.last() == Some(&0) {
+        version.pop();
+    }
+    (words, version)
 }
 
 fn reported_percent(value: &Value, precise: &str, rounded: &str) -> Option<f64> {
@@ -513,6 +530,30 @@ mod tests {
         assert!(usage.snapshot().is_none());
         usage.report(usage.revision, &report);
         assert_eq!(shown(&usage), [("Weekly · Opus".to_owned(), Some(90.0))]);
+    }
+
+    #[test]
+    fn a_quota_with_a_version_is_that_of_this_version_alone() {
+        for (model, name, expected) in [
+            ("claude-opus-4-5", "Opus 5.4", false),
+            ("claude-opus-5-4", "Opus 4", false),
+            ("claude-opus-5-4", "Opus 5", false),
+            ("claude-opus-5", "Opus 5.4", false),
+            ("claude-opus-4-5", "Opus 4.5", true),
+            ("claude-opus-4-5-20251101", "Opus 4.5", true),
+            ("claude-opus-4-5[1m]", "Opus 4.5", true),
+            ("claude-opus-4-20250514", "Opus 4", true),
+            ("claude-opus-4-0", "Opus 4", true),
+            ("claude-3-5-sonnet-20241022", "Sonnet 3.5", true),
+            ("claude-3-5-sonnet-20241022", "Sonnet 5.3", false),
+            ("claude-sonnet-4-5", "Opus 4.5", false),
+            ("claude-opus-4-5", "Opus", true),
+            ("claude-opus-5-4", "Opus", true),
+            ("opus", "Opus", true),
+            ("opus", "Opus 4.5", false),
+        ] {
+            assert_eq!(is_of(Some(model), name), expected, "{model} {name}");
+        }
     }
 
     #[test]

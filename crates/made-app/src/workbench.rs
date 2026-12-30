@@ -5628,6 +5628,11 @@ impl Workbench {
             LinkAnswer::Folder { path } if !remote.workspace.opens(&path) => {
                 self.set_notice(crate::explorer_view::LINK_OUTSIDE_FOLDER);
             }
+            // As by name: what the user declined stays closed.
+            LinkAnswer::File { path } if !remote.workspace.opens(&path) => {
+                let mode = crate::rendered_view::DocMode::Rendered;
+                self.open_server_path(path, mode, None, fragment);
+            }
             LinkAnswer::File { path } => {
                 self.open_remote_files(vec![RemoteOpenAs {
                     path,
@@ -5641,13 +5646,13 @@ impl Workbench {
                 }
             }
             LinkAnswer::OutsideRoot => {
-                let root = file
-                    .owner()
-                    .map_or(remote.workspace.root(), |owner| &owner.path);
+                let (owner, workspace) = (file.owner(), &remote.workspace);
+                let root = owner.map_or(workspace.root(), |owner| &owner.path);
                 let named = crate::outside::remote_link_target(root, document, target.as_bytes())
-                    // One that Made may read leads out through a symlink.
+                    // One that the server could read leads out through a symlink.
                     .filter(|path| {
-                        remote.workspace.outside_read() && !remote.workspace.can_read(path)
+                        workspace.outside_read()
+                            && !workspace.link_reaches(document, target, owner, path)
                     });
                 if let Some(path) = named {
                     let mode = crate::rendered_view::DocMode::Rendered;
@@ -10289,6 +10294,7 @@ impl Workbench {
         let mut roots = crate::outside::local_tui_roots();
         roots.extend(self.modes.shared.allowed_local_outside());
         if let Some(explorer) = self.explorer.as_mut() {
+            explorer.set_outside_answers(&self.modes.shared);
             for root in &roots {
                 let _ = explorer.allow_read_root(root);
             }
@@ -12758,6 +12764,107 @@ mod tests {
         assert!(bench.notice().unwrap().contains("declined"));
         let explorer = bench.explorer.as_ref().unwrap();
         assert_ne!(explorer.preview_path(), Some(private.as_path()));
+    }
+
+    /// A refused folder below an allowed one: neither a link nor an image of a
+    /// document leads into it.
+    #[test]
+    fn a_rendered_document_shows_nothing_of_a_declined_folder() {
+        if crate::isolated_home::isolated(
+            "workbench::tests::a_rendered_document_shows_nothing_of_a_declined_folder",
+        ) {
+            return;
+        }
+        use crate::rendered_view::ImageLook;
+        let temp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        let [root, shared] = ["root", "shared"].map(|name| base.join(name));
+        for folder in [&root, &shared.join("private")] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let picture = made_platform::ClipboardImage::new(2, 2, vec![255; 16]).unwrap();
+        for name in ["p.png", "private/p.png"] {
+            std::fs::write(shared.join(name), picture.to_png().unwrap()).unwrap();
+        }
+        let guide = shared.join("guide.md");
+        let private = shared.join("private/c.txt");
+        std::fs::write(shared.join("b.txt"), "text\n").unwrap();
+        std::fs::write(&private, "text\n").unwrap();
+        std::fs::write(
+            &guide,
+            "[c](private/c.txt)\n\n[b](b.txt)\n\n![p](p.png)\n\n![q](private/p.png)\n",
+        )
+        .unwrap();
+
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut bench = idle_workbench(TerminalTarget::Shell, None);
+        bench.explorer = Some(ExplorerPane::new(&root, bench.viewed_generation));
+        fn until(
+            bench: &mut Workbench,
+            ctx: &egui::Context,
+            what: &str,
+            done: impl Fn(&Workbench) -> bool,
+        ) {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done(bench) {
+                assert!(Instant::now() < deadline, "{what}: {:?}", bench.notice());
+                std::thread::sleep(Duration::from_millis(2));
+                bench.tick(ctx);
+                workbench_frame_sized(ctx, bench, egui::vec2(1280.0, 800.0), Vec::new());
+            }
+        }
+        fn view(bench: &Workbench) -> Option<&crate::rendered_view::RenderedView> {
+            bench.explorer.as_ref()?.rendered_view()
+        }
+        let click = |bench: &mut Workbench, raw: &str| {
+            let hits = view(bench).unwrap().hits();
+            let hit = hits.iter().find(|hit| hit.raw.as_ref() == raw).unwrap();
+            for event in click_at(hit.rect.center()) {
+                workbench_frame_sized(&ctx, bench, egui::vec2(1280.0, 800.0), vec![event]);
+            }
+        };
+        let open = |bench: &Workbench| {
+            let explorer = bench.explorer.as_ref().unwrap();
+            explorer.preview_path().map(Path::to_path_buf)
+        };
+
+        until(&mut bench, &ctx, "the folder", |bench| {
+            bench.explorer.as_ref().unwrap().is_root_ready()
+        });
+        bench.open_local_named_file(private.clone(), None, None);
+        bench.answer_outside_prompt(false);
+        bench.open_local_named_file(guide.clone(), None, None);
+        bench.answer_outside_prompt(true);
+        bench.visible = true;
+        bench.set_left_surface(LeftSurface::Preview);
+        until(&mut bench, &ctx, "the images", |bench| {
+            view(bench).is_some_and(|view| {
+                let looks = view.painted_images();
+                looks.len() == 2 && looks.iter().all(|image| image.look != ImageLook::Waiting)
+            })
+        });
+        let shown: Vec<bool> = view(&bench)
+            .unwrap()
+            .painted_images()
+            .iter()
+            .map(|image| matches!(image.look, ImageLook::Shown(_)))
+            .collect();
+        assert_eq!(shown, [true, false]);
+
+        click(&mut bench, "private/c.txt");
+        until(&mut bench, &ctx, "the refusal", |bench| {
+            let notice = bench.notice();
+            notice.is_some_and(|notice| notice.contains("declined"))
+        });
+        assert_eq!(open(&bench), Some(guide));
+        assert!(bench.outside_prompt_view().is_none());
+
+        // What was allowed opens as before.
+        click(&mut bench, "b.txt");
+        until(&mut bench, &ctx, "the file", |bench| {
+            open(bench) == Some(shared.join("b.txt"))
+        });
     }
 
     /// The question over a chat takes Escape: it neither stops the agent nor
