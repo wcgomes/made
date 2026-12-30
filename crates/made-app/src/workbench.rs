@@ -67,7 +67,7 @@ use crate::worktree::{
     BranchOps, DiscardKind, DiscardOps, DiscardQuestion, DiscardReply, ExplorerWorktreeReads,
     ExplorerWorktreeUpdate, GitDiffReads, GitGate, GitHistoryReads, GitRunner, GitStatusRead,
     GitStatusSnapshot, MetadataStatus, SyncInfo, WorktreeMetadata, WorktreeSectionItem,
-    DISCARD_PENDING_AFTER,
+    WorktreeWatch, DISCARD_PENDING_AFTER, WORKTREE_FALLBACK_INTERVAL,
 };
 use crate::worktree_section::PeekInfo;
 use crate::{APP_NAME, APP_VERSION};
@@ -92,10 +92,6 @@ const NOTICE_TTL: Duration = Duration::from_secs(8);
 /// deliberately much slower than terminal pumping: a deleted/renamed directory
 /// does not need 60 Hz polling to be reported honestly.
 const SHELL_ROOT_REVALIDATION_INTERVAL: Duration = Duration::from_secs(1);
-
-/// Low-frequency periodic refresh cadence for sibling worktrees and change
-/// counts while an active focused local workspace shows `EXPLORER`.
-const LOCAL_WORKTREE_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Low-frequency periodic refresh cadence for sibling worktrees and change
 /// counts while an active focused SSH workspace shows `EXPLORER`.
@@ -10709,7 +10705,7 @@ impl Workbench {
 
     /// Handle local worktree peek/return intents, apply background
     /// `ExplorerWorktreeReads` replies, and schedule bounded refreshes on the
-    /// active focused tab (`5s` cadence while `EXPLORER` shows in a git repo).
+    /// active focused tab (by file events while `EXPLORER` shows in a git repo).
     fn pump_explorer_worktrees(&mut self, ctx: &egui::Context, now: Instant) -> bool {
         if self.remote.is_some() {
             return false;
@@ -10839,29 +10835,14 @@ impl Workbench {
             return active;
         }
 
-        // Background 5s periodic watch while active, focused, and showing
-        // `EXPLORER`: discovers new sibling worktrees and live edits off-thread
-        // and wakes the UI ONLY when the snapshot actually changes (zero idle
-        // repaints when nothing changed).
-        if !git_open {
-            self.explorer_worktrees.watch(Some((
-                gate,
-                root.clone(),
-                LOCAL_WORKTREE_REFRESH_INTERVAL,
-            )));
-        } else {
-            self.explorer_worktrees.watch(None);
-        }
-
         let immediate = self.explorer_worktrees_due
             || !was_visible
             || (was_git_open && !git_open)
             || (!was_section_open && section_open)
-            || (!was_branch_open && branch_open)
-            || self.git_status.serial != last_status_serial;
+            || (!was_branch_open && branch_open);
 
         if immediate {
-            if self.explorer_worktrees.request_at(gate, root, now) {
+            if self.explorer_worktrees.request_at(gate, root.clone(), now) {
                 self.explorer_worktrees_last_refresh = Some(now);
                 self.explorer_worktrees_due = false;
                 active = true;
@@ -10870,6 +10851,22 @@ impl Workbench {
                 // (the background watch sleeps until backoff expires).
                 self.explorer_worktrees_due = false;
             }
+        }
+        // While active, focused, and showing `EXPLORER`, file events tell of
+        // new sibling worktrees and live edits, off-thread. The UI wakes ONLY
+        // when the snapshot actually changes. It starts after the read above,
+        // which it must not delay.
+        if !git_open {
+            self.explorer_worktrees.watch(Some(WorktreeWatch {
+                gate,
+                target: root,
+                counts_every: section_open.then_some(WORKTREE_FALLBACK_INTERVAL),
+            }));
+            if self.git_status.serial != last_status_serial {
+                self.explorer_worktrees.note_viewed_changed();
+            }
+        } else {
+            self.explorer_worktrees.watch(None);
         }
         active
     }
