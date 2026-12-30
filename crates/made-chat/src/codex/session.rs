@@ -487,8 +487,11 @@ impl Session {
                 own: own(thread),
             },
         }));
-        if let Some(name) = string(thread, "name").filter(|name| !name.is_empty()) {
-            self.emit(Event::Title(name.into()));
+        if let Some(title) = string(thread, "name")
+            .filter(|name| !name.is_empty())
+            .or_else(|| string(thread, "preview").filter(|preview| !preview.is_empty()))
+        {
+            self.emit(Event::Title(title.into()));
         }
         if let Some(folder) = string(answer, "cwd") {
             self.directory = folder.into();

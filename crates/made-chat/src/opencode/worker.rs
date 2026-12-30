@@ -143,6 +143,8 @@ pub(super) struct Talk {
     pub(super) last: String,
     /// Where the older messages begin; `None` when there are none.
     pub(super) older: Option<String>,
+    /// The message of a compaction that is running.
+    pub(super) compaction: Option<String>,
 }
 
 pub(super) struct Known {
@@ -514,8 +516,8 @@ impl Worker {
             models,
             providers,
             agents: self.list(&self.at_folder("/api/agent"))?,
-            commands: self.list(&self.at_folder("/api/command"))?,
-            skills: self.list(&self.at_folder("/api/skill"))?,
+            commands: super::settings::trim_commands(self.list(&self.at_folder("/api/command"))?),
+            skills: super::settings::trim_skills(self.list(&self.at_folder("/api/skill"))?),
             model: self
                 .read(&self.at_folder("/api/model/default"))?
                 .unwrap_or_default(),
@@ -867,6 +869,15 @@ impl Worker {
             let talk = self.talks.entry(session.to_owned()).or_default();
             talk.seen.insert(id.to_owned());
             let kind = str_of(message, "type").unwrap_or_default();
+            if kind == "compaction" {
+                match str_of(message, "status") {
+                    Some("running") => talk.compaction = Some(id.to_owned()),
+                    Some("failed" | "completed") if talk.compaction.as_deref() == Some(id) => {
+                        talk.compaction = None;
+                    }
+                    _ => {}
+                }
+            }
             if kind == "idle" {
                 // An answer that failed before it had a message.
                 let failure = content::failure(&talk.last, &message["error"]);

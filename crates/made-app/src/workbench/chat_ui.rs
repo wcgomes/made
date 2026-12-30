@@ -89,7 +89,7 @@ impl Workbench {
             return;
         };
         let (glyph, label) = match switch.to {
-            TabMode::Chat => (theme::IconGlyph::Comment, "Switch to Chat User Interface"),
+            TabMode::Chat => (theme::IconGlyph::Chat, "Switch to Chat User Interface"),
             TabMode::Terminal => (
                 theme::IconGlyph::Terminal,
                 "Switch to Terminal User Interface",

@@ -38,6 +38,8 @@ struct Chat {
     cost: Option<Value>,
     /// The last question about the servers.
     servers: Option<Value>,
+    /// The requests for a name.
+    naming: Vec<Value>,
 }
 
 fn open_with(home: &Path, change: impl FnOnce(&mut Open)) -> (Open, TcpListener) {
@@ -88,6 +90,7 @@ impl Chat {
             context: None,
             cost: None,
             servers: None,
+            naming: Vec::new(),
         };
         chat.start = chat.hear();
         chat
@@ -195,6 +198,7 @@ impl Chat {
                 Some("get_context_usage") => self.context = Some(message),
                 Some("get_session_cost") => self.cost = Some(message),
                 Some("mcp_status") => self.servers = Some(message),
+                Some("generate_session_title") => self.naming.push(message),
                 _ => return message,
             }
         }
@@ -2002,6 +2006,163 @@ fn an_effort_that_does_not_take_effect_is_refused() {
 }
 
 #[test]
+fn command_aliases_and_terminal_only_lists_follow_claude() {
+    let mut chat = Chat::start(|_| {});
+    chat.greet(json!({ "commands": [
+        { "name": "compact", "description": "Shorten", "builtin": true, "aliases": ["summarize"] },
+        { "name": "doctor", "description": "Check", "builtin": true, "aliases": ["checkup"] },
+    ] }));
+    chat.until(|chat| chat.typed("/checkup") == Typed::OnlyThere && chat.commands().len() == 1);
+    let known = chat.conversation.commands();
+    assert_eq!(known.len(), 1);
+    assert_eq!(known[0].name.as_str(), "compact");
+    assert_eq!(known[0].aliases, [Text::from("summarize")]);
+    assert_eq!(chat.conversation.typed("/summarize"), Typed::Message);
+    assert_eq!(chat.conversation.typed("/checkup"), Typed::OnlyThere);
+    assert_eq!(chat.conversation.typed("/hologram"), Typed::Message);
+    chat.system(
+        "init",
+        json!({ "model": "claude-big-1", "permissionMode": "default",
+            "cwd": chat.home.path().join("work"), "skills": [],
+            "terminal_slash_commands": ["hologram"] }),
+    );
+    chat.until(|chat| chat.typed("/hologram") == Typed::OnlyThere);
+    assert_eq!(chat.conversation.typed("/checkup"), Typed::OnlyThere);
+    assert_eq!(chat.conversation.typed("/summarize"), Typed::Message);
+}
+
+#[test]
+fn custom_commands_are_commands_and_skills_are_skills() {
+    let mut chat = Chat::start(|_| {});
+    let long = "word ".repeat(100);
+    chat.greet(json!({ "commands": [
+        {
+            "name": "compact", "description": "Shorten", "builtin": true,
+            "aliases": [" summarize "],
+        },
+        {
+            "name": "make", "description": "  Make\n  it  ", "argumentHint": "  [what]  ",
+            "builtin": false, "aliases": [" mk "],
+        },
+        { "name": "tidy", "description": "Tidy up", "builtin": false },
+        { "name": "long", "description": long, "builtin": false },
+        { "name": "two words", "description": "No", "builtin": false },
+    ] }));
+    chat.system(
+        "init",
+        json!({
+            "model": "claude-big-1", "permissionMode": "default",
+            "cwd": chat.home.path().join("work"),
+            "skills": ["tidy"],
+            "slash_commands": ["compact", "make", "tidy", "long"],
+        }),
+    );
+    chat.until(|conversation| {
+        conversation
+            .commands()
+            .iter()
+            .any(|command| command.name.as_str() == "make" && command.kind == CommandKind::Command)
+    });
+    let commands = chat.conversation.commands();
+    let names: Vec<_> = commands
+        .iter()
+        .map(|command| (command.name.as_str(), command.kind))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("compact", CommandKind::Command),
+            ("make", CommandKind::Command),
+            ("tidy", CommandKind::Skill),
+            ("long", CommandKind::Command),
+        ]
+    );
+    let find = |name: &str| {
+        commands
+            .iter()
+            .find(|command| command.name.as_str() == name)
+            .unwrap()
+    };
+    assert_eq!(find("compact").aliases[0].as_str(), "summarize");
+    assert_eq!(find("make").description.as_str(), "Make it");
+    assert_eq!(
+        find("make").hint.as_ref().map(|hint| hint.as_str()),
+        Some("[what]")
+    );
+    assert_eq!(find("make").aliases[0].as_str(), "mk");
+    let long = find("long").description.as_str();
+    assert!(long.chars().count() <= 300 && long.chars().count() > 250);
+    assert!(!long.contains('\n'));
+}
+
+#[test]
+fn a_conversation_without_a_name_gets_one_from_its_first_message() {
+    let mut chat = Chat::new();
+    // Too little for a name: the next message is asked about.
+    for (text, title) in [("Hm", json!(null)), ("Fix the parser", json!("Parser fix"))] {
+        let sent = chat.ask(text);
+        chat.begin();
+        while chat.naming.is_empty() {
+            let message = chat.hear_all();
+            if message["request"]["subtype"] == "generate_session_title" {
+                chat.naming.push(message);
+            }
+        }
+        let asked = chat.naming.remove(0);
+        assert_eq!(asked["request"]["description"], text);
+        assert_eq!(asked["request"]["persist"], true);
+        chat.respond(&asked, json!({ "title": title }));
+        chat.fate(&sent, "completed");
+        chat.finish(json!({}));
+        chat.idle(Outcome::Completed);
+    }
+    assert_eq!(chat.conversation.title().unwrap().as_str(), "Parser fix");
+    assert_eq!(chat.conversation.first_prompt().unwrap().as_str(), "Hm");
+    // One that has a name is left alone.
+    let sent = chat.ask("Go on");
+    chat.begin();
+    chat.fate(&sent, "completed");
+    chat.finish(json!({}));
+    chat.idle(Outcome::Completed);
+    let sent = chat.ask("And on");
+    assert!(chat.naming.is_empty());
+    chat.begin();
+    chat.fate(&sent, "completed");
+    chat.finish(json!({}));
+    chat.idle(Outcome::Completed);
+    // Another conversation has none, also when an earlier answer comes late.
+    let reset = |chat: &mut Chat, id: &str| {
+        chat.system("conversation_reset", json!({ "new_conversation_id": id }));
+        chat.until(|chat| chat.id() == Some(&id.into()) && chat.title().is_none());
+    };
+    let asked = |chat: &mut Chat| {
+        while chat.naming.is_empty() {
+            let message = chat.hear_all();
+            if message["request"]["subtype"] == "generate_session_title" {
+                chat.naming.push(message);
+            }
+        }
+        chat.naming.remove(0)
+    };
+    reset(&mut chat, "another");
+    let sent = chat.ask("Write a poem");
+    chat.begin();
+    let late = asked(&mut chat);
+    chat.fate(&sent, "completed");
+    chat.finish(json!({}));
+    chat.idle(Outcome::Completed);
+    reset(&mut chat, "third");
+    chat.respond(&late, json!({ "title": "Poem" }));
+    chat.ask("Draw a map");
+    chat.begin();
+    let now = asked(&mut chat);
+    assert_eq!(now["request"]["description"], "Draw a map");
+    assert_eq!(chat.conversation.title(), None);
+    chat.respond(&now, json!({ "title": "Map" }));
+    chat.until(|chat| chat.title() == Some(&"Map".into()));
+}
+
+#[test]
 fn title_folder_commands_and_a_new_beginning_are_reported() {
     let mut chat = Chat::new();
     chat.ask("Work");
@@ -2301,7 +2462,16 @@ fn older_items_come_page_by_page() {
     let mut chat = store.open();
     assert_eq!(chat.texts().len(), 40);
     assert_eq!(chat.texts()[0], "user: Question 40");
+    // Its name and its beginning may be in what is not loaded.
+    assert_eq!(chat.conversation.first_prompt(), None);
+    chat.ask("Go on");
+    chat.begin();
+    assert!(chat.naming.is_empty());
     chat.load_all();
+    assert_eq!(
+        chat.conversation.first_prompt().unwrap().as_str(),
+        "Question 0"
+    );
     let expected: Vec<_> = (0..60)
         .flat_map(|turn| {
             [
@@ -2309,6 +2479,7 @@ fn older_items_come_page_by_page() {
                 format!("answer: Answer {turn}"),
             ]
         })
+        .chain(["user: Go on".to_owned()])
         .collect();
     assert_eq!(chat.texts(), expected);
 }

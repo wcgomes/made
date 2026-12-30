@@ -8,7 +8,8 @@ use made_remote::protocol::{
     AuthorityId, Chunk, ClaudeActivity, ClaudeBackgroundEntry, ClaudeListingResult,
     ClaudeSessionInfo, ClaudeSessionSnapshot, DirectoryEntry, EntryKind, ErrorCode, GitRead,
     GrokActivity, GrokEventKind, GrokSessionEvent, GrokSessionInfo, GrokSessionSnapshot, Identity,
-    Operation, PreviewKind, RemotePath, TabCapability, WireEnvelope, MAX_IN_FLIGHT,
+    LinkAnswer, LinkBytes, Operation, PreviewKind, RemotePath, TabCapability, WireEnvelope,
+    MAX_IN_FLIGHT,
 };
 
 thread_local! {
@@ -76,6 +77,87 @@ fn model(authority: u8) -> RemoteWorkspace {
 }
 
 #[test]
+fn an_allowed_outside_root_reads_with_an_explicit_grant() {
+    let mut workspace = model(7);
+    assert!(workspace.open_file(path("/outside/a.txt")).is_err());
+    workspace.set_features(RemoteFeatures {
+        editing: true,
+        media: true,
+        outside_read: true,
+        ..RemoteFeatures::default()
+    });
+    workspace.add_read_root(path("/outside"));
+    assert!(workspace.can_read(&path("/outside/a.txt")));
+    assert!(!workspace.can_read(&path("/outside-other/a.txt")));
+    workspace.open_file(path("/outside/a.txt")).unwrap();
+    let preview = workspace.next_command().unwrap();
+    assert_eq!(
+        preview.operation,
+        Operation::Preview {
+            path: path("/outside/a.txt"),
+            grant: Some(path("/outside")),
+        }
+    );
+    let document = workspace.next_command().unwrap();
+    assert_eq!(
+        document.operation,
+        Operation::DocumentOpen {
+            path: path("/outside/a.txt"),
+            grant: Some(path("/outside")),
+        }
+    );
+}
+
+#[test]
+fn a_link_to_an_allowed_outside_folder_carries_its_grant_and_is_accepted() {
+    let mut workspace = model(9);
+    workspace.set_features(RemoteFeatures {
+        editing: true,
+        document_image: true,
+        link_resolve: true,
+        outside_read: true,
+        ..RemoteFeatures::default()
+    });
+    workspace.add_read_root(path("/outside"));
+    workspace
+        .follow_link(LinkRequest {
+            document: path("/project/docs/guide.md"),
+            target: LinkBytes::new(b"../../outside/pic.png").unwrap(),
+            owner: None,
+            fragment: None,
+        })
+        .unwrap();
+    let request = workspace.next_command().unwrap();
+    assert_eq!(
+        request.operation,
+        Operation::LinkResolve {
+            document: path("/project/docs/guide.md"),
+            target: LinkBytes::new(b"../../outside/pic.png").unwrap(),
+            owner: None,
+            grant: Some(path("/outside")),
+        }
+    );
+    let reply = WireEnvelope::new(
+        request.identity.clone(),
+        request.request_id,
+        Operation::LinkResolved {
+            document: path("/project/docs/guide.md"),
+            target: LinkBytes::new(b"../../outside/pic.png").unwrap(),
+            answer: LinkAnswer::File {
+                path: path("/outside/pic.png"),
+            },
+        },
+    );
+    assert!(matches!(
+        workspace.accept(reply).unwrap(),
+        Some(RemoteResult::Link {
+            answer: LinkAnswer::File { .. },
+            ..
+        })
+    ));
+}
+
+#[test]
 fn replies_are_scoped_and_partial_preview_is_not_published() {
     let mut a = model(1);
     let mut b = model(2);
@@ -83,6 +165,7 @@ fn replies_are_scoped_and_partial_preview_is_not_published() {
         .request(
             Operation::Preview {
                 path: path("/project/file"),
+                grant: None,
             },
             None,
         )
@@ -6144,7 +6227,8 @@ mod document_requests {
             Operation::DocumentImageRead {
                 document: path("/old/guide.md"),
                 target: LinkBytes::new("a.png").unwrap(),
-                owner: Some(old_root())
+                owner: Some(old_root()),
+                grant: None,
             }
         );
         assert!(workspace.is_pending(id));
@@ -6252,6 +6336,7 @@ mod document_requests {
                 document: path("/project/docs/guide.md"),
                 target: LinkBytes::new("../README.md").unwrap(),
                 owner: None,
+                grant: None,
             }
         );
         assert!(workspace.link_pending());
@@ -9534,6 +9619,7 @@ mod discard_on_a_server {
                 git_history: true,
                 document_image: true,
                 link_resolve: true,
+                outside_read: true,
                 sync: false,
                 git_worktrees: true,
             });
@@ -10204,6 +10290,7 @@ mod document_on_a_server {
                         document,
                         target,
                         owner,
+                        ..
                     } => Some((
                         format!(
                             "{} {}",

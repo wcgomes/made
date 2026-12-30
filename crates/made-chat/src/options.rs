@@ -208,12 +208,51 @@ pub struct Command {
     pub description: Text,
     /// What may follow the name.
     pub hint: Option<Text>,
+    /// Other names for it that the agent gives, as typed after `/`.
+    #[serde(default)]
+    pub aliases: Vec<Text>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CommandKind {
     Command,
     Skill,
+}
+
+const MAX_COMMAND_DESCRIPTION: usize = 300;
+const MAX_COMMAND_HINT: usize = 120;
+
+/// What the name may be typed as after `/`, or `None` when it cannot be.
+pub(crate) fn usable_name(name: &str) -> Option<&str> {
+    let name = name.trim();
+    (!name.is_empty() && !name.chars().any(char::is_whitespace)).then_some(name)
+}
+
+/// A command's description as one short line for the chat.
+pub(crate) fn tidy_description(text: &str) -> Text {
+    tidy_words(text, MAX_COMMAND_DESCRIPTION).into()
+}
+
+/// A command's argument hint as one short line, unless it is empty.
+pub(crate) fn tidy_hint(text: &str) -> Option<Text> {
+    let hint = tidy_words(text, MAX_COMMAND_HINT);
+    (!hint.is_empty()).then(|| hint.into())
+}
+
+fn tidy_words(text: &str, limit: usize) -> String {
+    let mut tidy = String::new();
+    for word in text.split_whitespace() {
+        let separator = usize::from(!tidy.is_empty());
+        let room = limit - tidy.chars().count();
+        if room <= separator {
+            break;
+        }
+        if separator == 1 {
+            tidy.push(' ');
+        }
+        tidy.extend(word.chars().take(room - separator));
+    }
+    tidy
 }
 
 #[cfg(test)]

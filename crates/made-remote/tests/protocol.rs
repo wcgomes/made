@@ -235,12 +235,14 @@ fn request_paths_require_current_root_or_exact_transition_grant() {
     .validate_request(&root, Some(&outside))
     .is_ok());
     assert!(frame(Operation::Preview {
-        path: path("/project/file")
+        path: path("/project/file"),
+        grant: None,
     })
     .validate_request(&root, None)
     .is_ok());
     assert!(frame(Operation::Preview {
-        path: path("/project-other/file")
+        path: path("/project-other/file"),
+        grant: None,
     })
     .validate_request(&root, None)
     .is_err());
@@ -354,6 +356,7 @@ fn hostile_text_preview_cannot_bypass_utf8_or_binary_classification() {
     assert!(preview(0, vec![0xff]).validate().is_ok());
     let request = frame(Operation::Preview {
         path: path("/root/file"),
+        grant: None,
     });
     let mut progress = ReplyProgress::new(request.clone()).unwrap();
     assert!(progress
@@ -467,6 +470,7 @@ fn reply_progress_rejects_cross_batch_duplicates_total_limit_and_post_done() {
 fn reply_progress_correlates_every_frame_and_requires_contiguous_fixed_type_streams() {
     let request = frame(Operation::Preview {
         path: path("/root/file"),
+        grant: None,
     });
     let text = |offset, data: &[u8], done| {
         response(
@@ -544,6 +548,7 @@ fn reply_progress_correlates_every_frame_and_requires_contiguous_fixed_type_stre
 fn reply_progress_validates_utf8_across_any_multibyte_boundary_and_final_tail() {
     let request = frame(Operation::Preview {
         path: path("/root/file"),
+        grant: None,
     });
     let text = |offset, data: &[u8], done| {
         response(
@@ -1835,6 +1840,7 @@ fn browse_grants_and_tab_grants_never_address_each_other() {
         },
         Operation::Preview {
             path: path("/srv/a"),
+            grant: None,
         },
         Operation::Close,
         Operation::Heartbeat,
@@ -1945,6 +1951,7 @@ fn capability_flags_for_the_new_operations_default_to_false_for_an_older_compani
 fn document_reads_carry_the_server_version_and_stay_consistent_and_bounded() {
     let open = request(Operation::DocumentOpen {
         path: path("/root/a.txt"),
+        grant: None,
     });
     open.validate_request(&path("/root"), None).unwrap();
     let text = |offset, data: &[u8], done, version: Option<FileVersionWire>, writable| {
@@ -2046,6 +2053,7 @@ fn document_reads_carry_the_server_version_and_stay_consistent_and_bounded() {
     // A path outside the root is not a document the client may ask for.
     let outside = request(Operation::DocumentOpen {
         path: path("/elsewhere/a.txt"),
+        grant: None,
     });
     assert_eq!(
         outside.validate_request(&path("/root"), None),
@@ -2058,6 +2066,7 @@ fn media_reads_are_bounded_to_16_mib_and_end_exactly_at_the_stated_size() {
     assert_eq!(MAX_MEDIA_BYTES, 16 * 1024 * 1024);
     let read = request(Operation::MediaRead {
         path: path("/root/pic.png"),
+        grant: None,
     });
     read.validate_request(&path("/root"), None).unwrap();
     let media = |state, size, offset, data: &[u8], done| {
@@ -2688,9 +2697,11 @@ fn new_operations_are_routed_by_authority_epoch_generation_and_request_id() {
     let asked = [
         Operation::DocumentOpen {
             path: path("/root/a"),
+            grant: None,
         },
         Operation::MediaRead {
             path: path("/root/a.png"),
+            grant: None,
         },
         Operation::SaveCommit { save_id: 1 },
         Operation::DeleteCheck {
@@ -2700,7 +2711,7 @@ fn new_operations_are_routed_by_authority_epoch_generation_and_request_id() {
         Operation::BranchWriteStatus { write_id: 1 },
     ];
     let reply_for = |operation: &Operation| match operation {
-        Operation::DocumentOpen { path } => Operation::DocumentResult {
+        Operation::DocumentOpen { path, grant: None } => Operation::DocumentResult {
             path: path.clone(),
             kind: PreviewKind::Missing,
             version: None,
@@ -2709,7 +2720,7 @@ fn new_operations_are_routed_by_authority_epoch_generation_and_request_id() {
             data: chunk(b""),
             done: true,
         },
-        Operation::MediaRead { path } => Operation::MediaResult {
+        Operation::MediaRead { path, grant: None } => Operation::MediaResult {
             path: path.clone(),
             state: MediaState::Missing,
             size: 0,
@@ -2803,6 +2814,7 @@ fn malformed_and_oversized_new_frames_are_rejected_before_use() {
     for operation in [
         Operation::DocumentOpen {
             path: path("/root/a"),
+            grant: None,
         },
         Operation::SaveChunk {
             save_id: 1,
@@ -3745,6 +3757,8 @@ mod rendered_documents {
             git_worktrees: false,
             document_image: false,
             link_resolve: false,
+            outside_read: false,
+            tui_roots: Vec::new(),
             sync: false,
             chat: 0,
         };
@@ -3856,6 +3870,7 @@ mod rendered_documents {
                 document: path(document),
                 target: bytes(target),
                 owner,
+                grant: None,
             })
         };
         // Of a document of the current root, whatever the target says: that is
@@ -3914,6 +3929,7 @@ mod rendered_documents {
             document: path("/root/a.md"),
             target: bytes(b"badge"),
             owner: None,
+            grant: None,
         });
         let loaded = |size, offset, data: &[u8], done| {
             image(&asked, MediaState::Loaded, size, offset, data, done)
@@ -4001,6 +4017,7 @@ mod rendered_documents {
                 document: path(document),
                 target: bytes(target),
                 owner: None,
+                grant: None,
             };
             assert_eq!(
                 good.validate_reply(&elsewhere),
@@ -4010,6 +4027,7 @@ mod rendered_documents {
         let mut media = asked.clone();
         media.operation = Operation::MediaRead {
             path: path("/root/badge"),
+            grant: None,
         };
         assert_eq!(
             good.validate_reply(&media),
@@ -4032,6 +4050,7 @@ mod rendered_documents {
             document: path(document),
             target: bytes(target),
             owner,
+            grant: None,
         })
     }
 
@@ -4118,6 +4137,7 @@ mod rendered_documents {
                 generation: u64::MAX,
                 path: RemotePath::new(long.clone()).unwrap(),
             }),
+            grant: None,
         });
         assert!(encode(&asked).unwrap().len() <= MAX_FRAME_BYTES);
         let answer = request(Operation::LinkResolved {
@@ -5279,4 +5299,60 @@ fn worktree_counts_result_enforces_entry_cap_uniqueness_and_frame_budget() {
     let (consumed, decoded) = decoder.push(&encoded).unwrap();
     assert_eq!(consumed, encoded.len());
     assert_eq!(decoded.as_ref(), Some(&guarded));
+}
+
+#[test]
+fn a_read_grant_allows_only_paths_under_its_folder_and_never_saves() {
+    let root = path("/root");
+    let folder = path("/elsewhere");
+    let ok = frame(Operation::Preview {
+        path: path("/elsewhere/a.png"),
+        grant: Some(folder.clone()),
+    });
+    ok.validate_request(&root, None).unwrap();
+    let media = frame(Operation::MediaRead {
+        path: path("/elsewhere/a.png"),
+        grant: Some(folder.clone()),
+    });
+    media.validate_request(&root, None).unwrap();
+    let document = frame(Operation::DocumentOpen {
+        path: path("/elsewhere/a.txt"),
+        grant: Some(folder.clone()),
+    });
+    document.validate_request(&root, None).unwrap();
+    // A grant for another folder, the folder itself, or no grant is refused.
+    for bad in [
+        Operation::Preview {
+            path: path("/other/a.png"),
+            grant: Some(folder.clone()),
+        },
+        Operation::Preview {
+            path: folder.clone(),
+            grant: Some(folder.clone()),
+        },
+        Operation::MediaRead {
+            path: path("/elsewhere/a.png"),
+            grant: None,
+        },
+    ] {
+        assert_eq!(
+            frame(bad).validate_request(&root, None),
+            Err(ProtocolError::Path)
+        );
+    }
+    // Saving outside the root is never granted by a read op.
+    let outside = frame(Operation::SaveBegin {
+        save_id: 1,
+        path: path("/elsewhere/a.txt"),
+        expected: FileVersionWire::from_version(&made_explorer::save::FileVersion::of_contents(
+            b"x", None,
+        )),
+        overwrite: true,
+        owner: None,
+        total: 1,
+    });
+    assert_eq!(
+        outside.validate_request(&root, None),
+        Err(ProtocolError::Path)
+    );
 }

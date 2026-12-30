@@ -1,14 +1,13 @@
 //! What the chat says, in plain words.
 
-use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use jiff::tz::TimeZone;
 use made_chat::{
-    Access, ChatError, Choice, Conversation, Cover, Effect, FileChangeKind, Incomplete, Item,
-    ItemKind, ItemState, Lasts, Made, NoticeKind, OptionKind, Permission, Reason, StepState,
-    Subject, Task, TaskKind, TaskState, Tool, ToolUse,
+    Access, ChatError, Choice, Conversation, Cover, Effect, FileChangeKind, Incomplete, ItemKind,
+    ItemState, Lasts, Made, NoticeKind, OptionKind, Permission, Reason, StepState, Subject, Task,
+    TaskKind, TaskState, Tool, ToolUse,
 };
 
 use super::escape::{one_line, path, readable, reveal};
@@ -260,82 +259,6 @@ fn heading(thought: &str) -> Option<String> {
         (!title.contains("**") && !title.trim().is_empty()).then_some(title)
     })?;
     Some(one_line(title, 160))
-}
-
-/// Whether a call only looked at something and all went well: such calls,
-/// one after the other, are told in one line.
-pub(super) fn is_quiet(item: &Item) -> bool {
-    let ItemKind::Tool(tool) = &item.kind else {
-        return false;
-    };
-    item.state == ItemState::Done
-        && matches!(
-            tool.what,
-            ToolUse::Read(_)
-                | ToolUse::List(_)
-                | ToolUse::Search { .. }
-                | ToolUse::WebSearch(_)
-                | ToolUse::Fetch(_)
-        )
-        && tool.exit_code.unwrap_or(0) == 0
-        && tool.error.is_none()
-        && tool.task.is_none()
-        && tool.images.is_empty()
-        && tool.changes.is_empty()
-}
-
-/// What quiet calls did, as `Read 6 files, searched twice`.
-pub(super) fn quiet_calls<'a>(items: impl Iterator<Item = &'a Item>) -> String {
-    let mut files = HashSet::new();
-    let mut folders = HashSet::new();
-    let (mut searches, mut web, mut pages) = (0, 0, 0);
-    for item in items {
-        let ItemKind::Tool(tool) = &item.kind else {
-            continue;
-        };
-        match &tool.what {
-            ToolUse::Read(file) => {
-                files.insert(file.as_path());
-            }
-            ToolUse::List(folder) => {
-                folders.insert(folder.as_path());
-            }
-            ToolUse::Search { .. } => searches += 1,
-            ToolUse::WebSearch(_) => web += 1,
-            _ => pages += 1,
-        }
-    }
-    let count = |count: usize, one: &str, many: &str| match count {
-        1 => format!("1 {one}"),
-        count => format!("{count} {many}"),
-    };
-    let times = |count: usize| match count {
-        1 => "once".to_owned(),
-        2 => "twice".to_owned(),
-        count => format!("{count} times"),
-    };
-    let mut parts = Vec::new();
-    if !files.is_empty() {
-        parts.push(format!("read {}", count(files.len(), "file", "files")));
-    }
-    if !folders.is_empty() {
-        let folders = count(folders.len(), "folder", "folders");
-        parts.push(format!("listed {folders}"));
-    }
-    if searches > 0 {
-        parts.push(format!("searched {}", times(searches)));
-    }
-    if web > 0 {
-        parts.push(format!("searched the web {}", times(web)));
-    }
-    if pages > 0 {
-        parts.push(format!("opened {}", count(pages, "page", "pages")));
-    }
-    let mut words = parts.join(", ");
-    if let Some(first) = words.get_mut(..1) {
-        first.make_ascii_uppercase();
-    }
-    words
 }
 
 /// The date and time of `at`, how long ago that is, and how long it took.

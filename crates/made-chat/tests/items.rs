@@ -165,6 +165,33 @@ fn history_replaces_the_list_and_older_items_go_before_it() {
     assert_eq!(text_of(&chat, "e"), "e");
 }
 
+/// A conversation without a title is named by how it began, not by a message
+/// from its middle.
+#[test]
+fn the_first_message_is_known_only_with_all_before_it() {
+    let asked = |id: &str| {
+        let user = UserMessage {
+            text: id.into(),
+            ..UserMessage::default()
+        };
+        Item::new(id, ItemKind::User(user), ItemState::Done)
+    };
+    let page = |more: bool| Event::History {
+        parent: None,
+        items: vec![asked("middle")],
+        more,
+    };
+    let mut chat = Conversation::new();
+    chat.apply(page(true));
+    assert_eq!(chat.first_prompt(), None);
+    chat.apply(Event::Activity(Activity::Ended(Reason::Ended.into())));
+    assert_eq!(chat.first_prompt(), None);
+    chat.apply(page(false));
+    assert_eq!(chat.first_prompt().unwrap().as_str(), "middle");
+    chat.apply(Event::Activity(Activity::Ended(Reason::Ended.into())));
+    assert_eq!(chat.first_prompt().unwrap().as_str(), "middle");
+}
+
 #[test]
 fn unknown_content_stands_between_two_messages() {
     let mut chat = Chat::new(FakeAgent::silent());

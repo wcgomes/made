@@ -515,6 +515,7 @@ fn files_are_looked_at_below_a_folder_alone() {
     let mut tab = Tab::new(FakeAgent::silent());
     let looks = tab.panel.ask(Question::Looks {
         root: path(&root),
+        grant: None,
         paths: vec![
             path(&root.join("page.html")),
             path(&root.join("nothing")),
@@ -547,6 +548,7 @@ fn files_are_looked_at_below_a_folder_alone() {
     let piece = |file: &std::path::Path, offset: usize| {
         let question = Question::Piece {
             root: path(&root),
+            grant: None,
             path: path(file),
             offset: offset as u64,
         };
@@ -564,9 +566,61 @@ fn files_are_looked_at_below_a_folder_alone() {
     assert!(asker.ask(looks_at_nothing()).is_none());
 }
 
+#[test]
+fn a_granted_folder_is_read_only_outside_the_root() {
+    let outer = tempfile::tempdir().unwrap();
+    let outer = std::fs::canonicalize(outer.path()).unwrap();
+    let root = outer.join("root");
+    let allowed = outer.join("allowed");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&allowed).unwrap();
+    std::fs::write(allowed.join("pic.png"), b"png").unwrap();
+    std::fs::write(outer.join("secret"), b"secret").unwrap();
+    let mut tab = Tab::new(FakeAgent::silent());
+    tab.connect();
+    let asker = tab.panel.asker();
+    let looks = asker.ask(Question::Looks {
+        root: path(&root),
+        grant: Some(path(&allowed)),
+        paths: vec![
+            path(&allowed.join("pic.png")),
+            path(&outer.join("secret")),
+            path(&root.join("missing")),
+        ],
+    });
+    let Some(chat_link::Answer::Looks(seen)) = looks else {
+        panic!("another answer");
+    };
+    assert!(matches!(
+        &seen[0],
+        chat_link::FileSeen::Here { path: found, size: 3, .. }
+            if *found == path(&allowed.join("pic.png"))
+    ));
+    assert_eq!(seen[1], chat_link::FileSeen::Refused);
+    assert_eq!(seen[2], chat_link::FileSeen::Gone);
+
+    let piece = |grant: Option<RemotePath>, file: &std::path::Path| {
+        let question = Question::Piece {
+            root: path(&root),
+            grant,
+            path: path(file),
+            offset: 0,
+        };
+        match asker.ask(question) {
+            Some(chat_link::Answer::Piece(piece)) => piece,
+            _ => panic!("another answer"),
+        }
+    };
+    assert!(piece(Some(path(&allowed)), &allowed.join("pic.png"))
+        .is_some_and(|piece| piece.bytes == b"png"));
+    assert!(piece(None, &allowed.join("pic.png")).is_none());
+    assert!(piece(Some(path(&allowed)), &outer.join("secret")).is_none());
+}
+
 fn looks_at_nothing() -> Question {
     Question::Looks {
         root: RemotePath::new("/").unwrap(),
+        grant: None,
         paths: Vec::new(),
     }
 }

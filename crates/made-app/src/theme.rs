@@ -1364,6 +1364,8 @@ pub enum IconGlyph {
     Save,
     /// Speech bubble: comment on the page.
     Comment,
+    /// Two speech bubbles: the chat of an agent tab.
+    Chat,
     /// Two overlapping rounded sheets: copy text to the clipboard.
     Copy,
     /// Panel with lines of text: the diff in one column.
@@ -1434,6 +1436,8 @@ pub(crate) enum LineIcon {
     Copy,
     Plug,
     Image,
+    File,
+    Folder,
     /// Two arrows that lead apart: show it large.
     Expand,
     /// A box in space: a model of an unknown maker.
@@ -1639,6 +1643,24 @@ impl LineIcon {
                 ]),
                 Circle((15.5, 9.5), 1.2),
             ],
+            Self::File => &[
+                Closed(&[
+                    (7.0, 4.0),
+                    (13.5, 4.0),
+                    (18.0, 8.5),
+                    (18.0, 20.0),
+                    (7.0, 20.0),
+                ]),
+                Line(&[(13.0, 4.0), (13.0, 9.0), (18.0, 9.0)]),
+            ],
+            Self::Folder => &[Closed(&[
+                (4.0, 6.0),
+                (10.0, 6.0),
+                (12.0, 8.5),
+                (20.0, 8.5),
+                (20.0, 18.0),
+                (4.0, 18.0),
+            ])],
             Self::Expand => &[
                 Line(&[(14.0, 5.0), (19.0, 5.0), (19.0, 10.0)]),
                 Line(&[(10.0, 19.0), (5.0, 19.0), (5.0, 14.0)]),
@@ -2583,6 +2605,30 @@ fn paint_icon_with(
                     point(-3.25, 5.5),
                     point(-3.25, 2.75),
                     point(-5.5, 2.75),
+                ],
+                stroke,
+            ));
+        }
+        IconGlyph::Chat => {
+            // The front one covers a corner of the one behind.
+            line(vec![
+                point(2.25, -3.75),
+                point(2.25, -5.75),
+                point(-6.25, -5.75),
+                point(-6.25, 0.5),
+                point(-4.75, 0.5),
+                point(-4.75, 2.75),
+                point(-3.25, 1.25),
+            ]);
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    point(-1.75, -1.75),
+                    point(6.25, -1.75),
+                    point(6.25, 3.75),
+                    point(4.75, 3.75),
+                    point(4.75, 6.0),
+                    point(2.5, 3.75),
+                    point(-1.75, 3.75),
                 ],
                 stroke,
             ));

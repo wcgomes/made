@@ -25,6 +25,7 @@ impl Chat {
                 Some("mcp_status") => self.servers = Some(message),
                 Some("get_context_usage") => self.context = Some(message),
                 Some("get_session_cost") => self.cost = Some(message),
+                Some("generate_session_title") => self.naming.push(message),
                 _ => panic!("{message}"),
             }
         }

@@ -43,6 +43,7 @@ pub mod media_view;
 pub mod metrics;
 pub mod offload;
 pub mod open_workspace;
+mod outside;
 pub mod preferences;
 pub mod recent_sessions;
 pub mod recent_sessions_view;

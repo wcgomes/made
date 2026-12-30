@@ -139,7 +139,7 @@ fn key(source: &ImageSource) -> Option<Key> {
     })
 }
 
-fn read(path: &PathBuf) -> Option<Vec<u8>> {
+pub(super) fn read(path: &PathBuf) -> Option<Vec<u8>> {
     // A pipe or a device is no image, and opening one may wait for ever.
     let known = std::fs::metadata(path).ok()?;
     if !known.is_file() || known.len() > MEDIA_SIZE_LIMIT {

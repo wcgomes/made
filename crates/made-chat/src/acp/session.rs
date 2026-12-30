@@ -77,6 +77,7 @@ pub(super) fn run(
         mode: None,
         settings: Settings::default(),
         commands: None,
+        reported_commands: Vec::new(),
         sent: 0,
         named: 0,
         answer: None,
@@ -230,6 +231,7 @@ struct Session {
     mode: Option<String>,
     settings: Settings,
     commands: Option<Vec<Command>>,
+    reported_commands: Vec<Command>,
 
     sent: u64,
     /// The last text of this answer.
@@ -597,9 +599,7 @@ impl Session {
             self.emit(Event::Title(title));
         }
         self.tell_options();
-        if let Some(commands) = self.commands.take() {
-            self.emit(Event::Commands(commands));
-        }
+        self.tell_commands();
         for (option, value) in std::mem::take(&mut self.start.options) {
             if self.settings.current(option) != Some(value.as_str()) {
                 self.set_option(option, &value);
@@ -736,7 +736,10 @@ impl Session {
                 let commands = list(update, "availableCommands");
                 let commands = options::commands(&*self.agent, commands);
                 if is_live {
-                    self.emit(Event::Commands(commands));
+                    if commands != self.reported_commands {
+                        self.reported_commands = commands.clone();
+                        self.emit(Event::Commands(commands));
+                    }
                 } else {
                     self.commands = Some(commands);
                 }
@@ -1119,6 +1122,13 @@ impl Session {
         self.emit(Event::Options(options));
         // Each model has its own size.
         self.tell_context();
+    }
+
+    fn tell_commands(&mut self) {
+        if let Some(commands) = self.commands.take() {
+            self.reported_commands = commands.clone();
+            self.emit(Event::Commands(commands));
+        }
     }
 }
 

@@ -418,6 +418,15 @@ pub struct Capabilities {
     /// Resolving a relative link of a rendered document.
     #[serde(default)]
     pub link_resolve: bool,
+    /// Reading an existing file outside the root read-only with an explicit
+    /// folder grant carried by preview, document, media and rendered-document
+    /// reads. Additive within major 1, like the others.
+    #[serde(default)]
+    pub outside_read: bool,
+    /// The server user's existing supported-TUI root folders, canonical and
+    /// bounded. Only filled when `outside_read` is true.
+    #[serde(default)]
+    pub tui_roots: Vec<RemotePath>,
     /// The supervisor decodes `WatchDir`, `UnwatchDir` and encodes
     /// `GitChanged`. Additive within major 1: a companion that predates it
     /// omits the field, which reads as false, and is then never sent those
@@ -486,6 +495,8 @@ impl Capabilities {
             git_discard: false,
             document_image: false,
             link_resolve: false,
+            outside_read: false,
+            tui_roots: Vec::new(),
             sync: false,
             git_history: false,
             git_worktrees: false,
@@ -1132,9 +1143,15 @@ pub enum Operation {
     },
     Preview {
         path: RemotePath,
+        /// Folder outside the root the user allowed read-only for this Made
+        /// session. Omitted for in-root reads.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant: Option<RemotePath>,
     },
     Refresh {
         path: RemotePath,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant: Option<RemotePath>,
     },
     PreviewResult {
         path: RemotePath,
@@ -1315,6 +1332,8 @@ pub enum Operation {
     /// stamped on it and whether the user can write it.
     DocumentOpen {
         path: RemotePath,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant: Option<RemotePath>,
     },
     DocumentResult {
         path: RemotePath,
@@ -1328,6 +1347,8 @@ pub enum Operation {
     /// Read image, SVG or font bytes under the 16 MiB cap.
     MediaRead {
         path: RemotePath,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant: Option<RemotePath>,
     },
     MediaResult {
         path: RemotePath,
@@ -1345,6 +1366,8 @@ pub enum Operation {
         document: RemotePath,
         target: LinkBytes,
         owner: Option<OwningRoot>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant: Option<RemotePath>,
     },
     DocumentImageResult {
         document: RemotePath,
@@ -1362,6 +1385,8 @@ pub enum Operation {
         document: RemotePath,
         target: LinkBytes,
         owner: Option<OwningRoot>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant: Option<RemotePath>,
     },
     /// Repeats what was asked: the client follows it only for that.
     LinkResolved {
@@ -2003,7 +2028,8 @@ impl Operation {
             Self::CapabilitiesResult { capabilities }
                 if capabilities.helper_version.is_empty()
                     || capabilities.helper_version.len() > 128
-                    || capabilities.helper_version.chars().any(char::is_control) =>
+                    || capabilities.helper_version.chars().any(char::is_control)
+                    || capabilities.tui_roots.len() > 16 =>
             {
                 return Err(ProtocolError::Malformed);
             }
@@ -2077,15 +2103,27 @@ impl WireEnvelope {
                     return Err(ProtocolError::Path);
                 }
             }
+            Preview { path, grant } | Refresh { path, grant } => {
+                let granted = grant
+                    .as_ref()
+                    .is_some_and(|folder| path != folder && path.is_within(folder));
+                if !path.is_within(root) && !granted {
+                    return Err(ProtocolError::Path);
+                }
+            }
+            DocumentOpen { path, grant } | MediaRead { path, grant } => {
+                let granted = grant
+                    .as_ref()
+                    .is_some_and(|folder| path != folder && path.is_within(folder));
+                if !path.is_within(root) && !granted {
+                    return Err(ProtocolError::Path);
+                }
+            }
             List { path }
-            | Preview { path }
-            | Refresh { path }
             | Watch { path }
             | WatchDir { path }
             | UnwatchDir { path }
             | Rescan { path }
-            | DocumentOpen { path }
-            | MediaRead { path }
             | FileRename { path, .. }
             | DeleteCheck { path }
             | DeletePermanent { path, .. } => {
@@ -2111,18 +2149,27 @@ impl WireEnvelope {
             // A save, and what a rendered document reads, is confined to the
             // tab's current root or, for a document kept open across an
             // automatic root change, the root that owned it.
-            SaveBegin { path, owner, .. }
-            | DocumentImageRead {
+            SaveBegin { path, owner, .. } => {
+                if !path.is_within(owner.as_ref().map_or(root, |owner| &owner.path)) {
+                    return Err(ProtocolError::Path);
+                }
+            }
+            DocumentImageRead {
                 document: path,
                 owner,
+                grant,
                 ..
             }
             | LinkResolve {
                 document: path,
                 owner,
+                grant,
                 ..
             } => {
-                if !path.is_within(owner.as_ref().map_or(root, |owner| &owner.path)) {
+                let granted = grant
+                    .as_ref()
+                    .is_some_and(|folder| path != folder && path.is_within(folder));
+                if !path.is_within(owner.as_ref().map_or(root, |owner| &owner.path)) && !granted {
                     return Err(ProtocolError::Path);
                 }
             }
@@ -2231,14 +2278,14 @@ impl WireEnvelope {
                 },
             ) => a == b && *generation > request.identity.generation,
             (List { path: a }, Listed { path: b, .. })
-            | (Preview { path: a } | Refresh { path: a }, PreviewResult { path: b, .. })
+            | (Preview { path: a, .. } | Refresh { path: a, .. }, PreviewResult { path: b, .. })
             | (
                 Watch { path: a } | WatchDir { path: a } | Rescan { path: a },
                 Changed { path: b },
             ) => a == b,
             (GitRead { command: a }, GitResult { command: b, .. }) => a == b,
-            (DocumentOpen { path: a }, DocumentResult { path: b, .. })
-            | (MediaRead { path: a }, MediaResult { path: b, .. })
+            (DocumentOpen { path: a, .. }, DocumentResult { path: b, .. })
+            | (MediaRead { path: a, .. }, MediaResult { path: b, .. })
             | (DeleteCheck { path: a }, DeleteChecked { path: b, .. }) => a == b,
             (
                 SaveBegin { .. }

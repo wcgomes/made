@@ -5,7 +5,7 @@ mod rewind;
 mod server;
 mod servers;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use made_chat::*;
 use serde_json::{json, Value};
@@ -80,6 +80,20 @@ fn working(server: &Server) -> User {
     server.says("session.execution.started", json!({}));
     user.until("work", |user| user.conversation.is_working());
     user
+}
+
+fn wait_for_more(server: &Server, method: &str, path: &str, count: usize) {
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        if server.asked(method, path).len() > count {
+            return;
+        }
+        assert!(
+            Instant::now() < until,
+            "no more {method} {path} than {count}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn tool_item(user: &User) -> &Tool {
@@ -1250,7 +1264,18 @@ fn commands_and_skills_are_shown_as_typed() {
         .iter()
         .map(|one| one.id.as_str())
         .collect();
-    assert_eq!(known, ["command:review", "skill:pdf"]);
+    assert_eq!(
+        known,
+        [
+            "builtin:compact",
+            "builtin:rename",
+            "command:init",
+            "command:review",
+            "command:goal",
+            "command:automation",
+            "skill:pdf"
+        ]
+    );
     let typed = |command: &str, text: &str| Prompt {
         text: text.into(),
         command: Some(command.into()),
@@ -1338,6 +1363,426 @@ fn a_command_without_a_message_ends_by_itself() {
     user.until("a refusal", |user| {
         user.count(|event| matches!(event, Event::PromptRefused { .. })) == 1
     });
+}
+
+#[test]
+fn compact_and_rename_are_builtin_commands() {
+    let server = Server::new();
+    let mut user = fresh(&server);
+
+    user.write(Prompt {
+        command: Some("builtin:compact".into()),
+        ..Prompt::default()
+    });
+    let sent = server.wait_for("POST", &format!("/api/session/{SESSION}/compact"));
+    assert_eq!(sent.body["delivery"], json!("steer"));
+    assert!(
+        sent.body["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("msg_")),
+        "{:?}",
+        sent.body
+    );
+    user.until("the compact command", |user| {
+        user.conversation.queue().is_empty()
+    });
+    assert_eq!(user.lines(), ["user:  Done"]);
+    server.says("session.compaction.started", json!({ "reason": "manual" }));
+    user.until("the compaction", |user| user.conversation.is_compacting());
+    server.says(
+        "session.compaction.ended",
+        json!({ "reason": "manual", "text": "Short" }),
+    );
+    assert_eq!(user.until_idle(), Outcome::Completed);
+    assert!(!user.conversation.is_compacting());
+
+    let before = server
+        .asked("POST", &format!("/api/session/{SESSION}/compact"))
+        .len();
+    for prompt in [
+        Prompt {
+            text: "now".into(),
+            command: Some("builtin:compact".into()),
+            ..Prompt::default()
+        },
+        Prompt {
+            text: "".into(),
+            command: Some("builtin:compact".into()),
+            mentions: vec![Mention {
+                path: "/work/a.rs".into(),
+                folder: false,
+                at: 0..0,
+            }],
+            ..Prompt::default()
+        },
+    ] {
+        let id = user.write(prompt);
+        user.until("a refusal", |user| {
+            matches!(
+                user.conversation.queue()[0].state(),
+                QueuedState::Refused(error) if *error.reason() == Reason::Refused
+            )
+        });
+        user.conversation.remove_queued(id);
+    }
+    assert_eq!(
+        server
+            .asked("POST", &format!("/api/session/{SESSION}/compact"))
+            .len(),
+        before
+    );
+
+    user.write(Prompt {
+        text: "Another name".into(),
+        command: Some("builtin:rename".into()),
+        ..Prompt::default()
+    });
+    let sent = server.wait_for("PATCH", &format!("/api/session/{SESSION}"));
+    assert_eq!(sent.body, json!({ "title": "Another name" }));
+    user.until("the rename", |user| user.conversation.queue().is_empty());
+    assert_eq!(user.until_idle(), Outcome::Completed);
+    server.says("session.renamed", json!({ "title": "Another name" }));
+    user.until("the new title", |user| {
+        user.conversation.title() == Some(&"Another name".into())
+    });
+
+    let before = server
+        .asked("PATCH", &format!("/api/session/{SESSION}"))
+        .len();
+    user.write(Prompt {
+        text: "  ".into(),
+        command: Some("builtin:rename".into()),
+        ..Prompt::default()
+    });
+    user.until("the refusal", |user| {
+        matches!(
+            user.conversation.queue()[0].state(),
+            QueuedState::Refused(error) if *error.reason() == Reason::Refused
+        )
+    });
+    assert_eq!(
+        server
+            .asked("PATCH", &format!("/api/session/{SESSION}"))
+            .len(),
+        before
+    );
+}
+
+#[test]
+fn opencode_commands_and_skills_are_deduplicated_and_trimmed() {
+    let server = Server::new();
+    {
+        let mut state = server.state();
+        let long = "word ".repeat(100);
+        state.commands = vec![
+            json!({ "name": " review ", "description": "  Reviews\n changes  " }),
+            json!({ "name": "Review", "description": "Second review" }),
+            json!({ "name": "compact", "description": "Owned by Made" }),
+            json!({ "name": "MCPS", "description": "Owned by Made" }),
+            json!({ "name": "two words", "description": "Cannot be typed" }),
+            json!({ "name": "long", "description": long }),
+        ];
+        state.skills = vec![
+            json!({
+                "id": "REVIEW", "description": "Namesake skill", "content": "hidden",
+            }),
+            json!({
+                "id": "pdf", "description": "  PDF\n skills  ", "content": "Read PDFs.",
+            }),
+            json!({ "id": "PDF", "description": "Duplicate", "content": "hidden" }),
+            json!({ "id": "Rename", "description": "Owned by Made", "content": "hidden" }),
+        ];
+    }
+    let user = fresh(&server);
+    let commands = user.conversation.commands();
+    let ids: Vec<_> = commands.iter().map(|one| one.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "builtin:compact",
+            "builtin:rename",
+            "command:review",
+            "command:long",
+            "skill:pdf"
+        ]
+    );
+    let find = |id: &str| commands.iter().find(|one| one.id.as_str() == id).unwrap();
+    assert_eq!(find("command:review").name.as_str(), "review");
+    assert_eq!(
+        find("command:review").description.as_str(),
+        "Reviews changes"
+    );
+    let long = find("command:long").description.as_str();
+    assert!(
+        long.chars().count() <= 300 && long.chars().count() > 250,
+        "{long:?}"
+    );
+    assert_eq!(long, long.trim());
+    assert!(!long.contains('\n'));
+    assert_eq!(find("skill:pdf").description.as_str(), "PDF skills");
+}
+
+#[test]
+fn skill_content_does_not_resend_the_command_list() {
+    let server = Server::new();
+    let mut user = fresh(&server);
+    let lists = |user: &User| user.count(|event| matches!(event, Event::Commands(_)));
+    let initial = lists(&user);
+    let reads = server.asked("GET", "/api/skill").len();
+    server
+        .state()
+        .skills
+        .iter_mut()
+        .find(|one| one["id"] == "pdf")
+        .unwrap()["content"] = json!("The same skill, with another body.");
+    server.says("skill.updated", json!({}));
+    wait_for_more(&server, "GET", "/api/skill", reads);
+    user.settle();
+    assert_eq!(lists(&user), initial, "only the skill's body changed");
+
+    server
+        .state()
+        .skills
+        .iter_mut()
+        .find(|one| one["id"] == "pdf")
+        .unwrap()["description"] = json!("PDF and more");
+    server.says("skill.updated", json!({}));
+    user.until("the new command list", |user| lists(user) > initial);
+    assert_eq!(lists(&user), initial + 1);
+    let commands = user.conversation.commands();
+    let pdf = commands
+        .iter()
+        .find(|one| one.id.as_str() == "skill:pdf")
+        .unwrap();
+    assert_eq!(pdf.description.as_str(), "PDF and more");
+}
+
+#[test]
+fn opencode_commands_that_arrive_after_a_cold_location_are_listed() {
+    let server = Server::new();
+    let commands = std::mem::take(&mut server.state().commands);
+    let mut user = fresh(&server);
+    let ids = |user: &User| -> Vec<String> {
+        user.conversation
+            .commands()
+            .iter()
+            .map(|one| one.id.as_str().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        ids(&user),
+        [
+            "builtin:compact",
+            "builtin:rename",
+            "skill:review",
+            "skill:pdf"
+        ]
+    );
+
+    server.state().commands = commands;
+    server.says("command.updated", json!({}));
+    user.until("the commands", |user| {
+        user.conversation
+            .commands()
+            .iter()
+            .any(|one| one.id.as_str() == "command:goal")
+    });
+    assert_eq!(
+        ids(&user),
+        [
+            "builtin:compact",
+            "builtin:rename",
+            "command:init",
+            "command:review",
+            "command:goal",
+            "command:automation",
+            "skill:pdf"
+        ]
+    );
+}
+
+#[test]
+fn a_command_error_from_the_service_reaches_the_chat() {
+    let server = Server::new();
+    let mut user = fresh(&server);
+    let path = format!("POST /api/session/{SESSION}/command");
+    server.state().answers.insert(
+        path,
+        (
+            500,
+            json!({ "message": "Usage: /goal <objective> | pause | resume | clear" }),
+        ),
+    );
+    user.write(Prompt {
+        command: Some("command:goal".into()),
+        ..Prompt::default()
+    });
+    user.until("the refusal", |user| {
+        user.count(|event| matches!(event, Event::PromptRefused { .. })) == 1
+    });
+    let error = user
+        .log
+        .iter()
+        .find_map(|event| match event {
+            Event::PromptRefused { error, .. } => Some(error),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(*error.reason(), Reason::Refused);
+    assert_eq!(
+        error.detail().map(|detail| detail.as_str()),
+        Some("Usage: /goal <objective> | pause | resume | clear")
+    );
+}
+
+#[test]
+fn a_compaction_failure_from_the_service_is_shown_once() {
+    let server = Server::new();
+    let mut user = fresh(&server);
+    let failed = json!({
+        "id": "msg_7", "type": "compaction", "status": "failed",
+        "reason": "manual", "error": { "type": "provider", "message": "No room" },
+    });
+    server.state().messages.insert(SESSION.into(), vec![failed]);
+    server.says(
+        "session.compaction.failed",
+        json!({
+            "reason": "manual", "inputID": "msg_7",
+            "error": { "type": "provider", "message": "No room" },
+        }),
+    );
+    user.until("the failure", |user| {
+        user.lines() == ["Error: No room Failed"]
+    });
+    user.settle();
+    assert_eq!(user.lines(), ["Error: No room Failed"]);
+    assert_eq!(user.count(|event| matches!(event, Event::Item(_))), 1);
+    assert_eq!(user.until_idle(), Outcome::Failed);
+    assert!(!user.conversation.is_compacting());
+}
+
+#[test]
+fn a_compaction_failure_without_a_stored_message_is_shown() {
+    let server = Server::new();
+    let mut user = fresh(&server);
+    server.says(
+        "session.compaction.failed",
+        json!({
+            "reason": "auto",
+            "error": { "type": "provider", "message": "Out of context" },
+        }),
+    );
+    user.until("the failure", |user| {
+        user.lines() == ["Error: Out of context Failed"]
+    });
+    user.settle();
+    assert_eq!(user.lines(), ["Error: Out of context Failed"]);
+    assert_eq!(user.count(|event| matches!(event, Event::Item(_))), 1);
+    assert_eq!(user.until_idle(), Outcome::Failed);
+    assert!(!user.conversation.is_compacting());
+}
+
+#[test]
+fn an_older_compaction_failure_does_not_hide_a_new_one() {
+    let server = Server::new();
+    let old = json!({
+        "id": "msg_old", "type": "compaction", "status": "failed",
+        "reason": "auto", "error": { "type": "provider", "message": "Old error" },
+    });
+    server.state().messages.insert(SESSION.into(), vec![old]);
+    let mut user = fresh(&server);
+    user.until("the old failure", |user| {
+        user.lines() == ["Error: Old error Failed"]
+    });
+    server.says_with_id(
+        "evt_new",
+        "session.compaction.failed",
+        json!({
+            "reason": "auto",
+            "error": { "type": "provider", "message": "New error" },
+        }),
+    );
+    user.until("the new failure", |user| user.lines().len() == 2);
+    assert_eq!(
+        user.lines(),
+        ["Error: Old error Failed", "Error: New error Failed"]
+    );
+}
+
+#[test]
+fn an_auto_compaction_failure_takes_the_running_message_id() {
+    let server = Server::new();
+    let seed = json!({ "id": "msg_seed", "type": "user", "text": "hello" });
+    let old = json!({
+        "id": "msg_old", "type": "compaction", "status": "failed",
+        "reason": "auto", "error": { "type": "provider", "message": "Old error" },
+    });
+    server
+        .state()
+        .messages
+        .insert(SESSION.into(), vec![seed.clone(), old.clone()]);
+    let mut user = fresh(&server);
+    user.until("the first messages", |user| {
+        user.lines() == ["user: hello Done", "Error: Old error Failed"]
+    });
+    server.says_with_id(
+        "evt_start",
+        "session.compaction.started",
+        json!({ "reason": "auto" }),
+    );
+    user.until("the compaction", |user| user.conversation.is_compacting());
+    server.says_with_id(
+        "evt_fail",
+        "session.compaction.failed",
+        json!({
+            "reason": "auto",
+            "error": { "type": "provider", "message": "Out of context" },
+        }),
+    );
+    user.until("the failure", |user| {
+        user.lines()
+            == [
+                "user: hello Done",
+                "Error: Old error Failed",
+                "Error: Out of context Failed",
+            ]
+    });
+    let items = user.conversation.items(None);
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[2].id.as_str(), "msg_start");
+
+    let item_events = user.count(|event| matches!(event, Event::Item(_)));
+    server.state().messages.insert(
+        SESSION.into(),
+        vec![
+            seed,
+            old,
+            json!({
+                "id": "msg_start", "type": "compaction", "status": "failed",
+                "reason": "auto", "error": { "type": "provider", "message": "Out of context" },
+            }),
+        ],
+    );
+    server.says_with_id(
+        "evt_more",
+        "session.skill.activated",
+        json!({ "id": "pdf" }),
+    );
+    user.until("the stored failure", |user| {
+        user.count(|event| matches!(event, Event::Item(_))) == item_events + 1
+    });
+    assert_eq!(
+        user.lines(),
+        [
+            "user: hello Done",
+            "Error: Old error Failed",
+            "Error: Out of context Failed",
+        ]
+    );
+    let items = user.conversation.items(None);
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[2].id.as_str(), "msg_start");
+    assert_eq!(user.until_idle(), Outcome::Failed);
 }
 
 #[test]

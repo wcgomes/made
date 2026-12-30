@@ -632,7 +632,7 @@ Made MUST build from one source tree for macOS arm64, Linux x64 on X11 and Wayla
 
 ### Requirement: Security and Local-Only Integration
 
-For local workspaces, Made MUST accept integration connections only over the loopback interface, on a randomly assigned port, authenticated by a per-workspace-instance secret. Credentials and routing MUST isolate workspace tabs: a valid client for one tab MUST NOT mutate, focus, replace the connection of, or disclose state from another tab. Made MUST reject unauthenticated or unauthorized clients before disclosing state. Made MUST NOT persistently modify user shell or OpenCode configuration files. Made MUST load integration code from an app-owned location. Made MUST restrict workspace-content reads to the owning tab's current root and paths the user explicitly selects, and MUST reject path traversal outside those roots; the local images a rendered document references under `Images in rendered documents` MUST be read only inside that document's owning root. Workspace-content writes are only the explicit saves of `File View and Editing`, the explorer operations of `Explorer File Operations` and the confirmed discards of `Git view discard actions`, including their untracked-file deletions; Made MUST restrict them to the owning tab's current root, except the save of a document kept open across an automatic root change under `Unsaved Edits Protection`, which MUST stay confined to the root that owned that document, MUST reject traversal and symlink escapes for them, and MUST perform them only on an explicit user action in that tab. No integration client, terminal output, agent or session report, or remote server message MAY cause a workspace write. Git writes are limited to `Source control writes limited to branches`. The fetch of `Automatic fetch` is the one git write that runs without a user action, and only for a repository on which the user turned automatic fetch on; it MUST write only what `Git sync operations` allows a fetch to write (objects, remote-tracking references, new tags and git's own fetch bookkeeping), never a local branch, the index or a workspace file. Explicit folder selection, the default home workspace, and validated local cwd, session, or view-directory reports authorize root changes only for their owning local tab; they MUST NOT authorize arbitrary file reads or any write in other tabs. Read-only user configuration composition and app-owned resources remain separate from workspace-content reads. The integration bridge MUST NOT be reachable from non-loopback interfaces. SSH workspaces extend this local-only scope exclusively through the selected authenticated SSH authority as defined by SSH-02 and SSH-08; they MUST NOT require a publicly reachable bridge, accept remote reports as host paths or weaken local authentication/containment. Remote integration provisioning requires the consent and app-owned scope of SSH-06, with the trusted-helper and compromised-server limits of SSH-08.
+For local workspaces, Made MUST accept integration connections only over the loopback interface, on a randomly assigned port, authenticated by a per-workspace-instance secret. Credentials and routing MUST isolate workspace tabs: a valid client for one tab MUST NOT mutate, focus, replace the connection of, or disclose state from another tab. Made MUST reject unauthenticated or unauthorized clients before disclosing state. Made MUST NOT persistently modify user shell or OpenCode configuration files. Made MUST load integration code from an app-owned location. Made MUST restrict workspace-content reads to the owning tab's current root, paths the user explicitly selects and paths opened read-only under `Read-only files outside the workspace`, and MUST reject path traversal outside those roots; the local images a rendered document references under `Images in rendered documents` MUST be read only inside that document's owning root or another folder opened read-only under `Read-only files outside the workspace`. Workspace-content writes are only the explicit saves of `File View and Editing`, the explorer operations of `Explorer File Operations` and the confirmed discards of `Git view discard actions`, including their untracked-file deletions; Made MUST restrict them to the owning tab's current root, except the save of a document kept open across an automatic root change under `Unsaved Edits Protection`, which MUST stay confined to the root that owned that document, MUST reject traversal and symlink escapes for them, and MUST perform them only on an explicit user action in that tab. No integration client, terminal output, agent or session report, or remote server message MAY cause a workspace write. Git writes are limited to `Source control writes limited to branches`. The fetch of `Automatic fetch` is the one git write that runs without a user action, and only for a repository on which the user turned automatic fetch on; it MUST write only what `Git sync operations` allows a fetch to write (objects, remote-tracking references, new tags and git's own fetch bookkeeping), never a local branch, the index or a workspace file. Explicit folder selection, the default home workspace, and validated local cwd, session, or view-directory reports authorize root changes only for their owning local tab; they MUST NOT authorize arbitrary file reads or any write in other tabs. Read-only user configuration composition and app-owned resources remain separate from workspace-content reads. The integration bridge MUST NOT be reachable from non-loopback interfaces. SSH workspaces extend this local-only scope exclusively through the selected authenticated SSH authority as defined by SSH-02 and SSH-08; they MUST NOT require a publicly reachable bridge, accept remote reports as host paths or weaken local authentication/containment. Remote integration provisioning requires the consent and app-owned scope of SSH-06, with the trusted-helper and compromised-server limits of SSH-08.
 
 #### Scenario: Unauthorized bridge client rejected
 
@@ -655,7 +655,7 @@ For local workspaces, Made MUST accept integration connections only over the loo
 #### Scenario: Path traversal blocked
 
 - Given a path outside the active root on the selected local authority or a trusted remote server/helper
-- When a file request attempts traversal or a symlink escape
+- When a file request attempts traversal or a symlink escape without an explicit read grant
 - Then the owning filesystem guard rejects the request and shows no content from outside the root; client-generated remote operations and response validation also enforce SSH-08, without claiming filesystem attestation for a compromised server/helper
 
 #### Scenario: Plugin from app-owned path
@@ -678,9 +678,9 @@ For local workspaces, Made MUST accept integration connections only over the loo
 
 #### Scenario: Rendered documents read only inside their root
 
-- Given a rendered Markdown document whose images and links point inside the root, outside it, and through a symlink inside the root to a file outside it
+- Given a rendered Markdown document whose images and links point inside the root, outside it, through a symlink inside the root to a file outside it, and to a folder the user allowed read-only
 - When the document renders and the user activates the links
-- Then only the targets inside the owning root are read or opened, nothing outside it is read, and no workspace file is written
+- Then targets inside the owning root or an explicitly allowed read-only folder are read or opened as allowed, other outside targets are refused or asked under `Read-only files outside the workspace`, nothing is written, and no workspace file changes
 
 ### Requirement: Responsiveness and Lightness
 
@@ -1156,3 +1156,31 @@ A failed operation, such as permission denied, a read-only filesystem, a source 
 - Given a tracked file in a git worktree
 - When the user renames it through the explorer
 - Then git's index is unchanged by Made, and the git view shows the change as git reports it
+
+### Requirement: Read-only files outside the workspace
+
+Made MUST let the user open an existing file named by the chat (an image, an artifact, or a file reference in an answer) or by a relative link of a rendered document when its canonical path is outside the owning tab's current root. The file MUST open in Made's existing file view as an image, SVG, font or text preview, and text MUST be read-only: editing, saving, refreshing into a write path, explorer operations and every workspace write MUST stay refused for paths outside the tab's root or its retained owning root. The read MUST still reject traversal, symlink escapes, non-regular files, invalid UTF-8 as a document and binary content as text, and MUST keep the existing preview and media size caps.
+
+A canonical path inside one of the supported TUIs' root folders MUST open without a question. The root folders are the user's Antigravity, Claude Code, Codex, Grok Build and OpenCode data/config roots on the owned machine (`~/.gemini`, `~/.claude` or `CLAUDE_CONFIG_DIR`, `~/.codex` or `CODEX_HOME`, `~/.grok` or `GROK_HOME`, and the XDG OpenCode data/config folders), including every descendant.
+
+For any other folder outside the root, Made MUST ask the user before reading or showing any content, naming the folder and saying that the file opens read-only for the session. Allowing that folder MUST open the file and MUST remember the allow for every file under that canonical folder for as long as Made is open, in every local tab; declining MUST remember the refusal for that canonical folder in the same scope and MUST show no content. A remembered allow or refusal MUST NOT be written to disk and MUST NOT extend to another SSH server. On SSH, the answer is remembered per server and folder for as long as Made is open.
+
+#### Scenario: Agent image outside the workspace opens
+- Given a local chat whose answer or artifact panel names an existing PNG under an outside folder that the user allows
+- When the user activates the image
+- Then the image opens in the file view read-only, no workspace file is written, and a second image in the same folder opens without another question
+
+#### Scenario: Known TUI folders open directly
+- Given an existing PNG under the Antigravity `~/.gemini/antigravity-cli/brain/...` folder, a Codex generated image under `~/.codex`, or a file under any other supported TUI's configured root folder
+- When the user activates it in a local chat or artifact panel
+- Then it opens read-only without a confirmation
+
+#### Scenario: Unknown folder asks and remembers
+- Given an existing file outside the workspace and outside the TUI roots, in a folder not yet answered for this session
+- When the user activates it and chooses Cancel
+- Then no content is shown and the folder is asked for again only after Made restarts; when the user activates it again after choosing Allow, it opens read-only and later files in that folder open without asking
+
+#### Scenario: Writes outside the workspace stay blocked
+- Given an outside text file opened read-only with an allowed folder
+- When the user tries to save or starts an explorer file operation on it
+- Then the write is refused and nothing outside the workspace is created, changed or deleted

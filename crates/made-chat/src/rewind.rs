@@ -268,8 +268,9 @@ pub enum Typed {
 
 impl OwnFunctions {
     /// Own functions come first, as in the agent's interface, then the
-    /// commands that the agent `offered`.
-    pub(crate) fn recognize(&self, text: &str, offered: &[Command]) -> Typed {
+    /// commands that the agent `offered`, by name or alias, and those it
+    /// knows only in its own interface.
+    pub(crate) fn recognize(&self, text: &str, offered: &[Command], only_there: &[Text]) -> Typed {
         let Some(typed) = text.trim().strip_prefix('/') else {
             return Typed::Message;
         };
@@ -290,8 +291,16 @@ impl OwnFunctions {
                 Typed::OnlyThere
             };
         }
-        let only_there = self.only_there.iter().any(|only| **only == *name)
-            && !offered.iter().any(|command| *command.name == *name);
+        let offered = offered.iter().any(|command| {
+            command.name.as_str() == name
+                || command.aliases.iter().any(|alias| alias.as_str() == name)
+        });
+        let only_there = !offered
+            && (self
+                .only_there
+                .iter()
+                .chain(only_there)
+                .any(|only| **only == *name));
         if only_there {
             Typed::OnlyThere
         } else {

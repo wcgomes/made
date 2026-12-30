@@ -2459,6 +2459,18 @@ impl Supervisor {
                     sync: true,
                     document_image: true,
                     link_resolve: true,
+                    outside_read: true,
+                    tui_roots: made_platform::PathsInputs::from_env(
+                        made_platform::PlatformFamily::current(),
+                    )
+                    .home
+                    .map(|home| {
+                        crate::filesystem::tui_read_roots(
+                            &home,
+                            &made_platform::Environment::current(),
+                        )
+                    })
+                    .unwrap_or_default(),
                     ..crate::protocol::Capabilities::new(
                         current_target()?,
                         env!("CARGO_PKG_VERSION"),
@@ -2492,7 +2504,9 @@ impl Supervisor {
                 result
             }
             List { path } => return self.filesystem.list(path),
-            Preview { path } | Refresh { path } => return self.filesystem.preview(path),
+            Preview { path, grant } | Refresh { path, grant } => {
+                return self.filesystem.preview_with_grant(path, grant.as_ref())
+            }
             Watch { path } => {
                 self.filesystem.watch(path)?;
                 if let Some(attachment) = &mut self.attachment {
@@ -2514,28 +2528,38 @@ impl Supervisor {
                 self.filesystem.list(path)?;
                 Changed { path: path.clone() }
             }
-            DocumentOpen { path } => return self.filesystem.document(path),
-            MediaRead { path } => {
+            DocumentOpen { path, grant } => {
+                return self.filesystem.document_with_grant(path, grant.as_ref())
+            }
+            MediaRead { path, grant } => {
                 self.drop_replaced_image(request);
-                return self.filesystem.media(path);
+                return self.filesystem.media_with_grant(path, grant.as_ref());
             }
             DocumentImageRead {
                 document,
                 target,
                 owner,
+                grant,
             } => {
                 self.drop_replaced_image(request);
-                return self
-                    .filesystem
-                    .document_image(document, target, owner.as_ref());
+                return self.filesystem.document_image_with_grant(
+                    document,
+                    target,
+                    owner.as_ref(),
+                    grant.as_ref(),
+                );
             }
             LinkResolve {
                 document,
                 target,
                 owner,
-            } => self
-                .filesystem
-                .resolve_link(document, target, owner.as_ref())?,
+                grant,
+            } => self.filesystem.resolve_link_with_grant(
+                document,
+                target,
+                owner.as_ref(),
+                grant.as_ref(),
+            )?,
             SaveBegin {
                 save_id,
                 path,
