@@ -823,7 +823,8 @@ impl WorktreeSection {
         };
         theme::paint_icon(ui.painter(), icon_rect, glyph, icon_color);
 
-        // Right-aligned change indicator (REPOS SourceControl rings + total).
+        // Right-aligned change indicator (total + REPOS SourceControl rings). The
+        // icon is last, so it stays in line whatever the width of the total.
         let mut right_x = row_rect.right() - 8.0;
         if let Some((total, counts)) = nonzero_counts(item) {
             let count_text = total.to_string();
@@ -832,16 +833,13 @@ impl WorktreeSection {
                 FontId::proportional(theme::SMALL_SIZE),
                 theme::TEXT_TERTIARY,
             );
-            let text_left = right_x - galley.size().x;
             let icon_side = 14.0;
             let icon_gap = 3.0;
             let icon_rect = Rect::from_min_size(
-                egui::pos2(
-                    text_left - icon_gap - icon_side,
-                    row_rect.center().y - icon_side / 2.0,
-                ),
+                egui::pos2(right_x - icon_side, row_rect.center().y - icon_side / 2.0),
                 egui::Vec2::splat(icon_side),
             );
+            let text_left = icon_rect.left() - icon_gap - galley.size().x;
             theme::paint_source_control_icon(
                 ui.painter(),
                 icon_rect,
@@ -855,7 +853,7 @@ impl WorktreeSection {
                 galley,
                 theme::TEXT_TERTIARY,
             );
-            right_x = icon_rect.left() - 6.0;
+            right_x = text_left - 6.0;
         }
 
         // Left-to-right folder name + secondary branch/commit/missing text.
@@ -1371,6 +1369,47 @@ mod tests {
 
         // Body below 48: body / 2.
         assert_eq!(clamp_section_height(80.0, 40.0), 20.0);
+    }
+
+    #[test]
+    fn the_change_icons_stay_in_line_whatever_the_count() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let ids = WorktreeSectionIds::new(egui::Id::unique("wt-aligned"));
+        let mut section = WorktreeSection::default();
+        section.set_items(vec![
+            make_item(
+                "/work/made",
+                Some("main"),
+                false,
+                true,
+                false,
+                dirty(0, 0, 5, 0),
+            ),
+            make_item(
+                "/work/wt/chat",
+                Some("feat/chat"),
+                false,
+                false,
+                false,
+                dirty(0, 0, 100, 0),
+            ),
+        ]);
+        let size = egui::vec2(360.0, 500.0);
+        let (output, _, _) = run_section(&ctx, size, Vec::new(), &mut section, &ids, None, None);
+
+        let icons: Vec<f32> = collect_circles(&output)
+            .into_iter()
+            .filter(|(_, _, _, stroke)| stroke.color == theme::WARNING)
+            .map(|(center, ..)| center.x)
+            .collect();
+        assert_eq!(icons.len(), 2);
+        assert!((icons[0] - icons[1]).abs() < 0.01, "{icons:?}");
+        for count in ["5", "100"] {
+            let texts = collect_texts(&output);
+            let (_, at) = texts.iter().find(|(text, _)| text == count).unwrap();
+            assert!(at.x < icons[0], "{count} is left of its icon");
+        }
     }
 
     #[test]
