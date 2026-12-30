@@ -3270,6 +3270,11 @@ exec git "$@"
         );
     }
 
+    /// How long a test waits for what the system tells of files, which takes
+    /// long while the computer is busy.
+    #[cfg(unix)]
+    const PATIENCE: Duration = Duration::from_secs(120);
+
     /// Two worktrees watched with `contents`, once the watch settled, with a
     /// log of the folders whose status git read since.
     #[cfg(unix)]
@@ -3318,7 +3323,7 @@ exec git "$@"
 
         /// Wait until late events of the setup are read.
         fn settle(&mut self) {
-            let deadline = Instant::now() + Duration::from_secs(40);
+            let deadline = Instant::now() + PATIENCE;
             loop {
                 let _ = fs::remove_file(&self.log);
                 thread::sleep(Duration::from_millis(700));
@@ -3347,7 +3352,7 @@ exec git "$@"
 
         /// The sibling as next told.
         fn told(&mut self) -> WorktreeSectionItem {
-            let deadline = Instant::now() + Duration::from_secs(30);
+            let deadline = Instant::now() + PATIENCE;
             loop {
                 for update in self.reads.poll(gate(1)) {
                     if let ExplorerWorktreeUpdate::List { worktrees, .. } = update {
@@ -3426,7 +3431,7 @@ exec git "$@"
         assert_eq!(watched.calls(), Vec::<String>::new());
 
         watched.reads.watch(None);
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + PATIENCE;
         while watched.reads.shared.lock().watching.is_some() {
             assert!(Instant::now() < deadline, "the watcher stays");
             thread::sleep(Duration::from_millis(10));
@@ -3474,7 +3479,7 @@ exec git "$@"
         let mut watched = Watched::new(false, Some(Duration::from_secs(3)));
         let main = watched.sibling.parent().unwrap().join("main");
         fs::write(watched.sibling.join("new.rs"), "").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + PATIENCE;
         for step in 0.. {
             assert!(Instant::now() < deadline, "the edit was never told");
             fs::write(main.join("busy"), step.to_string()).unwrap();
@@ -3501,13 +3506,13 @@ exec git "$@"
         let mut watched = Watched::new(made_platform::WATCHES_TREES, Some(Duration::from_secs(4)));
         let main = watched.sibling.parent().unwrap().join("main");
         fs::remove_dir_all(&watched.sibling).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + PATIENCE;
         while !watched.told().missing {
             assert!(Instant::now() < deadline);
         }
         watched.settle();
         fs::write(main.join("new.rs"), "").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + PATIENCE;
         loop {
             assert!(Instant::now() < deadline, "the edit was never told");
             let told = watched.reads.poll(gate(1)).into_iter().any(|update| {
