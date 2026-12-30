@@ -12,7 +12,7 @@ use made_chat::Image;
 
 use super::remote_chat::{server_file, shown_path};
 use super::{LeftSurface, Workbench};
-use crate::browser::PageState;
+use crate::browser::{BrowserLayout, PageState};
 use crate::chat_view::{ArtifactName, ChatIntent};
 use crate::explorer_view::ExplorerPane;
 use crate::remote_file_view::RemoteFileView;
@@ -67,6 +67,8 @@ impl Workbench {
             ChatIntent::OpenImage(image) => {
                 let chat = self.modes.chat.as_ref();
                 let Some(name) = chat.and_then(|chat| chat.view.artifact_of(image)) else {
+                    // An artifact may have had the same name.
+                    self.modes.artifacts.files.remove(&shown_name(image));
                     return;
                 };
                 (shown_name(image), name)
@@ -80,10 +82,13 @@ impl Workbench {
     /// The page `path` is open in the browser.
     pub(super) fn page_opened(&mut self, path: &Path) {
         let name = ArtifactName::File(self.artifact_path(path));
+        // A page of a server comes later, when the user may write already.
+        let writes = self.chat_field().zip(self.frame_ctx.as_ref());
+        let writes = writes.is_some_and(|(field, ctx)| ctx.memory(|it| it.has_focus(field)));
         let artifacts = &mut self.modes.artifacts;
         artifacts.page = Some(name);
-        artifacts.focus = true;
         let stepped = artifacts.wanted.take().is_some_and(|it| it == path);
+        artifacts.focus = stepped || !writes;
         // The file view would cover it.
         if stepped && self.left_surface == LeftSurface::Preview {
             if self.has_unsaved_edits() {
@@ -151,8 +156,11 @@ impl Workbench {
     }
 
     /// The turn of the page in the browser.
-    pub(crate) fn page_turn(&mut self, page: &PageState) -> Option<Turn> {
+    pub(crate) fn page_turn(&mut self, ui: &Ui, page: &PageState) -> Option<Turn> {
         let shows = self.browser.shows_file(page) && self.browser.feedback.is_none();
+        if shows && self.browser.layout() == BrowserLayout::Full {
+            self.follow_artifacts(ui);
+        }
         let name = self.modes.artifacts.page.clone().filter(|_| shows);
         let turn = name.and_then(|name| self.turn(&name));
         self.modes.artifacts.focus &= turn.is_some();

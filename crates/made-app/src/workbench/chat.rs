@@ -2929,8 +2929,11 @@ impl Workbench {
 
     pub(super) fn page_failed(&mut self, path: PathBuf, why: &'static str) {
         self.step_failed(&path, why);
+        // A tab that shows its terminal may still have its earlier chat.
+        let live = self.live_chat().is_some();
         let beside = self.modes.beside.as_mut().map(|beside| beside.chat());
-        if let Some(chat) = self.modes.chat.as_deref_mut().or(beside) {
+        let beside = beside.filter(|_| !live);
+        if let Some(chat) = beside.or(self.modes.chat.as_deref_mut()) {
             chat.view.page_failed(path, why);
         }
     }

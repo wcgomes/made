@@ -14429,6 +14429,102 @@ mod tests {
         assert_eq!(open_artifact(&mut panel), at("c.png", "2 of 2"));
     }
 
+    /// An image of the user has no name either, and is no artifact.
+    #[test]
+    fn an_image_of_the_user_has_no_bar() {
+        if crate::isolated_home::isolated("workbench::tests::an_image_of_the_user_has_no_bar") {
+            return;
+        }
+        let (mut panel, agent) = chat_with_artifacts(&["a.png"]);
+        let mut tool = made_chat::Tool::new(made_chat::ToolUse::Other("draw".into()));
+        tool.images = vec![images_of_one_pixel()];
+        agent.say(made_chat::Event::Item(made_chat::Item::new(
+            "shot",
+            made_chat::ItemKind::Tool(Box::new(tool)),
+            made_chat::ItemState::Done,
+        )));
+        panel.bench.tick(&panel.ctx.clone());
+        panel.idle();
+        let open = |panel: &mut Commenting, image| {
+            let intent = crate::chat_view::ChatIntent::OpenImage(image);
+            panel.bench.carry_out(intent);
+            open_artifact(panel)
+        };
+        assert_eq!(
+            open(&mut panel, images_of_one_pixel()),
+            at("Image", "2 of 2")
+        );
+        let png = made_platform::ClipboardImage::new(2, 1, vec![255; 8]).unwrap();
+        let mut own = images_of_one_pixel();
+        own.source = made_chat::ImageSource::Data {
+            media_type: "image/png".into(),
+            bytes: png.to_png().unwrap().into(),
+        };
+        assert_eq!(open(&mut panel, own), ("Image".to_owned(), None));
+    }
+
+    /// Nothing of the chat is drawn beside a browser that has the whole tab.
+    #[test]
+    fn new_artifacts_count_while_the_browser_covers_the_chat() {
+        use crate::browser::BrowserLayout;
+        if crate::isolated_home::isolated(
+            "workbench::tests::new_artifacts_count_while_the_browser_covers_the_chat",
+        ) {
+            return;
+        }
+        let (mut panel, agent) = chat_with_artifacts(&["a.html", "b.html"]);
+        let intent = crate::chat_view::ChatIntent::OpenPage("b.html".into());
+        panel.bench.carry_out(intent);
+        assert_eq!(open_artifact(&mut panel), at("b.html", "2 of 2"));
+        panel.bench.browser_mut().set_layout(BrowserLayout::Full);
+        make_artifact(&mut panel, &agent, "c.html");
+        assert_eq!(open_artifact(&mut panel), at("b.html", "2 of 3"));
+        panel.idle();
+        press_end(&mut panel, "newer");
+        assert_eq!(open_artifact(&mut panel).1.as_deref(), Some("3 of 3"));
+        assert_eq!(panel.bench.browser().layout(), BrowserLayout::Full);
+        // A page on which the user comments stays the one that it is.
+        panel.bench.browser_mut().pretend = Some(pretend_page());
+        panel.idle();
+        panel.press("comment");
+        assert_eq!(open_artifact(&mut panel).1, None);
+    }
+
+    /// The next artifact waits for the answer about unsaved edits.
+    #[test]
+    fn unsaved_edits_are_asked_about_before_the_next_artifact() {
+        if crate::isolated_home::isolated(
+            "workbench::tests::unsaved_edits_are_asked_about_before_the_next_artifact",
+        ) {
+            return;
+        }
+        let (mut panel, _agent) = chat_with_artifacts(&["a.html", "b.png"]);
+        *panel.bench.browser_mut() = Default::default();
+        open_file(&mut panel, "a.html");
+        let explorer = |panel: &mut Commenting| panel.bench.explorer.take().unwrap();
+        let mut pane = explorer(&mut panel);
+        pane.set_doc_mode(crate::rendered_view::DocMode::Source);
+        panel.bench.explorer = Some(pane);
+        let started = Instant::now();
+        while !panel.bench.has_unsaved_edits() {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(5));
+            panel.bench.tick(&panel.ctx.clone());
+            let editor = panel.bench.explorer.as_ref().unwrap().editor_id();
+            panel.ctx.memory_mut(|memory| memory.request_focus(editor));
+            panel.idle();
+            panel.write("new ");
+        }
+        // The arrow keys are the editor's.
+        panel.key(egui::Key::ArrowRight);
+        assert_eq!(open_artifact(&mut panel), at("a.html", "1 of 2"));
+        press_end(&mut panel, "newer");
+        let pane = panel.bench.explorer.as_ref().unwrap();
+        assert!(pane.prompt_view().is_some());
+        assert!(panel.bench.has_unsaved_edits());
+        assert_eq!(open_artifact(&mut panel), at("a.html", "1 of 2"));
+    }
+
     /// Without a browser a page shows as a document, which keeps its own keys.
     #[test]
     fn the_artifacts_are_gone_through_without_a_browser() {
@@ -14523,6 +14619,18 @@ mod tests {
         assert_eq!(open_artifact(&mut panel), at("c.png", "3 of 3"));
         panel.key(ArrowLeft);
         assert_eq!(open_artifact(&mut panel), at("b.html", "2 of 3"));
+        panel.key(ArrowLeft);
+        assert_eq!(open_artifact(&mut panel), at("a.png", "1 of 3"));
+
+        // A page of a server fails later, and the tab may still have the chat
+        // that it showed before.
+        let root = panel.bench.explorer.as_ref().unwrap().root().unwrap();
+        let folder = root.to_path_buf();
+        let _agent = panel.bench.pretend_chat(&folder, None, None);
+        panel.bench.modes.mode = TabMode::Terminal;
+        let page = folder.join("b.html");
+        panel.bench.page_failed(page, "It is gone");
+        assert_eq!(open_artifact(&mut panel), at("a.png", "1 of 2"));
     }
 
     /// The conversation of a chat has the browser of its tab, whichever agent

@@ -352,7 +352,7 @@ impl Workbench {
 
     fn browser_card(&mut self, ui: &mut Ui, area: Rect, layout: &Layout, blocked: bool) {
         let page = self.browser().page();
-        let turn = self.page_turn(&page);
+        let turn = self.page_turn(ui, &page);
         let (card, below) = above_turn_bar(area, turn.as_ref());
         if let Some(turn) = &turn {
             self.turn_bar(ui, below, turn, [None; 2], !blocked);

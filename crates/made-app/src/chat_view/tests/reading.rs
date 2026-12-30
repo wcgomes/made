@@ -1700,8 +1700,8 @@ fn the_marks_of_what_works_in_the_background_move() {
         bench.drawing = Some(Vec::new());
         bench.frame(Vec::new());
         // The conversation has the name too, above.
-        let texts = bench.texts.iter().filter(|it| it.text == words);
-        let words = texts.last().expect(words).rect;
+        let mut texts = bench.texts.iter().filter(|it| it.text == words);
+        let words = texts.next_back().expect(words).rect;
         let place = Rect::from_min_max(
             Pos2::new(words.left() - 26.0, words.center().y - 11.0),
             Pos2::new(words.left() - 1.0, words.center().y + 11.0),

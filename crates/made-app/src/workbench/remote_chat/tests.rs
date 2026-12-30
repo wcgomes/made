@@ -824,6 +824,48 @@ fn the_artifacts_of_a_server_are_gone_through() {
     shown(&mut bench, "c.png");
     press(&mut bench, egui::Key::ArrowLeft);
     shown(&mut bench, "b");
+    press(&mut bench, egui::Key::ArrowRight);
+    shown(&mut bench, "c.png");
+
+    // The server is asked for a page first. One that is gone is passed over.
+    let temp = tempfile::tempdir().unwrap();
+    let places = crate::browser::Places {
+        tools: Some(crate::browser::BrowserTools {
+            cli: temp.path().join("agent-browser"),
+        }),
+        run: temp.path().join("run"),
+        notes: temp.path().join("notes"),
+        home: temp.path().join("home"),
+    };
+    let pool = crate::browser::Pool::new(places, bench.tab.wake.clone());
+    bench.tab.browser_mut().join_pool(pool);
+    std::fs::write(folder.join("report.html"), "<p>").unwrap();
+    let mut tool = made_chat::Tool::new(made_chat::ToolUse::Edit(Vec::new()));
+    let made = |name: &str| made_chat::FileChange {
+        path: folder.join(name).into(),
+        kind: made_chat::FileChangeKind::Added,
+        diff: made_chat::Diff::Unknown,
+    };
+    tool.changes = vec![made("gone.html"), made("report.html")];
+    bench.agent.say(Event::Item(made_chat::Item::new(
+        "pages",
+        made_chat::ItemKind::Tool(Box::new(tool)),
+        made_chat::ItemState::Done,
+    )));
+    bench.settle();
+    draw(&mut bench, Vec::new());
+    draw(&mut bench, Vec::new());
+    press(&mut bench, egui::Key::ArrowRight);
+    bench.until("the word about the page", |tab| {
+        let notice = tab.notice();
+        notice.is_some_and(|notice| notice.starts_with("gone.html: "))
+    });
+    shown(&mut bench, "c.png");
+    press(&mut bench, egui::Key::ArrowRight);
+    bench.until("the page", |tab| {
+        tab.browser().layout() == crate::browser::BrowserLayout::Split
+    });
+    assert_eq!(bench.tab.left_surface, LeftSurface::Terminal);
     bench.close();
 }
 
