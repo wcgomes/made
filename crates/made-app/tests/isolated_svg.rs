@@ -229,7 +229,7 @@ fn an_embedded_compressed_svg_is_not_opened_without_bound() {
 #[test]
 fn ordinary_svgs_with_many_layers_and_text_are_drawn() {
     set_program(env!("CARGO_BIN_EXE_made-app").into());
-    // The renderer is not optimized in a test build.
+    // Smaller in a debug build, to keep the test quick.
     let side: u32 = if cfg!(debug_assertions) { 500 } else { 2000 };
     let image = render_svg(&layers(24, side)).expect("24 full-canvas layers");
     assert_eq!((image.width, image.height), (side, side));

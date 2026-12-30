@@ -3260,6 +3260,18 @@ impl Undo {
             .any(|row| row.section == section && row.relative == Path::new(name))
     }
 
+    /// Wait until a row is gone, which takes another read of the state: slow on
+    /// a full machine.
+    fn row_gone(&mut self, section: Section, name: &str) {
+        let id = self.id;
+        self.app.pump_until(|app| {
+            !app.explorer(id)
+                .discard_rows()
+                .iter()
+                .any(|row| row.section == section && row.relative == Path::new(name))
+        });
+    }
+
     fn row_widget(&self, section: Section, name: impl AsRef<Path>) -> egui::Id {
         let name = name.as_ref();
         let rows = self.explorer().discard_rows();
@@ -3448,10 +3460,7 @@ fn undo_restores_a_modified_and_a_deleted_file_and_changes_nothing_else() {
     undo.confirm();
     undo.finish();
     assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "base\n");
-    assert!(
-        !undo.has_row(Section::Changes, "a.txt"),
-        "its row disappeared"
-    );
+    undo.row_gone(Section::Changes, "a.txt");
 
     undo.undo(Section::Changes, "b.txt");
     assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "base\n");
@@ -3488,10 +3497,7 @@ fn undo_restores_crlf_where_the_repository_asks_for_it_and_reports_no_change() {
         "no failure is reported"
     );
     assert!(discards.inline().is_none(), "no refusal is shown");
-    assert!(
-        !undo.has_row(Section::Changes, "a.txt"),
-        "it is not listed as modified"
-    );
+    undo.row_gone(Section::Changes, "a.txt");
     assert!(status(&root).is_empty(), "{:?}", status(&root));
 }
 
@@ -3566,8 +3572,8 @@ fn a_partially_staged_file_is_undone_one_meaning_at_a_time() {
         "one\ntwo\n"
     );
     assert_eq!(status(&root), vec!["M  p.txt".to_owned()]);
+    undo.row_gone(Section::Changes, "p.txt");
     assert!(undo.has_row(Section::Staged, "p.txt"));
-    assert!(!undo.has_row(Section::Changes, "p.txt"));
 }
 
 #[test]
@@ -3637,7 +3643,7 @@ fn undo_moves_untracked_files_to_the_trash_or_deletes_them_and_keeps_folders() {
         vec![root.join("scratch.log")],
         "the trash was asked for the exact path, and git deleted nothing"
     );
-    assert!(!undo.has_row(Section::Untracked, "scratch.log"));
+    undo.row_gone(Section::Untracked, "scratch.log");
 
     undo.undo(Section::Untracked, "gen/a.txt");
     undo.undo(Section::Untracked, "gen/b/c.txt");

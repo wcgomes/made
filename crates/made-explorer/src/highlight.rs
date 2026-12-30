@@ -54,8 +54,8 @@ pub const HIGHLIGHT_LINE_LIMIT: usize = 1024;
 /// an unclosed construct per line makes the parser's context stack, and with
 /// it the cost of each later line, grow without bound. A normal 256 KiB file
 /// takes 0.06 to 1.0 s in a release build (Markdown and CSS are the slowest),
-/// so it is colored whole; a debug build is about ten times slower and may hit
-/// the limit on a large file.
+/// so it is colored whole; a debug build is slower and may hit the limit on a
+/// large file.
 pub const HIGHLIGHT_TIME_LIMIT: Duration = Duration::from_secs(3);
 
 /// Lookup keys whose grammar is fixed regardless of what the bundled set

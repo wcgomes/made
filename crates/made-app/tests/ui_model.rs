@@ -8,6 +8,7 @@ mod support;
 use std::fs;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -301,9 +302,11 @@ struct Headless {
     window_focused: bool,
     /// Viewport commands the frames sent since the last `take_commands`.
     commands: Vec<egui::ViewportCommand>,
-    /// The screen no longer waits for the name of this computer.
-    host_named: bool,
 }
+
+/// The screen no longer waits for the name of this computer, which is read once
+/// in a process.
+static HOST_NAMED: AtomicBool = AtomicBool::new(false);
 
 impl Headless {
     fn new(model: AppModel, width: f32, height: f32) -> Self {
@@ -321,7 +324,6 @@ impl Headless {
             fullscreen: false,
             window_focused: true,
             commands: Vec::new(),
-            host_named: false,
         }
     }
 
@@ -359,7 +361,7 @@ impl Headless {
 
     fn render(&mut self) -> egui::FullOutput {
         let mut output = self.render_once();
-        if self.host_named || self.model.open_workspace().is_none() {
+        if HOST_NAMED.load(Ordering::Relaxed) || self.model.open_workspace().is_none() {
             return output;
         }
         // The name of this computer comes from a thread and makes its button
@@ -372,7 +374,7 @@ impl Headless {
             std::thread::sleep(Duration::from_millis(2));
             output = self.render_once();
         }
-        self.host_named = true;
+        HOST_NAMED.store(true, Ordering::Relaxed);
         output
     }
 
@@ -9063,9 +9065,9 @@ fn picker_virtualizes_thousands_of_entries() {
         fs::create_dir(temp.path().join(format!("folder-{index:04}"))).unwrap();
     }
     let mut headless = picker_headless(temp.path(), 720.0, 480.0);
-    let first = headless.render();
+    let first = headless.render_once();
     let first_time = headless.started.elapsed();
-    let second = headless.render();
+    let second = headless.render_once();
     let second_time = headless.started.elapsed().saturating_sub(first_time);
     assert!(
         text_shape_count(&first) < 100,
