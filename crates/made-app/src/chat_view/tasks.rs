@@ -48,6 +48,8 @@ const PURPOSE: f32 = 280.0;
 /// Room for the pill of several tasks, and the least of it.
 const MANY: f32 = 130.0;
 const FEW: f32 = 62.0;
+/// How wide the button is for a kind of which nothing runs.
+const END: f32 = 34.0;
 /// The least room for the pill of what failed.
 const FAILED: f32 = 104.0;
 /// Most tasks of a kind with a pill each, and the least room there for what a
@@ -365,16 +367,21 @@ struct Panel {
     away: Option<f64>,
     /// The task that the user is asked about before it stops, and since when.
     asked: Option<(TaskId, f64)>,
+    /// It was opened at the end of the line, where a kind is of which nothing
+    /// runs.
+    at_end: bool,
 }
 
-/// The tasks of one kind beside the conversation: subagents, then commands.
+/// The tasks of one kind: subagents, then commands.
 struct Group<'a> {
     kind: usize,
-    /// What runs, then what ended, the last first.
+    /// What runs beside the conversation, then what runs in it, then what ended,
+    /// the last first.
     tasks: Vec<&'a Task>,
+    /// Those that run beside the conversation.
     running: usize,
-    /// Those that ended and are not told of anywhere else.
-    ended: usize,
+    /// It has a button at the end of the line instead of pills.
+    at_end: bool,
 }
 
 impl Default for Strip {
@@ -393,8 +400,8 @@ impl Default for Strip {
 }
 
 impl Strip {
-    /// Draws one line: `now`, what failed, and a pill for each kind of task,
-    /// which opens a panel. `opened` is the task in view.
+    /// Draws one line: `now`, what failed, and a pill for each kind of task that
+    /// runs, or a button at the end for one that did, which open a panel. `opened` is the task in view.
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
@@ -414,7 +421,9 @@ impl Strip {
                 self.ran.insert(task.id.clone());
             }
         }
-        let shown = self.panel.as_ref().map(|panel| panel.kind).or(self.wanted);
+        // The pill of an open panel stays until that is closed.
+        let kept = self.panel.as_ref().filter(|panel| !panel.at_end);
+        let kept = kept.map(|panel| panel.kind);
         let pinned = self.panel.as_ref().filter(|panel| panel.pinned);
         let pinned = pinned.map(|panel| panel.kind);
         let mut failed: Vec<&Task> = Vec::new();
@@ -431,36 +440,30 @@ impl Strip {
             }
         }
         let groups = [0, 1].map(|of| {
-            let known = beside.iter().filter(|task| kind(task) == of).copied();
+            let known = tasks.iter().filter(|task| kind(task) == of);
             let is_running = |task: &&Task| task.state == TaskState::Running;
             let (mut tasks, mut rest): (Vec<_>, Vec<_>) = known.partition(is_running);
-            let running = tasks.len();
+            let is_beside = |task: &Task| beside.iter().any(|it| it.id == task.id);
+            tasks.sort_by_key(|task| !is_beside(task));
+            let running = tasks.iter().filter(|task| is_beside(task)).count();
             rest.reverse();
-            // What is told in the conversation needs no pill here.
-            let told = |task: &&&Task| {
-                thread.names(&task.id) || failed.iter().any(|failed| failed.id == task.id)
-            };
-            let mut ended = rest.iter().filter(|task| !told(task)).count();
-            if running + ended == 0 && shown == Some(of) {
-                // The pill of an open panel stays.
-                ended = rest.len();
-            }
             tasks.append(&mut rest);
             Group {
                 kind: of,
                 tasks,
                 running,
-                ended,
+                at_end: running == 0 && kept != Some(of),
             }
         });
         let groups: Vec<Group<'_>> = groups
             .into_iter()
-            .filter(|group| group.running + group.ended > 0)
+            .filter(|group| !group.tasks.is_empty())
             .collect();
+        let (at_end, groups): (Vec<_>, Vec<_>) = groups.into_iter().partition(|it| it.at_end);
         if now.is_none() {
             self.listed = None;
         }
-        if groups.is_empty() && failed.is_empty() && now.is_none() {
+        if groups.is_empty() && at_end.is_empty() && failed.is_empty() && now.is_none() {
             self.panel = None;
             self.wanted = None;
             return;
@@ -468,7 +471,15 @@ impl Strip {
         let width = ui.available_width();
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, PILLS), Sense::hover());
         let center = rect.top() + PILL / 2.0;
-        let right = rect.right() - 4.0;
+        let mut right = rect.right() - 4.0;
+        for group in at_end.iter().rev() {
+            let size = egui::vec2(END, PILL);
+            let place = Rect::from_min_size(egui::pos2(right - END, rect.top()), size);
+            let id = base.with(("ended", group.kind));
+            let (response, pressed) = show_ended(ui, place, id, group, cx);
+            self.show_panel(ui, base, &response, group, pressed, cx);
+            right = place.left() - CARD_GAP;
+        }
         let mut at = egui::pos2(rect.left() + 4.0, center);
         if let Some(now) = now {
             let news = if failed.is_empty() {
@@ -531,7 +542,8 @@ impl Strip {
                 self.show_panel(ui, base, &whole, group, opens, cx);
             }
         }
-        let kinds: Vec<usize> = groups.iter().map(|group| group.kind).collect();
+        let kinds = groups.iter().chain(&at_end).map(|group| group.kind);
+        let kinds: Vec<usize> = kinds.collect();
         let is_gone = |panel: &Panel| !kinds.contains(&panel.kind);
         if self.panel.as_ref().is_some_and(is_gone) {
             self.panel = None;
@@ -607,11 +619,11 @@ impl Strip {
                 return;
             }
             fresh = true;
-            let new = Panel::new(group.kind, true, pressed && by_key(ctx));
+            let new = Panel::new(group, true, pressed && by_key(ctx));
             panel = Some(new);
         } else if panel.is_none() && self.rests(ctx, pill, group.kind, cx.now) {
             fresh = true;
-            panel = Some(Panel::new(group.kind, false, false));
+            panel = Some(Panel::new(group, false, false));
         }
         let Some(mut panel) = panel else { return };
         // A press on the pill of one task opened that instead.
@@ -692,9 +704,10 @@ fn room_above(ui: &Ui, pill: &Response) -> f32 {
 }
 
 impl Panel {
-    fn new(kind: usize, pinned: bool, by_key: bool) -> Self {
+    fn new(group: &Group<'_>, pinned: bool, by_key: bool) -> Self {
         Self {
-            kind,
+            kind: group.kind,
+            at_end: group.at_end,
             pinned,
             by_key,
             takes: by_key,
@@ -1267,7 +1280,8 @@ fn show_many(
     let (count, whole) = if group.running > 0 {
         (group.running, counted(group.running, subagents))
     } else {
-        (group.ended, format!("{} finished", group.ended))
+        let count = group.tasks.len();
+        (count, format!("{count} finished"))
     };
     let color = theme::TEXT_PRIMARY;
     let lay = |text: String| ui.painter().layout_no_wrap(text, kit::font(13.0), color);
@@ -1287,6 +1301,27 @@ fn show_many(
     }
     let at = egui::pos2(rect.left() + 33.0, left.y - words.size().y / 2.0);
     ui.painter().galley(at, words, color);
+    (response, pressed)
+}
+
+/// Draws the button for a kind of which nothing runs beside the conversation.
+/// Returns whether it was pressed.
+fn show_ended(ui: &Ui, rect: Rect, id: Id, group: &Group<'_>, cx: &mut Cx<'_>) -> (Response, bool) {
+    let subagents = group.kind == 0;
+    let kind = if subagents { "subagents" } else { "commands" };
+    let name = format!("All {kind}, {}", group.tasks.len());
+    let (response, pressed) = pill(ui, rect, id, &name, cx);
+    let icon = if subagents {
+        LineIcon::Agent
+    } else {
+        LineIcon::Prompt
+    };
+    let color = if response.hovered() || response.has_focus() {
+        theme::TEXT_PRIMARY
+    } else {
+        theme::TEXT_TERTIARY
+    };
+    paint_line_icon(ui.painter(), rect.center(), 16.0, icon, color);
     (response, pressed)
 }
 

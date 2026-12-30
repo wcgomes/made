@@ -259,38 +259,51 @@ pub(super) fn pulsing_icon(ui: &Ui, center: Pos2, icon: LineIcon, color: Color32
     }
 }
 
-/// How long it is from one blink of a subagent to the next, and what is seen of
-/// its eyes from when on.
-const BLINKS: f64 = 4.0;
+/// What works in the background may do so for hours beside an idle chat: its
+/// mark moves for a moment, and rests until this time is over.
+const ROUND: f64 = 4.0;
+/// What is seen of the eyes of a subagent from when on.
 const BLINK: [(f64, LineIcon); 4] = [
     (0.0, LineIcon::AgentBlinks),
     (0.05, LineIcon::AgentBlinked),
     (0.15, LineIcon::AgentBlinks),
     (0.2, LineIcon::Agent),
 ];
+/// The steps in which a command turns green and back, and how long each takes.
+const GLOW: usize = 14;
+const GLOW_STEP: f64 = 0.12;
 
-/// The mark of a task that runs: a subagent blinks, a command goes between
-/// `color` and green. Not all of them blink at once; `which` tells them apart.
+/// The mark of a task that runs: a subagent blinks, a command turns from `color`
+/// to green and back. Not all subagents blink at once; `which` tells them apart.
 pub(super) fn working_icon(ui: &Ui, center: Pos2, icon: LineIcon, color: Color32, which: Id) {
     let paint = |icon, color| paint_line_icon(ui.painter(), center, 16.0, icon, color);
     if !super::motion(ui.ctx()) || !ui.clip_rect().contains(center) {
         return paint(icon, color);
     }
-    if icon != LineIcon::Agent {
-        // The beat never goes out.
-        let share = ((beat(ui) - 0.35) / 0.65).clamp(0.0, 1.0);
-        return paint(icon, color.lerp_to_gamma(theme::ACCENT, share));
-    }
+    let blinks = icon == LineIcon::Agent;
     // Few places in time, so that many of them need few frames.
-    let turn = (which.value() % 4) as f64 * BLINKS / 4.0;
-    let gone = (ui.input(|input| input.time) + turn).rem_euclid(BLINKS);
+    let turn = if blinks { which.value() % 4 } else { 0 };
+    let turn = turn as f64 * ROUND / 4.0;
     // A frame that comes just before its time is taken for it.
-    let step = BLINK.iter().rposition(|(from, _)| gone + 0.002 >= *from);
-    let step = step.unwrap_or_default();
-    let next = BLINK.get(step + 1).map_or(BLINKS, |(from, _)| *from);
-    let left = Duration::from_secs_f64((next - gone).max(0.002));
+    let time = ui.input(|input| input.time) + 0.002;
+    let gone = (time + turn).rem_euclid(ROUND);
+    let next = if blinks {
+        let step = BLINK.iter().rposition(|(from, _)| gone >= *from);
+        let step = step.unwrap_or_default();
+        paint(BLINK[step].1, color);
+        BLINK.get(step + 1).map_or(ROUND, |(from, _)| *from)
+    } else {
+        let step = ((gone / GLOW_STEP) as usize).min(GLOW);
+        let share = (step as f32 / GLOW as f32 * std::f32::consts::PI).sin();
+        paint(icon, color.lerp_to_gamma(theme::ACCENT, share.max(0.0)));
+        if step < GLOW {
+            (step + 1) as f64 * GLOW_STEP
+        } else {
+            ROUND
+        }
+    };
+    let left = Duration::from_secs_f64(next - gone + 0.002);
     ui.ctx().request_repaint_after(left);
-    paint(BLINK[step].1, color);
 }
 
 /// The dot of what is at work, where no icon tells what it does.

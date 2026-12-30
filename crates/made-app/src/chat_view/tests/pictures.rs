@@ -433,7 +433,7 @@ fn own_scene(name: &str, bench: &mut Bench) -> bool {
             request.task = Some("b".into());
             bench.say(Event::Request(request));
         }
-        "agents" | "when-agents-shown" | "builder" => {
+        "agents" | "agents-ended" | "when-agents-shown" | "builder" => {
             bench.open(vec![user("u", "Fix the parser")], false);
             bench.say(options());
             say_all(bench, agents());
@@ -445,6 +445,13 @@ fn own_scene(name: &str, bench: &mut Bench) -> bool {
                     bench.wait(0.4);
                 }
                 "builder" => bench.press("Subagent: builder"),
+                "agents-ended" => {
+                    for mut task in bench.chat.tasks().to_vec() {
+                        task.state = made_chat::TaskState::Done;
+                        task.ended = Some(SystemTime::now());
+                        bench.say(Event::Task(task));
+                    }
+                }
                 _ => {}
             }
         }
@@ -1279,7 +1286,7 @@ fn many_tasks() -> Vec<Task> {
     tasks.collect()
 }
 
-const SCENES: [&str; 97] = [
+const SCENES: [&str; 98] = [
     "block-live",
     "block-done",
     "block-open",
@@ -1319,6 +1326,7 @@ const SCENES: [&str; 97] = [
     "back-losing",
     "whole",
     "agents",
+    "agents-ended",
     "when-agents-shown",
     "builder",
     "steps",

@@ -14401,6 +14401,35 @@ mod tests {
         assert_eq!(open_artifact(&mut panel), ("notes.txt".to_owned(), None));
     }
 
+    /// A page of a server arrives late.
+    #[test]
+    fn a_page_leaves_the_keyboard_to_who_writes() {
+        if crate::isolated_home::isolated(
+            "workbench::tests::a_page_leaves_the_keyboard_to_who_writes",
+        ) {
+            return;
+        }
+        let (mut panel, _agent) = chat_with_artifacts(&["a.html", "b.html"]);
+        for (writes, text) in [(true, "ab"), (false, "ab")] {
+            if writes {
+                assert!(panel.bench.focus_chat());
+                panel.idle();
+                panel.write("a");
+            } else {
+                panel.ctx.memory_mut(|memory| {
+                    if let Some(id) = memory.focused() {
+                        memory.surrender_focus(id);
+                    }
+                });
+            }
+            let intent = crate::chat_view::ChatIntent::OpenPage("a.html".into());
+            panel.bench.carry_out(intent);
+            assert_eq!(open_artifact(&mut panel), at("a.html", "1 of 2"));
+            panel.write("b");
+            assert_eq!(panel.bench.chat_view().draft().0, text);
+        }
+    }
+
     #[test]
     fn an_artifact_that_does_not_open_says_so_and_is_passed_over() {
         use egui::Key::ArrowRight;

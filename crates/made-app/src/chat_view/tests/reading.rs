@@ -558,12 +558,12 @@ fn a_background_command_shows_its_output_and_stops_where_it_can() {
     bench.press("Back to the conversation");
     assert!(bench.control("Subagent: Find the callers").is_some());
     assert!(bench.control("Command: Development server").is_none());
-    bench.press("1 finished");
+    bench.press("All commands, 1");
     bench.settle_text();
     assert!(bench.has("npm run dev") && bench.has("stopped"));
     bench.press("Command: Development server");
     bench.settle_text();
-    assert!(bench.has("listening on 8080") && bench.control("1 finished").is_some());
+    assert!(bench.has("listening on 8080") && bench.control("All commands, 1").is_some());
 }
 
 #[test]
@@ -1686,6 +1686,104 @@ fn the_line_says_what_the_agent_does_now() {
         "Hello",
     );
     assert!(!bench.has("Summarizing") && !bench.has("Working…"));
+}
+
+/// They may run for hours beside a chat in which nothing else happens (RE-01).
+#[test]
+fn the_marks_of_what_works_ask_for_few_frames() {
+    let frames = |agents: usize, commands: usize| {
+        let mut bench = Bench::with(vec![user("u", "Go")]);
+        for index in 0..agents {
+            subagent(&mut bench, &format!("a{index}"), |task| {
+                task.background = true
+            });
+        }
+        for index in 0..commands {
+            bench.say(server(&format!("c{index}"), "npm run dev"));
+        }
+        bench.settle_text();
+        // As the window: each frame when it was asked for, and no other.
+        let (end, step) = (bench.time + 40.0, bench.step);
+        let mut frames = 0;
+        while bench.time < end {
+            assert!(bench.delay < Duration::from_secs(5), "it goes on");
+            bench.step = bench.delay.as_secs_f64().max(0.001);
+            bench.frame(Vec::new());
+            frames += 1;
+        }
+        bench.step = step;
+        frames
+    };
+    // Four for a blink and fifteen for a glow, ten times.
+    for (agents, commands, least, most) in [
+        (1, 0, 40, 60),
+        (4, 0, 40, 180),
+        (20, 0, 40, 60),
+        (0, 1, 150, 175),
+        (20, 8, 150, 230),
+    ] {
+        let frames = frames(agents, commands);
+        let what = format!("{agents} and {commands}: {frames}");
+        assert!((least..=most).contains(&frames), "{what}");
+    }
+}
+
+/// CV-09, *All that worked*.
+#[test]
+fn what_ended_stays_listed_at_the_end_of_the_line() {
+    let mut bench = Bench::with(vec![user("u", "Go")]);
+    bench.settle_text();
+    assert!(bench.control("All ").is_none());
+    let end = |bench: &mut Bench, id: &str| {
+        let mut task = bench.chat.task(&id.into()).unwrap().clone();
+        task.state = made_chat::TaskState::Done;
+        task.ended = Some(std::time::SystemTime::now());
+        bench.say(Event::Task(task));
+        bench.settle_text();
+    };
+    // One in the background and one that its agent waited for.
+    subagent(&mut bench, "builder", |task| task.background = true);
+    subagent(&mut bench, "reviewer", |_| ());
+    bench.say(server("s", "npm run dev"));
+    bench.settle_text();
+    assert!(bench.control("All ").is_none());
+    end(&mut bench, "reviewer");
+    assert!(bench.control("All ").is_none(), "the pills have the lists");
+    end(&mut bench, "builder");
+    let button = bench.control("All subagents, 2").unwrap().rect;
+    let pill = bench.control("Command: npm run dev").unwrap().rect;
+    assert!(button.left() > pill.right() && button.width() < 40.0);
+    assert!((button.center().y - pill.center().y).abs() < 1.0);
+    end(&mut bench, "s");
+    let commands = bench.control("All commands, 1").unwrap().rect;
+    assert!(commands.left() > bench.control("All subagents, 2").unwrap().rect.right());
+
+    bench.press("All subagents, 2");
+    bench.settle_text();
+    assert!(bench.control("Subagent: builder").is_some());
+    bench.press("Subagent: reviewer");
+    bench.settle_text();
+    assert!(bench.control("Back to the conversation").is_some());
+
+    // A list that is open when the last one ends stays where it is.
+    let mut bench = Bench::with(vec![user("u", "Go")]);
+    for id in ["s", "t", "v", "w"] {
+        bench.say(server(id, &format!("npm run {id}")));
+    }
+    bench.size.x = 420.0;
+    bench.settle_text();
+    bench.press("4 commands");
+    bench.settle_text();
+    let row = bench.control("Command: npm run s").unwrap().rect;
+    for id in ["s", "t", "v", "w"] {
+        end(&mut bench, id);
+    }
+    let left = bench.control("Command: npm run s").unwrap().rect.left();
+    assert_eq!(left, row.left());
+    assert!(bench.control("All ").is_none());
+    bench.click(Pos2::new(300.0, 60.0));
+    bench.settle_text();
+    assert!(bench.control("All commands, 4").is_some());
 }
 
 /// CV-09: a subagent blinks and a command goes between its color and green.
