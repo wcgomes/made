@@ -2229,7 +2229,7 @@ fn show_context(ui: &mut Ui, rect: Rect, id: Id, context: &ContextUse, cx: &mut 
 }
 
 /// A line of words `inside` of the left edge, and a value at the right one.
-fn show_pair(
+pub(super) fn show_pair(
     ui: &mut Ui,
     height: f32,
     inside: f32,

@@ -735,7 +735,7 @@ When a Codex chat opens a new or stored thread, the conversation title MUST be t
 
 The Made chat composer MUST show provider usage for the session's effective billing configuration when applicable data is available. This applies to Codex, Claude Code, Antigravity, Grok Build, and OpenCode, locally and over SSH. Usage MUST be attributed to the provider, account or workspace/project, and model or quota group that apply to the current session. OpenCode MUST follow the effective provider of the current model. The quota of an OpenCode account MUST NOT depend on who started OpenCode's shared service. A credential being configured or a balance being available is insufficient evidence that it funds the session.
 
-The indicator MUST sit immediately to the right of the context ring, or in the same position relative to the action buttons when the ring is absent. It MUST be icon-only at rest. For windows with a reported remaining percentage, render up to two equal-height vertical tracks with the same stroke thickness and visual height as the context ring. Fill upward in proportion to the remaining quota. When 5-hour and weekly windows both have a reported remaining percentage, show 5 hours on the left and the weekly window on the right. Otherwise, among windows with a reported remaining percentage, show the sole window or the two shortest in ascending order of duration. If durations are unavailable, use provider order for windows of unknown duration, after windows with known durations. The popover MUST list every known applicable window, including any additional or exhausted windows.
+The indicator MUST sit immediately to the right of the context ring, or in the same position relative to the action buttons when the ring is absent. It MUST be icon-only at rest. For windows with a reported remaining percentage, render up to three equal-height vertical tracks, as many as there are such windows, with the same stroke thickness and visual height as the context ring. Fill upward in proportion to the remaining quota, in a warning color when 20% or less remains and in an error color when 5% or less does, as in the popover. Show the windows in ascending order of duration, the shortest on the left. When there are more than three, the 5-hour and weekly windows come before the others, which follow from the shortest. If durations are unavailable, use provider order for windows of unknown duration, after windows with known durations. The popover MUST list every known applicable window, including any additional or exhausted windows.
 
 When the provider confirms that an exhausted quota window switched this session to paid credits, the popover MUST identify that window. If it has a visible track, its empty track MUST have a blue outline. A visible track for a confirmed exhausted window without a confirmed switch MUST be empty and neutral. When API billing is confirmed as the session's sole billing source, show a blue dollar-sign glyph in place of the tracks, including for metered API billing without a known prepaid balance. If paid usage is confirmed for a subscription session but the triggering window is unknown, state the billing source in the popover and leave any tracks in their ordinary quota colors. If the session has no displayable quota windows but has an applicable balance or confirmed paid usage, use a dollar sign. Use blue only when paid usage is confirmed, and a neutral stroke otherwise.
 
@@ -748,7 +748,7 @@ Collection MUST use the session's execution environment and the agent's existing
 #### Scenario: Included usage and additional windows
 - Given an applicable 5-hour, weekly, and monthly quota for a session
 - When the composer shows a verified reading
-- Then it shows 5 hours on the left and the weekly window on the right, with fill proportional to remaining quota, and the popover includes the monthly window and every reported reset time
+- Then it shows 5 hours, the weekly and the monthly window from left to right, with fill proportional to remaining quota, and the popover includes every reported reset time and how long it is until then
 
 #### Scenario: One window
 - Given a session with only a monthly quota
@@ -763,9 +763,9 @@ Collection MUST use the session's execution environment and the agent's existing
 - And when paid usage is confirmed without a triggering window, the tracks retain their ordinary quota colors and the popover identifies the credits in use
 
 #### Scenario: Hidden trigger and partial window
-- Given 5-hour and weekly tracks are visible and the provider confirms an exhausted monthly window triggered extra credits
+- Given 5-hour, daily and weekly tracks are visible and the provider confirms an exhausted monthly window triggered extra credits
 - When the user opens details
-- Then the popover identifies the monthly window as the trigger, and neither visible track gets a blue outline
+- Then the popover identifies the monthly window as the trigger, and no visible track gets a blue outline
 - And if the weekly reading subsequently contains only its reset time, the monthly track takes its slot and the weekly reset stays in the popover
 
 #### Scenario: API billing only
