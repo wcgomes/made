@@ -104,6 +104,16 @@ impl Call {
                 (ToolUse::Other(self.name().into()), None, &[][..])
             }
             Role::Plan(None) => return None,
+            // A list that is on screen changes only once the agent took it.
+            Role::Steps(steps) if ended == ItemState::Done => {
+                let text = Text::default();
+                let list = ItemKind::Plan(Plan { text, steps });
+                return Some((list, ended, super::Output::default()));
+            }
+            Role::Steps(_) if self.is_settled() => {
+                (ToolUse::Other(self.name().into()), None, &[][..])
+            }
+            Role::Steps(_) => return None,
             Role::Hidden(what) if failed => (what, None, &[][..]),
             Role::Hidden(_) => return None,
         };

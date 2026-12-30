@@ -2596,7 +2596,7 @@ fn a_service_is_started_when_none_runs() {
     let script = |version: &str| {
         let text = format!(
             "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'opencode v{version}'; exit; fi\n\
-             echo \"$*\" >> '{0}/started'\nmv '{1}' '{2}'\nsleep 2\ntouch '{0}/outlived'\n",
+             echo \"$* $OPENCODE_FLAGS\" >> '{0}/started'\nmv '{1}' '{2}'\nsleep 2\ntouch '{0}/outlived'\n",
             state.path().display(),
             ready.display(),
             file.display(),
@@ -2614,7 +2614,7 @@ fn a_service_is_started_when_none_runs() {
         .unwrap()
         .close(Duration::from_secs(5));
     let started = std::fs::read_to_string(folder.join("started")).unwrap();
-    assert_eq!(started, "serve --service\n");
+    assert_eq!(started, "serve --service todo\n");
     let until = std::time::Instant::now() + Duration::from_secs(10);
     while !folder.join("outlived").exists() {
         assert!(std::time::Instant::now() < until, "it was stopped");
@@ -2930,4 +2930,35 @@ fn a_service_without_the_limits_shows_no_go_quota() {
     wait_for_more(&server, "GET", LIMITS, 1);
     user.until_idle();
     assert!(user.conversation.provider_usage().is_none());
+}
+
+#[test]
+fn a_task_list_shows_as_steps_and_later_ones_renew_it() {
+    let server = Server::new();
+    let mut user = fresh(&server);
+    server.says("session.step.started", step("m2"));
+    for (call, state) in [("c1", "in_progress"), ("c2", "completed")] {
+        let todos = json!([
+            { "content": "red", "status": state, "priority": "high" },
+            { "content": "blue", "status": "cancelled", "priority": "low" },
+        ]);
+        let started = tool("m2", call, json!({ "name": "todowrite" }));
+        server.says("session.tool.input.started", started);
+        let input = tool("m2", call, json!({ "input": { "todos": todos } }));
+        server.says("session.tool.called", input);
+        let content = json!([{ "type": "text", "text": "[]" }]);
+        let done = tool("m2", call, json!({ "content": content, "metadata": {} }));
+        server.says("session.tool.success", done);
+    }
+    let steps = |user: &User| -> Vec<Vec<StepState>> {
+        let items = user.conversation.items(None).iter();
+        let plans = items.map(|item| match &item.kind {
+            ItemKind::Plan(plan) => plan.steps.iter().map(|step| step.state).collect(),
+            other => panic!("{other:?}"),
+        });
+        plans.collect()
+    };
+    user.until("the list", |user| {
+        steps(user) == [[StepState::Done, StepState::Dropped]]
+    });
 }

@@ -19,6 +19,8 @@ pub(crate) struct Items {
     main: List,
     tasks: HashMap<TaskId, List>,
     index: HashMap<ItemId, Place>,
+    /// Task lists that took the place of an earlier one of the same answer.
+    renewed: HashMap<ItemId, ItemId>,
     /// Identifiers of the unfinished items, which are few.
     open: Vec<ItemId>,
     pictures: Pictures,
@@ -109,6 +111,10 @@ impl Items {
 
     /// Adds an item at the end of its list or updates the known one.
     pub(crate) fn put(&mut self, mut item: Item) -> Option<ItemChange> {
+        if let Some(earlier) = self.earlier_list(&item) {
+            self.renewed.insert(item.id, earlier.clone());
+            item.id = earlier;
+        }
         let revision = self.new_revision();
         let id = item.id.clone();
         let Some(known) = self.get_mut(&id) else {
@@ -155,6 +161,21 @@ impl Items {
         Some(ItemChange { id, parent, what })
     }
 
+    /// The item that shows the task list `item`: that of an earlier one in the
+    /// same answer, which it brings up to date.
+    fn earlier_list(&self, item: &Item) -> Option<ItemId> {
+        if let Some(earlier) = self.renewed.get(&item.id) {
+            return Some(earlier.clone());
+        }
+        if !is_task_list(item) || self.index.contains_key(&item.id) {
+            return None;
+        }
+        let items = &self.list(item.parent.as_ref())?.items;
+        let answer = items.iter().rev();
+        let mut answer = answer.take_while(|item| !matches!(item.kind, ItemKind::User(_)));
+        Some(answer.find(|item| is_task_list(item))?.id.clone())
+    }
+
     pub(crate) fn append(&mut self, id: &ItemId, text: &str) -> Option<ItemChange> {
         let revision = self.new_revision();
         let item = self.get_mut(id)?;
@@ -186,6 +207,8 @@ impl Items {
     }
 
     pub(crate) fn set_state(&mut self, id: &ItemId, state: ItemState) -> Option<ItemChange> {
+        let shown = self.renewed.get(id).cloned();
+        let id = shown.as_ref().unwrap_or(id);
         let item = self.get_mut(id)?;
         if item.state == state || (item.state.is_settled() && !state.is_settled()) {
             return None;
@@ -227,6 +250,7 @@ impl Items {
             None => {
                 self.tasks.clear();
                 self.index.clear();
+                self.renewed.clear();
                 self.open.clear();
                 self.pictures = Pictures::default();
                 std::mem::take(&mut self.main)
@@ -259,7 +283,7 @@ impl Items {
     /// Puts older items before those of a list and returns how many were new.
     pub(crate) fn prepend(&mut self, parent: Option<&TaskId>, items: Vec<Item>) -> usize {
         let mut added = 0;
-        for mut item in items.into_iter().rev() {
+        for mut item in renew_lists(items).into_iter().rev() {
             if self.index.contains_key(&item.id) {
                 continue;
             }
@@ -366,6 +390,31 @@ impl Items {
             self.open.push(id.clone());
         }
     }
+}
+
+/// Whether it is only steps, without a text to read.
+fn is_task_list(item: &Item) -> bool {
+    matches!(&item.kind, ItemKind::Plan(plan) if plan.text.is_empty() && !plan.steps.is_empty())
+}
+
+/// Leaves one task list in each answer: the last, where the first was.
+fn renew_lists(items: Vec<Item>) -> Vec<Item> {
+    let mut kept: Vec<Item> = Vec::with_capacity(items.len());
+    let mut shown: Option<usize> = None;
+    for item in items {
+        if matches!(item.kind, ItemKind::User(_)) {
+            shown = None;
+        } else if is_task_list(&item) {
+            if let Some(at) = shown {
+                kept[at].kind = item.kind;
+                kept[at].state = item.state;
+                continue;
+            }
+            shown = Some(kept.len());
+        }
+        kept.push(item);
+    }
+    kept
 }
 
 fn images(kind: &ItemKind) -> &[Image] {

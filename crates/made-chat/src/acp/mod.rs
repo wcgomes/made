@@ -34,8 +34,8 @@ use serde_json::{json, Value};
 
 use crate::{
     ChatError, CommandKind, Connection, Event, ImageLimits, Lasts, NoticeKind, Open, OptionKind,
-    OptionValue, Outlet, OwnFunctions, ProviderUsage, Question, Reply, RequestKind, Server,
-    ServerId, TaskKind, TaskState, Text, ToolUse, Waker,
+    OptionValue, Outlet, OwnFunctions, PlanStep, ProviderUsage, Question, Reply, RequestKind,
+    Server, ServerId, TaskKind, TaskState, Text, ToolUse, Waker,
 };
 
 /// What one agent adds to the protocol or does differently.
@@ -267,6 +267,8 @@ enum Role {
     Question(Vec<Question>),
     /// A plan submitted for approval, once its text is known.
     Plan(Option<Text>),
+    /// The whole list of tasks as it is after the call.
+    Steps(Vec<PlanStep>),
     /// Something else shows it, unless it fails.
     Hidden(ToolUse),
 }

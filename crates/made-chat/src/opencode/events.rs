@@ -434,8 +434,12 @@ impl Worker {
         let item = content::call(message, &part, &self.folder);
         let id = item.id.clone();
         let ended = item.state != ItemState::Running;
-        // A question shows once it can be read.
-        let empty = matches!(&item.kind, ItemKind::Question(record) if record.questions.is_empty());
+        // A question and a task list show once they can be read.
+        let empty = match &item.kind {
+            ItemKind::Question(record) => record.questions.is_empty(),
+            ItemKind::Plan(plan) => plan.steps.is_empty(),
+            _ => false,
+        };
         if !empty || ended {
             self.show(session, item);
         }

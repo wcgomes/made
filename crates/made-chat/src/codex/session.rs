@@ -483,7 +483,9 @@ impl Session {
         let account = &answer["account"];
         self.provider_usage.account(string(account, "type"));
         self.set_usage_plan(account);
-        let mut params = json!({ "cwd": self.start.folder });
+        // Off unless asked for: the tool with which Codex keeps a task list.
+        let config = json!({ "tools.update_plan.enabled": true });
+        let mut params = json!({ "cwd": self.start.folder, "config": config });
         for (option, value) in &self.start.options {
             if *option == OptionKind::Model {
                 params["model"] = value.as_str().into();

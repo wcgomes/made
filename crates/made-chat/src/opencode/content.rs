@@ -9,9 +9,9 @@ use serde_json::{Map, Value};
 use super::settings;
 use crate::{
     AnswerText, Diff, FileChange, FileChangeKind, FilePath, Image, ImageSource, Item, ItemId,
-    ItemKind, ItemState, Made, Mention, Notice, NoticeKind, Question, QuestionOption,
-    QuestionRecord, Reply, TaskId, TaskKind, Text, Thinking, Tool, ToolUse, Unknown, UserMessage,
-    Written,
+    ItemKind, ItemState, Made, Mention, Notice, NoticeKind, Plan, PlanStep, Question,
+    QuestionOption, QuestionRecord, Reply, StepState, TaskId, TaskKind, Text, Thinking, Tool,
+    ToolUse, Unknown, UserMessage, Written,
 };
 
 pub(super) fn answer_id(message: &str, ordinal: u64) -> ItemId {
@@ -348,6 +348,16 @@ pub(super) fn call(message: &str, part: &Value, folder: &Path) -> Item {
         };
         return Item::new(id, ItemKind::Question(record), ended);
     }
+    let steps: Vec<_> = match (name, ended) {
+        ("todowrite", ItemState::Running | ItemState::Done) => {
+            list(&input["todos"]).iter().map(step).collect()
+        }
+        _ => Vec::new(),
+    };
+    if !steps.is_empty() || name == "todowrite" && ended == ItemState::Running {
+        let text = Text::default();
+        return Item::new(id, ItemKind::Plan(Plan { text, steps }), ended);
+    }
     let mut tool = Tool::new(tool_use(name, input, folder));
     tool.description = text_of(input, "description").filter(|_| name == "shell");
     tool.changes = changes(&state["metadata"]["files"], folder);
@@ -374,6 +384,18 @@ pub(super) fn call(message: &str, part: &Value, folder: &Path) -> Item {
         }
     }
     Item::new(id, ItemKind::Tool(Box::new(tool)), ended)
+}
+
+fn step(todo: &Value) -> PlanStep {
+    PlanStep {
+        text: text_of(todo, "content").unwrap_or_default(),
+        state: match str_of(todo, "status") {
+            Some("completed") => StepState::Done,
+            Some("in_progress") => StepState::Running,
+            Some("cancelled") => StepState::Dropped,
+            _ => StepState::Open,
+        },
+    }
 }
 
 /// What the service says when the user refused a call without a reason.

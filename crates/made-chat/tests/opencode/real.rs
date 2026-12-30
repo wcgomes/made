@@ -728,3 +728,43 @@ fn a_subagent_takes_a_message_of_the_user() {
     assert!(!user.lines()[..main].iter().any(|it| it == sent));
     complete(&mut user);
 }
+
+/// The service must have been started by Made: the test starts one when none
+/// runs, for example with `XDG_STATE_HOME` and the like set to new folders.
+#[test]
+#[ignore = "talks to the installed OpenCode and a model"]
+fn a_list_of_tasks_is_one_list_also_when_it_is_opened_again() {
+    let program = PathBuf::from(std::env::var_os("MADE_OPENCODE").expect("MADE_OPENCODE"));
+    let folder = tempfile::tempdir().unwrap();
+    let folder = folder.path().canonicalize().unwrap();
+    let mut user = open(&program, &folder, None);
+    user.say(
+        "Use your own tool for a list of tasks or todos and keep it up to date: put two tasks on it, \
+         'Think of a fruit' and 'Name the fruit'. Begin and complete the first, then the second, \
+         each with its own call of that tool. Run no command. Then reply with just the fruit.",
+    );
+    user.until_within("a session", LONG, |user| user.conversation.id().is_some());
+    let id = user.conversation.id().unwrap().as_str().to_owned();
+    let _session = Session {
+        program: program.clone(),
+        id: id.clone(),
+    };
+    user.until_within("the message", LONG, |user| {
+        user.conversation.queue().is_empty()
+    });
+    assert_eq!(finish(&mut user), Outcome::Completed);
+    let lists = |user: &User| -> Vec<Vec<StepState>> {
+        let items = user.conversation.items(None).iter();
+        items
+            .filter_map(|item| match &item.kind {
+                ItemKind::Plan(plan) => Some(plan.steps.iter().map(|step| step.state).collect()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(lists(&user), [[StepState::Done; 2]]);
+    drop(user);
+
+    let user = open(&program, &folder, Some(&id));
+    assert_eq!(lists(&user), [[StepState::Done; 2]]);
+}

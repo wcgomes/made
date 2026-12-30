@@ -124,7 +124,10 @@ fn a_new_conversation_runs_as_published_and_has_its_name_once_used() {
     let work = chat.home.path().join("work");
     assert_eq!(
         asked["params"],
-        json!({ "cwd": work, "threadSource": "user" }),
+        json!({
+            "cwd": work, "threadSource": "user",
+            "config": { "tools.update_plan.enabled": true },
+        }),
         "no policy, sandbox or model of Made's own"
     );
     chat.begin_thread(&asked, json!({}));

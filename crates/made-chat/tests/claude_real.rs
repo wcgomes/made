@@ -773,3 +773,43 @@ fn a_message_that_a_stop_gives_up_comes_back() {
     assert_ne!(shown, failed(&chat.conversation));
     chat.connection.close(Duration::from_secs(5));
 }
+
+#[test]
+#[ignore = "uses the installed Claude Code and its sign-in"]
+fn a_list_of_tasks_is_one_list_also_when_it_is_opened_again() {
+    let (folder, _temp) = folder();
+    let mut chat = Chat::open(&folder, None);
+    chat.idle(Outcome::None);
+    chat.ask_allowing(
+        "Use your own tool for a list of tasks or todos and keep it up to date: put two tasks on it, \
+         'Think of a fruit' and 'Name the fruit'. Begin and complete the first, then the second, \
+         each with its own call of that tool. Run no command. Then reply with just the fruit.",
+    );
+    let lists = |chat: &Chat| -> Vec<Vec<StepState>> {
+        let items = chat.conversation.items(None).iter();
+        items
+            .filter_map(|item| match &item.kind {
+                ItemKind::Plan(plan) => Some(plan.steps.iter().map(|step| step.state).collect()),
+                _ => None,
+            })
+            .collect()
+    };
+    // It may look for the tools of the list first.
+    let shows_calls = |chat: &Chat| {
+        let mut tools = chat.tools().into_iter();
+        tools.any(|item| {
+            matches!(&item.kind, ItemKind::Tool(tool)
+                if matches!(&tool.what, ToolUse::Other(name) if name.starts_with("Task")))
+        })
+    };
+    assert_eq!(lists(&chat), [[StepState::Done; 2]]);
+    assert!(!shows_calls(&chat));
+    let id = chat.conversation.id().unwrap().clone();
+    chat.connection.close(Duration::from_secs(5));
+
+    let mut chat = Chat::open(&folder, Some(id));
+    chat.idle(Outcome::None);
+    assert_eq!(lists(&chat), [[StepState::Done; 2]]);
+    assert!(!shows_calls(&chat));
+    chat.connection.close(Duration::from_secs(5));
+}

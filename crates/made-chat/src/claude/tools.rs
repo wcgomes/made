@@ -132,11 +132,16 @@ pub(super) fn called(name: &str, input: &Value) -> ItemKind {
 fn step(todo: &Value) -> PlanStep {
     PlanStep {
         text: string(todo, "content").unwrap_or_default().into(),
-        state: match string(todo, "status") {
-            Some("completed") => StepState::Done,
-            Some("in_progress") => StepState::Running,
-            _ => StepState::Open,
-        },
+        state: step_state(string(todo, "status")),
+    }
+}
+
+pub(super) fn step_state(status: Option<&str>) -> StepState {
+    match status {
+        Some("completed") => StepState::Done,
+        Some("in_progress") => StepState::Running,
+        Some("deleted") => StepState::Dropped,
+        _ => StepState::Open,
     }
 }
 

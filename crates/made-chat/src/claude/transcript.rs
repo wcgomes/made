@@ -13,7 +13,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -21,6 +21,7 @@ use made_platform::Platform as _;
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::todos::{is_of_list, Stored};
 use super::tools::{asked_effort, called, finish, flag, image, list, string, Ending};
 use crate::look::{Finds, Found, MOST_READ};
 use crate::process::start;
@@ -537,6 +538,8 @@ pub(super) struct Pages {
     titled: Option<Text>,
     /// The request that the last page ended in.
     counted: Option<String>,
+    /// Read once a call of the task list was met.
+    todos: Option<Stored>,
 }
 
 impl Pages {
@@ -557,6 +560,7 @@ impl Pages {
             named: None,
             titled: None,
             counted: None,
+            todos: None,
         })
     }
 
@@ -1004,6 +1008,12 @@ impl Pages {
                 if matches!(name, "TaskStop" | "KillShell") {
                     self.take_stop(id, input);
                 }
+                if is_of_list(name) && !self.has_failed(id) {
+                    if let Some(item) = self.list_after(id) {
+                        taken.add(item);
+                    }
+                    continue;
+                }
                 let (item, task) = self.call(id, name, input, &head.timestamp, taken);
                 taken.add(item);
                 taken.tasks.extend(task);
@@ -1015,6 +1025,30 @@ impl Pages {
                 }
             }
         }
+    }
+
+    fn has_failed(&self, call: &str) -> bool {
+        let done = self.results.get(call);
+        done.is_some_and(|it| it.refused || flag(&it.block, "is_error"))
+    }
+
+    /// The task list as a call left it, when it changed something.
+    fn list_after(&mut self, call: &str) -> Option<Item> {
+        let at = self.results.remove(call).and_then(|done| done.at);
+        let kind = self.todos().after.get(call)?.clone();
+        Some(Item::new(call, kind, ItemState::Done).at(at))
+    }
+
+    /// The task lists of the whole file: only from its beginning is it known
+    /// what each change left.
+    pub(super) fn todos(&mut self) -> &Stored {
+        if self.todos.is_none() {
+            let mut stored = Stored::default();
+            // What cannot be read has no list.
+            let _ = self.lines.each(|line| stored.take(line));
+            self.todos = Some(stored);
+        }
+        self.todos.get_or_insert_default()
     }
 
     /// The agent ended a task itself, of which there may be no other word.
@@ -1309,6 +1343,23 @@ impl Lines {
             window: Vec::new(),
             base: 0,
         })
+    }
+
+    /// Reads every line from the beginning, of a very long file from later on.
+    fn each(&mut self, mut take: impl FnMut(&[u8])) -> io::Result<()> {
+        let length = self.file.metadata()?.len();
+        let from = length.saturating_sub(MOST_READ);
+        self.file.seek(SeekFrom::Start(from))?;
+        let mut reader = BufReader::with_capacity(CHUNK as usize, &self.file);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let mut part = (&mut reader).take(MAX_MESSAGE as u64);
+            if part.read_until(b'\n', &mut line)? == 0 {
+                return Ok(());
+            }
+            take(&line);
+        }
     }
 
     /// The first chunk of the file.

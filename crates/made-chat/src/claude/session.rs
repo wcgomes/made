@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use super::options::{Catalog, Settings, BYPASS};
 use super::requests::{self, Asked};
 use super::servers;
+use super::todos::{is_of_list, Todos};
 use super::tools::{announced, asked_effort, called, finish, flag, list, string, Ending};
 use super::transcript::{
     first_field, last_field, level, model_of, said, task_state, Files, Page, Pages,
@@ -98,6 +99,8 @@ pub(super) fn run(start: Start, outlet: Outlet, process: Process, inbox: Receive
         message: String::new(),
         texts: Vec::new(),
         calls: HashMap::new(),
+        of_list: HashMap::new(),
+        todos: HashMap::new(),
         tasks: HashMap::new(),
         current: HashMap::new(),
         followed: HashSet::new(),
@@ -279,6 +282,10 @@ struct Session {
     texts: Vec<Live>,
     /// Calls that have not ended.
     calls: HashMap<String, Item>,
+    /// Those of the task list, with their name and input.
+    of_list: HashMap<String, (String, Value)>,
+    /// The task list of each agent.
+    todos: HashMap<Option<TaskId>, Todos>,
     tasks: HashMap<TaskId, Known>,
     /// The task that Claude Code means by an identifier now.
     current: HashMap<String, TaskId>,
@@ -829,7 +836,9 @@ impl Session {
                         let item = Item::new(id, announced(name), ItemState::Running);
                         self.calls.insert(id.to_owned(), item.clone());
                         self.last = Some(item.id.clone());
-                        self.put(item);
+                        if !is_of_list(name) {
+                            self.put(item);
+                        }
                     }
                     kind @ ("text" | "thinking") => {
                         let text = string(block, kind).unwrap_or_default();
@@ -920,7 +929,13 @@ impl Session {
                 }
                 let item = of(Item::new(call, called(name, input), ItemState::Running));
                 self.calls.insert(call.to_owned(), item.clone());
-                self.put(item);
+                if is_of_list(name) {
+                    self.know_list(&parent);
+                    let what = (name.to_owned(), input.clone());
+                    self.of_list.insert(call.to_owned(), what);
+                } else {
+                    self.put(item);
+                }
                 continue;
             }
             let kind = said(message, block);
@@ -975,6 +990,12 @@ impl Session {
                         .iter()
                         .find(|about| string(about, "id") == Some(call))
                         .unwrap_or(&Value::Null);
+                    if let Some((name, input)) = self.of_list.remove(call) {
+                        if !flag(block, "is_error") {
+                            self.list_changed((&name, &input), item, block, result);
+                            continue;
+                        }
+                    }
                     self.call_ended(call, item, block, result, about);
                 }
                 continue;
@@ -997,6 +1018,36 @@ impl Session {
                 let item = Item::new(format!("{id}:{index}"), told, ItemState::Done);
                 self.put(item.of(task.clone()));
             }
+        }
+    }
+
+    /// Reads the task list that a resumed conversation already has, before
+    /// the first change to it.
+    fn know_list(&mut self, parent: &Option<TaskId>) {
+        if self.todos.contains_key(parent) {
+            return;
+        }
+        let pages = self.pages.as_mut().filter(|_| parent.is_none());
+        let known = pages.map(|pages| pages.todos().todos.clone());
+        let mut known = known.unwrap_or_default();
+        known.answer_begins();
+        self.todos.insert(parent.clone(), known);
+    }
+
+    /// Shows the task list after a call that changed it, in place of the call.
+    fn list_changed(
+        &mut self,
+        (name, input): (&str, &Value),
+        mut item: Item,
+        block: &Value,
+        result: Option<&Value>,
+    ) {
+        let todos = self.todos.entry(item.parent.clone()).or_default();
+        let result = result.unwrap_or(&Value::Null);
+        if let Some(kind) = todos.ended(name, input, block, result) {
+            item.kind = kind;
+            item.state = ItemState::Done;
+            self.put(item);
         }
     }
 
@@ -1760,6 +1811,9 @@ impl Session {
             self.cut = None;
             self.ask_name(&sent.item);
             self.put(sent.item);
+            if let Some(todos) = self.todos.get_mut(&None) {
+                todos.answer_begins();
+            }
             self.emit(Event::PromptAccepted(sent.prompt));
         }
     }
