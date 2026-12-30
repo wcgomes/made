@@ -8562,6 +8562,9 @@ mod tests {
             *operation == BrowseOperation::BrowseActiveSessions { program }
         });
         assert!(silent.is_some());
+        // Before the titles are there, no session of Claude Code shows.
+        let sessions = fixture.model.screen_sessions_mut().unwrap();
+        sessions.apply(Some(server_sessions("On the server")), 1_000_000);
         let active = ActiveList {
             now_ms: 1_000_000,
             sessions: vec![made_remote::sessions::ActiveSession {
