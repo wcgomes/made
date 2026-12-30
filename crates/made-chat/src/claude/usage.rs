@@ -314,8 +314,11 @@ impl Usage {
     }
 }
 
+/// The plan by its identifier, `max`, or by the name that the account has in
+/// newer versions, `Claude Max`.
 fn plan(value: Option<&str>) -> Option<&'static str> {
-    match value?.to_ascii_lowercase().as_str() {
+    let value = value?.to_ascii_lowercase();
+    match value.strip_prefix("claude ").unwrap_or(&value) {
         "pro" => Some("Pro"),
         "max" => Some("Max"),
         "team" => Some("Team"),
@@ -554,6 +557,26 @@ mod tests {
         ] {
             assert_eq!(is_of(Some(model), name), expected, "{model} {name}");
         }
+    }
+
+    #[test]
+    fn a_plan_is_known_by_its_identifier_and_by_its_name() {
+        for (told, expected) in [
+            ("max", Some("Max")),
+            ("Claude Max", Some("Max")),
+            ("Claude Pro", Some("Pro")),
+            ("Claude Team", Some("Team")),
+            ("Claude Enterprise", Some("Enterprise")),
+            ("Claude subscription", None),
+        ] {
+            let mut usage = Usage::default();
+            usage.account(&json!({"apiProvider": "firstParty", "subscriptionType": told}));
+            assert!(usage.subscription, "{told}");
+            assert_eq!(usage.reading.unwrap().plan.as_deref(), expected, "{told}");
+        }
+        let mut usage = Usage::default();
+        usage.account(&json!({"apiProvider": "firstParty", "subscriptionType": "Claude API"}));
+        assert!(!usage.subscription);
     }
 
     #[test]

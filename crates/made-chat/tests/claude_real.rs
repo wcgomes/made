@@ -409,6 +409,23 @@ fn background_work_is_watched_and_ends_with_the_connection() {
     assert!(!sleeps());
 }
 
+/// Needs the sign-in of a plan with quotas. It sends no message.
+#[test]
+#[ignore = "uses the installed Claude Code and its sign-in"]
+fn the_quota_of_the_plan_is_told_before_the_first_message() {
+    let (folder, _temp) = folder();
+    let mut chat = Chat::open(&folder, None);
+    chat.until(|chat| {
+        chat.provider_usage()
+            .is_some_and(|usage| !usage.windows.is_empty())
+    });
+    let usage = chat.conversation.provider_usage().unwrap();
+    assert!(usage.plan.is_some());
+    let known = |id: &str| usage.windows.iter().any(|window| window.id == id);
+    assert!(known("five_hour") && known("seven_day"));
+    chat.connection.close(Duration::from_secs(5));
+}
+
 #[test]
 #[ignore = "uses the installed Claude Code"]
 fn a_conversation_that_is_missing_is_not_replaced() {
