@@ -75,56 +75,108 @@ pub(super) struct RemoteChat {
     page: Option<(PathBuf, Receiver<Answer>)>,
 }
 
+/// What the files of the server may be read against.
+struct ServerReads {
+    /// The folder of the explorer.
+    root: RemotePath,
+    /// The server's TUI roots and the folders allowed for this session.
+    read_roots: Vec<RemotePath>,
+    /// Whether the helper can read outside the root with a grant.
+    outside_read: bool,
+}
+
 /// The files of the server that the conversation shows.
 struct ServerFiles {
     asker: Asker,
-    /// The folder of the explorer. Nothing outside of it is read.
-    root: Mutex<RemotePath>,
+    state: Mutex<ServerReads>,
 }
 
 impl ServerFiles {
-    fn root(&self) -> MutexGuard<'_, RemotePath> {
-        self.root.lock().unwrap_or_else(PoisonError::into_inner)
+    fn state(&self) -> MutexGuard<'_, ServerReads> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The grant to ask the server with, or `None` when `path` may not be
+    /// read. `Some(None)` means it is inside the root.
+    fn grant_for(state: &ServerReads, path: &RemotePath) -> Option<Option<RemotePath>> {
+        if path.is_within(&state.root) {
+            return Some(None);
+        }
+        if !state.outside_read {
+            return None;
+        }
+        state
+            .read_roots
+            .iter()
+            .filter(|root| path != *root && path.is_within(root))
+            .max_by_key(|root| root.as_bytes().len())
+            .cloned()
+            .map(Some)
     }
 }
 
 impl FarFiles for ServerFiles {
     fn look(&self, paths: &[PathBuf]) -> Option<Vec<FileLook>> {
-        let root = self.root().clone();
+        let state = self.state();
+        let root = state.root.clone();
         let known: Vec<_> = paths.iter().map(|path| server_file(path)).collect();
-        let asked: Vec<_> = known.iter().flatten().cloned().collect();
-        let mut seen = Vec::with_capacity(asked.len());
-        for paths in asked.chunks(MAX_LOOKS) {
-            let question = Question::Looks {
-                root: root.clone(),
-                paths: paths.to_vec(),
+        let mut groups: Vec<(Option<RemotePath>, Vec<usize>)> = Vec::new();
+        for (index, path) in known.iter().enumerate() {
+            let Some(grant) = path.as_ref().and_then(|path| Self::grant_for(&state, path)) else {
+                continue;
             };
-            match self.asker.ask(question)? {
-                Answer::Looks(looks) if looks.len() == paths.len() => seen.extend(looks),
-                _ => return None,
+            match groups.iter_mut().find(|(known, _)| *known == grant) {
+                Some((_, indices)) => indices.push(index),
+                None => groups.push((grant, vec![index])),
             }
         }
-        let mut seen = seen.into_iter();
-        let looks = known
-            .iter()
-            .map(|path| match path.as_ref().and_then(|_| seen.next()) {
-                Some(FileSeen::Here { size, modified, .. }) => {
-                    let written = modified.map(|at| UNIX_EPOCH + Duration::from_millis(at));
-                    FileLook::Here(size, written)
+        drop(state);
+        let mut found: Vec<Option<FileSeen>> = vec![None; known.len()];
+        for (grant, indices) in groups {
+            for chunk in indices.chunks(MAX_LOOKS) {
+                let asked: Vec<RemotePath> = chunk
+                    .iter()
+                    .filter_map(|index| known[*index].clone())
+                    .collect();
+                let question = Question::Looks {
+                    root: root.clone(),
+                    grant: grant.clone(),
+                    paths: asked,
+                };
+                match self.asker.ask(question)? {
+                    Answer::Looks(looks) if looks.len() == chunk.len() => {
+                        for (index, seen) in chunk.iter().zip(looks) {
+                            found[*index] = Some(seen);
+                        }
+                    }
+                    _ => return None,
                 }
-                Some(FileSeen::Gone) => FileLook::Gone,
-                Some(FileSeen::Refused) | None => FileLook::Refused,
-            });
+            }
+        }
+        let looks = found.into_iter().map(|seen| match seen {
+            Some(FileSeen::Here { size, modified, .. }) => {
+                let written = modified.map(|at| UNIX_EPOCH + Duration::from_millis(at));
+                FileLook::Here(size, written)
+            }
+            Some(FileSeen::Gone) => FileLook::Gone,
+            Some(FileSeen::Refused) | None => FileLook::Refused,
+        });
         Some(looks.collect())
     }
 
     fn read(&self, path: &Path) -> Option<Vec<u8>> {
-        let (root, path) = (self.root().clone(), server_file(path)?);
+        let (root, grant, path) = {
+            let state = self.state();
+            let path = server_file(path)?;
+            let grant = Self::grant_for(&state, &path)?;
+            (state.root.clone(), grant, path)
+        };
         let mut whole = Vec::new();
         let mut first = None;
         loop {
             let question = Question::Piece {
                 root: root.clone(),
+                grant: grant.clone(),
                 path: path.clone(),
                 offset: whole.len() as u64,
             };
@@ -355,6 +407,12 @@ impl Workbench {
 
     /// The user wants the connection back.
     pub(super) fn reconnect_chat(&mut self) {
+        // A lost SSH transport comes first: resetting the chat channel alone
+        // would not bring the session back.
+        if self.remote_can_reconnect() {
+            self.reconnect_remote();
+            return;
+        }
         match self.remote.as_mut().filter(|remote| remote.chat.gave_up()) {
             // Only its channel is missing.
             Some(remote) => {
@@ -660,23 +718,29 @@ impl Workbench {
     /// Where the view of the conversation reads its files.
     pub(super) fn server_files(&mut self) -> Option<Arc<dyn FarFiles>> {
         let remote = self.remote.as_mut()?;
-        let root = remote.workspace.root();
+        let root = remote.workspace.root().clone();
+        let read_roots = remote.workspace.read_roots().to_vec();
+        let outside_read = remote.workspace.outside_read();
         let files = match &remote.chat.files {
             Some(files) => files,
             None => {
                 let asker = remote.chat.panel.as_ref()?.asker();
-                let root = Mutex::new(root.clone());
-                remote
-                    .chat
-                    .files
-                    .insert(Arc::new(ServerFiles { asker, root }))
+                remote.chat.files.insert(Arc::new(ServerFiles {
+                    asker,
+                    state: Mutex::new(ServerReads {
+                        root: root.clone(),
+                        read_roots: read_roots.clone(),
+                        outside_read,
+                    }),
+                }))
             }
         };
-        let mut known = files.root();
-        if *known != *root {
-            known.clone_from(root);
+        {
+            let mut known = files.state();
+            known.root = root;
+            known.read_roots = read_roots;
+            known.outside_read = outside_read;
         }
-        drop(known);
         Some(Arc::clone(files) as _)
     }
 
@@ -685,18 +749,64 @@ impl Workbench {
         if let Some(away) = self.chat_away() {
             return self.set_notice(away);
         }
-        let path = server_file(&folder.join(path));
-        let root = self.remote.as_ref().map(|remote| &remote.workspace);
-        let Some(path) = path.filter(|path| root.is_some_and(|root| root.opens(path))) else {
+        let Some(path) = server_file(&folder.join(path)) else {
             return self.set_notice(crate::explorer_view::LINK_OUTSIDE_FOLDER);
         };
+        let mode = match line {
+            Some(_) => DocMode::Source,
+            None => DocMode::Rendered,
+        };
+        let Some(remote) = self.remote.as_ref() else {
+            return self.set_notice(crate::explorer_view::LINK_OUTSIDE_FOLDER);
+        };
+        if remote.workspace.opens(&path) {
+            return self.open_remote_outside_file(path, mode, line, None);
+        }
+        if !remote
+            .workspace
+            .features()
+            .is_some_and(|features| features.outside_read)
+        {
+            return self.set_notice(crate::explorer_view::LINK_OUTSIDE_FOLDER);
+        }
+        if remote.workspace.can_read(&path) {
+            return self.open_remote_outside_file(path, mode, line, None);
+        }
+        let Some(folder) = crate::outside::remote_parent(&path) else {
+            return self.set_notice(crate::explorer_view::LINK_OUTSIDE_FOLDER);
+        };
+        match self.modes.shared.outside_remote(folder.as_bytes()) {
+            Some(true) => {
+                if let Some(remote) = self.remote.as_mut() {
+                    remote.workspace.add_read_root(folder);
+                }
+                self.open_remote_outside_file(path, mode, line, None);
+            }
+            Some(false) => {
+                self.set_notice("Opening files from this folder was declined for this session.")
+            }
+            None => {
+                let mut prompt =
+                    crate::outside::OutsidePrompt::remote(&path, &folder, mode, line, None);
+                prompt.server = Some(self.server_name().to_owned());
+                self.ask_outside_prompt(prompt);
+            }
+        }
+    }
+
+    /// Open a server file read-only, inside the root or an allowed outside
+    /// folder.
+    pub(super) fn open_remote_outside_file(
+        &mut self,
+        path: RemotePath,
+        mode: DocMode,
+        line: Option<u32>,
+        anchor: Option<String>,
+    ) {
         let opened = self.open_remote_files(vec![RemoteOpenAs {
             path: path.clone(),
-            mode: match line {
-                Some(_) => DocMode::Source,
-                None => DocMode::Rendered,
-            },
-            anchor: None,
+            mode,
+            anchor,
         }]);
         if !opened {
             return;
@@ -750,7 +860,14 @@ impl Workbench {
             return self.page_failed(page, "The page is missing or cannot be read");
         };
         let paths = vec![path];
-        chat.page = Some((page, panel.ask(Question::Looks { root, paths })));
+        chat.page = Some((
+            page,
+            panel.ask(Question::Looks {
+                root,
+                grant: None,
+                paths,
+            }),
+        ));
     }
 
     fn open_found_page(&mut self) {

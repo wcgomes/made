@@ -1,6 +1,6 @@
 //! What the service reports, turned into events of the chat.
 
-use std::collections::hash_map::Entry;
+use std::collections::{hash_map::Entry, HashSet};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -151,10 +151,83 @@ impl Worker {
             "session.compaction.started"
             | "session.compaction.ended"
             | "session.compaction.failed" => {
-                if main && kind == "session.compaction.ended" {
-                    self.find_usage(&[]);
+                if kind == "session.compaction.started" {
+                    let id = str_of(data, "inputID")
+                        .map(str::to_owned)
+                        .or_else(|| message_from_event(event));
+                    if let Some(talk) = self.talks.get_mut(session) {
+                        talk.compaction = id;
+                    }
                 }
-                self.catch_up(session, Some("compaction"))?;
+                let (expected, known) = if kind == "session.compaction.failed" {
+                    let input = str_of(data, "inputID").map(str::to_owned);
+                    let running = self
+                        .talks
+                        .get(session)
+                        .and_then(|talk| talk.compaction.clone());
+                    let known = input.is_some() || running.is_some();
+                    let expected = input.or(running).or_else(|| message_from_event(event));
+                    (expected, known)
+                } else {
+                    (None, false)
+                };
+                let seen_before = if kind == "session.compaction.failed" {
+                    self.talks
+                        .get(session)
+                        .map(|talk| talk.seen.clone())
+                        .unwrap_or_default()
+                } else {
+                    HashSet::new()
+                };
+                if main {
+                    match kind {
+                        "session.compaction.started" => self.emit(Event::Compacting(true)),
+                        "session.compaction.ended" => {
+                            self.emit(Event::Compacting(false));
+                            self.find_usage(&[]);
+                        }
+                        "session.compaction.failed" => self.emit(Event::Compacting(false)),
+                        _ => {}
+                    }
+                }
+                let reported = self.catch_up_messages(session, Some("compaction"))?;
+                if kind == "session.compaction.failed" {
+                    if let Some(talk) = self.talks.get_mut(session) {
+                        talk.compaction = None;
+                    }
+                    if !compaction_failure_reported(
+                        &reported,
+                        data,
+                        expected.as_deref(),
+                        known,
+                        &seen_before,
+                    ) {
+                        let message = str_of(&data["error"], "message")
+                            .filter(|message| !message.is_empty())
+                            .unwrap_or("Compaction failed");
+                        let id = expected.unwrap_or_else(|| {
+                            format!("compaction/{}", str_of(event, "id").unwrap_or_default())
+                        });
+                        let item = Item::new(
+                            id,
+                            content::notice(NoticeKind::Error, message),
+                            ItemState::Failed,
+                        );
+                        self.show(session, item);
+                    }
+                } else if kind == "session.compaction.ended" {
+                    if let Some(talk) = self.talks.get_mut(session) {
+                        talk.compaction = None;
+                    }
+                }
+                if main && kind != "session.compaction.started" && !self.is_running(session) {
+                    self.outcome = if kind == "session.compaction.failed" {
+                        Outcome::Failed
+                    } else {
+                        Outcome::Completed
+                    };
+                    self.activity(Activity::Idle(self.outcome));
+                }
             }
             "session.skill.activated" => self.catch_up(session, Some("skill"))?,
             "session.shell.started" | "session.shell.ended" => {
@@ -445,6 +518,10 @@ impl Worker {
     /// Reports the newest messages that were not reported, and again those of
     /// `kind`, whose events do not say which they are.
     fn catch_up(&mut self, session: &str, kind: Option<&str>) -> Step {
+        self.catch_up_messages(session, kind).map(|_| ())
+    }
+
+    fn catch_up_messages(&mut self, session: &str, kind: Option<&str>) -> Step<Vec<Value>> {
         let path = Self::session_path(session, "/message?limit=10&order=desc");
         let mut messages = self.list(&path)?;
         messages.reverse();
@@ -456,7 +533,7 @@ impl Worker {
                     || seen.is_some_and(|seen| !seen.is_empty() && !seen.contains(id)))
         });
         self.report(session, &messages);
-        Ok(())
+        Ok(messages)
     }
 
     fn reverted(&mut self, session: &str, revert: &Value) -> Step {
@@ -783,6 +860,46 @@ impl Worker {
 
 fn form_item(form: &str) -> ItemId {
     format!("form/{form}").into()
+}
+
+/// The message id that OpenCode stores for the event.
+fn message_from_event(event: &Value) -> Option<String> {
+    let id = str_of(event, "id")?;
+    Some(match id.strip_prefix("evt_") {
+        Some(rest) => format!("msg_{rest}"),
+        None => id.to_owned(),
+    })
+}
+
+/// Whether the failed compaction that the service reported is already among
+/// the messages the chat fetched.
+fn compaction_failure_reported(
+    messages: &[Value],
+    data: &Value,
+    expected: Option<&str>,
+    known: bool,
+    seen_before: &HashSet<String>,
+) -> bool {
+    let failed = |message: &Value| message["type"] == "compaction" && message["status"] == "failed";
+    if let Some(expected) = expected {
+        if messages
+            .iter()
+            .any(|message| failed(message) && str_of(message, "id") == Some(expected))
+        {
+            return true;
+        }
+    }
+    if known {
+        return false;
+    }
+    // Without a known running compaction, the stored message may keep the id
+    // of its started event. Accept a newly reported failure with its error.
+    messages.iter().any(|message| {
+        failed(message)
+            && str_of(message, "id").is_some_and(|id| !seen_before.contains(id))
+            && message["reason"] == data["reason"]
+            && message["error"] == data["error"]
+    })
 }
 
 fn merge(known: &mut Value, new: &Value) {

@@ -117,6 +117,8 @@ pub(super) mod flag {
     pub(crate) const LINE: u8 = 1 << 4;
     /// Text in bold: a header cell or a heading.
     pub(crate) const BOLD: u8 = 1 << 5;
+    /// Text of a heading.
+    pub(crate) const HEADING: u8 = 1 << 6;
 }
 
 /// One row of the flow, or of a table cell.
@@ -1755,14 +1757,15 @@ const BREAK_WIDTH: f32 = 600.0;
 
 /// The size of a heading relative to body text, and its flags.
 fn heading(level: u8) -> (f32, u8) {
-    match level {
+    let (scale, flags) = match level {
         1 => (2.0, flag::BOLD | flag::RULE),
         2 => (1.5, flag::BOLD | flag::RULE),
         3 => (1.25, flag::BOLD),
         4 => (1.0, flag::BOLD),
         5 => (0.875, flag::BOLD),
         _ => (0.85, flag::BOLD | flag::MUTED),
-    }
+    };
+    (scale, flags | flag::HEADING)
 }
 
 /// Where to cut `text` so that at most `room` bytes of it stay in a row that

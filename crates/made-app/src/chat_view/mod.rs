@@ -2,6 +2,7 @@
 //! the user wants. It starts nothing. The only files it reads are the images
 //! that the conversation names, on a thread of its own.
 
+mod block;
 mod changes;
 mod code;
 mod composer;
@@ -41,7 +42,7 @@ use made_chat::{
 };
 
 use composer::{Composer, Given};
-pub use files::{FarFiles, FileLook};
+pub use files::{FarFiles, FileLook, LocalFiles};
 use files::{Files, Thing};
 use gallery::{Gallery, Wish};
 use images::Images;
@@ -309,6 +310,7 @@ fn frame<'a>(
         seek: None,
         sought: None,
         follow: None,
+        unfold: false,
         wants: None,
         note: None,
         selecting: None,
@@ -445,10 +447,11 @@ impl ChatView {
         // As wide as the view, for the shadows of the cards.
         let place = Rect::from_min_max(above.left_bottom(), rect.max);
         let mut below = ui.new_child(egui::UiBuilder::new().max_rect(place));
+        let at_limit = self.dock >= most;
         let shown = egui::ScrollArea::vertical()
             .id_salt(base.with("dock"))
             .auto_shrink([false, false])
-            .stick_to_bottom(!asked)
+            .stick_to_bottom(!asked && at_limit)
             .max_height(place.height())
             .show(&mut below, |ui| {
                 let column = Rect::from_min_size(
@@ -496,6 +499,16 @@ impl ChatView {
                     self.rewind.show_told(ui, base, &mut cx);
                     // A chat that never began has nothing to write to.
                     let begun = ended.is_none() || !items.is_empty() || self.composer.has_draft();
+                    let stop_only = self.tasks.last().and_then(|open| {
+                        if open.writes {
+                            return None;
+                        }
+                        let task = conversation.task(&open.id)?;
+                        (task.kind == made_chat::TaskKind::Subagent
+                            && task.can_stop
+                            && task.state == made_chat::TaskState::Running)
+                            .then(|| (task.id.clone(), words::task_title(task)))
+                    });
                     let writer = match self.tasks.last_mut() {
                         Some(open) => open.writes.then_some(&mut open.composer),
                         None => begun.then_some(&mut self.composer),
@@ -520,6 +533,16 @@ impl ChatView {
                             if self.rewind.show(ui, base, card, &mut cx) {
                                 composer.focus();
                             }
+                        }
+                    }
+                    if let Some((task, name)) = stop_only {
+                        let (name, enabled) = match cx.away {
+                            Some(away) => (away.to_owned(), false),
+                            None => (format!("Stop {name}"), true),
+                        };
+                        let field = field.with(task.as_str());
+                        if composer::show_stop_only(ui, width, field, &name, enabled, &mut cx) {
+                            cx.intents.push(ChatIntent::StopTask(task));
                         }
                     }
                     ui.add_space(if tight { 10.0 } else { 16.0 });

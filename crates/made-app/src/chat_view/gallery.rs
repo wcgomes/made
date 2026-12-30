@@ -682,6 +682,9 @@ fn show_image(ui: &mut Ui, image: &Image, rect: Rect, id: Id, cx: &mut Cx<'_>) -
     // Where the buttons are, which show while the pointer or the keyboard is
     // on one of them.
     let opens = match look {
+        Look::Missing if matches!(&image.source, ImageSource::File(_)) => {
+            Some((LineIcon::Image, "Open"))
+        }
         Look::Missing | Look::Waiting => None,
         Look::Unasked => Some((LineIcon::Image, "Load")),
         Look::Shown(..) => Some((LineIcon::Expand, "Enlarge")),

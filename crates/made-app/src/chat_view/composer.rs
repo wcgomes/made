@@ -176,6 +176,8 @@ pub(super) struct Recipient {
     pub(super) color: Color32,
     /// It takes a message now. One that was written before may still be here.
     pub(super) takes: bool,
+    /// The agent lets this subagent be stopped while it runs.
+    pub(super) can_stop: bool,
 }
 
 impl Composer {
@@ -1181,20 +1183,28 @@ impl Composer {
             let mut own = conversation.own_commands();
             own.any(|own| own.name == name || own.aliases.contains(&name))
         };
-        let mut found: Vec<((bool, usize), &made_chat::Command)> = conversation
-            .commands()
-            .iter()
-            .filter(|command| !is_own(command.name.trim_start_matches('/')))
-            .filter_map(|command| {
-                let name = command.name.trim_start_matches('/').to_lowercase();
-                let skill = command.kind == CommandKind::Skill;
-                name.find(&query).map(|at| ((skill, at.min(1)), command))
-            })
-            .collect();
-        found.sort_by_key(|(rank, _)| *rank);
-        let found = found.into_iter().take(MOST_FOUND);
-        all.extend(found.map(|(_, command)| {
+        let mut found: Vec<((bool, usize), &made_chat::Command, &str)> = Vec::new();
+        for command in conversation.commands() {
             let name = command.name.trim_start_matches('/');
+            if is_own(name) {
+                continue;
+            }
+            let lower = name.to_lowercase();
+            let matched = lower.find(&query).map(|at| (name, at)).or_else(|| {
+                command.aliases.iter().find_map(|alias| {
+                    let alias = alias.trim_start_matches('/');
+                    alias.to_lowercase().find(&query).map(|at| (alias, at))
+                })
+            });
+            let Some((name, at)) = matched else {
+                continue;
+            };
+            let skill = command.kind == CommandKind::Skill;
+            found.push(((skill, at.min(1)), command, name));
+        }
+        found.sort_by_key(|(rank, ..)| *rank);
+        let found = found.into_iter().take(MOST_FOUND);
+        all.extend(found.map(|(_, command, name)| {
             let hint = command.hint.as_ref().map_or("", |hint| hint.as_str());
             let label = one_line(format!("/{name} {hint}").trim_end(), 120);
             let mut typed = typed_part(&label, &query);
@@ -1224,7 +1234,7 @@ impl Composer {
             Some(path) => {
                 let takes = cx.conversation.capabilities().images.is_some();
                 // The agent reads one of its own server by the name.
-                if takes && is_image(path) && cx.files.far.is_none() {
+                if takes && is_image(path) && cx.files.local() {
                     // It goes as an image, not as a name.
                     self.text.replace_range(word.at.clone(), "");
                     self.set_cursor(ui, field, word.at.start);
@@ -1311,10 +1321,20 @@ impl Composer {
         let mut command = None;
         if let (Some(rest), None) = (text.strip_prefix('/'), &self.to) {
             let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-            let known = conversation.commands().iter();
-            let mut known =
-                known.filter(|known| known.name.trim_start_matches('/') == &rest[..end]);
-            if let Some(known) = known.next() {
+            let typed = &rest[..end];
+            let commands = conversation.commands();
+            let known = commands
+                .iter()
+                .find(|known| known.name.trim_start_matches('/') == typed)
+                .or_else(|| {
+                    commands.iter().find(|known| {
+                        known
+                            .aliases
+                            .iter()
+                            .any(|alias| alias.trim_start_matches('/') == typed)
+                    })
+                });
+            if let Some(known) = known {
                 command = Some(known.id.clone());
                 text = rest[end..].trim_start();
             }
@@ -1329,9 +1349,11 @@ impl Composer {
     }
 
     fn show_controls(&mut self, ui: &mut Ui, field: Id, given: &Given<'_>, cx: &mut Cx<'_>) {
-        // A subagent has its own control to stop it, over its steps.
         let apart = self.to.is_some();
-        let working = !apart && *cx.conversation.activity() == Activity::Working;
+        let working = match &self.to {
+            Some(to) => to.can_stop,
+            None => *cx.conversation.activity() == Activity::Working,
+        };
         let written = self.can_send(cx.conversation);
         let can_send = written && cx.away.is_none();
         // While there is nothing to send, stopping is all there is to do.
@@ -1401,12 +1423,17 @@ impl Composer {
         }
         if working {
             let id = field.with("stop");
-            let (name, enabled) = match cx.away {
-                Some(away) => (away, false),
-                None => ("Stop the answer", true),
+            let (name, enabled) = match (cx.away, &self.to) {
+                (Some(away), _) => (away.to_owned(), false),
+                (None, Some(to)) => (format!("Stop {}", to.name), true),
+                (None, None) => ("Stop the answer".to_owned(), true),
             };
-            if square_button(ui, place(BUTTON, 6.0), id, name, enabled, Square::Stop, cx) {
-                cx.intents.push(ChatIntent::Stop);
+            if square_button(ui, place(BUTTON, 6.0), id, &name, enabled, Square::Stop, cx) {
+                let intent = match &self.to {
+                    Some(to) => ChatIntent::StopTask(to.task.clone()),
+                    None => ChatIntent::Stop,
+                };
+                cx.intents.push(intent);
             }
         }
         let quota = usage.map(|_| place(usage::TARGET, 0.0));
@@ -1956,6 +1983,45 @@ fn remove_button(ui: &Ui, image: Rect, id: Id, name: &str, cx: &mut Cx<'_>) -> b
         theme::paint_inside_focus_ring(painter, rect.expand(2.0), CornerRadius::same(12));
     }
     pressed
+}
+
+/// A stop square in the place the composer's send and stop buttons take, for
+/// a subagent whose view has no message field.
+pub(super) fn show_stop_only(
+    ui: &mut Ui,
+    width: f32,
+    field: Id,
+    name: &str,
+    enabled: bool,
+    cx: &mut Cx<'_>,
+) -> bool {
+    ui.add_space(6.0);
+    let top = ui.cursor().top();
+    ui.allocate_space(egui::vec2(width, BUTTON + 10.0));
+    let left = ui.max_rect().left();
+    let at = egui::pos2(left + width - 10.0 - BUTTON, top);
+    let rect = Rect::from_min_size(at, egui::Vec2::splat(BUTTON));
+    square_button(
+        ui,
+        rect,
+        field.with("stop"),
+        name,
+        enabled,
+        Square::Stop,
+        cx,
+    )
+}
+
+/// The stop square used in the bar of a background command.
+pub(super) fn stop_button(
+    ui: &Ui,
+    rect: Rect,
+    id: Id,
+    name: &str,
+    enabled: bool,
+    cx: &mut Cx<'_>,
+) -> bool {
+    square_button(ui, rect, id, name, enabled, Square::Stop, cx)
 }
 
 /// The controls at the end of the field: an arrow up sends, a square stops.

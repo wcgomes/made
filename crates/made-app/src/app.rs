@@ -45,6 +45,9 @@ use made_remote::sessions::{
     ActiveList, ActiveStatus, DeletionStart, SessionDeletion, SessionList, SessionProgram,
 };
 
+/// How long the unfinished remote cleanup notice stays at the window corner.
+const REMOTE_CLOSE_NOTICE_TTL: Duration = Duration::from_secs(8);
+
 /// The window and Dock icon, embedded at build time.
 ///
 /// eframe sets it at runtime, which on macOS replaces the bundle's `.icns`, so
@@ -522,6 +525,8 @@ pub struct AppModel {
     /// Git sync operations, automatic fetch choices and schedule of every tab.
     sync: SyncCoordinator,
     remote_close_notice: Option<String>,
+    /// When the floating cleanup notice leaves the screen.
+    remote_close_notice_until: Option<Instant>,
     /// The Open workspace screen while it is shown.
     screen: Option<Screen>,
     /// Servers whose companion the screen staged or verified this session.
@@ -711,6 +716,7 @@ impl AppModel {
             closed_writes: Vec::new(),
             sync,
             remote_close_notice: None,
+            remote_close_notice_until: None,
             screen: None,
             screen_staged: Vec::new(),
             screen_epoch: 0,
@@ -1665,7 +1671,28 @@ impl AppModel {
         }
     }
 
+    fn show_remote_close_notice(&mut self, notice: String) {
+        self.remote_close_notice = Some(notice.clone());
+        self.remote_close_notice_until = Some(Instant::now() + REMOTE_CLOSE_NOTICE_TTL);
+        self.ssh_notice = Some(notice);
+    }
+
+    fn clear_remote_close_notice(&mut self) {
+        if let Some(notice) = self.remote_close_notice.take() {
+            if self.ssh_notice.as_deref() == Some(notice.as_str()) {
+                self.ssh_notice = None;
+            }
+        }
+        self.remote_close_notice_until = None;
+    }
+
     fn poll_remote_closes(&mut self) {
+        if self
+            .remote_close_notice_until
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            self.clear_remote_close_notice();
+        }
         let mut notices = Vec::new();
         let had_reports = !self.remote_closes.is_empty();
         self.remote_closes.retain(|watch| match watch.try_recv() {
@@ -1685,10 +1712,18 @@ impl AppModel {
             }
         });
         if let Some(notice) = notices.last() {
-            self.remote_close_notice = Some(notice.clone());
-            self.ssh_notice = Some(notice.clone());
+            self.show_remote_close_notice(notice.clone());
         } else if had_reports && self.remote_closes.is_empty() {
-            self.remote_close_notice = None;
+            self.clear_remote_close_notice();
+        }
+        // Asked again every pass like the per-tab notice: a delayed repaint
+        // from an earlier frame is overwritten by the next frame that runs.
+        if let Some(until) = self.remote_close_notice_until {
+            let now = Instant::now();
+            if until > now {
+                self.wake
+                    .wake_after(until - now + Duration::from_millis(10));
+            }
         }
     }
 
@@ -3503,8 +3538,7 @@ impl AppModel {
             let left = limit.saturating_duration_since(Instant::now());
             let report = watch.recv_timeout(left).unwrap_or(CloseReport::Unconfirmed);
             if report != CloseReport::Confirmed {
-                self.remote_close_notice = Some(report.label().to_owned());
-                self.ssh_notice = Some(report.label().to_owned());
+                self.show_remote_close_notice(report.label().to_owned());
             }
         }
     }
@@ -7744,6 +7778,24 @@ mod tests {
         );
         assert_eq!(model.ssh_notice(), Some("remote cleanup unconfirmed"));
 
+        model.poll_remote_closes();
+        assert_eq!(
+            model.remote_close_notice(),
+            Some("remote cleanup unconfirmed")
+        );
+
+        // The notice is a transient toast, not a permanent label: once its
+        // time passes it leaves and stops asking the window to paint.
+        model.remote_close_notice_until = Some(Instant::now());
+        model.poll_remote_closes();
+        assert_eq!(model.remote_close_notice(), None);
+        assert_eq!(model.ssh_notice(), None);
+
+        let (sender, watch) = mpsc::channel();
+        model.remote_closes.push(watch);
+        sender
+            .send(crate::remote_session::CloseReport::Unconfirmed)
+            .unwrap();
         model.poll_remote_closes();
         assert_eq!(
             model.remote_close_notice(),

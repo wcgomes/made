@@ -1006,6 +1006,48 @@ impl AppPaths {
     }
 }
 
+/// Root folders where the supported agent TUIs keep their own data and
+/// artifacts on `home`.
+///
+/// Returns only existing readable directories, canonicalized and deduplicated,
+/// in catalog order. Documented location overrides (`CLAUDE_CONFIG_DIR`,
+/// `CODEX_HOME`, `GROK_HOME`, `XDG_DATA_HOME`, `XDG_CONFIG_HOME`) are honored
+/// when they are absolute paths. Used to let files that agents wrote in their
+/// own folders open read-only without asking; never for writes.
+#[must_use]
+pub fn tui_data_roots(home: &Path, environment: &Environment) -> Vec<PathBuf> {
+    let env_path = |name: &str| {
+        environment
+            .get(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    let data_home = env_path("XDG_DATA_HOME").unwrap_or_else(|| home.join(".local").join("share"));
+    let config_home = env_path("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
+    let candidates = [
+        home.join(".gemini"),
+        env_path("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home.join(".claude")),
+        env_path("CODEX_HOME").unwrap_or_else(|| home.join(".codex")),
+        env_path("GROK_HOME").unwrap_or_else(|| home.join(".grok")),
+        home.join(".opencode"),
+        data_home.join("opencode"),
+        config_home.join("opencode"),
+    ];
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for candidate in candidates {
+        let Ok(canonical) = std::fs::canonicalize(&candidate) else {
+            continue;
+        };
+        if std::fs::metadata(&canonical).is_ok_and(|metadata| metadata.is_dir())
+            && !roots.contains(&canonical)
+        {
+            roots.push(canonical);
+        }
+    }
+    roots
+}
+
 /// Inputs used to resolve [`AppPaths`].
 ///
 /// Kept explicit so path policy is testable without mutating process-wide

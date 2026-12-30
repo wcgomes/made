@@ -109,7 +109,7 @@ impl Tab {
                     truncated: self.truncated.contains(path),
                     done: true,
                 },
-                Operation::Preview { path } | Operation::Refresh { path } => {
+                Operation::Preview { path, .. } | Operation::Refresh { path, .. } => {
                     let missing = self.missing.contains(path);
                     let (kind, data) = if missing {
                         (PreviewKind::Missing, Vec::new())
@@ -124,7 +124,7 @@ impl Tab {
                         done: true,
                     }
                 }
-                Operation::MediaRead { path } => Operation::MediaResult {
+                Operation::MediaRead { path, .. } => Operation::MediaResult {
                     path: path.clone(),
                     state: MediaState::Loaded,
                     size: 1,

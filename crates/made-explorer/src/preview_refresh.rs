@@ -676,7 +676,7 @@ impl PreviewRefresher {
         path: &Path,
         same_file: bool,
     ) -> Result<PreviewSelection, PreviewError> {
-        let path = self.guard.resolve_for_create(path)?;
+        let path = self.guard.resolve_read_for_create(path)?.path;
         let sequence = self.next_sequence;
         self.next_sequence = self
             .next_sequence

@@ -149,6 +149,9 @@ impl Worker {
                 self.emit(Event::PromptRefused { prompt: id, error });
                 return Ok(());
             }
+            Some(Some(Chosen::Builtin(builtin))) => {
+                return self.use_builtin(id, typed, builtin);
+            }
             Some(Some(Chosen::Command(name))) => {
                 body["name"] = name.into();
                 return self.run_command(id, typed, body);
@@ -173,6 +176,79 @@ impl Worker {
             },
         });
         self.resend()
+    }
+
+    /// Runs one of OpenCode's own commands that its service does not list.
+    fn use_builtin(
+        &mut self,
+        id: PromptId,
+        typed: UserMessage,
+        builtin: settings::Builtin,
+    ) -> Step {
+        let Some(session) = self.session.clone() else {
+            self.refuse_prompt(id, Reason::NotStarted.into());
+            return Ok(());
+        };
+        if !typed.mentions.is_empty() || !typed.images.is_empty() {
+            let error =
+                ChatError::with_detail(Reason::Refused, "This command takes no attachments.");
+            self.refuse_prompt(id, error);
+            return Ok(());
+        }
+        let (method, path, body, answers_at_once) = match builtin {
+            settings::Builtin::Compact => {
+                if !typed.text.trim().is_empty() {
+                    let error = ChatError::with_detail(
+                        Reason::Refused,
+                        "This command takes no words after it.",
+                    );
+                    self.refuse_prompt(id, error);
+                    return Ok(());
+                }
+                (
+                    "POST",
+                    Self::session_path(&session, "/compact"),
+                    json!({ "id": message_id(), "delivery": "steer" }),
+                    false,
+                )
+            }
+            settings::Builtin::Rename => {
+                let title = typed.text.trim();
+                if title.is_empty() {
+                    let error =
+                        ChatError::with_detail(Reason::Refused, "Write a name after /rename.");
+                    self.refuse_prompt(id, error);
+                    return Ok(());
+                }
+                (
+                    "PATCH",
+                    Self::session_path(&session, ""),
+                    json!({ "title": title }),
+                    true,
+                )
+            }
+        };
+        match self.client()?.request(method, &path, Some(&body)) {
+            Ok(_) => {
+                let item = format!("command/{}", id.number());
+                let item = Item::new(item, ItemKind::User(typed), ItemState::Done);
+                self.show(&session, item);
+                self.emit(Event::PromptAccepted(id));
+                if answers_at_once && !self.is_running(&session) {
+                    self.outcome = Outcome::Completed;
+                    self.activity(Activity::Idle(Outcome::Completed));
+                }
+                Ok(())
+            }
+            Err(HttpError::Lost) => {
+                self.refuse_prompt(id, Reason::Ended.into());
+                Err(Halt::Lost)
+            }
+            Err(error) => {
+                self.refuse_prompt(id, Self::refused(&error));
+                Ok(())
+            }
+        }
     }
 
     /// Sends the messages that the service may not have.

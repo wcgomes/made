@@ -3,6 +3,7 @@
 use serde_json::{json, Map, Value};
 
 use super::content::{flag, list, string};
+use crate::options::{tidy_description, tidy_hint, usable_name};
 use crate::{AgentOption, Command, CommandKind, OptionKind, OptionValue, Text, ValueId};
 
 /// The permission modes that Codex's own interface offers. An identifier is
@@ -377,7 +378,10 @@ impl Catalog {
     pub(super) fn set_skills(&mut self, folders: &[Value]) {
         self.skills.clear();
         for skill in folders.iter().flat_map(|folder| list(folder, "skills")) {
-            let (Some(name), Some(path)) = (string(skill, "name"), string(skill, "path")) else {
+            let (Some(name), Some(path)) = (
+                string(skill, "name").and_then(usable_name),
+                string(skill, "path"),
+            ) else {
                 continue;
             };
             let known = self.skills.iter().any(|known| known.name == name);
@@ -389,10 +393,12 @@ impl Catalog {
                 self.skills.push(Skill {
                     name: name.to_owned(),
                     path: path.to_owned(),
-                    description: short
-                        .or_else(|| string(skill, "description"))
-                        .unwrap_or_default()
-                        .to_owned(),
+                    description: tidy_description(
+                        short
+                            .or_else(|| string(skill, "description"))
+                            .unwrap_or_default(),
+                    )
+                    .into_string(),
                 });
             }
         }
@@ -409,8 +415,9 @@ impl Catalog {
             id: name.into(),
             kind: CommandKind::Command,
             name: name.into(),
-            description: description.into(),
-            hint: hint.map(Text::from),
+            description: tidy_description(description),
+            hint: hint.and_then(tidy_hint),
+            aliases: Vec::new(),
         };
         let mut commands = vec![
             command(COMPACT, "Shorten the conversation it works from", None),
@@ -430,6 +437,7 @@ impl Catalog {
                     name: skill.name.as_str().into(),
                     description: skill.description.as_str().into(),
                     hint: None,
+                    aliases: Vec::new(),
                 }),
         );
         commands
