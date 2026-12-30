@@ -49,6 +49,7 @@ pub struct Conversation {
     told: Vec<(TaskId, Queued)>,
     prompts: u64,
     context: Option<ContextUse>,
+    provider_usage: Option<crate::ProviderUsage>,
     cost: Option<Cost>,
     compacting: bool,
     suggestion: Option<Text>,
@@ -157,6 +158,7 @@ impl Conversation {
             told: Vec::new(),
             prompts: 0,
             context: None,
+            provider_usage: None,
             cost: None,
             compacting: false,
             suggestion: None,
@@ -295,6 +297,11 @@ impl Conversation {
     pub fn told<'a>(&'a self, task: &'a TaskId) -> impl Iterator<Item = &'a Queued> {
         let told = self.told.iter().filter(move |(to, _)| to == task);
         told.map(|(_, queued)| queued)
+    }
+
+    /// Quota and billing information for the tab's effective provider.
+    pub fn provider_usage(&self) -> Option<&crate::ProviderUsage> {
+        self.provider_usage.as_ref()
     }
 
     /// How much of the model's context is in use, when the agent tells.
@@ -906,6 +913,9 @@ impl Conversation {
                 }
             }
             Event::Context(context) => change.context = replace(&mut self.context, context),
+            Event::ProviderUsage(usage) => {
+                change.context = replace(&mut self.provider_usage, usage);
+            }
             Event::Cost(cost) => change.context = replace(&mut self.cost, Some(cost)),
             Event::Compacting(compacting) => {
                 change.status = replace(&mut self.compacting, compacting);
@@ -999,6 +1009,7 @@ impl Conversation {
         }
         // Nobody tells any more how they are.
         let servers = self.servers.take().is_some();
+        let context = self.provider_usage.take().is_some();
         self.lacks_start |= self.older(None) != Older::No;
         for (_, older) in &mut self.older {
             // The next connection says again whether there is more.
@@ -1033,6 +1044,7 @@ impl Conversation {
             tasks,
             options,
             servers,
+            context,
             queue,
             ..Change::default()
         }

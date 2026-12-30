@@ -5,6 +5,8 @@
 //! an answer that ends after it, and a plan is a file that the agent asks
 //! about in its answer.
 
+mod usage;
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
@@ -96,6 +98,19 @@ fn name(call: &Value) -> &str {
 }
 
 impl Agent for Antigravity {
+    fn usage_no_update(&self) -> (&'static str, &'static str) {
+        ("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+    }
+
+    fn usage_model(&self, model: &str) -> bool {
+        let model = model.to_ascii_lowercase();
+        model.starts_with("gemini-") || model.starts_with("claude-") || model.starts_with("gpt-oss")
+    }
+
+    fn provider_usage(&self, value: &Value, model: Option<&str>) -> Option<crate::ProviderUsage> {
+        usage::read(value, model)
+    }
+
     fn needed(&self) -> &'static str {
         NEEDED
     }

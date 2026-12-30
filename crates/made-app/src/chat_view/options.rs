@@ -74,9 +74,25 @@ fn menu_id(field: Id, kind: OptionKind) -> Id {
 impl Options {
     /// Draws the controls of the options into a row: one for the model with its
     /// effort, and one for each other. `after` is what comes behind them.
-    pub(super) fn show(&mut self, ui: &mut Ui, field: Id, after: f32, cx: &mut Cx<'_>) {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        field: Id,
+        after: f32,
+        compact: bool,
+        cx: &mut Cx<'_>,
+    ) {
         let mut unasked = false;
-        let mut has_model = false;
+        let is_model = |option: &AgentOption| {
+            !option.values.is_empty()
+                && matches!(option.kind, OptionKind::Model | OptionKind::Effort)
+        };
+        // Keep the model next to attachments and the main actions. Other
+        // selectors can wrap when they cannot share the remaining room.
+        let mut has_model = compact && cx.conversation.options().iter().any(is_model);
+        if has_model {
+            self.show_model(ui, field, 0.0, cx);
+        }
         for option in cx.conversation.options() {
             if option.values.is_empty() {
                 continue;

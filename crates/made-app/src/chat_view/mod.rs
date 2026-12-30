@@ -23,6 +23,7 @@ mod servers;
 mod status;
 mod tasks;
 mod text_block;
+mod usage;
 mod words;
 
 #[cfg(test)]
@@ -524,6 +525,7 @@ impl ChatView {
                             files: context.files,
                             files_for: context.files_for,
                             form: context.image_form,
+                            viewport: rect,
                             to: recipient,
                         };
                         composer.show(ui, field, share, &given, &mut cx);

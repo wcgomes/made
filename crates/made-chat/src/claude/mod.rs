@@ -20,6 +20,7 @@ mod servers;
 mod session;
 mod tools;
 mod transcript;
+mod usage;
 mod watch;
 
 use std::fmt::Write as _;

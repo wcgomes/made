@@ -34,8 +34,8 @@ use serde_json::{json, Value};
 
 use crate::{
     ChatError, CommandKind, Connection, Event, ImageLimits, Lasts, NoticeKind, Open, OptionKind,
-    OptionValue, Outlet, OwnFunctions, Question, Reply, RequestKind, Server, ServerId, TaskKind,
-    TaskState, Text, ToolUse, Waker,
+    OptionValue, Outlet, OwnFunctions, ProviderUsage, Question, Reply, RequestKind, Server,
+    ServerId, TaskKind, TaskState, Text, ToolUse, Waker,
 };
 
 /// What one agent adds to the protocol or does differently.
@@ -47,6 +47,32 @@ trait Agent: Send {
     fn version<'a>(&self, hello: &'a Value) -> Option<&'a str>;
 
     fn images(&self) -> ImageLimits;
+
+    /// The read-only usage command must never install an update.
+    fn usage_no_update(&self) -> (&'static str, &'static str);
+
+    fn usage_args(&self) -> &'static [&'static str] {
+        &["usage", "--json"]
+    }
+
+    /// Whether a reading from the supported usage source may apply to this model.
+    fn usage_model(&self, model: &str) -> bool;
+
+    /// A usage extension on the same connection as the conversation, when supported.
+    fn usage_method(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn usage_scope_check(&self) -> Option<beside::UsageScopeCheck> {
+        None
+    }
+
+    fn session_usage(&self, _value: &Value) -> Option<ProviderUsage> {
+        None
+    }
+
+    /// What the agent's own CLI reports for the effective billing scope.
+    fn provider_usage(&self, value: &Value, model: Option<&str>) -> Option<ProviderUsage>;
 
     /// Whether loading failed because there is no such conversation.
     fn is_missing(&self, error: &Value) -> bool;
@@ -328,10 +354,15 @@ fn open(
     command
         .current_dir(&open.folder)
         .envs(open.environment.iter().map(|(name, value)| (name, value)));
+    // Launch arguments can override the account or backend. The side command
+    // shares the program, folder and environment, without forwarding flags
+    // that only make sense for an interactive agent launch.
+    let usage_enabled = open.arguments.is_empty();
     let start = session::Start {
         folder: open.folder,
         conversation: open.conversation.map(|id| id.as_str().to_owned()),
         options: open.options,
+        usage_enabled,
     };
     let outlet = Outlet::new(events, waker);
     let (inputs, inbox) = channel();
@@ -366,6 +397,14 @@ fn list<'a>(value: &'a Value, key: &str) -> &'a [Value] {
         .get(key)
         .and_then(Value::as_array)
         .map_or(&[], Vec::as_slice)
+}
+
+/// When a reported quota renews, in Unix seconds. Some CLI versions use the
+/// epoch as a placeholder for a window with no known reset.
+fn quota_reset(value: &Value, key: &str) -> Option<u64> {
+    let time = crate::text::moment(string(value, key)?)?;
+    let seconds = time.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs();
+    (seconds > 0).then_some(seconds)
 }
 
 fn text_block(text: &str) -> Value {

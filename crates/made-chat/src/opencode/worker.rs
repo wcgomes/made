@@ -15,7 +15,7 @@ use super::http::{escape, Client, HttpError, Sockets};
 use super::rewind::{own, Rewinding};
 use super::service::Finder;
 use super::settings::{InUse, Offer};
-use super::{stream, Instruction, Pending};
+use super::{stream, usage, Instruction, Pending};
 use crate::look::{Finds, Found};
 use crate::process::start;
 use crate::watch::Watch;
@@ -83,6 +83,7 @@ pub(super) enum Input {
     CommandRan(PromptId, Result<Value, HttpError>),
     /// The MCP servers; `None` when the service told none.
     Servers(Option<Servers>),
+    ProviderUsage(u64, Option<crate::ProviderUsage>),
     /// A server was turned on or off, or could not be.
     ServerChanged(ServerId, Result<(), HttpError>),
     Close,
@@ -220,6 +221,7 @@ pub(super) struct Worker {
     /// do not have its words.
     pub(super) strange: Vec<String>,
     pub(super) servers: Watch,
+    pub(super) provider_usage: usage::Watch,
 }
 
 impl Worker {
@@ -277,7 +279,13 @@ impl Worker {
             commands_due: Vec::new(),
             strange: Vec::new(),
             servers: Watch::default(),
+            provider_usage: usage::Watch::default(),
         }
+    }
+
+    pub(super) fn with_usage_plugin(mut self, path: Option<PathBuf>) -> Self {
+        self.finder = self.finder.with_usage_plugin(path);
+        self
     }
 
     pub(super) fn emit(&mut self, event: Event) {
@@ -330,6 +338,7 @@ impl Worker {
                 return Some(Reason::Ended.into());
             }
             self.generation += 1;
+            self.clear_provider_usage();
             self.sockets.interrupt();
             let pause = (FIRST_PAUSE * (1 << attempt.min(10))).min(LONGEST_PAUSE);
             attempt += 1;
@@ -363,6 +372,7 @@ impl Worker {
             self.keep_option(option, value)?;
         }
         self.servers.ask();
+        self.refresh_provider_usage();
         Ok(())
     }
 
@@ -414,8 +424,15 @@ impl Worker {
                 return Err(Halt::Closed);
             }
             self.look_at_servers()?;
+            self.look_at_provider_usage();
             let servers = self.servers.wait();
-            let due = [self.settings_due, self.texts_due, self.output_due, servers];
+            let due = [
+                self.settings_due,
+                self.texts_due,
+                self.output_due,
+                servers,
+                self.provider_usage.wait(),
+            ];
             let commands = self.commands_due.iter().map(|(due, _)| *due);
             let input = match due.into_iter().flatten().chain(commands).min() {
                 None => self.inputs.recv().map_err(|_| Halt::Closed)?,
@@ -442,6 +459,7 @@ impl Worker {
                 }
                 Input::CommandRan(prompt, result) => self.command_ran(prompt, result),
                 Input::Servers(servers) => self.servers_told(servers),
+                Input::ProviderUsage(scope, usage) => self.provider_usage_told(scope, usage),
                 Input::ServerChanged(server, answer) => self.server_answered(server, answer),
                 Input::Close => return Err(Halt::Closed),
                 Input::Event(..) | Input::Lost(_) => {}
@@ -566,6 +584,7 @@ impl Worker {
     pub(super) fn tell_settings(&mut self, commands: bool) {
         self.emit(Event::Options(self.offer.options(&self.used)));
         self.tell_context();
+        self.refresh_provider_usage();
         if commands {
             self.emit(Event::Commands(self.offer.commands()));
         }

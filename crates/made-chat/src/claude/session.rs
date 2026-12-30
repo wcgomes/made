@@ -16,6 +16,7 @@ use super::tools::{announced, asked_effort, called, finish, flag, list, string, 
 use super::transcript::{
     first_field, last_field, level, model_of, said, task_state, Files, Page, Pages,
 };
+use super::usage::Usage;
 use super::{is_supported, mode, new_id, option, NEEDED};
 use crate::look::Finds;
 use crate::process::{Input, Process};
@@ -41,6 +42,7 @@ const IMAGES: ImageLimits = ImageLimits {
 const NAMED_BY: usize = 2000;
 /// How often the output of a background command is asked for while it is open.
 const OUTPUT_EVERY: Duration = Duration::from_secs(1);
+const USAGE_INTERVAL: Duration = Duration::from_secs(60);
 
 mod rewind;
 
@@ -113,6 +115,8 @@ pub(super) fn run(start: Start, outlet: Outlet, process: Process, inbox: Receive
         rewinding: None,
         unproven: None,
         context: None,
+        provider_usage: Usage::default(),
+        usage_requested: None,
         servers: Watch::looking(),
     };
     session.greet();
@@ -181,6 +185,7 @@ enum Ours {
     },
     Context,
     Cost,
+    ProviderUsage(u64),
     Title,
     Servers,
     /// To turn a server on or off, or to connect it again.
@@ -298,6 +303,8 @@ struct Session {
     rewinding: Option<Rewinding>,
     unproven: Option<Unproven>,
     context: Option<ContextUse>,
+    provider_usage: Usage,
+    usage_requested: Option<Instant>,
     servers: Watch,
 }
 
@@ -319,6 +326,11 @@ impl Session {
     }
 
     fn greet(&mut self) {
+        let previous = std::mem::take(&mut self.provider_usage);
+        self.usage_requested = None;
+        if previous.snapshot().is_some() {
+            self.tell_provider_usage();
+        }
         // Older versions ignore the field, unlike the argument for the same.
         let hello = json!({ "subtype": "initialize", "hooks": {}, "promptSuggestions": true });
         self.ask(hello, Ours::Initialize);
@@ -507,9 +519,15 @@ impl Session {
                     _ => {}
                 }
             }
+            "rate_limit_event" => {
+                if string(&message, "session_id").is_none_or(|id| id == self.start.id)
+                    && self.provider_usage.limit_event(&message["rate_limit_info"])
+                {
+                    self.tell_provider_usage();
+                }
+            }
             // Counts and signs of life.
-            "rate_limit_event" | "tool_progress" | "tool_use_summary" | "keep_alive"
-            | "auth_status" => {}
+            "tool_progress" | "tool_use_summary" | "keep_alive" | "auth_status" => {}
             "prompt_suggestion" => {
                 // One for an answer that others came after is late.
                 let text = string(&message, "suggestion").map(str::trim);
@@ -641,6 +659,9 @@ impl Session {
                     let own = |key| string(applied, key).map(str::to_owned);
                     self.settings.model = own("model").or(self.settings.model.take());
                     self.settings.effort = own("effort");
+                    if let Some(model) = string(applied, "model") {
+                        self.provider_usage_model(Some(model));
+                    }
                     if self.settings.chosen.is_none() {
                         self.settings.chosen = body
                             .get("effective")
@@ -664,6 +685,10 @@ impl Session {
             Ours::Files { tries } => self.files_told(tries, error, &body),
             Ours::Context => self.context_told(error, &body),
             Ours::Cost => self.cost_told(&body),
+            Ours::ProviderUsage(revision) => {
+                self.provider_usage.report(revision, &body);
+                self.tell_provider_usage();
+            }
             Ours::Title => {
                 let title = string(&body, "title").filter(|title| !title.trim().is_empty());
                 match title {
@@ -730,6 +755,10 @@ impl Session {
                 },
             }));
         }
+        self.provider_usage.account(account);
+        if self.provider_usage.snapshot().is_some() {
+            self.tell_provider_usage();
+        }
         self.settings.set_models(list(body, "models"));
         self.settings.mode = string(body, "current_permission_mode").map(str::to_owned);
         self.settings.bypass |= self.settings.mode.as_deref() == Some(BYPASS);
@@ -760,6 +789,7 @@ impl Session {
         }
         self.ask_context();
         self.ask_cost();
+        self.ask_provider_usage();
         self.servers.ask();
     }
 
@@ -1068,6 +1098,40 @@ impl Session {
         self.told = false;
         self.set_cost(message["total_cost_usd"].as_f64());
         self.settle();
+        self.ask_provider_usage();
+    }
+
+    fn ask_provider_usage(&mut self) {
+        if !self.provider_usage.subscription
+            || self
+                .usage_requested
+                .is_some_and(|last| last.elapsed() < USAGE_INTERVAL)
+        {
+            return;
+        }
+        self.usage_requested = Some(Instant::now());
+        self.ours
+            .retain(|_, request| !matches!(request, Ours::ProviderUsage(_)));
+        self.ask(
+            json!({ "subtype": "get_usage", "skip_behaviors": true }),
+            Ours::ProviderUsage(self.provider_usage.revision),
+        );
+    }
+
+    fn provider_usage_model(&mut self, model: Option<&str>) {
+        if self.provider_usage.model(model) {
+            self.tell_provider_usage();
+            if model.is_some() {
+                // A request for the earlier model cannot give this scope's
+                // reading, even if it is still in flight.
+                self.usage_requested = None;
+                self.ask_provider_usage();
+            }
+        }
+    }
+
+    fn tell_provider_usage(&mut self) {
+        self.emit(Event::ProviderUsage(self.provider_usage.snapshot()));
     }
 
     /// Reports the end of the work once nothing of it is left.
@@ -1233,6 +1297,9 @@ impl Session {
         self.tell_commands();
         if let Some(mode) = string(message, "permissionMode") {
             self.mode_is(mode);
+        }
+        if let Some(model) = string(message, "model") {
+            self.provider_usage_model(Some(model));
         }
         if string(message, "model")
             .is_some_and(|model| Some(model) != self.settings.model.as_deref())
@@ -1858,7 +1925,10 @@ impl Session {
         self.keep_option(option, &value);
         let mut wanted = None;
         match option {
-            OptionKind::Model => self.settings.chosen = Some(value),
+            OptionKind::Model => {
+                self.provider_usage_model(None);
+                self.settings.chosen = Some(value);
+            }
             OptionKind::Effort => wanted = Some(value),
             OptionKind::Permission | OptionKind::Mode => {
                 let mode = string(body, "mode").unwrap_or(&value).to_owned();

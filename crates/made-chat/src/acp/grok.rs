@@ -5,6 +5,8 @@
 //! when one of those ends, and takes the permission mode as an argument or a
 //! notification. It does not say which permission mode the user configured.
 
+mod usage;
+
 use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc::Sender;
@@ -138,6 +140,34 @@ fn name(call: &Value) -> &str {
 }
 
 impl Agent for Grok {
+    fn usage_no_update(&self) -> (&'static str, &'static str) {
+        ("GROK_DISABLE_AUTOUPDATER", "1")
+    }
+
+    fn usage_args(&self) -> &'static [&'static str] {
+        &["--no-leader", "usage", "--json"]
+    }
+
+    fn usage_model(&self, model: &str) -> bool {
+        model.starts_with("grok-")
+    }
+
+    fn usage_method(&self) -> Option<&'static str> {
+        Some("_x.ai/billing")
+    }
+
+    fn usage_scope_check(&self) -> Option<super::beside::UsageScopeCheck> {
+        Some(usage::stock_route)
+    }
+
+    fn session_usage(&self, value: &Value) -> Option<crate::ProviderUsage> {
+        usage::read_billing(value)
+    }
+
+    fn provider_usage(&self, value: &Value, model: Option<&str>) -> Option<crate::ProviderUsage> {
+        usage::read(value, model)
+    }
+
     fn needed(&self) -> &'static str {
         NEEDED
     }

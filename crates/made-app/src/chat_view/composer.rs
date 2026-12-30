@@ -24,7 +24,7 @@ use super::options::Options;
 use super::request::note;
 use super::rewind::Wants;
 use super::servers::{self, Servers};
-use super::{words, ChatIntent};
+use super::{usage, words, ChatIntent};
 use crate::theme::{self, paint_line_icon, LineIcon};
 
 /// Most of a list that shows at once.
@@ -163,6 +163,7 @@ pub(super) struct Given<'a> {
     pub(super) files: &'a [PathBuf],
     pub(super) files_for: &'a str,
     pub(super) form: &'static str,
+    pub(super) viewport: Rect,
     /// The subagent that gets the message instead of the main agent.
     pub(super) to: Option<Recipient>,
 }
@@ -304,7 +305,7 @@ impl Composer {
                         bottom: 12,
                     })
                     .show(ui, |ui| self.show_field(ui, field, most, given, cx));
-                self.show_controls(ui, field, given.agent, cx);
+                self.show_controls(ui, field, given, cx);
             });
         let card = Rect::from_min_max(top, egui::pos2(top.x + width, ui.cursor().top()));
         ui.painter().set(ground, kit::card(card, line));
@@ -1347,7 +1348,7 @@ impl Composer {
         }
     }
 
-    fn show_controls(&mut self, ui: &mut Ui, field: Id, agent: &str, cx: &mut Cx<'_>) {
+    fn show_controls(&mut self, ui: &mut Ui, field: Id, given: &Given<'_>, cx: &mut Cx<'_>) {
         let apart = self.to.is_some();
         let working = match &self.to {
             Some(to) => to.can_stop,
@@ -1363,7 +1364,17 @@ impl Composer {
             .conversation
             .context()
             .filter(|context| context.total > 0 && !apart);
-        let room = if context.is_some() { BUTTON } else { 0.0 };
+        let usage = cx
+            .conversation
+            .provider_usage()
+            .filter(|told| !apart && usage::available(told));
+        let compact = usage.is_some() && given.viewport.width() <= 360.0;
+        let context_width = if usage.is_some() {
+            usage::TARGET
+        } else {
+            BUTTON
+        };
+        let room = context.map_or(0.0, |_| context_width) + usage.map_or(0.0, |_| usage::TARGET);
         let right = count * (BUTTON + 6.0) + room;
         let top = ui.cursor().top();
         let start = ui.max_rect().left();
@@ -1382,16 +1393,18 @@ impl Composer {
         }
         if !apart {
             let after = servers::width(&left, cx);
-            self.options.show(&mut left, field, after, cx);
-            self.servers.show(&mut left, field, agent, cx);
+            self.options.show(&mut left, field, after, compact, cx);
+            self.servers.show(&mut left, field, given.agent, cx);
         }
         let height = (left.min_rect().height() + 2.0).max(BUTTON);
         ui.allocate_space(egui::vec2(width, height));
-        let mut at = egui::pos2(start + width - BUTTON, top + height - BUTTON);
-        let mut place = || {
-            let rect = Rect::from_min_size(at, egui::Vec2::splat(BUTTON));
-            at.x -= BUTTON + 6.0;
-            rect
+        let mut edge = start + width;
+        let action_top = if compact { top } else { top + height - BUTTON };
+        let mut place = |wide: f32, gap: f32| {
+            let left = edge - wide;
+            let at = egui::pos2(left, action_top);
+            edge = left - gap;
+            Rect::from_min_size(at, egui::vec2(wide, BUTTON))
         };
         if sends {
             let name = match (&self.to, cx.away) {
@@ -1402,7 +1415,7 @@ impl Composer {
             };
             let color = self.to.as_ref().map(|to| to.color);
             let look = Square::Send(color);
-            let rect = place();
+            let rect = place(BUTTON, 6.0);
             if square_button(ui, rect, field.with("send"), &name, can_send, look, cx) {
                 self.send(cx);
                 self.wants_focus = true;
@@ -1415,7 +1428,7 @@ impl Composer {
                 (None, Some(to)) => (format!("Stop {}", to.name), true),
                 (None, None) => ("Stop the answer".to_owned(), true),
             };
-            if square_button(ui, place(), id, &name, enabled, Square::Stop, cx) {
+            if square_button(ui, place(BUTTON, 6.0), id, &name, enabled, Square::Stop, cx) {
                 let intent = match &self.to {
                     Some(to) => ChatIntent::StopTask(to.task.clone()),
                     None => ChatIntent::Stop,
@@ -1423,8 +1436,18 @@ impl Composer {
                 cx.intents.push(intent);
             }
         }
+        let quota = usage.map(|_| place(usage::TARGET, 0.0));
         if let Some(context) = context {
-            show_context(ui, place(), field.with("context"), context, cx);
+            show_context(
+                ui,
+                place(context_width, 0.0),
+                field.with("context"),
+                context,
+                cx,
+            );
+        }
+        if let (Some(usage), Some(rect)) = (usage, quota) {
+            usage::show(ui, rect, given.viewport, field.with("usage"), usage, cx);
         }
     }
 
@@ -2090,7 +2113,7 @@ fn show_context(ui: &mut Ui, rect: Rect, id: Id, context: &ContextUse, cx: &mut 
     if let Some((kind, cost)) = &cost {
         told.push_str(&format!(". {kind}: {cost}"));
     }
-    let rect = Rect::from_center_size(rect.center(), egui::Vec2::splat(28.0));
+    let rect = Rect::from_center_size(rect.center(), egui::Vec2::splat(usage::TARGET));
     let (response, pressed) = row_button(ui, rect, id, &told, cx);
     let menu = id.with("menu");
     let open = egui::Popup::is_id_open(ui.ctx(), menu);
@@ -2105,9 +2128,9 @@ fn show_context(ui: &mut Ui, rect: Rect, id: Id, context: &ContextUse, cx: &mut 
         _ if lit => theme::TEXT_PRIMARY,
         _ => theme::TEXT_TERTIARY,
     };
-    let (center, radius) = (rect.center(), 6.5);
+    let (center, radius) = (rect.center(), usage::HEIGHT / 2.0);
     ui.painter()
-        .circle_stroke(center, radius, Stroke::new(2.0, kit::UNLIT));
+        .circle_stroke(center, radius, Stroke::new(usage::WEIGHT, kit::UNLIT));
     let steps = (share * 48.0).ceil().max(1.0) as usize;
     let points = (0..=steps)
         .map(|step| {
@@ -2117,7 +2140,7 @@ fn show_context(ui: &mut Ui, rect: Rect, id: Id, context: &ContextUse, cx: &mut 
         })
         .collect();
     ui.painter()
-        .add(Shape::line(points, Stroke::new(2.0, color)));
+        .add(Shape::line(points, Stroke::new(usage::WEIGHT, color)));
     if response.has_focus() {
         theme::paint_inside_focus_ring(ui.painter(), rect, CornerRadius::same(9));
     }

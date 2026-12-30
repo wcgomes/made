@@ -26,9 +26,7 @@ impl Chat {
         if let Some(asked) = self.servers.take() {
             return asked;
         }
-        let asked = self.peer.hear().expect("the connection ended");
-        assert_eq!(asked["method"], "mcpServerStatus/list");
-        asked
+        self.expect("mcpServerStatus/list")
     }
 
     fn state(&self, name: &str) -> Option<ServerState> {

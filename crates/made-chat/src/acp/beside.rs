@@ -26,6 +26,8 @@ const OUTPUT: u64 = 256 * 1024;
 /// How often its end is looked for.
 const LOOK: Duration = Duration::from_millis(20);
 
+pub(super) type UsageScopeCheck = fn(&Command, &Value) -> bool;
+
 /// Starts them as the conversation's own process was started. The answer to
 /// one comes as the agent's answer to a request.
 pub(super) struct Beside {
@@ -54,17 +56,76 @@ impl Beside {
     /// Runs the program with `arguments`; what it says answers the request
     /// `id`. One that `changes` something is not ended with the conversation.
     pub(super) fn run(&self, id: u64, arguments: Vec<String>, changes: bool) {
+        self.run_with(id, &arguments, changes, None);
+    }
+
+    pub(super) fn usage(&self, id: u64, args: &[&str], no_update: (&str, &str)) {
+        self.run_with(id, args, false, Some(no_update));
+    }
+
+    pub(super) fn usage_scope(&self, id: u64, no_update: (&str, &str), check: UsageScopeCheck) {
+        let mut help = self.command();
+        help.args(["--help"]).env(no_update.0, no_update.1);
+        let mut inspect = self.command();
+        inspect
+            .args(["inspect", "--json"])
+            .env(no_update.0, no_update.1);
+        let (inputs, over) = (self.inputs.clone(), self.over.clone());
+        let answer = move |stock, cli_usage| {
+            let response = json!({ "id": id, "result": { "stock": stock, "cliUsage": cli_usage } });
+            let _ = inputs.send(Input::Message(Message::Whole(
+                response.to_string().into_bytes(),
+            )));
+        };
+        let failed = answer.clone();
+        let run = move || {
+            let ends = || over.load(Ordering::SeqCst);
+            let Ok(help) = said(&mut help, CHANGE, ends) else {
+                return answer(false, false);
+            };
+            // Older Grok binaries may interpret an unknown subcommand as a prompt.
+            let stock = lists_command(&help, "inspect")
+                && !ends()
+                && said(&mut inspect, LIMIT, ends)
+                    .ok()
+                    .and_then(|text| serde_json::from_str(&text).ok())
+                    .is_some_and(|report| check(&inspect, &report));
+            answer(stock, lists_command(&help, "usage"));
+        };
+        if start("made-chat-usage-scope", run).is_err() {
+            failed(false, false);
+        }
+    }
+
+    fn command(&self) -> Command {
         let mut command = Command::new(&self.program);
-        command.args(arguments);
         command.envs(self.environment.iter().map(|(name, value)| (name, value)));
         if let Some(folder) = &self.folder {
             command.current_dir(folder);
         }
+        command
+    }
+
+    fn run_with(
+        &self,
+        id: u64,
+        arguments: &[impl AsRef<std::ffi::OsStr>],
+        changes: bool,
+        usage: Option<(&str, &str)>,
+    ) {
+        let mut command = self.command();
+        command.args(arguments);
+        if let Some((name, value)) = usage {
+            command.env(name, value);
+        }
+        let quiet = usage.is_some();
         let (inputs, over) = (self.inputs.clone(), self.over.clone());
         let answer = move |said: Result<String, String>| {
             let answer = match said {
                 Ok(text) => json!({ "id": id, "result": text }),
-                Err(words) => json!({ "id": id, "error": { "message": words } }),
+                Err(words) => {
+                    json!({ "id": id, "error": { "message": if quiet { String::new() } else { words } } })
+                }
             };
             let line = Message::Whole(answer.to_string().into_bytes());
             let _ = inputs.send(Input::Message(line));
@@ -79,6 +140,14 @@ impl Beside {
             failed(Err(String::new()));
         }
     }
+}
+
+fn lists_command(help: &str, command: &str) -> bool {
+    help.lines()
+        .skip_while(|line| line.trim() != "Commands:")
+        .skip(1)
+        .take_while(|line| line.starts_with([' ', '\t']))
+        .any(|line| line.split_whitespace().next() == Some(command))
 }
 
 impl Drop for Beside {
@@ -134,4 +203,20 @@ fn read(pipe: impl Read + Send + 'static) -> Receiver<Vec<u8>> {
         let _ = sender.send(taken);
     });
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grok_usage_must_be_a_subcommand_before_running_it() {
+        assert!(lists_command(
+            "Usage: grok [PROMPT]\n\nCommands:\n  usage  Show plan usage\n",
+            "usage"
+        ));
+        assert!(!lists_command(
+            "Usage: grok [PROMPT]\n\nCommands:\n  models  Show models\n\nOptions:\n  usage  Other text\n", "usage"
+        ));
+    }
 }

@@ -157,6 +157,7 @@ pub enum Event {
     /// `None` when the agent does not tell, such as after messages were taken
     /// back.
     Context(Option<ContextUse>),
+    ProviderUsage(Option<crate::ProviderUsage>),
     /// What the conversation has cost so far.
     Cost(Cost),
     /// The agent began to shorten the conversation it works from, or ended.
@@ -225,6 +226,7 @@ impl Event {
                 | Self::Servers(_)
                 | Self::ServerRefused { .. }
                 | Self::Context(_)
+                | Self::ProviderUsage(_)
                 | Self::Points(_)
                 | Self::Preview { .. }
                 | Self::Restorable(_)

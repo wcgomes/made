@@ -29,6 +29,7 @@ mod servers;
 mod session;
 mod settings;
 mod threads;
+mod usage;
 
 use std::ffi::OsString;
 use std::path::PathBuf;

@@ -125,7 +125,7 @@ impl Offer {
     }
 
     /// The model that answers: the conversation's, its agent's or the default.
-    fn model<'a>(&'a self, used: &'a InUse) -> &'a Value {
+    pub(super) fn model<'a>(&'a self, used: &'a InUse) -> &'a Value {
         if !used.model.is_null() {
             return &used.model;
         }

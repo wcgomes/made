@@ -157,15 +157,17 @@ fn open_opencode(
 ) -> Result<Box<dyn Connection>, ChatError> {
     const SKILL: &str = "plugins/opencode-made/skills/made-browser/SKILL.md";
     let staged = std::env::current_exe().ok();
-    let skill: Option<PathBuf> = staged
-        .and_then(|exe| Some(exe.parent()?.join(SKILL)))
+    let install = staged.as_deref().and_then(std::path::Path::parent);
+    let skill: Option<PathBuf> = install
+        .map(|path| path.join(SKILL))
         .filter(|skill| skill.is_file());
     let instructions = skill.map(|skill| Instruction {
         key: "made-browser",
         text: browser_instruction(&skill),
     });
     let instructions = instructions.into_iter().collect();
-    made_chat::opencode::open_instructed(open, instructions, events, waker)
+    let plugin = install.map(|path| path.join("plugins/opencode-made"));
+    made_chat::opencode::open_with_usage(open, instructions, plugin, events, waker)
 }
 
 /// The words of `browserInstruction` in the plugin.
