@@ -290,6 +290,41 @@ fn a_message_tells_when_it_was_while_it_is_pointed_at() {
 }
 
 #[test]
+fn the_copy_control_shows_with_the_time_of_the_last_answer() {
+    let mut bench = Bench::with(dated());
+    let copy = |bench: &Bench| {
+        let below = bench.at("It holds 40 items.").bottom();
+        let controls = bench.controls.iter();
+        let copies = controls.filter(|control| control.name == "Copy answer");
+        let places = copies.map(|copy| copy.rect);
+        let places = places.filter(|place| place.top() >= below);
+        let first = places.min_by(|one, other| one.top().total_cmp(&other.top()));
+        first.unwrap()
+    };
+    let drawn = |bench: &Bench, place: Rect| {
+        let mut shapes = bench.drawing.iter().flatten();
+        shapes.any(|clipped| {
+            let rect = clipped.shape.visual_bounding_rect();
+            rect.is_positive() && place.contains_rect(rect)
+        })
+    };
+    bench.drawing = Some(Vec::new());
+    bench.frames(2);
+    let place = copy(&bench);
+    assert!(!drawn(&bench, place), "nobody points at it");
+    let at = bench.at("It holds 40 items.").center();
+    bench.frame(vec![egui::Event::PointerMoved(at)]);
+    bench.frames(2);
+    assert_eq!(copy(&bench), place, "nothing moves");
+    assert!(drawn(&bench, place));
+    bench.at("took 48 s");
+    bench.frame(vec![egui::Event::PointerGone]);
+    bench.frames(2);
+    assert!(!drawn(&bench, place));
+    assert!(!bench.has("took"));
+}
+
+#[test]
 fn how_long_it_took_shows_at_the_last_answer_only() {
     let mut tool = call(
         "c",
