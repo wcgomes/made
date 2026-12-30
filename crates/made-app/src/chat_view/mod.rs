@@ -37,14 +37,16 @@ use std::time::Duration;
 
 use eframe::egui::{self, Id, Key, Modifiers, Rect, Ui};
 use made_chat::{
-    Activity, Answer, ChatError, Conversation, Function, Image, ItemId, Older, OptionKind, PointId,
-    Prompt, PromptId, Rewound, Scope, ServerId, TaskId, Text, Ticket, UserMessage, ValueId,
+    Activity, Answer, ChatError, Conversation, Function, Image, ImageSource, ItemId, Older,
+    OptionKind, PointId, Prompt, PromptId, Rewound, Scope, ServerId, TaskId, Text, Ticket,
+    UserMessage, ValueId,
 };
 
 use composer::{Composer, Given};
 pub use files::{FarFiles, FileLook, LocalFiles};
 use files::{Files, Thing};
-use gallery::{Gallery, Wish};
+pub(crate) use gallery::Name as ArtifactName;
+use gallery::{name_of, Artifact, Gallery, Wish};
 use images::Images;
 use item::{Cx, Target};
 use list::{Now, Scroll, Source, Thread, COLUMN, SIDE};
@@ -705,6 +707,105 @@ impl ChatView {
         }
         self.close_panel();
         true
+    }
+
+    /// Takes in what the agent made while something else has the place of the
+    /// chat.
+    pub(crate) fn follow_artifacts(&mut self, ui: &Ui, conversation: &Conversation, folder: &Path) {
+        let context = ChatContext {
+            agent: "",
+            active: false,
+            files: &[],
+            files_for: "",
+            folder,
+            browser: false,
+            mark: None,
+            branch: None,
+            image_form: "",
+        };
+        // Asked again once the chat is back.
+        let mut intents = Vec::new();
+        let now = ui.input(|input| input.time);
+        let parts = (&mut self.images, &mut self.files, &mut self.pages);
+        let mut cx = frame(ui.ctx(), conversation, &context, parts, &mut intents, now);
+        self.gallery.update_unseen(&mut cx);
+    }
+
+    /// The artifact that shows `image`, which is no file.
+    pub(crate) fn artifact_of(&self, image: &Image) -> Option<ArtifactName> {
+        let shows = |thing: &Thing| match thing {
+            Thing::Image(it) => self.images.with_bytes(it).source == image.source,
+            Thing::File(..) => false,
+        };
+        let artifact = self.gallery.all().iter().find(|it| shows(&it.thing))?;
+        name_of(&artifact.thing)
+    }
+
+    /// Whether `artifact` opens without a further question about another server.
+    fn can_open(&self, artifact: &Artifact, browser: bool) -> bool {
+        match &artifact.thing {
+            Thing::File(path, kind) => {
+                let shows = browser || *kind == crate::browser::PageKind::Page;
+                shows && !self.files.is_missing(path) && !self.pages.contains_key(path)
+            }
+            Thing::Image(image) => match self.images.with_bytes(image).source {
+                ImageSource::File(path) => !self.files.is_missing(&path),
+                ImageSource::Data { bytes, .. } => {
+                    crate::rendered_images::image_kind(&bytes).is_some()
+                }
+                ImageSource::Remote(_) | ImageSource::Missing => false,
+            },
+        }
+    }
+
+    /// The artifacts to go through from `open` on, oldest first, and the place
+    /// of `open` among them.
+    fn artifacts_with(
+        &self,
+        open: &ArtifactName,
+        browser: bool,
+    ) -> Option<(Vec<&Artifact>, usize)> {
+        let is_open = |it: &Artifact| name_of(&it.thing).as_ref() == Some(open);
+        let all = self.gallery.all().iter().rev();
+        let list: Vec<_> = all
+            .filter(|it| is_open(it) || self.can_open(it, browser))
+            .collect();
+        let at = list.iter().position(|it| is_open(it))?;
+        Some((list, at))
+    }
+
+    /// The place of `open` among the artifacts that can be opened, from 1 on,
+    /// and how many there are.
+    pub(crate) fn artifact_place(
+        &self,
+        open: &ArtifactName,
+        browser: bool,
+    ) -> Option<(usize, usize)> {
+        let (list, at) = self.artifacts_with(open, browser)?;
+        Some((at + 1, list.len()))
+    }
+
+    /// Opens the artifact after `open` in the conversation, or before it.
+    pub(crate) fn artifact_beside(
+        &self,
+        open: &ArtifactName,
+        newer: bool,
+        browser: bool,
+    ) -> Option<ChatIntent> {
+        let (list, at) = self.artifacts_with(open, browser)?;
+        let at = if newer { at + 1 } else { at.checked_sub(1)? };
+        let source = |path: &Path| ChatIntent::OpenFile {
+            path: path.to_path_buf(),
+            line: None,
+        };
+        Some(match &list.get(at)?.thing {
+            Thing::File(path, _) if browser => ChatIntent::OpenPage(path.clone()),
+            Thing::File(path, _) => source(path),
+            Thing::Image(image) => match &image.source {
+                ImageSource::File(path) => source(path.as_path()),
+                _ => ChatIntent::OpenImage(self.images.with_bytes(image)),
+            },
+        })
     }
 
     /// Where the panel was drawn over something else.

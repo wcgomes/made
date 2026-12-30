@@ -362,6 +362,8 @@ pub struct PaneBrowser {
     failures: Vec<String>,
     /// Why the last address was not opened, when there is no page to say it.
     problem: Option<String>,
+    /// The file that was opened last from the conversation.
+    file: Option<OpenedFile>,
     /// Made's window is minimized or covered.
     pub(crate) window_hidden: bool,
     watch: Option<Watch>,
@@ -377,6 +379,12 @@ pub struct PaneBrowser {
     parked: Vec<(std::sync::Weak<Shared>, Feedback)>,
     #[cfg(test)]
     pub(crate) pretend: Option<Pretend>,
+}
+
+struct OpenedFile {
+    address: String,
+    /// The browser was there.
+    arrived: bool,
 }
 
 /// A page that a test shows without a browser.
@@ -686,6 +694,7 @@ impl PaneBrowser {
 
     /// Open what the user typed. Returns whether it was an address.
     pub(crate) fn open(&mut self, text: &str) -> bool {
+        self.file = None;
         self.problem = self.try_open(text).err();
         self.problem.is_none()
     }
@@ -713,10 +722,28 @@ impl PaneBrowser {
         const NONE: &str = "There is no browser for the page";
         let (pool, tab) = self.joined.as_ref().ok_or(NONE)?;
         let browser = pool.obtain(*tab).map_err(|_| NONE)?;
-        browser.task(Task::Open(address));
+        browser.task(Task::Open(address.clone()));
         self.problem = None;
-        self.set_layout(BrowserLayout::Split);
+        self.file = Some(OpenedFile {
+            address,
+            arrived: false,
+        });
+        if self.layout == BrowserLayout::Hidden {
+            self.set_layout(BrowserLayout::Split);
+        }
         Ok(())
+    }
+
+    /// Whether `page` is the file that was opened last from the conversation, or
+    /// the browser is still on its way there.
+    pub(crate) fn shows_file(&mut self, page: &PageState) -> bool {
+        let Some(file) = self.file.as_mut() else {
+            return false;
+        };
+        let end = page.url.find(['#', '?']).unwrap_or(page.url.len());
+        let there = page.url[..end] == file.address;
+        file.arrived |= there;
+        there || !file.arrived
     }
 
     /// Whether something is there that a tab without an agent must show too.
@@ -907,6 +934,7 @@ impl PaneBrowser {
         self.layout = BrowserLayout::Hidden;
         self.leave_browser();
         self.feedback = None;
+        self.file = None;
         if let Some((pool, tab)) = &self.joined {
             pool.quit(*tab);
         }

@@ -735,6 +735,98 @@ fn an_image_without_a_file_opens_large_from_its_bytes() {
     bench.close();
 }
 
+/// CV-17: also the artifacts of a server are gone through one by one.
+#[test]
+fn the_artifacts_of_a_server_are_gone_through() {
+    use eframe::egui;
+    if runs_elsewhere("the_artifacts_of_a_server_are_gone_through") {
+        return;
+    }
+    let mut bench = Bench::chatting();
+    bench.until("the folder", |tab| {
+        let workspace = &tab.remote.as_ref().unwrap().workspace;
+        workspace.connection() == crate::remote_workspace::ConnectionState::Connected
+    });
+    let folder = std::fs::canonicalize(&bench.folder).unwrap();
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(4, 4)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let png = png.into_inner();
+    let mut tool = made_chat::Tool::new(made_chat::ToolUse::Other("draw".into()));
+    let file = |name: &str| Image {
+        source: ImageSource::File(folder.join(name).into()),
+        name: None,
+    };
+    std::fs::write(folder.join("a.png"), &png).unwrap();
+    std::fs::write(folder.join("c.png"), &png).unwrap();
+    let pasted = Image {
+        source: ImageSource::Data {
+            media_type: "image/png".into(),
+            bytes: png.into(),
+        },
+        name: Some("b".into()),
+    };
+    tool.images = vec![file("a.png"), pasted, file("c.png")];
+    bench.agent.say(Event::Item(made_chat::Item::new(
+        "shots",
+        made_chat::ItemKind::Tool(Box::new(tool)),
+        made_chat::ItemState::Done,
+    )));
+    bench.settle();
+    bench.tab.carry_out(ChatIntent::OpenFile {
+        path: folder.join("a.png"),
+        line: None,
+    });
+    let draw = |bench: &mut Bench, events| {
+        let size = egui::vec2(1000.0, 600.0);
+        let frame = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        let mut updates = crate::updates::UpdatePanel::default();
+        let ctx = bench.ctx.clone();
+        let mut output = ctx.run_ui(frame, |ui| {
+            bench.tab.ui(ui, &mut false, &mut updates, false);
+        });
+        output.textures_delta.clear();
+    };
+    let shown = |bench: &mut Bench, name: &str| {
+        let started = Instant::now();
+        loop {
+            bench.tick();
+            draw(bench, Vec::new());
+            let file = bench.tab.remote_file.as_ref();
+            let is_shown = file.is_some_and(|file| file.display_path().ends_with(name));
+            let bar = egui::Id::unique(("made-artifact-bar", bench.tab.pane_id()));
+            if is_shown && bench.ctx.read_response(bar).is_some() {
+                return;
+            }
+            assert!(started.elapsed() < LIMIT, "{name}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let press = |bench: &mut Bench, key| {
+        let event = egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(bench, vec![event]);
+    };
+    shown(&mut bench, "a.png");
+    press(&mut bench, egui::Key::ArrowRight);
+    shown(&mut bench, "b");
+    press(&mut bench, egui::Key::ArrowRight);
+    shown(&mut bench, "c.png");
+    press(&mut bench, egui::Key::ArrowLeft);
+    shown(&mut bench, "b");
+    bench.close();
+}
+
 /// The connection of the tab goes on, and so does the chat.
 #[test]
 fn a_chat_whose_channel_ended_begins_another_one() {

@@ -6,6 +6,7 @@
 //! performs synchronous config/PTY setup (including shell policy preflight);
 //! callers must not mistake that remaining launch cost for background work.
 
+pub(crate) mod artifacts;
 mod beside;
 mod chat;
 mod chat_ui;
@@ -5334,6 +5335,10 @@ impl Workbench {
             .request(key, preview.path.clone(), kind, preview.data.clone());
     }
 
+    fn remote_preview_scope(&self) -> egui::Id {
+        egui::Id::unique(("made-remote-preview", self.pane_id()))
+    }
+
     pub(crate) fn remote_preview_ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -5415,7 +5420,7 @@ impl Workbench {
                 });
             loading &= !has_document || rendered;
         }
-        let scope = egui::Id::unique(("made-remote-preview", self.pane_id()));
+        let scope = self.remote_preview_scope();
         let ids = crate::explorer_view::FileViewIds {
             base: crate::explorer_view::PreviewCardIds {
                 focus: scope.with("preview-focus"),
@@ -14223,6 +14228,301 @@ mod tests {
             text_rect(output, "cannot be shown").is_none()
                 && text_rect(output, "From example.org").is_none()
         });
+    }
+
+    /// A chat with files that the agent wrote, in a tab with an explorer.
+    fn chat_with_artifacts(names: &[&str]) -> (Commenting, made_chat::fake::FakeAgent) {
+        let (temp, mut bench, writes) = browser_workbench();
+        let folder = temp.path().join("work");
+        std::fs::create_dir(&folder).unwrap();
+        let folder = std::fs::canonicalize(folder).unwrap();
+        bench.terminal_target = TerminalTarget::Tui(crate::integrations::CLAUDE_CODE);
+        let agent = bench.pretend_chat(&folder, Some("one"), None);
+        bench.explorer = Some(ExplorerPane::new(&folder, bench.viewed_generation));
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut panel = Commenting {
+            _temp: temp,
+            ctx,
+            bench,
+            writes,
+            size: egui::vec2(1000.0, 600.0),
+        };
+        for name in names {
+            make_artifact(&mut panel, &agent, name);
+        }
+        (panel, agent)
+    }
+
+    fn png() -> Vec<u8> {
+        let made_chat::ImageSource::Data { bytes, .. } = images_of_one_pixel().source else {
+            unreachable!()
+        };
+        bytes.to_vec()
+    }
+
+    /// The agent writes the file `name`, or shows an image that is no file.
+    fn make_artifact(panel: &mut Commenting, agent: &made_chat::fake::FakeAgent, name: &str) {
+        let folder = panel
+            .bench
+            .explorer
+            .as_ref()
+            .unwrap()
+            .root()
+            .unwrap()
+            .to_path_buf();
+        let mut tool = made_chat::Tool::new(made_chat::ToolUse::Edit(vec![name.into()]));
+        if name.contains('.') {
+            let bytes = if name.ends_with(".png") {
+                png()
+            } else {
+                b"<p>page</p>".to_vec()
+            };
+            std::fs::write(folder.join(name), bytes).unwrap();
+            tool.changes = vec![made_chat::FileChange {
+                path: name.into(),
+                kind: made_chat::FileChangeKind::Added,
+                diff: made_chat::Diff::Unknown,
+            }];
+        } else {
+            let mut image = images_of_one_pixel();
+            image.name = Some(name.into());
+            tool.images = vec![image];
+        }
+        agent.say(made_chat::Event::Item(made_chat::Item::new(
+            name,
+            made_chat::ItemKind::Tool(Box::new(tool)),
+            made_chat::ItemState::Done,
+        )));
+        panel.bench.tick(&panel.ctx.clone());
+        panel.idle();
+    }
+
+    /// What the file view shows, and what the bar below it or the browser says.
+    fn open_artifact(panel: &mut Commenting) -> (String, Option<String>) {
+        let output = panel.idle();
+        let bar = (1..9).flat_map(|at| (1..9).map(move |of| format!("{at} of {of}")));
+        let bar = bar.into_iter().find(|it| text_rect(&output, it).is_some());
+        let shown = if panel.bench.left_surface() == LeftSurface::Preview {
+            let explorer = panel.bench.explorer.as_ref().unwrap();
+            let path = explorer.preview_path().unwrap();
+            path.file_name().unwrap().to_string_lossy().into_owned()
+        } else {
+            let started = Instant::now();
+            while panel.bench.browser().page().url.is_empty() {
+                assert!(started.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let url = panel.bench.browser().page().url;
+            url.rsplit('/').next().unwrap().to_owned()
+        };
+        (shown, bar)
+    }
+
+    fn at(name: &str, bar: &str) -> (String, Option<String>) {
+        (name.to_owned(), Some(bar.to_owned()))
+    }
+
+    fn open_file(panel: &mut Commenting, name: &str) {
+        panel
+            .bench
+            .carry_out(crate::chat_view::ChatIntent::OpenFile {
+                path: name.into(),
+                line: None,
+            });
+        panel.idle();
+    }
+
+    fn press_end(panel: &mut Commenting, end: &str) {
+        let bar = egui::Id::unique(("made-artifact-bar", panel.bench.pane_id()));
+        let at = panel.ctx.read_response(bar.with(end)).expect(end).rect;
+        panel.point(at.center(), at.center());
+    }
+
+    /// CV-17, *One artifact after the other*.
+    #[test]
+    fn the_artifacts_are_gone_through_with_buttons_and_arrow_keys() {
+        use crate::browser::BrowserLayout;
+        use egui::Key::{ArrowLeft, ArrowRight};
+        if crate::isolated_home::isolated(
+            "workbench::tests::the_artifacts_are_gone_through_with_buttons_and_arrow_keys",
+        ) {
+            return;
+        }
+        let names = ["a.png", "b.html", "pasted", "d.png"];
+        let (mut panel, agent) = chat_with_artifacts(&names[..1]);
+        open_file(&mut panel, "a.png");
+        assert_eq!(open_artifact(&mut panel), ("a.png".to_owned(), None));
+        // Those that come while the chat is covered count at once.
+        for name in &names[1..] {
+            make_artifact(&mut panel, &agent, name);
+        }
+        assert_eq!(open_artifact(&mut panel), at("a.png", "1 of 4"));
+        panel.key(ArrowLeft);
+        assert_eq!(open_artifact(&mut panel), at("a.png", "1 of 4"));
+
+        // From an image to a page, which shows in the browser, and on.
+        panel.key(ArrowRight);
+        assert_eq!(panel.bench.left_surface(), LeftSurface::Terminal);
+        assert_eq!(panel.bench.browser().layout(), BrowserLayout::Split);
+        assert_eq!(open_artifact(&mut panel), at("b.html", "2 of 4"));
+        assert!(panel.bench.file_tab_member().is_none());
+        panel.key(ArrowRight);
+        assert_eq!(open_artifact(&mut panel), at("pasted", "3 of 4"));
+        press_end(&mut panel, "newer");
+        assert_eq!(open_artifact(&mut panel), at("d.png", "4 of 4"));
+        press_end(&mut panel, "newer");
+        assert_eq!(open_artifact(&mut panel), at("d.png", "4 of 4"));
+        press_end(&mut panel, "older");
+        assert_eq!(open_artifact(&mut panel), at("pasted", "3 of 4"));
+        panel.key(ArrowLeft);
+        assert_eq!(open_artifact(&mut panel), at("b.html", "2 of 4"));
+
+        // What the user writes in the chat stays theirs.
+        assert!(panel.bench.focus_chat());
+        panel.idle();
+        panel.write("ab");
+        panel.key(ArrowLeft);
+        panel.write("c");
+        assert_eq!(panel.bench.chat_view().draft().0, "acb");
+        assert_eq!(open_artifact(&mut panel), at("b.html", "2 of 4"));
+
+        // Another file is none of them.
+        let folder = panel
+            .bench
+            .explorer
+            .as_ref()
+            .unwrap()
+            .root()
+            .unwrap()
+            .to_path_buf();
+        std::fs::write(folder.join("notes.txt"), "x").unwrap();
+        open_file(&mut panel, "notes.txt");
+        assert_eq!(open_artifact(&mut panel), ("notes.txt".to_owned(), None));
+    }
+
+    #[test]
+    fn an_artifact_that_does_not_open_says_so_and_is_passed_over() {
+        use egui::Key::ArrowRight;
+        if crate::isolated_home::isolated(
+            "workbench::tests::an_artifact_that_does_not_open_says_so_and_is_passed_over",
+        ) {
+            return;
+        }
+        let (mut panel, _agent) = chat_with_artifacts(&["a.png", "gone.html", "c.png"]);
+        let folder = panel
+            .bench
+            .explorer
+            .as_ref()
+            .unwrap()
+            .root()
+            .unwrap()
+            .to_path_buf();
+        open_file(&mut panel, "a.png");
+        assert_eq!(open_artifact(&mut panel), at("a.png", "1 of 3"));
+        std::fs::remove_file(folder.join("gone.html")).unwrap();
+        panel.key(ArrowRight);
+        let notice = panel.bench.notice().unwrap();
+        assert!(notice.starts_with("gone.html: "), "{notice}");
+        assert_eq!(open_artifact(&mut panel), at("a.png", "1 of 2"));
+        panel.key(ArrowRight);
+        assert_eq!(open_artifact(&mut panel), at("c.png", "2 of 2"));
+    }
+
+    /// Without a browser a page shows as a document, which keeps its own keys.
+    #[test]
+    fn the_artifacts_are_gone_through_without_a_browser() {
+        use egui::Key::{ArrowLeft, ArrowRight};
+        if crate::isolated_home::isolated(
+            "workbench::tests::the_artifacts_are_gone_through_without_a_browser",
+        ) {
+            return;
+        }
+        let (mut panel, _agent) = chat_with_artifacts(&["a.png", "b.html", "film.mp4", "c.png"]);
+        *panel.bench.browser_mut() = Default::default();
+        open_file(&mut panel, "a.png");
+        assert_eq!(open_artifact(&mut panel), at("a.png", "1 of 3"));
+        panel.key(ArrowRight);
+        assert_eq!(open_artifact(&mut panel), at("b.html", "2 of 3"));
+        let started = Instant::now();
+        let view = loop {
+            let explorer = panel.bench.explorer.as_ref().unwrap();
+            let view = explorer.rendered_view().map(|view| view.focus_id());
+            if let Some(view) = view.filter(|view| panel.ctx.read_response(*view).is_some()) {
+                break view;
+            }
+            assert!(started.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(5));
+            panel.bench.tick(&panel.ctx.clone());
+            panel.idle();
+        };
+        panel.ctx.memory_mut(|memory| memory.request_focus(view));
+        panel.idle();
+        panel.key(egui::Key::ArrowDown);
+        assert!(panel.ctx.memory(|memory| memory.has_focus(view)));
+        panel.key(ArrowRight);
+        assert_eq!(open_artifact(&mut panel), at("c.png", "3 of 3"));
+        panel.key(ArrowLeft);
+        assert_eq!(open_artifact(&mut panel), at("b.html", "2 of 3"));
+    }
+
+    /// A page that is followed to somewhere else is no artifact any more.
+    #[test]
+    fn the_bar_goes_when_the_browser_leaves_the_page() {
+        if crate::isolated_home::isolated(
+            "workbench::tests::the_bar_goes_when_the_browser_leaves_the_page",
+        ) {
+            return;
+        }
+        let (mut panel, _agent) = chat_with_artifacts(&["a.html", "b.html"]);
+        let open = |panel: &mut Commenting| {
+            let intent = crate::chat_view::ChatIntent::OpenPage("a.html".into());
+            panel.bench.carry_out(intent);
+        };
+        open(&mut panel);
+        assert_eq!(open_artifact(&mut panel), at("a.html", "1 of 2"));
+        let url = panel.bench.browser().page().url;
+        open(&mut panel);
+        for (url, bar) in [
+            ("https://example.com/".to_owned(), true),
+            (format!("{url}#part"), true),
+            ("https://example.com/".to_owned(), false),
+            (url, true),
+        ] {
+            let mut page = pretend_page();
+            page.page.url.clone_from(&url);
+            panel.bench.browser_mut().pretend = Some(page);
+            // Until it was there, it is on its way.
+            let bar = bar.then(|| "1 of 2".to_owned());
+            assert_eq!(open_artifact(&mut panel).1, bar, "{url}");
+        }
+    }
+
+    #[test]
+    fn the_artifacts_of_the_terminal_are_gone_through_too() {
+        use egui::Key::{ArrowLeft, ArrowRight};
+        if crate::isolated_home::isolated(
+            "workbench::tests::the_artifacts_of_the_terminal_are_gone_through_too",
+        ) {
+            return;
+        }
+        let (mut panel, _agent) = chat_with_artifacts(&["a.png", "b.html", "c.png"]);
+        panel.bench.pretend_beside();
+        panel.idle();
+        panel.bench.for_beside(|tab| {
+            tab.carry_out(crate::chat_view::ChatIntent::OpenFile {
+                path: "a.png".into(),
+                line: None,
+            });
+        });
+        panel.idle();
+        assert_eq!(open_artifact(&mut panel), at("a.png", "1 of 3"));
+        panel.key(ArrowRight);
+        assert_eq!(open_artifact(&mut panel), at("b.html", "2 of 3"));
+        panel.key(ArrowRight);
+        assert_eq!(open_artifact(&mut panel), at("c.png", "3 of 3"));
+        panel.key(ArrowLeft);
+        assert_eq!(open_artifact(&mut panel), at("b.html", "2 of 3"));
     }
 
     /// The conversation of a chat has the browser of its tab, whichever agent

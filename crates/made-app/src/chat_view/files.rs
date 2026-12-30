@@ -295,6 +295,12 @@ impl Files {
         look
     }
 
+    /// Whether `path` was not there when it was looked for last.
+    pub(super) fn is_missing(&self, path: &Path) -> bool {
+        let known = self.known.get(path);
+        known.is_some_and(|(look, _)| look.missing().is_some())
+    }
+
     /// Looks for all of them again when they are drawn.
     pub(super) fn forget_times(&mut self) {
         for (_, at) in self.known.values_mut() {

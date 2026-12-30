@@ -574,10 +574,17 @@ A new artifact MUST change the number with a short highlight that does not repea
 
 In terminal mode the tab MUST have the same control and panel for the conversation that the terminal shows, where Made can read that conversation without a second process that works on it: for Claude Code, for OpenCode, and for Codex on its shared server. The panel stands over the terminal, has no way to a place in the conversation, and Escape closes it without reaching the terminal. Reading MUST NOT write to the conversation. For other agents there is no control in terminal mode.
 
+While an artifact is open in the file view or in the browser of the tab, whether the user opened it from the panel or from the conversation, and there is another one that can be opened, a bar below it MUST show its number and how many there are, with a button for the previous and one for the next. They follow the order of the conversation, end at the first and the last, and open each under the rules of CV-10. The left and right arrow keys MUST do the same while the keyboard is in the bar or in a file view that shows no editor; the bar takes the keyboard when a page opens. Keys that go to the page in the browser, to an editor or to the message field MUST stay theirs. Artifacts that are made meanwhile MUST count at once. An image of another server that was not loaded, and a file that is known to be gone, MUST be passed over; a page that turns out not to open MUST say why. The bar MUST go when the browser leaves the page, while the user comments on it, and when another file is opened. Unsaved edits MUST be asked about as with any other file. The same applies in terminal mode.
+
 #### Scenario: Find an artifact again
 - Given a long conversation in which the agent showed an image and made a page
 - When the user opens the panel and chooses to go to the image's place
 - Then the conversation shows that place, and the page can be opened beside the chat from the panel
+
+#### Scenario: One artifact after the other
+- Given an agent that made an image, a page and another image in one answer
+- When the user opens the first image and presses the right arrow key twice
+- Then the page shows in the browser beside the chat, then the second image in the file view, and the bar says "3 of 3"
 
 #### Scenario: What does not count
 - Given a conversation in which the user sent an image and the agent changed three source files

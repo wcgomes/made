@@ -4154,6 +4154,12 @@ impl ExplorerPane {
         }
     }
 
+    /// The path of the file in the file view, or the name of an image there that
+    /// is no file.
+    pub(crate) fn opened_path(&self) -> Option<&Path> {
+        self.preview_path().filter(|_| self.diff.is_none())
+    }
+
     /// Paint the read-only file surface independently of the explorer.
     pub fn preview_ui(
         &mut self,

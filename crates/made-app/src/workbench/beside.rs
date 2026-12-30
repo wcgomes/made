@@ -68,6 +68,22 @@ impl Workbench {
         self.modes.beside.as_ref().map(Beside::conversation)
     }
 
+    /// The chat of the tab becomes what its terminal shows.
+    #[cfg(test)]
+    pub(super) fn pretend_beside(&mut self) {
+        let chat = self.modes.chat.take().unwrap();
+        self.modes.mode = TabMode::Terminal;
+        self.modes.beside = Some(Beside {
+            id: "one".to_owned(),
+            chat,
+            pending: None,
+            due: false,
+            worked: false,
+            unread: false,
+            runs: false,
+        });
+    }
+
     /// Follows the conversation in the terminal.
     pub(super) fn step_beside(&mut self) {
         let shows = self.mode() == TabMode::Terminal && self.content() == Content::Terminal;

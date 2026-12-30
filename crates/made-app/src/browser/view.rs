@@ -17,6 +17,7 @@ use crate::explorer_view::paint_card_header;
 use crate::sanitize::sanitize_display;
 use crate::theme::{self, Layout};
 use crate::tui::TerminalTarget;
+use crate::workbench::artifacts::above_turn_bar;
 use crate::workbench::Workbench;
 
 /// Distance of the icon from the terminal card's edges.
@@ -349,7 +350,13 @@ impl Workbench {
         }
     }
 
-    fn browser_card(&mut self, ui: &mut Ui, card: Rect, layout: &Layout, blocked: bool) {
+    fn browser_card(&mut self, ui: &mut Ui, area: Rect, layout: &Layout, blocked: bool) {
+        let page = self.browser().page();
+        let turn = self.page_turn(&page);
+        let (card, below) = above_turn_bar(area, turn.as_ref());
+        if let Some(turn) = &turn {
+            self.turn_bar(ui, below, turn, [None; 2], !blocked);
+        }
         let mut child = ui.new_child(
             UiBuilder::new()
                 .max_rect(card)
@@ -358,7 +365,6 @@ impl Workbench {
         let ui = &mut child;
         ui.set_clip_rect(card.intersect(ui.clip_rect()));
         theme::paint_card(ui.painter(), card, layout, theme::BG_CARD);
-        let page = self.browser().page();
         let row = egui::vec2(card.width(), layout.card_header_height);
         let header = Rect::from_min_size(card.min, row);
         let toolbar = Rect::from_min_size(header.left_bottom(), row);
