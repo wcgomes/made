@@ -10,8 +10,12 @@ plugins="$(cd "${1:?folder of the staged plugins required}" && pwd)"
 exe=""
 case "$target" in *windows*) exe=".exe" ;; esac
 
-# Built with the full PATH: linking needs the toolchain of the system.
-cargo test -p made-grok-hook -p made-claude-hook --test packaged --locked --target "$target" --no-run
+# Built with the full PATH: linking needs the toolchain of the system. One by
+# one, as they run below: together, cargo gives their dependencies other
+# features, and would build again without a linker.
+for package in made-grok-hook made-claude-hook; do
+  cargo test -p "$package" --test packaged --locked --target "$target" --no-run
+done
 
 clean=""
 IFS=':' read -r -a entries <<< "$PATH"
