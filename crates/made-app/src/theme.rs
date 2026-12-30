@@ -1332,6 +1332,8 @@ pub enum IconGlyph {
     Forward,
     /// Terminal prompt beside an empty pane: browser and terminal side by side.
     SplitTerminal,
+    /// Speech bubble beside an empty pane: browser and chat side by side.
+    SplitChat,
     /// One empty pane: the browser over the whole area.
     FullPane,
     /// A phone and a screen: the size of a page.
@@ -2519,6 +2521,24 @@ fn paint_icon_with(
             painter.rect_stroke(panel, CornerRadius::same(2), stroke, StrokeKind::Middle);
             line(vec![point(0.5, -5.5), point(0.5, 5.5)]);
             line(vec![point(-4.5, -2.0), point(-2.5, 0.0), point(-4.5, 2.0)]);
+        }
+        IconGlyph::SplitChat => {
+            let panel = egui::Rect::from_center_size(center, egui::vec2(ICON_GLYPH_WIDTH, 11.0));
+            painter.rect_stroke(panel, CornerRadius::same(2), stroke, StrokeKind::Middle);
+            // The bubble needs more room than the prompt.
+            line(vec![point(2.0, -5.5), point(2.0, 5.5)]);
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    point(-4.9, -2.9),
+                    point(-0.2, -2.9),
+                    point(-0.2, 0.7),
+                    point(-2.2, 0.7),
+                    point(-3.7, 2.7),
+                    point(-3.7, 0.7),
+                    point(-4.9, 0.7),
+                ],
+                stroke,
+            ));
         }
         IconGlyph::FullPane => {
             let panel = egui::Rect::from_center_size(center, egui::vec2(ICON_GLYPH_WIDTH, 11.0));

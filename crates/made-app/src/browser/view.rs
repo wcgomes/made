@@ -413,7 +413,11 @@ impl Workbench {
             ),
             (
                 "split",
-                theme::IconGlyph::SplitTerminal,
+                if chat {
+                    theme::IconGlyph::SplitChat
+                } else {
+                    theme::IconGlyph::SplitTerminal
+                },
                 beside,
                 BrowserLayout::Split,
             ),
