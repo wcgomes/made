@@ -1688,6 +1688,77 @@ fn the_line_says_what_the_agent_does_now() {
     assert!(!bench.has("Summarizing") && !bench.has("Working…"));
 }
 
+/// CV-09: a subagent blinks and a command goes between its color and green.
+#[test]
+fn the_marks_of_what_works_in_the_background_move() {
+    let mut bench = Bench::with(vec![user("u", "Go")]);
+    bench.say(server("s", "npm run dev"));
+    subagent(&mut bench, "builder", |task| task.background = true);
+    bench.settle_text();
+    // The mark of a pill: the shapes left of its words.
+    let mark = |bench: &mut Bench, words: &str| -> Vec<egui::Shape> {
+        bench.drawing = Some(Vec::new());
+        bench.frame(Vec::new());
+        // The conversation has the name too, above.
+        let texts = bench.texts.iter().filter(|it| it.text == words);
+        let words = texts.last().expect(words).rect;
+        let place = Rect::from_min_max(
+            Pos2::new(words.left() - 26.0, words.center().y - 11.0),
+            Pos2::new(words.left() - 1.0, words.center().y + 11.0),
+        );
+        let drawn = bench.drawing.take().unwrap().into_iter();
+        let shapes = drawn.map(|clipped| clipped.shape);
+        shapes
+            .filter(|shape| place.contains_rect(shape.visual_bounding_rect()))
+            .collect()
+    };
+    let looks = |bench: &mut Bench, words: &str| -> Vec<Vec<egui::Shape>> {
+        let mut looks = Vec::new();
+        for _ in 0..260 {
+            let look = mark(bench, words);
+            if !looks.contains(&look) {
+                looks.push(look);
+            }
+        }
+        looks
+    };
+    let colors = |looks: &[Vec<egui::Shape>]| -> std::collections::HashSet<egui::Color32> {
+        let shapes = looks.iter().flatten();
+        let colors = shapes.filter_map(|shape| match shape {
+            egui::Shape::Path(path) => match path.stroke.color {
+                egui::epaint::ColorMode::Solid(color) => Some(color),
+                egui::epaint::ColorMode::UV(_) => None,
+            },
+            egui::Shape::LineSegment { stroke, .. } => Some(stroke.color),
+            _ => None,
+        });
+        colors.collect()
+    };
+    let agent = looks(&mut bench, "builder");
+    assert_eq!(agent.len(), 3, "open, half open and closed");
+    assert_eq!(colors(&agent).len(), 1, "its color stays");
+    let command = looks(&mut bench, "npm run dev");
+    let shades = colors(&command);
+    assert!(shades.len() > 5, "{shades:?}");
+    let green = |color: &egui::Color32| i32::from(color.g()) - i32::from(color.r());
+    let most = shades.iter().map(green).max().unwrap();
+    let least = shades.iter().map(green).min().unwrap();
+    assert!(most > green(&theme::ACCENT) - 12, "{shades:?}");
+    assert!(least < green(&theme::TEXT_SECONDARY) + 12, "{shades:?}");
+
+    bench.ctx.all_styles_mut(|style| style.animation_time = 0.0);
+    for (words, color) in [
+        ("builder", None),
+        ("npm run dev", Some(theme::TEXT_SECONDARY)),
+    ] {
+        let steady = looks(&mut bench, words);
+        assert_eq!(steady.len(), 1, "{words}");
+        if let Some(color) = color {
+            assert!(colors(&steady).contains(&color));
+        }
+    }
+}
+
 /// *Running command*.
 #[test]
 fn what_runs_has_its_own_icon_in_green_and_pulsing() {

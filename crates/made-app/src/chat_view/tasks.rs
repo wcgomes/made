@@ -1161,7 +1161,11 @@ fn show_pill(
     } else {
         theme::TEXT_SECONDARY
     };
-    paint_line_icon(ui.painter(), mark, 16.0, icon, shade);
+    if task.state == TaskState::Running {
+        kit::working_icon(ui, mark, icon, shade, id);
+    } else {
+        paint_line_icon(ui.painter(), mark, 16.0, icon, shade);
+    }
     let at = egui::pos2(rect.left() + 33.0, left.y - name.size().y / 2.0);
     let after = at.x + name.size().x + beside + gap;
     if let Some(purpose) = purpose {
@@ -1276,7 +1280,11 @@ fn show_many(
     let (response, pressed) = pill(ui, rect, id, &format!("{whole}. Show all"), cx);
     let mark = egui::pos2(rect.left() + 18.0, left.y);
     let shade = theme::TEXT_SECONDARY;
-    paint_line_icon(ui.painter(), mark, 16.0, icon, shade);
+    if group.running > 0 {
+        kit::working_icon(ui, mark, icon, shade, id);
+    } else {
+        paint_line_icon(ui.painter(), mark, 16.0, icon, shade);
+    }
     let at = egui::pos2(rect.left() + 33.0, left.y - words.size().y / 2.0);
     ui.painter().galley(at, words, color);
     (response, pressed)

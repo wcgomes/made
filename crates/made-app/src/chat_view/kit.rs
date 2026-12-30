@@ -2,6 +2,7 @@
 //! marks and its buttons.
 
 use std::path::Path;
+use std::time::Duration;
 
 use eframe::egui::{
     self, Color32, CornerRadius, FontId, Id, Key, Pos2, Rect, Response, Sense, Shape, Stroke,
@@ -256,6 +257,40 @@ pub(super) fn pulsing_icon(ui: &Ui, center: Pos2, icon: LineIcon, color: Color32
         let color = color.gamma_multiply(0.35 + 0.65 * beat(ui));
         paint_line_icon(ui.painter(), center, 16.0, icon, color);
     }
+}
+
+/// How long it is from one blink of a subagent to the next, and what is seen of
+/// its eyes from when on.
+const BLINKS: f64 = 4.0;
+const BLINK: [(f64, LineIcon); 4] = [
+    (0.0, LineIcon::AgentBlinks),
+    (0.05, LineIcon::AgentBlinked),
+    (0.15, LineIcon::AgentBlinks),
+    (0.2, LineIcon::Agent),
+];
+
+/// The mark of a task that runs: a subagent blinks, a command goes between
+/// `color` and green. Not all of them blink at once; `which` tells them apart.
+pub(super) fn working_icon(ui: &Ui, center: Pos2, icon: LineIcon, color: Color32, which: Id) {
+    let paint = |icon, color| paint_line_icon(ui.painter(), center, 16.0, icon, color);
+    if !super::motion(ui.ctx()) || !ui.clip_rect().contains(center) {
+        return paint(icon, color);
+    }
+    if icon != LineIcon::Agent {
+        // The beat never goes out.
+        let share = ((beat(ui) - 0.35) / 0.65).clamp(0.0, 1.0);
+        return paint(icon, color.lerp_to_gamma(theme::ACCENT, share));
+    }
+    // Few places in time, so that many of them need few frames.
+    let turn = (which.value() % 4) as f64 * BLINKS / 4.0;
+    let gone = (ui.input(|input| input.time) + turn).rem_euclid(BLINKS);
+    // A frame that comes just before its time is taken for it.
+    let step = BLINK.iter().rposition(|(from, _)| gone + 0.002 >= *from);
+    let step = step.unwrap_or_default();
+    let next = BLINK.get(step + 1).map_or(BLINKS, |(from, _)| *from);
+    let left = Duration::from_secs_f64((next - gone).max(0.002));
+    ui.ctx().request_repaint_after(left);
+    paint(BLINK[step].1, color);
 }
 
 /// The dot of what is at work, where no icon tells what it does.
