@@ -420,7 +420,7 @@ impl Workbench {
             (
                 "terminal",
                 if chat {
-                    theme::IconGlyph::Comment
+                    theme::IconGlyph::Chat
                 } else {
                     theme::IconGlyph::Terminal
                 },

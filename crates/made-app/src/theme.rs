@@ -1364,8 +1364,6 @@ pub enum IconGlyph {
     Refresh,
     /// Floppy disk outline: save the current document.
     Save,
-    /// Speech bubble: the conversation.
-    Comment,
     /// Speech bubble with a pencil: mark what is wrong on the page.
     Annotate,
     /// Two speech bubbles: the chat of an agent tab.
@@ -2610,20 +2608,6 @@ fn paint_icon_with(
                 line(vec![point(-4.5, y), point(-2.25, y)]);
                 line(vec![point(2.25, y), point(4.5, y)]);
             }
-        }
-        IconGlyph::Comment => {
-            painter.add(egui::Shape::closed_line(
-                vec![
-                    point(-5.5, -4.75),
-                    point(5.5, -4.75),
-                    point(5.5, 2.75),
-                    point(-0.5, 2.75),
-                    point(-3.25, 5.5),
-                    point(-3.25, 2.75),
-                    point(-5.5, 2.75),
-                ],
-                stroke,
-            ));
         }
         IconGlyph::Annotate => {
             // The pencil enters at the corner that the bubble leaves open.
