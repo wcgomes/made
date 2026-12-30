@@ -43,3 +43,9 @@ threads-required = 'num-test-threads'
 [[profile.ci.overrides]]
 filter = 'package(made-app) & (binary(idle_wake) | binary(idle_repaint))'
 retries = 2
+
+# These measure how soon something happens, so they leave half of the machine
+# free: `ci.yml` runs eight tests at a time.
+[[profile.ci.overrides]]
+filter = 'package(made-app) & (binary(idle_wake) | binary(idle_repaint) | binary(idle_hidden) | binary(claude_agents))'
+threads-required = 4

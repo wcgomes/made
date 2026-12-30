@@ -276,6 +276,7 @@ class ReleaseWorkflowTest(unittest.TestCase):
                     # rust-cache makes these part of the key.
                     self.assertEqual(workflow["env"]["RUST_BACKTRACE"], 1, path.name)
                     self.assertEqual(workflow["env"]["CARGO_TERM_COLOR"], "always", path.name)
+                    self.assertEqual(workflow["env"]["CARGO_PROFILE_DEV_DEBUG"], "line-tables-only", path.name)
         cache = load("ci.yml")["jobs"]["cache"]
         self.assertEqual(cache["if"], "github.event_name == 'push'")
         # REL-02 asks for it on every push to main too.

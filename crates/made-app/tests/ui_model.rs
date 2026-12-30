@@ -301,6 +301,8 @@ struct Headless {
     window_focused: bool,
     /// Viewport commands the frames sent since the last `take_commands`.
     commands: Vec<egui::ViewportCommand>,
+    /// The screen no longer waits for the name of this computer.
+    host_named: bool,
 }
 
 impl Headless {
@@ -319,6 +321,7 @@ impl Headless {
             fullscreen: false,
             window_focused: true,
             commands: Vec::new(),
+            host_named: false,
         }
     }
 
@@ -355,6 +358,25 @@ impl Headless {
     }
 
     fn render(&mut self) -> egui::FullOutput {
+        let mut output = self.render_once();
+        if self.host_named || self.model.open_workspace().is_none() {
+            return output;
+        }
+        // The name of this computer comes from a thread and makes its button
+        // wider, which moves those beside it. That must not happen between
+        // finding a button and pressing it.
+        let started = Instant::now();
+        while output_text(&output).contains("This computer")
+            && started.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::sleep(Duration::from_millis(2));
+            output = self.render_once();
+        }
+        self.host_named = true;
+        output
+    }
+
+    fn render_once(&mut self) -> egui::FullOutput {
         self.model.logic(&self.ctx);
         let raw = self.raw(Vec::new());
         let mut output = self.ctx.run_ui(raw, |ui| self.model.ui(ui));

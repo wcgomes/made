@@ -19,6 +19,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Files and lines for a backtrace, no more: less to build and to cache.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
   # Part of the build on macOS, and so of the cache; the other systems ignore it.
   MACOSX_DEPLOYMENT_TARGET: "12.0"
 
@@ -173,14 +175,16 @@ jobs:
       # nextest runs every test in its own process (and process group on
       # Unix), with the binaries in parallel; the `ci` profile in
       # .config/nextest.toml kills a test that hangs after 15 minutes, so a
-      # hang fails the test with its log instead of the job.
+      # hang fails the test with its log instead of the job. More tests run at
+      # a time than there are processors (3 or 4): most of them wait for most of
+      # their time, for a process, a file or a timer.
       - name: Test the workspace
         timeout-minutes: 45
         shell: bash
         run: |
           set -euo pipefail
           cargo nextest run --workspace --locked --no-fail-fast \
-            --profile ci --target "${{ matrix.target }}"
+            --profile ci --test-threads 8 --target "${{ matrix.target }}"
 
       # nextest does not run doctests.
       - name: Test the documentation examples
