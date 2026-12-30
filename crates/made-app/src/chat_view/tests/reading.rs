@@ -907,6 +907,63 @@ fn a_long_list_of_steps_opens_at_the_one_at_work_and_scrolls() {
 }
 
 #[test]
+fn a_list_that_the_agent_emptied_brings_back_no_older_one() {
+    use StepState::{Done, Open, Running};
+    let named = |id: &str, states: &[StepState]| {
+        let mut item = steps(states);
+        item.id = id.into();
+        item
+    };
+    let mut bench = Bench::with(vec![
+        named("old", &[Done, Open]),
+        user("u", "Go"),
+        named("new", &[Done, Running]),
+    ]);
+    // The call that renews a list begins without one.
+    let mut begun = named("next", &[]);
+    begun.state = ItemState::Running;
+    bench.say(Event::Item(begun));
+    bench.settle();
+    assert!(bench.control("Task to do: Part 1, 1 of 2").is_some());
+    bench.say(Event::Item(named("new", &[])));
+    bench.settle();
+    assert!(bench.control("Task ").is_none());
+    bench.say(Event::Item(answer("a", "That is all.", ItemState::Done)));
+    bench.settle();
+    assert!(bench.control("Task ").is_none());
+}
+
+#[test]
+fn a_list_that_the_mouse_closed_does_not_take_the_keys() {
+    let mut bench = Bench::with(vec![user("u", "Go"), steps(&[StepState::Open])]);
+    bench.enter();
+    bench.press("Task to do");
+    bench.settle();
+    assert!(bench.has("0 of 1") && bench.control("Tasks").is_some());
+    bench.click(Pos2::new(5.0, 5.0));
+    bench.settle();
+    assert!(!bench.focused_name().starts_with("Task to do"));
+}
+
+#[test]
+fn a_second_press_closes_the_list_of_steps_in_a_low_chat() {
+    for height in [230.0, 250.0, 270.0, 300.0, 480.0] {
+        let states = [StepState::Done, StepState::Open, StepState::Open];
+        let mut bench = Bench::with(vec![user("u", "Go"), steps(&states)]);
+        bench.size = egui::vec2(420.0, height);
+        bench.settle();
+        let row = "Part 1, to do";
+        let is_open = |bench: &Bench| bench.controls.iter().any(|it| it.name == row);
+        bench.press("Task to do");
+        bench.settle();
+        assert!(is_open(&bench), "{height}");
+        bench.press("Task to do");
+        bench.settle();
+        assert!(!is_open(&bench), "{height}");
+    }
+}
+
+#[test]
 fn steps_are_one_line_of_the_conversation_that_opens() {
     use StepState::{Done, Dropped, Open, Running};
     let mut bench = Bench::with(vec![user("u", "Go"), steps(&[Done, Running, Open])]);

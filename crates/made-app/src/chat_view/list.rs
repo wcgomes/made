@@ -518,7 +518,12 @@ impl Thread {
             let count = run.count();
             for (index, item) in items.range(start..start + count.max(1)).enumerate() {
                 match &item.kind {
-                    ItemKind::Plan(plan) if !plan.steps.is_empty() => {
+                    // A list that the agent emptied has the place of those
+                    // before it. A call that only begins says nothing yet.
+                    ItemKind::Plan(plan)
+                        if !plan.steps.is_empty()
+                            || plan.text.is_empty() && item.state == made_chat::ItemState::Done =>
+                    {
                         self.steps = Some(start + index);
                     }
                     ItemKind::Tool(tool) => {

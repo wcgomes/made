@@ -1609,21 +1609,21 @@ fn head(item: &Item, cx: &Cx<'_>) -> Option<Head> {
                 matches!(step.state, StepState::Done | StepState::Dropped)
             };
             let (done, all) = count_steps(plan.steps.iter().map(|step| step.state));
-            let over = done > 0 && plan.steps.iter().all(ended);
+            let over = plan.steps.iter().all(ended);
             // Steps that are left stand below the text of their plan.
             if plan.steps.is_empty() || !over && !plan.text.is_empty() {
                 return None;
             }
             head.steps = true;
             head.chevron = true;
-            head.words.icon = if over {
+            head.words.icon = if over && done > 0 {
                 LineIcon::Check
             } else {
                 LineIcon::List
             };
             head.words.object = match (over, done) {
-                (false, _) if all == 0 => "Tasks dropped".to_owned(),
                 (false, _) => format!("Tasks \u{b7} {done} of {all}"),
+                (true, 0) => "Tasks dropped".to_owned(),
                 (true, 1) => "1 task done".to_owned(),
                 (true, _) => format!("{done} tasks done"),
             };
@@ -2685,11 +2685,20 @@ pub(super) fn show_steps(
 ) {
     let steps = steps_of(plan);
     ui.spacing_mut().item_spacing.y = 0.0;
-    let width = ui.available_width();
-    let (head, _) = ui.allocate_exact_size(egui::vec2(width, STEPS_TOP), Sense::hover());
-    paint_progress(ui, head, id, &steps);
-    let most = (most - STEPS_TOP).max(2.0 * STEP);
-    let whole = steps.len() as f32 * STEP + 4.0;
+    let show_head = |ui: &mut Ui| {
+        let size = egui::vec2(ui.available_width(), STEPS_TOP);
+        let (head, _) = ui.allocate_exact_size(size, Sense::hover());
+        paint_progress(ui, head, id, &steps);
+    };
+    let rows = steps.len() as f32 * STEP + 4.0;
+    // For lack of room the head scrolls with the steps.
+    let apart = most >= STEPS_TOP + 2.0 * STEP;
+    let (most, whole) = if apart {
+        show_head(ui);
+        (most - STEPS_TOP, rows)
+    } else {
+        (most, STEPS_TOP + rows)
+    };
     egui::ScrollArea::vertical()
         .max_height(most)
         // The first frame of a menu has the room below the control only.
@@ -2701,7 +2710,10 @@ pub(super) fn show_steps(
                 let seen = ui.clip_rect();
                 scroll_by_keyboard(ui, seen, id.with("keys"), "Tasks", cx);
             }
-            let size = egui::vec2(ui.available_width(), whole);
+            if !apart {
+                show_head(ui);
+            }
+            let size = egui::vec2(ui.available_width(), rows);
             let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
             paint_rows(ui, rect, id, &steps);
             let is_left = |state| steps.iter().position(|(of, _)| *of == state);

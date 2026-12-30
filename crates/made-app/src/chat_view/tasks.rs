@@ -344,8 +344,10 @@ pub(super) struct Strip {
     ran: HashSet<TaskId>,
     /// Those that the user has seen since they failed.
     seen: HashSet<TaskId>,
-    /// Whether the list of the steps is open, and was only measured so far.
-    listed: bool,
+    /// Whether the list of the steps is open, and was opened with the keyboard,
+    /// which goes back to the pill.
+    listed: Option<bool>,
+    /// It was only measured so far.
     fresh: bool,
 }
 
@@ -384,7 +386,7 @@ impl Default for Strip {
             since: SystemTime::now(),
             ran: HashSet::new(),
             seen: HashSet::new(),
-            listed: false,
+            listed: None,
             fresh: false,
         }
     }
@@ -456,7 +458,7 @@ impl Strip {
             .filter(|group| group.running + group.ended > 0)
             .collect();
         if now.is_none() {
-            self.listed = false;
+            self.listed = None;
         }
         if groups.is_empty() && failed.is_empty() && now.is_none() {
             self.panel = None;
@@ -565,8 +567,10 @@ impl Strip {
                 self.fresh = opened && ui.is_sizing_pass();
                 show_steps(ui, popup, now.plan, room_above(ui, pill), opened, cx);
             });
-        let was_open = std::mem::replace(&mut self.listed, shown.is_some());
-        if was_open && !self.listed && ui.memory(|it| it.focused().is_none()) {
+        if shown.is_some() {
+            self.listed
+                .get_or_insert_with(|| pressed && by_key(ui.ctx()));
+        } else if self.listed.take() == Some(true) && ui.memory(|it| it.focused().is_none()) {
             pill.request_focus();
         }
     }
