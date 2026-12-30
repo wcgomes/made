@@ -922,6 +922,10 @@ fn scene(name: &str, bench: &mut Bench) {
             bench.enter();
             bench.write("/re");
         }
+        "known command" => {
+            bench.enter();
+            bench.write("/review the parser and @src/main.rs");
+        }
         "attached" => {
             bench.view.attach_image(picture(300, 200));
             bench.view.attach_image(picture(120, 300));
@@ -1261,7 +1265,7 @@ fn many_tasks() -> Vec<Task> {
     tasks.collect()
 }
 
-const SCENES: [&str; 93] = [
+const SCENES: [&str; 94] = [
     "block-live",
     "block-done",
     "block-open",
@@ -1347,6 +1351,7 @@ const SCENES: [&str; 93] = [
     "tasks",
     "subagent",
     "commands",
+    "known command",
     "attached",
     "options",
     "confirm",

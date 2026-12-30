@@ -689,13 +689,22 @@ impl Composer {
         let shown = self.images.of(&self.text).count();
         let was = (shown > 0).then(|| self.text.clone());
         let (named, images, form) = (&self.named, &self.images, self.form);
+        let apart = self.to.is_some();
+        let conversation = cx.conversation;
         let accent = self.to.as_ref().map_or(theme::ACCENT, |to| to.color);
         let row = 23.0;
         let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, width: f32| {
             let mut plain = TextFormat::simple(font.clone(), theme::TEXT_PRIMARY);
             plain.line_height = Some(row);
             let marks = images.measure(ui, text.as_str(), form, &plain);
-            let mut job = lay_out_text(text.as_str(), named, &marks, typed.as_ref(), plain);
+            let command = command_in(text.as_str(), conversation).filter(|_| !apart);
+            let mut job = lay_out_text(
+                text.as_str(),
+                (named, command),
+                &marks,
+                typed.as_ref(),
+                plain,
+            );
             job.wrap.max_width = width;
             ui.fonts_mut(|fonts| fonts.layout_job(job))
         };
@@ -1322,19 +1331,7 @@ impl Composer {
         if let (Some(rest), None) = (text.strip_prefix('/'), &self.to) {
             let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
             let typed = &rest[..end];
-            let commands = conversation.commands();
-            let known = commands
-                .iter()
-                .find(|known| known.name.trim_start_matches('/') == typed)
-                .or_else(|| {
-                    commands.iter().find(|known| {
-                        known
-                            .aliases
-                            .iter()
-                            .any(|alias| alias.trim_start_matches('/') == typed)
-                    })
-                });
-            if let Some(known) = known {
+            if let Some(known) = known_command(typed, conversation) {
                 command = Some(known.id.clone());
                 text = rest[end..].trim_start();
             }
@@ -1691,11 +1688,36 @@ fn drop_tabs(ui: &mut Ui) {
 /// How far the ground of lines of code reaches beside the text.
 const BESIDE: f32 = 8.0;
 
-/// The text of the field with the files that it names, and the word that a
-/// list is open for, in their color, and with its code.
+/// The command or skill of the agent that is typed as `name`.
+fn known_command<'a>(name: &str, conversation: &'a Conversation) -> Option<&'a made_chat::Command> {
+    let is_name = |text: &made_chat::Text| text.trim_start_matches('/') == name;
+    let mut commands = conversation.commands().iter();
+    let known = commands.find(|known| is_name(&known.name));
+    known.or_else(|| {
+        let mut commands = conversation.commands().iter();
+        commands.find(|known| known.aliases.iter().any(is_name))
+    })
+}
+
+/// How far the command or skill reaches that `text` begins with.
+fn command_in(text: &str, conversation: &Conversation) -> Option<usize> {
+    let rest = text.strip_prefix('/')?;
+    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let name = &rest[..end];
+    let mut own = conversation.own_commands();
+    let is_own = own.any(|own| own.name == name || own.aliases.contains(&name));
+    (is_own || known_command(name, conversation).is_some()).then_some(end + 1)
+}
+
+/// The name of a command that is typed, beside its mark in the accent color.
+const COMMAND: Color32 = Color32::from_rgb(0xB9, 0xE8, 0xCA);
+
+/// The text of the field with the command that it begins with, the files that
+/// it names and the word that a list is open for, in their color, and with its
+/// code.
 fn lay_out_text(
     text: &str,
-    named: &[Named],
+    (named, command): (&[Named], Option<usize>),
     marks: &Marks,
     typed: Option<&Word>,
     plain: TextFormat,
@@ -1735,6 +1757,16 @@ fn lay_out_text(
     };
     let mut job = egui::text::LayoutJob::default();
     let mut at = 0;
+    if let Some(end) = command {
+        let mut mark = plain.clone();
+        mark.color = theme::ACCENT;
+        let mut name = plain.clone();
+        name.color = COMMAND;
+        job.append(&text[..1], 0.0, mark);
+        job.append(&text[1..end], 0.0, name);
+        at = end;
+    }
+    let begin = at;
     for mention in mentions(text, named) {
         let range = mention.at;
         append(&mut job, at..range.start, 0.0);
@@ -1742,7 +1774,7 @@ fn lay_out_text(
         job.append(&text[range.start + 1..range.end], 7.0, file.clone());
         at = range.end;
     }
-    let after = if at > 0 { AFTER_FILE } else { 0.0 };
+    let after = if at > begin { AFTER_FILE } else { 0.0 };
     let word = typed.filter(|word| word.kind == Kind::File && word.at.start >= at);
     let word = word.and_then(|word| {
         let end = text[word.at.start.min(text.len())..].find(char::is_whitespace);
