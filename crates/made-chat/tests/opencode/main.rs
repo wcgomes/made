@@ -2961,4 +2961,18 @@ fn a_task_list_shows_as_steps_and_later_ones_renew_it() {
     user.until("the list", |user| {
         steps(user) == [[StepState::Done, StepState::Dropped]]
     });
+
+    let todos = json!([{ "content": "green", "status": "pending" }]);
+    let input = tool("m2", "c3", json!({ "name": "todowrite" }));
+    server.says("session.tool.input.started", input);
+    let input = tool("m2", "c3", json!({ "input": { "todos": todos } }));
+    server.says("session.tool.called", input);
+    let error = json!({ "error": { "type": "unknown", "message": "No" } });
+    server.says("session.tool.failed", tool("m2", "c3", error));
+    user.until("the failure", |user| {
+        user.conversation.items(None).len() == 2
+    });
+    let items = user.conversation.items(None);
+    assert_eq!(items[1].state, ItemState::Failed);
+    assert!(matches!(&items[0].kind, ItemKind::Plan(plan) if plan.steps.len() == 2));
 }

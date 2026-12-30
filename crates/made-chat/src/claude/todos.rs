@@ -90,6 +90,8 @@ pub(super) struct Stored {
     pub todos: Todos,
     calls: HashMap<String, (String, Value)>,
     seen: HashSet<String>,
+    /// How far the file was read.
+    pub read: u64,
 }
 
 impl Stored {

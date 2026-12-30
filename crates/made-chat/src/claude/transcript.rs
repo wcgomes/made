@@ -540,6 +540,8 @@ pub(super) struct Pages {
     counted: Option<String>,
     /// Read once a call of the task list was met.
     todos: Option<Stored>,
+    /// What was read of them before the file grew.
+    todos_before: Option<Stored>,
 }
 
 impl Pages {
@@ -561,6 +563,7 @@ impl Pages {
             titled: None,
             counted: None,
             todos: None,
+            todos_before: None,
         })
     }
 
@@ -1043,12 +1046,23 @@ impl Pages {
     /// what each change left.
     pub(super) fn todos(&mut self) -> &Stored {
         if self.todos.is_none() {
-            let mut stored = Stored::default();
+            let mut stored = self.todos_before.take().unwrap_or_default();
             // What cannot be read has no list.
-            let _ = self.lines.each(|line| stored.take(line));
+            if let Ok(read) = self.lines.each(stored.read, |line| stored.take(line)) {
+                stored.read = read;
+            }
             self.todos = Some(stored);
         }
         self.todos.get_or_insert_default()
+    }
+
+    /// Hands the task lists from one reading of a file that grows to the next.
+    pub(super) fn take_todos(&mut self) -> Option<Stored> {
+        self.todos.take().or_else(|| self.todos_before.take())
+    }
+
+    pub(super) fn know_todos(&mut self, before: Option<Stored>) {
+        self.todos_before = before.filter(|before| before.read <= self.from);
     }
 
     /// The agent ended a task itself, of which there may be no other word.
@@ -1345,10 +1359,11 @@ impl Lines {
         })
     }
 
-    /// Reads every line from the beginning, of a very long file from later on.
-    fn each(&mut self, mut take: impl FnMut(&[u8])) -> io::Result<()> {
+    /// Reads every line after `read`, of a very long file from later on, and
+    /// says where the last whole one ends.
+    fn each(&mut self, read: u64, mut take: impl FnMut(&[u8])) -> io::Result<u64> {
         let length = self.file.metadata()?.len();
-        let from = length.saturating_sub(MOST_READ);
+        let mut from = length.saturating_sub(MOST_READ).max(read);
         self.file.seek(SeekFrom::Start(from))?;
         let mut reader = BufReader::with_capacity(CHUNK as usize, &self.file);
         let mut line = Vec::new();
@@ -1356,9 +1371,12 @@ impl Lines {
             line.clear();
             let mut part = (&mut reader).take(MAX_MESSAGE as u64);
             if part.read_until(b'\n', &mut line)? == 0 {
-                return Ok(());
+                return Ok(from);
             }
             take(&line);
+            if line.ends_with(b"\n") || line.len() == MAX_MESSAGE {
+                from += line.len() as u64;
+            }
         }
     }
 

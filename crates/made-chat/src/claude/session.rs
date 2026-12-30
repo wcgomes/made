@@ -101,6 +101,7 @@ pub(super) fn run(start: Start, outlet: Outlet, process: Process, inbox: Receive
         calls: HashMap::new(),
         of_list: HashMap::new(),
         todos: HashMap::new(),
+        stored_lists: HashMap::new(),
         tasks: HashMap::new(),
         current: HashMap::new(),
         followed: HashSet::new(),
@@ -286,6 +287,9 @@ struct Session {
     of_list: HashMap<String, (String, Value)>,
     /// The task list of each agent.
     todos: HashMap<Option<TaskId>, Todos>,
+    /// The list after each call that was stored already when the first one
+    /// came: `todos` has what those did.
+    stored_lists: HashMap<String, ItemKind>,
     tasks: HashMap<TaskId, Known>,
     /// The task that Claude Code means by an identifier now.
     current: HashMap<String, TaskId>,
@@ -836,7 +840,8 @@ impl Session {
                         let item = Item::new(id, announced(name), ItemState::Running);
                         self.calls.insert(id.to_owned(), item.clone());
                         self.last = Some(item.id.clone());
-                        if !is_of_list(name) {
+                        // A task list shows once it can be read.
+                        if !is_of_list(name) && name != "TodoWrite" {
                             self.put(item);
                         }
                     }
@@ -1028,10 +1033,20 @@ impl Session {
             return;
         }
         let pages = self.pages.as_mut().filter(|_| parent.is_none());
-        let known = pages.map(|pages| pages.todos().todos.clone());
-        let mut known = known.unwrap_or_default();
+        let mut known = Todos::default();
+        if let Some(pages) = pages {
+            let stored = pages.todos();
+            known = stored.todos.clone();
+            self.stored_lists = stored.after.clone();
+        }
         known.answer_begins();
         self.todos.insert(parent.clone(), known);
+    }
+
+    pub(super) fn forget_lists(&mut self) {
+        self.of_list.clear();
+        self.todos.clear();
+        self.stored_lists.clear();
     }
 
     /// Shows the task list after a call that changed it, in place of the call.
@@ -1044,7 +1059,8 @@ impl Session {
     ) {
         let todos = self.todos.entry(item.parent.clone()).or_default();
         let result = result.unwrap_or(&Value::Null);
-        if let Some(kind) = todos.ended(name, input, block, result) {
+        let stored = self.stored_lists.remove(item.id.as_str());
+        if let Some(kind) = stored.or_else(|| todos.ended(name, input, block, result)) {
             item.kind = kind;
             item.state = ItemState::Done;
             self.put(item);
@@ -1266,6 +1282,7 @@ impl Session {
                     self.branch = None;
                     self.cut = None;
                     self.pages = None;
+                    self.forget_lists();
                     self.whole = true;
                     // The name went with the conversation, also one that is on
                     // its way.

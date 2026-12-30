@@ -111,8 +111,12 @@ impl Items {
 
     /// Adds an item at the end of its list or updates the known one.
     pub(crate) fn put(&mut self, mut item: Item) -> Option<ItemChange> {
+        let mut begins_again = false;
         if let Some(earlier) = self.earlier_list(&item) {
-            self.renewed.insert(item.id, earlier.clone());
+            // The first word of another list counts, also after the end of
+            // the one that it renews.
+            let before = self.renewed.insert(item.id, earlier.clone());
+            begins_again = before.is_none();
             item.id = earlier;
         }
         let revision = self.new_revision();
@@ -136,7 +140,7 @@ impl Items {
                 what: What::Added,
             });
         };
-        if known.state.is_settled() && !item.state.is_settled() {
+        if known.state.is_settled() && !item.state.is_settled() && !begins_again {
             return None;
         }
         known.at = item.at.or(known.at);
@@ -164,11 +168,11 @@ impl Items {
     /// The item that shows the task list `item`: that of an earlier one in the
     /// same answer, which it brings up to date.
     fn earlier_list(&self, item: &Item) -> Option<ItemId> {
-        if let Some(earlier) = self.renewed.get(&item.id) {
-            return Some(earlier.clone());
-        }
         if !is_task_list(item) || self.index.contains_key(&item.id) {
             return None;
+        }
+        if let Some(earlier) = self.renewed.get(&item.id) {
+            return Some(earlier.clone());
         }
         let items = &self.list(item.parent.as_ref())?.items;
         let answer = items.iter().rev();
@@ -283,8 +287,22 @@ impl Items {
     /// Puts older items before those of a list and returns how many were new.
     pub(crate) fn prepend(&mut self, parent: Option<&TaskId>, items: Vec<Item>) -> usize {
         let mut added = 0;
+        // The items may end within the answer that the list begins with, whose
+        // task list is the newer one.
+        let mut newer = self.list(parent).and_then(|list| {
+            let items = list.items.iter();
+            let mut answer = items.take_while(|item| !matches!(item.kind, ItemKind::User(_)));
+            Some(answer.find(|item| is_task_list(item))?.id.clone())
+        });
         for mut item in renew_lists(items).into_iter().rev() {
+            if matches!(item.kind, ItemKind::User(_)) {
+                newer = None;
+            }
             if self.index.contains_key(&item.id) {
+                continue;
+            }
+            if let Some(newer) = newer.as_ref().filter(|_| is_task_list(&item)) {
+                self.renewed.insert(item.id, newer.clone());
                 continue;
             }
             item.parent = parent.cloned();
@@ -398,7 +416,7 @@ fn is_task_list(item: &Item) -> bool {
 }
 
 /// Leaves one task list in each answer: the last, where the first was.
-fn renew_lists(items: Vec<Item>) -> Vec<Item> {
+pub(crate) fn renew_lists(items: Vec<Item>) -> Vec<Item> {
     let mut kept: Vec<Item> = Vec::with_capacity(items.len());
     let mut shown: Option<usize> = None;
     for item in items {

@@ -182,7 +182,13 @@ fn answer(id: &str, message: &Value, folder: &Path) -> Vec<Item> {
                 let kind = ItemKind::Thinking(Thinking { text });
                 Item::new(thinking_id(id, thoughts - 1), kind, state(over))
             }
-            "tool" => call(id, part, folder),
+            "tool" => {
+                let call = call(id, part, folder);
+                if matches!(&call.kind, ItemKind::Plan(plan) if plan.steps.is_empty()) {
+                    continue;
+                }
+                call
+            }
             other => {
                 let id = format!("{id}/part/{index}");
                 Item::new(id, unknown(other), ItemState::Done)
@@ -348,10 +354,9 @@ pub(super) fn call(message: &str, part: &Value, folder: &Path) -> Item {
         };
         return Item::new(id, ItemKind::Question(record), ended);
     }
+    // The list that is on screen changes only once the service took it.
     let steps: Vec<_> = match (name, ended) {
-        ("todowrite", ItemState::Running | ItemState::Done) => {
-            list(&input["todos"]).iter().map(step).collect()
-        }
+        ("todowrite", ItemState::Done) => list(&input["todos"]).iter().map(step).collect(),
         _ => Vec::new(),
     };
     if !steps.is_empty() || name == "todowrite" && ended == ItemState::Running {

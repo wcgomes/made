@@ -361,3 +361,48 @@ fn an_answer_has_one_task_list_which_later_ones_renew() {
     assert_eq!(ids(&stored, None), ["u1", "p1", "x", "u2", "p3", "u3"]);
     assert_eq!(steps_of(&stored, "p1"), 2);
 }
+
+#[test]
+fn an_answer_that_two_pages_share_has_its_newest_task_list() {
+    let mut chat = Conversation::new();
+    chat.apply(Event::History {
+        parent: None,
+        items: vec![answer("y", "y", ItemState::Done), steps("p2", &["a", "b"])],
+        more: true,
+    });
+    for (items, more) in [
+        (
+            vec![steps("p1", &["a"]), answer("x", "x", ItemState::Done)],
+            true,
+        ),
+        (vec![steps("p0", &["z"])], false),
+    ] {
+        chat.load_older(None);
+        chat.apply(Event::Older {
+            parent: None,
+            items,
+            more,
+        });
+    }
+    assert_eq!(ids(&chat, None), ["x", "y", "p2"]);
+    assert_eq!(steps_of(&chat, "p2"), 2);
+}
+
+#[test]
+fn a_task_list_goes_on_after_its_end_and_a_failed_call_leaves_it() {
+    let mut chat = Conversation::new();
+    chat.apply(Event::Item(steps("p1", &["a"])));
+    let mut next = steps("p2", &["a", "b"]);
+    next.state = ItemState::Running;
+    chat.apply(Event::Item(next));
+    assert_eq!(ids(&chat, None), ["p1"]);
+    assert_eq!(steps_of(&chat, "p1"), 2);
+    assert_eq!(chat.items(None)[0].state, ItemState::Running);
+    chat.apply(Event::Item(Item::new(
+        "p2",
+        ItemKind::Tool(Box::new(Tool::new(ToolUse::Other("todos".into())))),
+        ItemState::Failed,
+    )));
+    assert_eq!(ids(&chat, None), ["p1", "p2"]);
+    assert_eq!(steps_of(&chat, "p1"), 2);
+}

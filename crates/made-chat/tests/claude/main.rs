@@ -3217,3 +3217,132 @@ fn a_resumed_conversation_goes_on_with_its_task_list() {
     });
     assert_eq!(task_lists(&chat), lists);
 }
+
+#[test]
+fn what_is_stored_already_does_not_change_the_task_list_twice() {
+    let mut store = Store::new();
+    store.user("u1", "Go");
+    let create = |id: &str, subject: &str| {
+        let input = json!({ "subject": subject });
+        answer(id, called(id, "TaskCreate", input))
+    };
+    store.add("c1", create("c1", "red"));
+    store.add("r1", result("c1", "ok", created("1", "red")));
+    // So many that the first page has no list, and the file is read for it
+    // with the first live call.
+    for number in 0..300 {
+        store.text(&format!("t{number}"), "More");
+    }
+    let before = store.lines.len();
+    store.add("c2", create("c2", "blue"));
+    store.add("r2", result("c2", "ok", created("2", "blue")));
+    let later = store.lines.split_off(before);
+    let path = store.beside().with_extension("jsonl");
+    let mut chat = store.open();
+    assert!(task_lists(&chat).is_empty());
+    let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    for line in later {
+        std::io::Write::write_all(&mut file, format!("{line}\n").as_bytes()).unwrap();
+    }
+    chat.begin();
+    chat.call("c2", "TaskCreate", json!({ "subject": "blue" }));
+    chat.returned("c2", "ok".into(), created("2", "blue"), json!({}));
+    let list = ["red", "blue"].map(|text| (text.to_owned(), StepState::Open));
+    chat.until(|chat| matches!(chat.items(None).back().unwrap().kind, ItemKind::Plan(_)));
+    assert_eq!(task_lists(&chat), [list]);
+}
+
+#[test]
+fn another_conversation_begins_without_the_tasks_of_the_last() {
+    let mut chat = Chat::new();
+    chat.begin();
+    chat.call("c1", "TaskCreate", json!({ "subject": "old" }));
+    chat.returned("c1", "ok".into(), created("1", "old"), json!({}));
+    chat.until(|chat| chat.items(None).len() == 1);
+    let id = json!({ "new_conversation_id": "another" });
+    chat.system("conversation_reset", id);
+    for (call, id, subject) in [("c2", "1", "red"), ("c3", "2", "blue")] {
+        chat.call(call, "TaskCreate", json!({ "subject": subject }));
+        chat.returned(call, "ok".into(), created(id, subject), json!({}));
+    }
+    let list = ["red", "blue"].map(|text| (text.to_owned(), StepState::Open));
+    chat.until(|chat| {
+        let last = chat.items(None).back();
+        last.is_some_and(|item| matches!(&item.kind, ItemKind::Plan(it) if it.steps.len() == 2))
+    });
+    assert_eq!(task_lists(&chat), [list]);
+}
+
+#[test]
+fn a_list_that_is_written_whole_is_one_list_too() {
+    let mut chat = Chat::new();
+    chat.begin();
+    chat.piece(json!({ "type": "message_start", "message": { "id": "message-1" } }));
+    for (index, (id, status)) in [("w1", "in_progress"), ("w2", "completed")]
+        .into_iter()
+        .enumerate()
+    {
+        let call = json!({ "type": "tool_use", "id": id, "name": "TodoWrite", "input": {} });
+        chat.piece(json!({ "type": "content_block_start", "index": index, "content_block": call }));
+        let todos = json!([{ "content": "red", "status": status }]);
+        chat.call(id, "TodoWrite", json!({ "todos": todos }));
+        chat.returned(id, "ok".into(), json!({}), json!({}));
+    }
+    chat.until(|chat| {
+        let last = chat.items(None).back();
+        last.is_some_and(
+            |item| matches!(&item.kind, ItemKind::Plan(it) if it.steps[0].state == StepState::Done),
+        )
+    });
+    assert_eq!(task_lists(&chat), [[("red".to_owned(), StepState::Done)]]);
+}
+
+#[test]
+fn a_task_list_is_followed_while_the_interface_works() {
+    let mut store = Store::new();
+    store.user("u1", "Go");
+    let call = |id: &str, name: &str, input: Value| answer(id, called(id, name, input));
+    store.add("c1", call("c1", "TaskCreate", json!({ "subject": "red" })));
+    store.add("r1", result("c1", "ok", created("1", "red")));
+    store.write();
+    let (events, seen) = std::sync::mpsc::channel();
+    let open = made_chat::Open {
+        program: "/nowhere/claude".into(),
+        arguments: Vec::new(),
+        folder: store.home.path().to_path_buf(),
+        environment: vec![(
+            "CLAUDE_CONFIG_DIR".into(),
+            store.home.path().join("claude").into(),
+        )],
+        conversation: Some(RESUMED.into()),
+        branch: None,
+        options: Vec::new(),
+    };
+    let connection = made_chat::claude::watch(open, events, std::sync::Arc::new(|_| {})).unwrap();
+    let mut conversation = made_chat::Conversation::new();
+    let mut until = |states: &[StepState]| loop {
+        let items = conversation.items(None);
+        let lists = items.iter().filter_map(|item| match &item.kind {
+            ItemKind::Plan(plan) => Some(plan.steps.iter().map(|step| step.state).collect()),
+            _ => None,
+        });
+        if lists.collect::<Vec<Vec<_>>>() == [states] {
+            break;
+        }
+        let event = seen.recv_timeout(std::time::Duration::from_secs(10));
+        conversation.apply(event.expect("it is reported"));
+    };
+    until(&[StepState::Open]);
+    let done = json!({ "success": true, "taskId": "1" });
+    for (id, status, state) in [
+        ("c2", "in_progress", StepState::Running),
+        ("c3", "completed", StepState::Done),
+    ] {
+        let input = json!({ "taskId": "1", "status": status });
+        store.add(id, call(id, "TaskUpdate", input));
+        store.add(&format!("r-{id}"), result(id, "ok", done.clone()));
+        store.write();
+        until(&[state]);
+    }
+    connection.close(std::time::Duration::from_secs(2));
+}
