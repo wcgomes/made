@@ -6,7 +6,7 @@ Let users see how much included usage remains and when a session starts drawing 
 
 ## Scope
 
-Add a provider usage indicator to the Made chat composer for Codex, Claude Code, Antigravity, Grok Build, and OpenCode, for both local and SSH sessions. Extend [Chat View](../../chat-view.md) with a separate requirement alongside CV-06 and CV-20.
+Add a provider usage indicator to the Made chat composer for Codex, Claude Code, Antigravity, Grok Build, and OpenCode, for both local and SSH sessions. Extend [Chat View](../../../chat-view.md) with a separate requirement alongside CV-06 and CV-20.
 
 ## Non-goals
 

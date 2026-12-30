@@ -179,6 +179,8 @@ enum Ours {
     Closed(String),
     /// Which model scope the usage response belongs to.
     Usage(u64),
+    UsageScope(u64),
+    UsageBilling(u64),
     /// The MCP servers.
     Servers,
     /// Turning one on or off.
@@ -462,6 +464,9 @@ impl Session {
         if method.is_none() && ends.iter().any(|id| self.servers_too_long(id.as_ref())) {
             return;
         }
+        if method.is_none() && ends.iter().any(|id| self.usage_too_long(id.as_ref())) {
+            return;
+        }
         let session = text("sessionId");
         let Some(parent) = self.parent(session.as_deref()) else {
             return;
@@ -500,6 +505,8 @@ impl Session {
                 }
                 None => self.unknown(&parent, "Message over 8 MB"),
             },
+            // A reply for a request that already expired is ignored just like a normal-sized reply.
+            (None, Some(id)) if id.as_u64().is_some_and(|id| !self.ours.contains_key(&id)) => {}
             // An answer that Made waits for.
             (None, _) => self.fail(Reason::Protocol.into()),
         }
@@ -556,6 +563,8 @@ impl Session {
             // Without it the branch is there too.
             (Ours::Closed(branch), _) => self.branched(&branch),
             (Ours::Usage(scope), answer) => self.usage_told(scope, answer),
+            (Ours::UsageScope(scope), answer) => self.usage_scope_told(scope, answer),
+            (Ours::UsageBilling(scope), answer) => self.billing_told(scope, answer),
             (Ours::Servers, answer) => self.servers_told(answer),
             (Ours::Server(server, on), answer) => self.server_switched(server, on, answer),
             (Ours::Other, _) => {}

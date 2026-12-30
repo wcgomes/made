@@ -51,8 +51,25 @@ trait Agent: Send {
     /// The read-only usage command must never install an update.
     fn usage_no_update(&self) -> (&'static str, &'static str);
 
+    fn usage_args(&self) -> &'static [&'static str] {
+        &["usage", "--json"]
+    }
+
     /// Whether a reading from the supported usage source may apply to this model.
     fn usage_model(&self, model: &str) -> bool;
+
+    /// A usage extension on the same connection as the conversation, when supported.
+    fn usage_method(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn usage_scope_check(&self) -> Option<beside::UsageScopeCheck> {
+        None
+    }
+
+    fn session_usage(&self, _value: &Value) -> Option<ProviderUsage> {
+        None
+    }
 
     /// What the agent's own CLI reports for the effective billing scope.
     fn provider_usage(&self, value: &Value, model: Option<&str>) -> Option<ProviderUsage>;

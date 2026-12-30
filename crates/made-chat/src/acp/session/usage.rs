@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::{Event, OptionKind, ProviderUsage};
 
@@ -12,12 +12,16 @@ use crate::acp::beside;
 /// A finished answer can request a refresh, but consecutive reads should
 /// never start more often than this, even if the first one failed.
 const MIN_INTERVAL: Duration = Duration::from_secs(60);
+const BILLING_TIMEOUT: Duration = Duration::from_secs(16);
 
 #[derive(Default)]
 pub(super) struct Usage {
     model: Option<String>,
     scope: u64,
     running: bool,
+    billing_request: Option<(u64, Instant)>,
+    billing_unsupported: bool,
+    cli_disabled: bool,
     after: Option<Instant>,
     due: Option<Instant>,
     shown: Option<ProviderUsage>,
@@ -26,7 +30,9 @@ pub(super) struct Usage {
 impl Usage {
     /// Wait only when an opening, model change or finished turn requested a read.
     pub(super) fn wait(&self) -> Option<Instant> {
-        self.due.filter(|_| !self.running)
+        self.billing_request
+            .map(|(_, deadline)| deadline)
+            .or_else(|| self.due.filter(|_| !self.running))
     }
 
     fn changed(&mut self, model: Option<&str>) -> bool {
@@ -74,12 +80,121 @@ impl Session {
         if now < due {
             return;
         }
+        if self.usage.billing_request.is_some() {
+            self.billing_unanswered();
+            return;
+        }
         self.usage.due = None;
         self.usage.after = Some(now + MIN_INTERVAL);
         self.usage.running = true;
+        let scope = self.usage.scope;
+        if let Some(check) = self.agent.usage_scope_check() {
+            self.sent += 1;
+            self.ours.insert(self.sent, Ours::UsageScope(scope));
+            self.beside
+                .usage_scope(self.sent, self.agent.usage_no_update(), check);
+            return;
+        }
+        self.ask_usage_source(scope);
+    }
+
+    pub(super) fn usage_scope_told(&mut self, scope: u64, answer: Result<&Value, &Value>) {
+        if self.usage.scope != scope {
+            self.usage.running = false;
+            return;
+        }
+        if let Some(answer) = answer
+            .ok()
+            .filter(|answer| answer["stock"].as_bool() == Some(true))
+        {
+            self.usage.cli_disabled = answer["cliUsage"].as_bool() != Some(true);
+            self.ask_usage_source(scope);
+        } else {
+            self.usage.running = false;
+            self.set_usage(None);
+        }
+    }
+
+    fn ask_usage_source(&mut self, scope: u64) {
+        if let Some(method) = self
+            .agent
+            .usage_method()
+            .filter(|_| !self.usage.billing_unsupported)
+        {
+            if let Some(id) = self.ask(method, json!({}), Ours::UsageBilling(scope)) {
+                self.usage.billing_request = Some((id, Instant::now() + BILLING_TIMEOUT));
+                return;
+            }
+            self.ours.remove(&self.sent);
+        }
+        self.ask_usage_cli(scope);
+    }
+
+    pub(super) fn billing_told(&mut self, scope: u64, answer: Result<&Value, &Value>) {
+        self.usage.billing_request = None;
+        if answer.err().and_then(|error| error["code"].as_i64()) == Some(-32601) {
+            self.usage.billing_unsupported = true;
+        }
+        if self.usage.scope == scope {
+            if let Some(usage) = answer
+                .ok()
+                .and_then(|value| self.agent.session_usage(value))
+            {
+                self.usage.running = false;
+                self.set_usage(Some(usage));
+                return;
+            }
+        }
+        self.usage_cli_if_current(scope);
+    }
+
+    pub(super) fn usage_too_long(&mut self, id: Option<&Value>) -> bool {
+        let Some(id) = id.and_then(Value::as_u64) else {
+            return false;
+        };
+        if !self
+            .usage
+            .billing_request
+            .is_some_and(|(pending, _)| pending == id)
+        {
+            return false;
+        }
+        self.billing_unanswered();
+        true
+    }
+
+    fn billing_unanswered(&mut self) {
+        if let Some(Ours::UsageBilling(scope)) = self
+            .usage
+            .billing_request
+            .take()
+            .and_then(|(id, _)| self.ours.remove(&id))
+        {
+            self.usage_cli_if_current(scope);
+        }
+    }
+
+    fn usage_cli_if_current(&mut self, scope: u64) {
+        if self.usage.scope == scope {
+            self.ask_usage_cli(scope);
+        } else {
+            self.usage.running = false;
+        }
+    }
+
+    fn ask_usage_cli(&mut self, scope: u64) {
+        if self.usage.cli_disabled {
+            self.usage.running = false;
+            self.set_usage(None);
+            return;
+        }
         self.sent += 1;
-        self.ours.insert(self.sent, Ours::Usage(self.usage.scope));
-        self.beside.usage(self.sent, self.agent.usage_no_update());
+        self.ours.insert(self.sent, Ours::Usage(scope));
+        self.beside.usage(
+            self.sent,
+            self.agent.usage_args(),
+            self.agent.usage_no_update(),
+        );
     }
 
     pub(super) fn usage_told(&mut self, scope: u64, answer: Result<&Value, &Value>) {
@@ -97,6 +212,10 @@ impl Session {
                 self.agent
                     .provider_usage(&value, self.usage.model.as_deref())
             });
+        self.set_usage(usage);
+    }
+
+    fn set_usage(&mut self, usage: Option<ProviderUsage>) {
         if self.usage.shown != usage {
             self.usage.shown.clone_from(&usage);
             self.emit(Event::ProviderUsage(usage));
@@ -131,5 +250,17 @@ mod tests {
         assert_eq!(usage.wait(), None);
         usage.running = false;
         assert_eq!(usage.wait(), Some(due));
+    }
+
+    #[test]
+    fn connection_request_can_time_out_while_a_refresh_is_queued() {
+        let deadline = Instant::now() + BILLING_TIMEOUT;
+        let usage = Usage {
+            billing_request: Some((1, deadline)),
+            due: Some(deadline + MIN_INTERVAL),
+            running: true,
+            ..Usage::default()
+        };
+        assert_eq!(usage.wait(), Some(deadline));
     }
 }

@@ -58,6 +58,21 @@ impl Chat {
         }
     }
 
+    fn grok_inspect(&mut self, sources: Value) {
+        let help = self.beside();
+        assert_eq!(help.arguments(), ["--help"]);
+        help.ends(
+            "Commands:\n  inspect  Show configuration\n  usage  Show plan usage",
+            0,
+        );
+        let inspect = self.beside();
+        assert_eq!(inspect.arguments(), ["inspect", "--json"]);
+        inspect.ends(
+            &json!({"configSources": {"layers": sources}}).to_string(),
+            0,
+        );
+    }
+
     /// Open, before anything about servers was answered.
     fn with_programs() -> Self {
         let mut chat = Self::start_listening(Antigravity, |_| {});
@@ -630,15 +645,25 @@ fn provider_usage_arrives_beside_acp_and_clears_on_model_change() {
         );
         chat.idle(Outcome::None);
 
+        if agent == Grok {
+            chat.grok_inspect(json!([]));
+            let asked = chat.hear();
+            assert_eq!(asked["method"], "_x.ai/billing");
+            chat.respond_error(&asked, json!({"code": -32601, "message": "Unsupported"}));
+        }
+        let expected_args: &[&str] = match agent {
+            Grok => &["--no-leader", "usage", "--json"],
+            Antigravity => &["usage", "--json"],
+        };
         let program = chat.beside();
-        let program = if program.arguments() == ["usage", "--json"] {
+        let program = if program.arguments() == expected_args {
             program
         } else {
             let usage = chat.beside();
             program.ends("[]", 0);
             usage
         };
-        assert_eq!(program.arguments(), ["usage", "--json"]);
+        assert_eq!(program.arguments(), expected_args);
 
         // The agent can report other events while the usage command waits.
         chat.update("session_info_update", json!({"title":"Still responsive"}));
@@ -662,4 +687,72 @@ fn provider_usage_arrives_beside_acp_and_clears_on_model_change() {
         );
         chat.until(|chat| chat.provider_usage().is_none());
     }
+}
+
+#[test]
+fn grok_reads_included_quota_and_available_credits_from_the_chat_connection() {
+    let mut chat = Chat::start_listening(Grok, |_| {});
+    let asked = chat.greet();
+    chat.respond(
+        &asked,
+        json!({"sessionId":ID,"configOptions":options(Grok, "grok-4.7", "low", "default")}),
+    );
+    chat.idle(Outcome::None);
+    chat.grok_inspect(json!([]));
+    let billing = chat.hear();
+    assert_eq!(billing["method"], "_x.ai/billing");
+    chat.update("session_info_update", json!({"title":"Still responsive"}));
+    chat.until(|chat| {
+        chat.title()
+            .is_some_and(|title| title.as_str() == "Still responsive")
+    });
+    chat.respond(
+        &billing,
+        json!({
+            "config": {
+                "creditUsagePercent":100.0,
+                "currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","end":"2026-12-26T03:09:02Z"},
+                "prepaidBalance":{"val":"1250"},
+                "onDemandUsed":{"val":150},
+                "raw":"SENSITIVE_USAGE_MARKER"
+            },
+            "subscription_tier":"SuperGrok Plus"
+        }),
+    );
+    chat.until(|chat| chat.provider_usage().is_some());
+    let usage = chat.conversation.provider_usage().unwrap();
+    assert_eq!(usage.plan.as_deref(), Some("SuperGrok Plus"));
+    assert_eq!(usage.windows[0].remaining_percent, Some(0.0));
+    assert!(usage.windows[0].resets_at.is_some());
+    assert_eq!(usage.balance.as_ref().unwrap().amount, "12.50");
+    assert!(usage.billing.is_none());
+    assert!(usage.triggered_windows.is_empty());
+    assert!(!serde_json::to_string(usage)
+        .unwrap()
+        .contains("SENSITIVE_USAGE_MARKER"));
+}
+
+#[test]
+fn grok_drops_a_billing_reply_after_leaving_the_model_scope() {
+    let mut chat = Chat::start_listening(Grok, |_| {});
+    let asked = chat.greet();
+    chat.respond(
+        &asked,
+        json!({"sessionId":ID,"configOptions":options(Grok, "grok-4.7", "low", "default")}),
+    );
+    chat.idle(Outcome::None);
+    chat.grok_inspect(json!([]));
+    let billing = chat.hear();
+    assert_eq!(billing["method"], "_x.ai/billing");
+    chat.update(
+        "config_option_update",
+        json!({"configOptions":options(Grok, "unrelated", "low", "default")}),
+    );
+    chat.respond(&billing, json!({"config": {"creditUsagePercent":30}}));
+    chat.update("session_info_update", json!({"title":"Reply processed"}));
+    chat.until(|chat| {
+        chat.title()
+            .is_some_and(|title| title.as_str() == "Reply processed")
+    });
+    assert!(chat.conversation.provider_usage().is_none());
 }
