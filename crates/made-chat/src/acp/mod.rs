@@ -55,6 +55,11 @@ trait Agent: Send {
         &["usage", "--json"]
     }
 
+    /// The oldest version whose usage command does not disturb the agent.
+    fn usage_needed(&self) -> &'static str {
+        self.needed()
+    }
+
     /// Whether a reading from the supported usage source may apply to this model.
     fn usage_model(&self, model: &str) -> bool;
 

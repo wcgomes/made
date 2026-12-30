@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
+use crate::usage::is_host;
 use crate::{ProviderUsage, UsageBalance, UsageBilling, UsageWindow};
 
 use super::content::string;
@@ -11,6 +12,8 @@ use super::content::string;
 #[derive(Default)]
 pub(super) struct Usage {
     account: Option<Account>,
+    /// Whether requests go to OpenAI's own address, once Codex told.
+    stock: Option<bool>,
     buckets: BTreeMap<String, Bucket>,
 }
 
@@ -39,8 +42,31 @@ impl Usage {
         };
     }
 
+    /// An API key alone does not say who bills: a proxy may take the requests.
+    pub(super) fn needs_address(&self) -> bool {
+        matches!(self.account, Some(Account::Api)) && self.stock.is_none()
+    }
+
+    /// The effective configuration, as Codex tells it. It has no address
+    /// unless the user set one.
+    pub(super) fn address(&mut self, answer: &Value) {
+        let config = &answer["config"];
+        self.stock = Some(
+            config.is_object()
+                && match &config["openai_base_url"] {
+                    Value::Null => true,
+                    Value::String(address) => is_host(address, "api.openai.com"),
+                    _ => false,
+                },
+        );
+    }
+
     pub(super) fn clear(&mut self) {
         self.buckets.clear();
+    }
+
+    pub(super) fn has_account(&self) -> bool {
+        self.account.is_some()
     }
 
     pub(super) fn has_limits(&self) -> bool {
@@ -72,6 +98,8 @@ impl Usage {
         let Some(id) = label(id) else { return };
         let previous = self.buckets.remove(&id);
         let prior = previous.as_ref();
+        // In an update, null only says that the value was not at hand.
+        let told = |key| value.get(key).filter(|value| !value.is_null());
         let windows = ["primary", "secondary"]
             .into_iter()
             .filter_map(|slot| {
@@ -87,17 +115,17 @@ impl Usage {
                 }
             })
             .collect();
-        let model = if value.get("normalModelSlug").is_some() {
+        let model = if told("normalModelSlug").is_some() {
             string(value, "normalModelSlug").and_then(label)
         } else {
             prior.and_then(|bucket| bucket.model.clone())
         };
-        let plan = if value.get("planType").is_some() {
+        let plan = if told("planType").is_some() {
             string(value, "planType").and_then(plan_name)
         } else {
             prior.and_then(|bucket| bucket.plan.clone())
         };
-        let balance = if let Some(credits) = value.get("credits") {
+        let balance = if let Some(credits) = told("credits") {
             string(credits, "balance")
                 .filter(|amount| {
                     amount.len() <= 24
@@ -114,12 +142,12 @@ impl Usage {
         } else {
             prior.and_then(|bucket| bucket.balance.clone())
         };
-        let spend = if let Some(spend) = value.get("individualLimit") {
+        let spend = if let Some(spend) = told("individualLimit") {
             spend_window(&id, spend)
         } else {
             prior.and_then(|bucket| bucket.spend.clone())
         };
-        let name = if value.get("limitName").is_some() {
+        let name = if told("limitName").is_some() {
             string(value, "limitName")
                 .filter(|name| {
                     !name.is_empty()
@@ -172,6 +200,9 @@ impl Usage {
         }
         match self.account? {
             Account::Api => {
+                if self.stock != Some(true) {
+                    return None;
+                }
                 usage.billing = Some(UsageBilling::Api);
                 Some(usage)
             }
@@ -324,12 +355,86 @@ mod tests {
             2
         );
         source.account(Some("apikey"));
+        source.address(&json!({"config": {"model": "example"}}));
         let usage = source
             .snapshot("openai", Some("example"), None, false)
             .unwrap();
         assert_eq!(usage.billing, Some(UsageBilling::Api));
         assert!(usage.windows.is_empty());
         assert!(usage.balance.is_none());
+    }
+
+    #[test]
+    fn an_api_key_is_paid_openai_use_only_at_the_address_of_openai() {
+        let billing = |answer: Option<Value>| {
+            let mut source = Usage::default();
+            source.account(Some("apiKey"));
+            assert!(source.needs_address());
+            if let Some(answer) = answer {
+                source.address(&answer);
+                assert!(!source.needs_address());
+            }
+            let usage = source.snapshot("openai", Some("example"), None, false);
+            usage.and_then(|usage| usage.billing)
+        };
+        for stock in [
+            json!({"config": {}}),
+            json!({"config": {"openai_base_url": null}}),
+            json!({"config": {"openai_base_url": "https://api.openai.com/v1"}}),
+        ] {
+            assert_eq!(billing(Some(stock)), Some(UsageBilling::Api));
+        }
+        for other in [
+            None,
+            Some(Value::Null),
+            Some(json!({"config": {"openai_base_url": "https://proxy.invalid/v1"}})),
+        ] {
+            assert_eq!(billing(other), None);
+        }
+    }
+
+    #[test]
+    fn null_in_an_update_keeps_what_was_known() {
+        let mut source = Usage::default();
+        source.account(Some("chatgpt"));
+        source.read(&json!({"rateLimitsByLimitId": {
+            "codex": {
+                "planType": "plus",
+                "primary": {"windowDurationMins": 300, "usedPercent": 10},
+                "credits": {"balance": "12.50"},
+                "individualLimit": {"limit": "25", "used": "10", "remainingPercent": 60}
+            },
+            "extra": {
+                "limitName": "Extra", "normalModelSlug": "example",
+                "primary": {"windowDurationMins": 300, "usedPercent": 20}
+            }
+        }}));
+        for (id, used) in [("codex", 30), ("extra", 40)] {
+            source.update(&json!({
+                "limitId": id, "limitName": null, "normalModelSlug": null, "planType": null,
+                "primary": {"windowDurationMins": 300, "usedPercent": used},
+                "credits": null, "individualLimit": null
+            }));
+        }
+        let usage = source
+            .snapshot("openai", Some("example"), None, false)
+            .unwrap();
+        assert_eq!(usage.plan.as_deref(), Some("ChatGPT Plus"));
+        assert_eq!(usage.balance.unwrap().amount, "12.50");
+        let left: Vec<_> = usage
+            .windows
+            .iter()
+            .map(|window| (window.id.as_str(), window.remaining_percent.unwrap()))
+            .collect();
+        assert_eq!(
+            left,
+            [
+                ("codex:primary", 70.0),
+                ("codex:spend", 60.0),
+                ("extra:primary", 60.0)
+            ]
+        );
+        assert_eq!(source.buckets["extra"].name.as_deref(), Some("Extra"));
     }
 
     #[test]

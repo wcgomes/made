@@ -42,7 +42,6 @@ const IMAGES: ImageLimits = ImageLimits {
 const NAMED_BY: usize = 2000;
 /// How often the output of a background command is asked for while it is open.
 const OUTPUT_EVERY: Duration = Duration::from_secs(1);
-const USAGE_INTERVAL: Duration = Duration::from_secs(60);
 
 mod rewind;
 
@@ -116,7 +115,6 @@ pub(super) fn run(start: Start, outlet: Outlet, process: Process, inbox: Receive
         unproven: None,
         context: None,
         provider_usage: Usage::default(),
-        usage_requested: None,
         servers: Watch::looking(),
     };
     session.greet();
@@ -124,7 +122,9 @@ pub(super) fn run(start: Start, outlet: Outlet, process: Process, inbox: Receive
         if session.servers.due() {
             session.ask(json!({ "subtype": "mcp_status" }), Ours::Servers);
         }
-        let look = session.servers.wait();
+        session.look_at_provider_usage();
+        let look = session.servers.wait().into_iter();
+        let look = look.chain(session.provider_usage.wait()).min();
         let look = look.map(|at| at.saturating_duration_since(Instant::now()));
         let poll = session.polls().then_some(OUTPUT_EVERY);
         let input = match look.into_iter().chain(poll).min() {
@@ -304,7 +304,6 @@ struct Session {
     unproven: Option<Unproven>,
     context: Option<ContextUse>,
     provider_usage: Usage,
-    usage_requested: Option<Instant>,
     servers: Watch,
 }
 
@@ -327,7 +326,6 @@ impl Session {
 
     fn greet(&mut self) {
         let previous = std::mem::take(&mut self.provider_usage);
-        self.usage_requested = None;
         if previous.snapshot().is_some() {
             self.tell_provider_usage();
         }
@@ -659,6 +657,10 @@ impl Session {
                     let own = |key| string(applied, key).map(str::to_owned);
                     self.settings.model = own("model").or(self.settings.model.take());
                     self.settings.effort = own("effort");
+                    let address = self.base_address();
+                    if self.provider_usage.address(&body, address.as_deref()) {
+                        self.tell_provider_usage();
+                    }
                     if let Some(model) = string(applied, "model") {
                         self.provider_usage_model(Some(model));
                     }
@@ -1102,14 +1104,13 @@ impl Session {
     }
 
     fn ask_provider_usage(&mut self) {
-        if !self.provider_usage.subscription
-            || self
-                .usage_requested
-                .is_some_and(|last| last.elapsed() < USAGE_INTERVAL)
-        {
+        self.provider_usage.want(Instant::now());
+    }
+
+    fn look_at_provider_usage(&mut self) {
+        if !self.provider_usage.ask(Instant::now()) {
             return;
         }
-        self.usage_requested = Some(Instant::now());
         self.ours
             .retain(|_, request| !matches!(request, Ours::ProviderUsage(_)));
         self.ask(
@@ -1118,13 +1119,21 @@ impl Session {
         );
     }
 
+    /// The API address in the environment that the program was started with.
+    fn base_address(&self) -> Option<String> {
+        const NAME: &str = "ANTHROPIC_BASE_URL";
+        let mut given = self.start.open.environment.iter().rev();
+        given
+            .find(|(name, _)| name == NAME)
+            .map(|(_, value)| value.clone())
+            .or_else(|| std::env::var_os(NAME))
+            .map(|address| address.to_string_lossy().into_owned())
+    }
+
     fn provider_usage_model(&mut self, model: Option<&str>) {
         if self.provider_usage.model(model) {
             self.tell_provider_usage();
             if model.is_some() {
-                // A request for the earlier model cannot give this scope's
-                // reading, even if it is still in flight.
-                self.usage_requested = None;
                 self.ask_provider_usage();
             }
         }

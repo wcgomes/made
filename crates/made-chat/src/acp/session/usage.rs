@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use crate::{Event, OptionKind, ProviderUsage};
 
 use super::{Ours, Phase, Session};
-use crate::acp::beside;
+use crate::acp::{beside, is_supported};
 
 /// A finished answer can request a refresh, but consecutive reads should
 /// never start more often than this, even if the first one failed.
@@ -66,7 +66,8 @@ impl Session {
             .model
             .as_deref()
             .is_some_and(|model| self.agent.usage_model(model));
-        if self.start.usage_enabled && applicable {
+        let supported = is_supported(&self.version, self.agent.usage_needed());
+        if self.start.usage_enabled && supported && applicable {
             let now = Instant::now();
             self.usage
                 .due

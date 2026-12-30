@@ -102,6 +102,11 @@ impl Agent for Antigravity {
         ("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
     }
 
+    /// Before it, the command and the agent contend for the same write locks.
+    fn usage_needed(&self) -> &'static str {
+        "1.6.5"
+    }
+
     fn usage_model(&self, model: &str) -> bool {
         let model = model.to_ascii_lowercase();
         model.starts_with("gemini-") || model.starts_with("claude-") || model.starts_with("gpt-oss")

@@ -61,7 +61,11 @@ fn subscription_usage_and_paid_fallback_are_reported_without_raw_data() {
 
 #[test]
 fn direct_api_has_unknown_balance_and_ignores_subscription_events() {
-    let mut chat = Chat::start(|_| {});
+    let mut chat = Chat::start(|open| {
+        let address = "https://api.anthropic.com".into();
+        open.environment
+            .push(("ANTHROPIC_BASE_URL".into(), address));
+    });
     chat.greet(json!({
         "account": {
             "subscriptionType": "Claude API",
@@ -69,6 +73,7 @@ fn direct_api_has_unknown_balance_and_ignores_subscription_events() {
             "apiKeySource": "ANTHROPIC_API_KEY"
         }
     }));
+    chat.settings();
     chat.until(|chat| chat.provider_usage().is_some());
     let usage = chat.conversation.provider_usage().unwrap();
     assert_eq!(usage.billing, Some(UsageBilling::Api));
@@ -94,6 +99,20 @@ fn direct_api_has_unknown_balance_and_ignores_subscription_events() {
         .unwrap()
         .windows
         .is_empty());
+}
+
+#[test]
+fn an_api_key_for_another_address_is_not_shown_as_paid_use() {
+    let mut chat = Chat::start(|open| {
+        let address = "https://proxy.invalid".into();
+        open.environment
+            .push(("ANTHROPIC_BASE_URL".into(), address));
+    });
+    chat.greet(json!({
+        "account": { "apiProvider": "firstParty", "apiKeySource": "ANTHROPIC_API_KEY" }
+    }));
+    chat.settings();
+    assert!(chat.conversation.provider_usage().is_none());
 }
 
 #[test]

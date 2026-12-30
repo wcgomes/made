@@ -2081,11 +2081,56 @@ fn provider_usage_reads_without_inference_and_clears_on_account_change() {
         "method": "account/updated",
         "params": {"authMode": "apikey", "planType": null}
     }));
+    let requested = chat.expect("config/read");
+    chat.answer(&requested, json!({"config": {}, "origins": {}}));
     chat.until(|conversation| {
         conversation.provider_usage().is_some_and(|usage| {
             usage.billing == Some(UsageBilling::Api) && usage.windows.is_empty()
         })
     });
+}
+
+#[test]
+fn an_api_key_for_another_address_is_not_shown_as_paid_use() {
+    let mut chat = Chat::new();
+    chat.peer.say(&json!({
+        "method": "account/updated",
+        "params": {"authMode": "apikey", "planType": null}
+    }));
+    let requested = chat.expect("config/read");
+    chat.answer(
+        &requested,
+        json!({"config": {"openai_base_url": "https://proxy.invalid/v1"}, "origins": {}}),
+    );
+    chat.sync();
+    assert!(chat.conversation.provider_usage().is_none());
+}
+
+#[test]
+fn a_sign_in_of_another_name_is_looked_up_and_keeps_its_quota() {
+    let mut chat = Chat::new();
+    for mode in ["personalAccessToken", "agentIdentity", "headers"] {
+        chat.peer.say(&json!({
+            "method": "account/updated", "params": {"authMode": mode, "planType": null}
+        }));
+        let asked = chat.expect("account/read");
+        chat.answer(
+            &asked,
+            json!({"account": {"type": "chatgpt", "planType": "plus"}, "requiresOpenaiAuth": true}),
+        );
+        let limits = chat.expect("account/rateLimits/read");
+        chat.answer(
+            &limits,
+            json!({"rateLimits": {"primary": {"usedPercent": 25, "windowDurationMins": 300}}}),
+        );
+        chat.until(|conversation| conversation.provider_usage().is_some());
+        let usage = chat.conversation.provider_usage().unwrap();
+        assert_eq!(usage.plan.as_deref(), Some("ChatGPT Plus"), "{mode}");
+        chat.peer.say(&json!({
+            "method": "account/updated", "params": {"authMode": null, "planType": null}
+        }));
+        chat.until(|conversation| conversation.provider_usage().is_none());
+    }
 }
 
 #[test]

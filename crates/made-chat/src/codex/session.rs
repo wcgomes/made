@@ -45,52 +45,7 @@ pub(super) fn run(
     greeted: Option<Value>,
     inbox: Receiver<Input>,
 ) {
-    let mut session = Session {
-        directory: start.folder.clone(),
-        thread: start.conversation.clone().unwrap_or_default(),
-        is_named: start.conversation.is_some(),
-        start,
-        outlet,
-        link,
-        phase: Phase::Opening(Vec::new()),
-        version: String::new(),
-        is_active: false,
-        was_stopped: false,
-        // The greeting of a shared server had the first number.
-        sent: 1,
-        ours: HashMap::new(),
-        settings: Settings::default(),
-        catalog: Catalog::default(),
-        options: Vec::new(),
-        commands: Vec::new(),
-        requests: HashMap::new(),
-        items: HashMap::new(),
-        prompts: HashMap::new(),
-        shown: HashSet::new(),
-        questions: HashMap::new(),
-        plan: None,
-        agents: HashMap::new(),
-        background: HashMap::new(),
-        pages: HashMap::new(),
-        asked: None,
-        writes: false,
-        last: None,
-        turn: None,
-        working: false,
-        stopping: false,
-        told: false,
-        notices: HashSet::new(),
-        rewind: Rewind::default(),
-        servers: Watch::default(),
-        count: 0,
-        provider_usage: Usage::default(),
-        usage_plan: None,
-        usage_provider: None,
-        usage_ready: false,
-        usage_stale: false,
-        usage_read_at: None,
-        usage_due: None,
-    };
+    let mut session = Session::new(start, outlet, link);
     match greeted {
         Some(answer) => session.greeted(Ok(answer)),
         None => session.ask("initialize", greeting(), Ours::Initialize),
@@ -146,7 +101,11 @@ pub(super) enum Phase {
 pub(super) enum Ours {
     Initialize,
     Account,
+    /// The account again, after a change to a sign-in of another name.
+    AccountAgain,
     ProviderUsage,
+    /// The configuration, for the address that an API key is used at.
+    Address,
     Thread,
     /// The settings that were missing at the opening.
     Prepared(Map<String, Value>, Vec<OptionKind>),
@@ -291,6 +250,55 @@ pub(super) struct Session {
 }
 
 impl Session {
+    fn new(start: Start, outlet: Outlet, link: Link) -> Self {
+        Self {
+            directory: start.folder.clone(),
+            thread: start.conversation.clone().unwrap_or_default(),
+            is_named: start.conversation.is_some(),
+            start,
+            outlet,
+            link,
+            phase: Phase::Opening(Vec::new()),
+            version: String::new(),
+            is_active: false,
+            was_stopped: false,
+            // The greeting of a shared server had the first number.
+            sent: 1,
+            ours: HashMap::new(),
+            settings: Settings::default(),
+            catalog: Catalog::default(),
+            options: Vec::new(),
+            commands: Vec::new(),
+            requests: HashMap::new(),
+            items: HashMap::new(),
+            prompts: HashMap::new(),
+            shown: HashSet::new(),
+            questions: HashMap::new(),
+            plan: None,
+            agents: HashMap::new(),
+            background: HashMap::new(),
+            pages: HashMap::new(),
+            asked: None,
+            writes: false,
+            last: None,
+            turn: None,
+            working: false,
+            stopping: false,
+            told: false,
+            notices: HashSet::new(),
+            rewind: Rewind::default(),
+            servers: Watch::default(),
+            count: 0,
+            provider_usage: Usage::default(),
+            usage_plan: None,
+            usage_provider: None,
+            usage_ready: false,
+            usage_stale: false,
+            usage_read_at: None,
+            usage_due: None,
+        }
+    }
+
     pub(super) fn emit(&mut self, event: Event) {
         if !matches!(self.phase, Phase::Over) && !self.outlet.send(event) {
             self.close();
@@ -771,6 +779,14 @@ impl Session {
         match (what, answer) {
             (Ours::Initialize, answer) => self.greeted(answer),
             (Ours::Account, answer) => self.account(&answer.unwrap_or_default()),
+            (Ours::AccountAgain, answer) => {
+                let answer = answer.unwrap_or_default();
+                self.account_changed(string(&answer["account"], "type"), &answer["account"]);
+            }
+            (Ours::Address, answer) => {
+                self.provider_usage.address(&answer.unwrap_or_default());
+                self.tell_provider_usage();
+            }
             (Ours::ProviderUsage, answer) => match answer {
                 Ok(answer) => {
                     self.provider_usage.read(&answer);
@@ -1023,7 +1039,31 @@ impl Session {
         self.emit(Event::ProviderUsage(usage));
     }
 
+    fn account_changed(&mut self, kind: Option<&str>, account: &Value) {
+        self.ours
+            .retain(|_, what| !matches!(what, Ours::ProviderUsage | Ours::AccountAgain));
+        self.provider_usage.account(kind);
+        self.set_usage_plan(account);
+        self.usage_ready = false;
+        self.usage_stale = false;
+        self.usage_read_at = None;
+        self.usage_due = None;
+        self.tell_provider_usage();
+        self.ask_provider_usage();
+    }
+
     fn ask_provider_usage(&mut self) {
+        if matches!(self.phase, Phase::Open)
+            && self.usage_provider.as_deref() == Some("openai")
+            && self.provider_usage.needs_address()
+            && !self.ours.values().any(|what| matches!(what, Ours::Address))
+        {
+            self.ask(
+                "config/read",
+                json!({ "cwd": self.directory, "excludeOrigins": true }),
+                Ours::Address,
+            );
+        }
         if !matches!(self.phase, Phase::Open)
             || !self
                 .usage_provider
@@ -1061,16 +1101,12 @@ impl Session {
     fn general(&mut self, method: &str, params: &Value) {
         match method {
             "account/updated" => {
-                self.ours
-                    .retain(|_, what| !matches!(what, Ours::ProviderUsage));
-                self.provider_usage.account(string(params, "authMode"));
-                self.set_usage_plan(params);
-                self.usage_ready = false;
-                self.usage_stale = false;
-                self.usage_read_at = None;
-                self.usage_due = None;
-                self.tell_provider_usage();
-                self.ask_provider_usage();
+                let mode = string(params, "authMode");
+                self.account_changed(mode, params);
+                // The other modes sign in to one of the known accounts.
+                if mode.is_some() && !self.provider_usage.has_account() {
+                    self.ask("account/read", json!({}), Ours::AccountAgain);
+                }
             }
             "account/rateLimits/updated"
                 if self.usage_ready
@@ -1078,11 +1114,16 @@ impl Session {
                     && self.provider_usage.has_limits()
                     && params["rateLimits"].is_object() =>
             {
+                let asked = self.ours.len();
                 self.ours
                     .retain(|_, what| !matches!(what, Ours::ProviderUsage));
                 self.provider_usage.update(&params["rateLimits"]);
                 self.usage_stale = false;
                 self.tell_provider_usage();
+                // The update has only a part of what the dropped answer had.
+                if self.ours.len() < asked {
+                    self.ask_provider_usage();
+                }
             }
             "skills/changed" => self.ask_skills(),
             "mcpServer/startupStatus/updated" => self.server_changed(params),
@@ -1542,4 +1583,44 @@ fn is_about_our_hooks(warning: &str) -> bool {
     warning.starts_with("clamping ")
         && warning.contains(" hook timeout ")
         && warning.contains("made-codex")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::channel;
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[test]
+    fn an_update_that_drops_a_full_read_asks_for_it_again() {
+        let (events, _told) = channel();
+        let (frames, _written) = channel();
+        let start = Start {
+            conversation: None,
+            folder: PathBuf::new(),
+            options: Vec::new(),
+        };
+        let outlet = Outlet::new(events, Arc::new(|_| {}));
+        let mut session = Session::new(start, outlet, Link::Shared(Some(frames)));
+        session.phase = Phase::Open;
+        session.usage_provider = Some("openai".to_owned());
+        session.provider_usage.account(Some("chatgpt"));
+        session.usage_ready = true;
+        let update = json!({ "rateLimits": { "primary": { "usedPercent": 50 } } });
+
+        session.general("account/rateLimits/updated", &update);
+        assert_eq!(session.usage_due, None, "nothing was dropped");
+
+        session.ask_provider_usage();
+        session.look_at_provider_usage();
+        let is_asked = |session: &Session| {
+            let mut asked = session.ours.values();
+            asked.any(|what| matches!(what, Ours::ProviderUsage))
+        };
+        assert!(is_asked(&session) && session.usage_due.is_none());
+        session.general("account/rateLimits/updated", &update);
+        assert!(!is_asked(&session));
+        assert!(session.usage_due > session.usage_read_at, "not at once");
+    }
 }
