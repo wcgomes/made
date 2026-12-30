@@ -45,7 +45,8 @@ filter = 'package(made-app) & (binary(idle_wake) | binary(idle_repaint))'
 retries = 2
 
 # These measure how soon something happens and were late beside many others, so
-# each takes four of the eight places that `ci.yml` gives.
+# each takes four of the eight places that `ci.yml` gives on macOS and Linux.
 [[profile.ci.overrides]]
+platform = 'cfg(unix)'
 filter = 'package(made-app) & (binary(idle_wake) | binary(idle_repaint) | binary(idle_hidden) | binary(claude_agents))'
 threads-required = 4
