@@ -229,6 +229,23 @@ fn a_whole_conversation_with_the_real_program() {
         .close(Duration::from_secs(5));
 }
 
+/// Needs an account with Go, and a model of it in `MADE_OPENCODE_MODEL`. It
+/// sends no message, so no session begins.
+#[test]
+#[ignore = "talks to the installed OpenCode and its account"]
+fn the_quota_of_go_is_told_before_the_first_message() {
+    let program = PathBuf::from(std::env::var_os("MADE_OPENCODE").expect("MADE_OPENCODE"));
+    let folder = tempfile::tempdir().unwrap();
+    let mut user = open(&program, &folder.path().canonicalize().unwrap(), None);
+    user.until_within("the quota", LONG, |user| {
+        user.conversation.provider_usage().is_some()
+    });
+    let usage = user.conversation.provider_usage().unwrap();
+    assert_eq!(usage.provider, "OpenCode Go");
+    assert_eq!(usage.windows.len(), 3);
+    leave(user);
+}
+
 #[test]
 #[ignore = "talks to the installed OpenCode and a model"]
 fn tasks_commands_and_skills_with_the_real_program() {

@@ -523,12 +523,16 @@ impl Worker {
         };
         // There are hundreds, each with more than the chat needs.
         for model in models.iter_mut().filter_map(Value::as_object_mut) {
+            let route = usage::route(model, "providerID");
             model.retain(|key, _| MODEL_PARTS.contains(&key.as_str()));
+            model.extend(route);
         }
         // Their settings may hold keys.
         let mut providers = self.list(&self.at_folder("/api/provider"))?;
         for provider in providers.iter_mut().filter_map(Value::as_object_mut) {
+            let route = usage::route(provider, "id");
             provider.retain(|key, _| ["id", "name", "canonical"].contains(&key.as_str()));
+            provider.extend(route);
         }
         Ok(Offer {
             models,

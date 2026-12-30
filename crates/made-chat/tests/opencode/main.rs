@@ -2832,3 +2832,46 @@ fn go_quota_uses_the_effective_model_and_disappears_on_provider_change() {
         user.conversation.provider_usage().is_none()
     });
 }
+
+/// The service tells these itself, also one that Made did not start.
+#[test]
+fn go_quota_of_an_account_needs_no_plugin() {
+    let server = Server::new();
+    let endpoint = "/api/experimental/usage/limits";
+    {
+        let mut state = server.state();
+        let mut go = model("go-model", &[]);
+        go["providerID"] = "opencode-go".into();
+        state.models.insert(0, go);
+        state.providers.push(json!({
+            "id": "opencode-go",
+            "name": "OpenCode Go",
+            "integrationID": "opencode",
+            "settings": {"baseURL": "https://opencode.ai/inference/go/openai/v1"},
+            "headers": {"x-opencode-org-id": "org_1"}
+        }));
+        let window = |percent: u8| json!({"percent": percent, "resetsAt": 1_798_621_259_000_u64});
+        let go = json!({"rolling": window(0), "weekly": window(8), "monthly": window(5)});
+        let answer = json!({"data": {"workspace": {"id": "org_1"}, "go": go, "budgets": []}});
+        state
+            .answers
+            .insert(format!("GET {endpoint}"), (200, answer));
+    }
+    let mut user = fresh(&server);
+    server.wait_for("GET", endpoint);
+    user.until("Go quota", |user| {
+        user.conversation.provider_usage().is_some()
+    });
+    let usage = user.conversation.provider_usage().unwrap();
+    let left = usage.windows.iter().map(|window| window.remaining_percent);
+    assert!(left.eq([Some(100.0), Some(92.0), Some(95.0)]));
+
+    let changed = user
+        .conversation
+        .set_option(OptionKind::Model, &"acme/small".into())
+        .unwrap();
+    user.act(changed);
+    user.until("old quota cleared", |user| {
+        user.conversation.provider_usage().is_none()
+    });
+}
