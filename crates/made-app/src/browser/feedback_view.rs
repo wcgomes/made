@@ -20,7 +20,11 @@ use crate::workbench::{CommentImage, Workbench};
 const DRAG_FROM: f32 = 4.0;
 /// `Done` and `Remove`.
 const COMMENT_ICONS: f32 = 50.0;
+/// Without a text; it grows with it.
 const COMMENT_SIZE: egui::Vec2 = egui::vec2(300.0, 62.0);
+/// Between the edge of the comment and its field, and around the field's text.
+const COMMENT_PAD: f32 = 7.0;
+const COMMENT_MARGIN: i8 = 2;
 /// In a panel narrower than this a page that waits says so over the page.
 const WAITS_BELOW: f32 = 560.0;
 const WAITS: &str = "The page waits for an answer: finish here first";
@@ -512,13 +516,27 @@ impl Workbench {
             return Rect::NOTHING;
         };
         let rect = on_screen(mark.rect, feedback.size, image).intersect(body);
-        let size = COMMENT_SIZE.min(body.size() - egui::Vec2::splat(16.0));
+        let most = body.size() - egui::Vec2::splat(16.0);
+        let least = COMMENT_SIZE.min(most);
+        let font = FontId::proportional(12.5);
+        let field_width = least.x - 2.0 * COMMENT_PAD - COMMENT_ICONS - 6.0;
+        let around = 2.0 * f32::from(COMMENT_MARGIN);
+        let text = ui.painter().layout(
+            mark.comment.clone(),
+            font.clone(),
+            theme::TEXT_PRIMARY,
+            field_width - around,
+        );
+        let height = text.size().y + around + 2.0 * COMMENT_PAD;
+        let size = egui::vec2(least.x, height.clamp(least.y, most.y));
+        // On the side where an empty one fits, so that it does not jump while
+        // it grows.
         let below = rect.bottom() + 8.0;
-        let above = rect.top() - 8.0 - BADGE - size.y;
-        let top = if below + size.y + 8.0 <= body.bottom() || above < body.top() + 8.0 {
+        let above = rect.top() - 8.0 - BADGE;
+        let top = if below + least.y + 8.0 <= body.bottom() || above - least.y < body.top() + 8.0 {
             below
         } else {
-            above
+            above - size.y
         };
         let room = body.shrink(8.0);
         let corner = egui::pos2(
@@ -540,7 +558,7 @@ impl Workbench {
         ui.painter().add(shadow.as_shape(card, radius));
         ui.painter().rect_filled(card, radius, theme::BG_CARD);
 
-        let inner = card.shrink(7.0);
+        let inner = card.shrink(COMMENT_PAD);
         let area = Rect::from_min_max(
             inner.min,
             egui::pos2(inner.right() - COMMENT_ICONS - 6.0, inner.bottom()),
@@ -548,6 +566,7 @@ impl Workbench {
         let mut inside = ui.new_child(UiBuilder::new().max_rect(area));
         inside.set_clip_rect(area.expand(2.0).intersect(inside.clip_rect()));
         let id = self.browser_id("comment-field");
+        // It scrolls only when the whole panel is too low for the text.
         let shown = egui::ScrollArea::vertical()
             .id_salt(id)
             .max_height(area.height())
@@ -556,14 +575,14 @@ impl Workbench {
                     egui::TextEdit::multiline(&mut mark.comment)
                         .id(id)
                         .frame(egui::Frame::NONE)
-                        .margin(egui::Margin::same(2))
+                        .margin(egui::Margin::same(COMMENT_MARGIN))
                         .hint_text("What is wrong here? (optional)")
                         .text_color(theme::TEXT_PRIMARY)
-                        .desired_width(area.width() - 4.0)
+                        .desired_width(field_width - around)
                         .desired_rows(2)
                         // Enter closes it.
                         .return_key(None)
-                        .font(FontId::proportional(12.5)),
+                        .font(font),
                 )
             });
         let field = shown.inner;

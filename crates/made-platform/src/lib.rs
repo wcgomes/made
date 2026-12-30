@@ -208,6 +208,8 @@ pub mod native_backdrop;
 #[cfg(feature = "desktop")]
 pub mod render_child;
 #[cfg(feature = "desktop")]
+pub mod system_theme;
+#[cfg(feature = "desktop")]
 pub mod trash;
 #[cfg(feature = "desktop")]
 pub mod update;

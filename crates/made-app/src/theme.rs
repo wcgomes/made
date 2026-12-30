@@ -1336,6 +1336,8 @@ pub enum IconGlyph {
     FullPane,
     /// A phone and a screen: the size of a page.
     PageSize,
+    /// A disc, half of it filled: a dark or light page.
+    Contrast,
     /// Simple app-drawn plus: open another workspace.
     Plus,
     /// Outlined panel with a right column: show/hide the explorer.
@@ -2534,6 +2536,18 @@ fn paint_icon_with(
             ]);
             let phone = egui::Rect::from_min_max(point(1.5, -1.5), point(7.0, 6.0));
             painter.rect_stroke(phone, CornerRadius::same(1), stroke, StrokeKind::Middle);
+        }
+        IconGlyph::Contrast => {
+            painter.circle_stroke(center, 6.0, stroke);
+            let half = (0..=12).map(|step| {
+                let angle = std::f32::consts::PI * (step as f32 / 12.0 - 0.5);
+                point(6.0 * angle.cos(), 6.0 * angle.sin())
+            });
+            painter.add(egui::Shape::convex_polygon(
+                half.collect(),
+                color,
+                Stroke::NONE,
+            ));
         }
         IconGlyph::Up => {
             line(vec![point(0.0, 5.5), point(0.0, -5.0)]);

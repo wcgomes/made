@@ -307,7 +307,7 @@ Page addresses, titles, content, typed text, cookies and images MUST NOT be writ
 
 While a page is shown, the panel MUST offer a feedback mode, by a button in its toolbar with the tooltip `Comment on this page`. Starting it MUST freeze the image in the panel at what the user sees, and MUST NOT stop, change or send input to the page itself: the agent can go on using it. The mode MUST take the place of the navigation and the address field, whose effects would not be seen, and of the page tabs, of which only the tab of the frozen page stays, as it was: it cannot be closed or left for another, and no tab can be opened. The mode MUST offer `Add to message`, as the primary action, and `Cancel`, as an icon with that name at the left; the panel's views and the control that closes the browser stay. A resized panel MUST scale the frozen image and MUST NOT resize the page. The mode cannot start while the page asks something or the download question waits; what the page asks or reports later MUST wait until the mode ends, and the panel MUST say meanwhile that the page waits for an answer. The frozen page counts as a page on screen for the lifetime of the browser (AB-03), and the mode MUST stay usable when the browser ended by itself or by the agent. F6 MUST move the keyboard to the terminal when it is visible, and otherwise to `Cancel`. In the mode, moving the pointer MUST outline the element under it, a click MUST mark that element, and a drag MUST mark the area it covers. Where no element is known, as inside a frame of another origin or when the page did not answer within a second or answered for another address or size, a click MUST mark a small area around the pointer, and dragging MUST work as before. Every mark MUST get the next number, shown on the page beside its outline and readable on light and dark pages, and MUST open a comment field at once. The comment is one text without line breaks, wrapped to the field; Enter closes the field. It MAY stay empty.
 
-The user MUST be able to reopen the comment of a mark, change it and remove the mark; the remaining marks are numbered again without gaps. Escape MUST close an open comment field and keep its text, and otherwise leave the mode. Leaving with marks MUST ask first, in the panel, whether to discard them. Marks belong to the tab and to the browser they were made on; another tab with the same conversation does not show them. Marks and comments MUST survive hiding the panel, a file opened over it, a change of the panel's size, and showing another conversation and coming back; they end when the user discards them, adds them to the message, quits the browser or closes the tab. They MUST stay in memory only until they are added.
+An open comment MUST grow with its text, without scrolling inside while the panel has room for it. The user MUST be able to reopen the comment of a mark, change it and remove the mark; the remaining marks are numbered again without gaps. Escape MUST close an open comment field and keep its text, and otherwise leave the mode. Leaving with marks MUST ask first, in the panel, whether to discard them. Marks belong to the tab and to the browser they were made on; another tab with the same conversation does not show them. Marks and comments MUST survive hiding the panel, a file opened over it, a change of the panel's size, and showing another conversation and coming back; they end when the user discards them, adds them to the message, quits the browser or closes the tab. They MUST stay in memory only until they are added.
 
 The controls of the mode, the marks and their comments MUST be reachable by keyboard, with a visible focus ring and an accessible name; placing a mark needs a pointer. The mode MUST be usable at 720×480.
 
@@ -561,3 +561,21 @@ A tab of an SSH server MUST offer the browser as a local tab does, running on th
 - Given the browser command is being sent
 - When the connection is lost
 - Then nothing incomplete is run, and the next use asks again
+
+### Requirement: Page theme (AB-17)
+
+A page MUST be shown with the look, dark or light, that `prefers-color-scheme` gives it on the user's own computer: a browser of this computer MUST start with it, and the page on screen MUST follow a change of the system at the latest when Made's window gets the focus again. This MUST NOT need a timer. Where the system does not tell its look, the browser's own stays.
+
+While a page is shown, the panel's toolbar MUST offer the page's theme, with the current choice in its tooltip and marked when it is not `Auto`. In the narrowest panel it MAY give way to the address field. Activating it MUST open a menu, reachable and usable by keyboard, that marks the current choice and offers `Auto` with the look of the system, `Light` and `Dark`. The page MUST change at once, without being loaded again. A choice MUST apply to every tab of the page that is shown and ends with its browser. While the user comments on the page its theme cannot be chosen.
+
+A look that the agent set in a tab MUST stay until the user chooses one or the look that applies changes. The browser does not report it: the toolbar cannot show it (accepted limit). In an SSH tab the look is that of the user's computer and is given to a page when it is shown.
+
+#### Scenario: The system is dark
+- Given a dark desktop
+- When a page that supports both looks is opened
+- Then it is dark
+
+#### Scenario: The other look
+- Given a page that follows the system
+- When the user chooses `Light`, shows another tab of the page, and the system changes
+- Then both tabs are light, and what was typed in the page is still there

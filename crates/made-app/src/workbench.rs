@@ -9331,6 +9331,7 @@ impl Workbench {
         self.show_browser_question(ctx);
         self.browser.window_hidden = ctx.input(|input| input.viewport().visible()) == Some(false);
         self.browser.set_density(ctx.pixels_per_point());
+        crate::browser::follow_system(ctx, &self.wake);
         self.sync_browser();
         self.finish_feedback(ctx);
         let now = Instant::now();
@@ -13308,6 +13309,9 @@ mod tests {
             input: Mutex::default(),
             in_use: false,
             sizing: Mutex::default(),
+            scheme: Mutex::default(),
+            system: None,
+            looks: Mutex::default(),
             question: None,
             libraries: None,
         }
@@ -14861,6 +14865,92 @@ mod tests {
     }
 
     #[test]
+    fn a_comment_grows_with_its_text() {
+        use crate::browser::BrowserLayout;
+        if crate::isolated_home::isolated("workbench::tests::a_comment_grows_with_its_text") {
+            return;
+        }
+        let mut panel = Commenting::new(BrowserLayout::Full);
+        let rect = |panel: &mut Commenting, part: &str| {
+            panel.idle();
+            let id = panel.bench.browser_id(part);
+            panel.ctx.read_response(id).expect(part).rect
+        };
+        panel.click_page(10.0, 10.0);
+        let empty = rect(&mut panel, "comment-card");
+        panel.write("short");
+        assert_eq!(rect(&mut panel, "comment-card"), empty);
+        panel.write(&" and more of what is wrong".repeat(14));
+        let card = rect(&mut panel, "comment-card");
+        let field = rect(&mut panel, "comment-field");
+        assert!(card.height() > 2.0 * empty.height(), "{card:?}");
+        assert!(card.contains_rect(field), "{field:?} in {card:?}");
+        // It grew where it was.
+        assert_eq!((card.left(), card.top()), (empty.left(), empty.top()));
+        panel.key(egui::Key::Enter);
+
+        // Above its mark it grows upwards, away from what it is about.
+        panel.click_page(10.0, 95.0);
+        panel.write(&"and even more of what is wrong ".repeat(100));
+        let card = rect(&mut panel, "comment-card");
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, panel.size);
+        assert!(window.contains_rect(card), "{card:?}");
+    }
+
+    #[test]
+    fn the_page_gets_the_theme_that_the_user_chooses() {
+        use crate::browser::BrowserLayout;
+        use made_platform::system_theme::SystemTheme::{Dark, Light};
+        if crate::isolated_home::isolated(
+            "workbench::tests::the_page_gets_the_theme_that_the_user_chooses",
+        ) {
+            return;
+        }
+        let mut panel = Commenting::new(BrowserLayout::Full);
+        panel.press_cancel();
+        let looks = |panel: &mut Commenting| {
+            panel.idle();
+            let pretend = panel.bench.browser().pretend.as_ref().unwrap();
+            let looks = std::mem::take(&mut *pretend.looks.lock().unwrap());
+            looks
+        };
+        assert_eq!(looks(&mut panel), []);
+        // Auto follows the system.
+        let system = |panel: &mut Commenting, look| {
+            panel.bench.browser_mut().pretend.as_mut().unwrap().system = Some(look);
+        };
+        system(&mut panel, Dark);
+        assert_eq!(looks(&mut panel), [Dark]);
+        assert_eq!(looks(&mut panel), []);
+
+        panel.press("scheme");
+        assert!(panel.focused("scheme-Auto"));
+        panel.press("scheme-Light");
+        assert_eq!(looks(&mut panel), [Light]);
+        assert!(panel.focused("scheme"));
+        system(&mut panel, Light);
+        system(&mut panel, Dark);
+        assert_eq!(looks(&mut panel), []);
+        // Another tab of the page gets it as well.
+        let pretend = panel.bench.browser_mut().pretend.as_mut().unwrap();
+        for tab in &mut pretend.page.tabs {
+            tab.active = !tab.active;
+        }
+        assert_eq!(looks(&mut panel), []);
+        panel.press("scheme");
+        assert!(panel.focused("scheme-Light"));
+        panel.press("scheme-Dark");
+        assert_eq!(looks(&mut panel), [Dark]);
+        panel.press("scheme");
+        panel.key(egui::Key::Escape);
+        assert!(panel.focused("scheme"));
+        panel.press("scheme");
+        panel.press("scheme-Auto");
+        // It has it already, but an agent may have changed it.
+        assert_eq!(looks(&mut panel), [Dark]);
+    }
+
+    #[test]
     fn the_page_gets_the_size_that_the_user_chooses() {
         use crate::browser::BrowserLayout;
         if crate::isolated_home::isolated(
@@ -15044,7 +15134,7 @@ mod tests {
         let small = egui::vec2(720.0, 480.0);
         let mut left: Vec<&str> = vec![
             "tab-1", "close-1", "tab-2", "close-2", "new-tab", "quit", "terminal", "split", "full",
-            "back", "forward", "reload", "address", "size", "external", "splitter",
+            "back", "forward", "reload", "address", "size", "scheme", "external", "splitter",
         ];
         let sizing = |workbench: &Workbench, size| {
             let browser = workbench.browser();

@@ -74,6 +74,7 @@ impl Watcher {
                 let now = self.launcher.process();
                 if now.is_some() && now != process {
                     *lock(&self.shared.sizing) = Sizing::default();
+                    *lock(&self.shared.scheme) = Scheme::default();
                     process = now;
                     imageless = 0;
                 }
@@ -157,6 +158,7 @@ impl Watcher {
             };
             lock(&self.shared.frame).1 = None;
             *lock(&self.shared.sizing) = Sizing::default();
+            *lock(&self.shared.scheme) = Scheme::default();
         }
         drop(page);
         self.wake.wake();

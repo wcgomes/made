@@ -36,6 +36,7 @@ mod feedback;
 mod feedback_view;
 mod pages;
 mod pool;
+mod scheme;
 mod server;
 mod session;
 mod size_view;
@@ -66,6 +67,10 @@ pub(crate) use view::{BUTTON_INSET, BUTTON_SIDE, DOT_RADIUS};
 #[cfg(test)]
 pub(crate) use viewport::VIEWPORT_SETTLE;
 use viewport::*;
+
+use made_platform::system_theme::SystemTheme;
+use scheme::Scheme;
+pub(crate) use scheme::{follow_system, SchemeChoice};
 
 /// Folder of the browsers' files, and of the CLI in a development build.
 const TOOLS_DIR: &str = "browser";
@@ -264,6 +269,8 @@ struct Shared {
     watching: AtomicUsize,
     /// Which size the page has.
     sizing: Mutex<Sizing>,
+    /// Whether the page is dark or light.
+    scheme: Mutex<Scheme>,
     /// When the agent's last command came.
     used: Mutex<Option<Instant>>,
     /// An agent's command waits until the browser may start.
@@ -381,6 +388,11 @@ pub(crate) struct Pretend {
     pub(crate) elements: Option<Elements>,
     pub(crate) in_use: bool,
     pub(crate) sizing: Mutex<Sizing>,
+    pub(crate) scheme: Mutex<Scheme>,
+    /// The look of the user's system.
+    pub(crate) system: Option<SystemTheme>,
+    /// The looks that the page was given.
+    pub(crate) looks: Mutex<Vec<SystemTheme>>,
     /// What the page was sent.
     pub(crate) input: Mutex<Vec<Value>>,
     pub(crate) question: Option<ServerQuestion>,
@@ -815,6 +827,56 @@ impl PaneBrowser {
 
     pub(crate) fn set_viewport(&self, width: u32, height: u32) {
         self.task(Task::Viewport(width, height));
+    }
+
+    /// The user's choice of a dark or light page, while there is a browser.
+    pub(crate) fn scheme(&self) -> Option<SchemeChoice> {
+        #[cfg(test)]
+        if let Some(pretend) = &self.pretend {
+            return Some(lock(&pretend.scheme).choice());
+        }
+        Some(lock(&self.browser()?.shared.scheme).choice())
+    }
+
+    pub(crate) fn choose_scheme(&self, choice: SchemeChoice) {
+        #[cfg(test)]
+        if let Some(pretend) = &self.pretend {
+            return lock(&pretend.scheme).choose(choice);
+        }
+        if let Some(browser) = self.browser() {
+            lock(&browser.shared.scheme).choose(choice);
+        }
+    }
+
+    /// The look of the user's system, as far as it is known.
+    pub(crate) fn system_scheme(&self) -> Option<SystemTheme> {
+        #[cfg(test)]
+        if let Some(pretend) = &self.pretend {
+            return pretend.system;
+        }
+        scheme::system()
+    }
+
+    /// Give the tab on screen the look that is wanted, unless it has it.
+    pub(crate) fn update_scheme(&self, page: &PageState) {
+        let Some(tab) = page.tabs.iter().find(|tab| tab.active) else {
+            return;
+        };
+        let system = self.system_scheme();
+        #[cfg(test)]
+        if let Some(pretend) = &self.pretend {
+            let look = lock(&pretend.scheme).update(&tab.id, SystemTheme::Light, system);
+            lock(&pretend.looks).extend(look);
+            return;
+        }
+        let Some(browser) = self.browser() else {
+            return;
+        };
+        let start = browser.launcher.scheme();
+        let look = lock(&browser.shared.scheme).update(&tab.id, start, system);
+        if let Some(look) = look {
+            browser.task(Task::Scheme(look));
+        }
     }
 
     /// Send a pointer or keyboard event to the page.
@@ -1530,6 +1592,75 @@ mod tests {
         pane.set_watching(true);
         shows(&mut pane, [255, 0, 0]);
         as_wide(&pane, 390.0);
+        drop(browser);
+        pool.end_all();
+    }
+
+    /// The page starts with the look of the system, the user changes it in every
+    /// tab without a new Chrome, and an agent's look stays.
+    #[test]
+    #[ignore = "needs the staged agent-browser and an installed Chrome"]
+    fn live_page_theme() {
+        follow_system(&egui::Context::default(), &AppWake::new());
+        let system = until("the system's look", scheme::system);
+        let temp = short_temp();
+        std::fs::create_dir(temp.path().join("notes")).unwrap();
+        std::fs::write(temp.path().join("notes/choice"), "installed").unwrap();
+        let pool = live_pool(temp.path(), temp.path());
+        let mut pane = pane(&pool);
+        pane.show(talk("theme"));
+        let (_, tab) = *pane.joined.as_ref().unwrap();
+        let browser = pool.obtain(tab).unwrap();
+        assert!(browser.start().wait_ready(&|| true));
+        command(&browser, &["open", "data:text/html,<p>x"]);
+        let look = || {
+            let dark = "matchMedia('(prefers-color-scheme: dark)').matches";
+            match command(&browser, &["eval", dark]).as_str() {
+                "true" => SystemTheme::Dark,
+                "false" => SystemTheme::Light,
+                other => panic!("{other}"),
+            }
+        };
+        assert_eq!(look(), system);
+        until("presence", || pane.page().running.then_some(()));
+        pane.show(talk("theme"));
+        pane.set_watching(true);
+        // As the panel does in each frame.
+        let shows = |wanted: SystemTheme| {
+            until("the look", || {
+                pane.update_scheme(&pane.page());
+                (look() == wanted).then_some(())
+            });
+        };
+        until("the tabs", || (!pane.page().tabs.is_empty()).then_some(()));
+        let process = browser.launcher.process();
+        let other = match system {
+            SystemTheme::Dark => SystemTheme::Light,
+            SystemTheme::Light => SystemTheme::Dark,
+        };
+        // An agent's look stays.
+        command(&browser, &["set", "media", scheme::word(other)]);
+        for _ in 0..5 {
+            pane.update_scheme(&pane.page());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(look(), other);
+        pane.choose_scheme(SchemeChoice::System);
+        shows(system);
+
+        command(&browser, &["eval", "window.kept = 1"]);
+        pane.choose_scheme(SchemeChoice::Fixed(other));
+        shows(other);
+        assert_eq!(command(&browser, &["eval", "window.kept"]), "1");
+        // One that the page opens does not get it from Chrome.
+        command(&browser, &["eval", "window.open('about:blank'); 1"]);
+        until("the new tab", || {
+            let tabs = pane.page().tabs;
+            (tabs.len() == 2 && tabs[1].active).then_some(())
+        });
+        shows(other);
+        assert_eq!(browser.launcher.process(), process);
+        pane.set_watching(false);
         drop(browser);
         pool.end_all();
     }

@@ -1,9 +1,11 @@
-//! The page's size in the panel's toolbar, and the menu that changes it.
+//! The page's size and look in the panel's toolbar, and the menus that change
+//! them.
 
 use eframe::egui::{self, Align, CornerRadius, FontId, Key, Rect, Sense, Ui, UiBuilder};
+use made_platform::system_theme::SystemTheme;
 
 use super::viewport::{PageSize, SizeChoice};
-use super::PageState;
+use super::{PageState, SchemeChoice};
 use crate::theme::{self, IconGlyph};
 use crate::tooltip;
 use crate::workbench::Workbench;
@@ -33,7 +35,7 @@ const KNOWN: &[(&str, &[(&str, PageSize)])] = &[
 const SIDE: std::ops::RangeInclusive<u32> = 240..=3840;
 /// The narrowest toolbar that shows the size in words, and what more it needs
 /// while it also tells that the agent uses the browser.
-const WORDS_ROOM: f32 = 400.0;
+const WORDS_ROOM: f32 = 428.0;
 const WORDS_ROOM_IN_USE: f32 = 120.0;
 const MENU_WIDTH: f32 = 212.0;
 const ROW: f32 = 24.0;
@@ -166,6 +168,75 @@ fn agents_notice(ui: &mut Ui) {
 }
 
 impl Workbench {
+    /// Whether the page is dark or light, which opens the menu.
+    pub(super) fn page_scheme_button(&mut self, ui: &mut Ui, page: &PageState) {
+        let Some(choice) = self.browser().scheme().filter(|_| page.running) else {
+            return;
+        };
+        let system = match self.browser().system_scheme() {
+            Some(SystemTheme::Dark) => "system: dark",
+            Some(SystemTheme::Light) => "system: light",
+            None => "as the system",
+        };
+        let choices = [
+            ("Auto", system, SchemeChoice::System),
+            ("Light", "", SchemeChoice::Fixed(SystemTheme::Light)),
+            ("Dark", "", SchemeChoice::Fixed(SystemTheme::Dark)),
+        ];
+        let now = match choice {
+            SchemeChoice::System => format!("Page theme: Auto ({system})"),
+            SchemeChoice::Fixed(SystemTheme::Light) => "Page theme: Light".to_owned(),
+            SchemeChoice::Fixed(SystemTheme::Dark) => "Page theme: Dark".to_owned(),
+        };
+        let id = self.browser_id("scheme");
+        let menu = self.browser_id("scheme-menu");
+        let was_open = egui::Popup::is_id_open(ui.ctx(), menu);
+        ui.add_space(4.0);
+        let fixed = choice != SchemeChoice::System;
+        let button = theme::icon_action(
+            ui,
+            id,
+            IconGlyph::Contrast,
+            &now,
+            fixed || was_open,
+            24.0,
+            theme::BG_HEADER,
+        )
+        .response;
+        let mut chosen = None;
+        egui::Popup::menu(&button)
+            .id(menu)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .align(egui::RectAlign::BOTTOM_END)
+            .frame(theme::floating_frame().inner_margin(egui::Margin::same(4)))
+            .show(|ui| {
+                ui.set_width(MENU_WIDTH);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (name, about, listed) in choices {
+                    let id = self.browser_id(&format!("scheme-{name}"));
+                    let item = row(ui, id, (name, about), (choice == listed, true));
+                    if choice == listed && !was_open {
+                        item.request_focus();
+                    }
+                    if item.clicked() {
+                        chosen = Some(listed);
+                        ui.close();
+                    }
+                }
+            });
+        if let Some(chosen) = chosen {
+            self.browser().choose_scheme(chosen);
+            ui.ctx().request_repaint();
+        }
+        // Back to where it was opened, unless a click went elsewhere.
+        if was_open
+            && !egui::Popup::is_id_open(ui.ctx(), menu)
+            && (chosen.is_some() || ui.input(|input| input.key_pressed(Key::Escape)))
+        {
+            button.request_focus();
+        }
+    }
+
     /// The size of the page, which opens the menu.
     pub(super) fn page_size_button(
         &mut self,

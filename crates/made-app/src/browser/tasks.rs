@@ -17,6 +17,7 @@ pub(super) enum Task {
     Forward,
     Reload,
     Viewport(u32, u32),
+    Scheme(SystemTheme),
     CopySelection,
     /// Copy, then delete what was copied.
     CutSelection,
@@ -55,6 +56,7 @@ impl Task {
                     density.to_string(),
                 ]
             }
+            Self::Scheme(scheme) => &["set", "media", scheme::word(*scheme)],
             Self::Elements(_) => &["eval", feedback::ELEMENTS_SCRIPT, "--json"],
             Self::NewTab => &["tab", "new"],
             Self::Locate | Self::CheckStart => &["get", "url"],
