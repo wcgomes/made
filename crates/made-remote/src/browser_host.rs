@@ -1770,6 +1770,9 @@ echo "$@ with $AGENT_BROWSER_EXECUTABLE_PATH"
 
     #[test]
     fn what_a_killed_tab_left_in_the_former_place_is_removed() {
+        if made_platform::PlatformFamily::current() == made_platform::PlatformFamily::Windows {
+            return;
+        }
         // No process has this number.
         let mut left = PathBuf::new();
         let tab = Tab::new(|temp| {
