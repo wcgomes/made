@@ -78,6 +78,7 @@ impl Watcher {
                 if now.is_some() && now != process {
                     *lock(&self.shared.sizing) = Sizing::default();
                     *lock(&self.shared.scheme) = Scheme::default();
+                    *lock(&self.shared.name) = Name::default();
                     process = now;
                     imageless = 0;
                 }
@@ -162,6 +163,7 @@ impl Watcher {
             lock(&self.shared.frame).1 = None;
             *lock(&self.shared.sizing) = Sizing::default();
             *lock(&self.shared.scheme) = Scheme::default();
+            *lock(&self.shared.name) = Name::default();
         }
         drop(page);
         self.wake.wake();
@@ -311,6 +313,8 @@ impl Watcher {
                     });
                 }
                 self.set_url(message["url"].as_str()?, true);
+                lock(&self.shared.scheme).tabs().arrive();
+                lock(&self.shared.name).tabs().arrive();
                 let _ = self.signals.send(Signal::PageChanged);
                 None
             }

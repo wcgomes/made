@@ -13545,6 +13545,7 @@ mod tests {
             in_use: false,
             sizing: Mutex::default(),
             scheme: Mutex::default(),
+            name: Mutex::default(),
             system: None,
             looks: Mutex::default(),
             question: None,
@@ -15600,6 +15601,36 @@ mod tests {
     }
 
     #[test]
+    fn the_browser_shows_whether_sites_are_told_its_ordinary_name() {
+        use crate::browser::BrowserLayout;
+        if crate::isolated_home::isolated(
+            "workbench::tests::the_browser_shows_whether_sites_are_told_its_ordinary_name",
+        ) {
+            return;
+        }
+        let mut panel = Commenting::new(BrowserLayout::Full);
+        panel.press_cancel();
+        for (ordinary, says) in [
+            (false, "A site blocks this browser?"),
+            (true, "Sites are told this is an ordinary Chrome"),
+            (false, "A site blocks this browser?"),
+        ] {
+            assert_eq!(panel.bench.browser().has_ordinary_name(), Some(ordinary));
+            let at = panel.bench.browser_id("name");
+            let at = panel.ctx.read_response(at).unwrap().rect.center();
+            // A click hides the tooltip until the pointer comes back.
+            panel.frame(vec![egui::Event::PointerMoved(egui::pos2(2.0, 300.0))]);
+            panel.idle();
+            panel.frame(vec![egui::Event::PointerMoved(at)]);
+            for _ in 0..60 {
+                panel.frame(Vec::new());
+            }
+            assert!(text_rect(&panel.idle(), says).is_some(), "{says}");
+            panel.press("name");
+        }
+    }
+
+    #[test]
     fn the_page_gets_the_theme_that_the_user_chooses() {
         use crate::browser::BrowserLayout;
         use made_platform::system_theme::SystemTheme::{Dark, Light};
@@ -15845,7 +15876,7 @@ mod tests {
         let small = egui::vec2(720.0, 480.0);
         let mut left: Vec<&str> = vec![
             "tab-1", "close-1", "tab-2", "close-2", "new-tab", "quit", "terminal", "share", "back",
-            "forward", "reload", "address", "size", "scheme", "external", "splitter",
+            "forward", "reload", "address", "size", "scheme", "name", "external", "splitter",
         ];
         let sizing = |workbench: &Workbench, size| {
             let browser = workbench.browser();

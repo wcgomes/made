@@ -27,25 +27,11 @@ pub(super) const fn word(scheme: SystemTheme) -> &'static str {
     }
 }
 
-/// How long to wait before a look that could not be given is given again. Each
-/// failure doubles it: nothing may be left that changes the answer.
-const RETRY: Duration = Duration::from_secs(2);
-
-/// Decides which tab must be told what. A tab that has what Made wants is left
-/// alone: an agent may have set another look in it, which nothing reports.
+/// The choice, and what the tabs know of it.
 #[derive(Debug, Default)]
 pub(crate) struct Scheme {
     choice: SchemeChoice,
-    /// What the tabs took from Made.
-    given: HashMap<String, SystemTheme>,
-    /// Some tab was told something. Before, all have what the browser started
-    /// with; later that is not known of a tab, as one that the browser command
-    /// opens has the last look given to any.
-    told: bool,
-    /// What a tab is being told.
-    asked: Option<(String, SystemTheme)>,
-    /// When the last one failed, and how many did since one was given.
-    failed: Option<(Instant, u32)>,
+    tabs: ToldTabs<SystemTheme>,
 }
 
 impl Scheme {
@@ -55,11 +41,8 @@ impl Scheme {
 
     /// The user chose. It holds over what an agent set, in every tab.
     pub(crate) fn choose(&mut self, choice: SchemeChoice) {
-        *self = Self {
-            choice,
-            told: true,
-            ..Self::default()
-        };
+        self.choice = choice;
+        self.tabs.forget();
     }
 
     /// What to tell the page of `tab`, on screen now, of a browser that started
@@ -76,34 +59,19 @@ impl Scheme {
             SchemeChoice::Fixed(scheme) => scheme,
             SchemeChoice::System => system.unwrap_or(start),
         };
-        let has = match self.given.get(tab) {
-            None if !self.told => Some(start),
-            given => given.copied(),
-        };
-        if has == Some(wanted) || self.asked.is_some() {
-            return Ok(None);
-        }
-        if let Some((at, times)) = self.failed {
-            let wait = RETRY * (1 << (times - 1).min(16));
-            let since = now.saturating_duration_since(at);
-            if let Some(wait) = wait.checked_sub(since).filter(|wait| !wait.is_zero()) {
-                return Err(wait);
-            }
-        }
-        self.told = true;
-        self.asked = Some((tab.to_owned(), wanted));
-        Ok(Some(wanted))
+        self.tabs.update(tab, start, wanted, now)
+    }
+
+    pub(super) fn tabs(&mut self) -> &mut ToldTabs<SystemTheme> {
+        &mut self.tabs
     }
 
     #[cfg(test)]
     pub(super) fn has_failed(&self) -> bool {
-        self.failed.is_some()
+        self.tabs.has_failed()
     }
 
-    /// The page was told `look`, or could not be: a question of the page or a
-    /// lost connection stands in the way. `shown` is the tab on screen now: the
-    /// look went to that one when the tab changed meanwhile, and the one that
-    /// was meant is told when it shows again.
+    /// The page was told `look`, or could not be, while `shown` was on screen.
     pub(super) fn settle(
         &mut self,
         look: SystemTheme,
@@ -111,15 +79,7 @@ impl Scheme {
         shown: Option<&str>,
         now: Instant,
     ) {
-        // Another browser or choice may have taken its place.
-        let Some((tab, look)) = self.asked.take_if(|(_, asked)| *asked == look) else {
-            return;
-        };
-        let times = self.failed.map_or(1, |(_, times)| times.saturating_add(1));
-        self.failed = (!done).then_some((now, times));
-        if done && shown == Some(tab.as_str()) {
-            self.given.insert(tab, look);
-        }
+        self.tabs.settle(look, done, shown, now);
     }
 }
 
@@ -161,6 +121,7 @@ pub(crate) fn follow_system(ctx: &egui::Context, wake: &AppWake) {
 
 #[cfg(test)]
 mod tests {
+    use super::told_tabs::RETRY;
     use super::*;
     use SystemTheme::{Dark, Light};
 
@@ -224,6 +185,23 @@ mod tests {
         assert_eq!(scheme.update("t1", Dark, None, later), Ok(Some(Dark)));
         scheme.settle(Dark, true, Some("t1"), later);
         assert_eq!(scheme.update("t1", Dark, None, later), Ok(None));
+    }
+
+    #[test]
+    fn a_page_that_hangs_is_left_alone_until_another_comes() {
+        let now = Instant::now();
+        let mut scheme = Scheme::default();
+        scheme.choose(SchemeChoice::Fixed(Light));
+        assert_eq!(scheme.update("t1", Dark, None, now), Ok(Some(Light)));
+        scheme.tabs().hang();
+        scheme.settle(Light, false, Some("t1"), now);
+        let later = now + RETRY * 9;
+        assert_eq!(scheme.update("t1", Dark, None, later), Ok(None));
+        assert_eq!(scheme.update("t2", Dark, None, later), Ok(Some(Light)));
+        scheme.settle(Light, true, Some("t2"), later);
+        assert_eq!(scheme.update("t1", Dark, None, later), Ok(None));
+        scheme.tabs().arrive();
+        assert_eq!(scheme.update("t1", Dark, None, later), Ok(Some(Light)));
     }
 
     #[test]

@@ -42,6 +42,8 @@ const IN_USE_LABEL: &str = "In use by the agent";
 const EXTERNAL_ROOM: f32 = 288.0;
 /// The narrowest toolbar that offers the page's theme.
 const SCHEME_ROOM: f32 = 260.0;
+/// The narrowest toolbar that offers the browser's ordinary name.
+const NAME_ROOM: f32 = 316.0;
 /// The narrowest toolbar with these words.
 const IN_USE_LABEL_ROOM: f32 = 438.0;
 const ADDRESS_HEIGHT: f32 = 26.0;
@@ -522,6 +524,9 @@ impl Workbench {
         if content.width() >= SCHEME_ROOM {
             self.page_scheme_button(&mut right, page);
         }
+        if content.width() >= NAME_ROOM {
+            self.browser_name_button(&mut right, page);
+        }
         self.page_size_button(&mut right, page, content.width(), in_use);
         let shown = ui
             .ctx()
@@ -720,7 +725,8 @@ impl Workbench {
                 Some(Err(wait)) => ui.ctx().request_repaint_after(wait),
                 Some(Ok(None)) | None => {}
             }
-            if let Some(wait) = browser.update_scheme(page) {
+            let waits = [browser.update_scheme(page), browser.update_name(page)];
+            for wait in waits.into_iter().flatten() {
                 ui.ctx().request_repaint_after(wait);
             }
         }

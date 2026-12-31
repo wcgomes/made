@@ -209,14 +209,13 @@ pub(super) fn tab_title(title: &str, url: &str) -> String {
     address.trim_end_matches('/').to_owned()
 }
 
-/// Ask Chrome for its pages.
-pub(super) fn listed_pages(line: Line) -> std::io::Result<Vec<ListedPage>> {
+/// What Chrome's own port answers to `path`.
+pub(super) fn chrome_answer(line: Line, path: &str) -> std::io::Result<Vec<u8>> {
     const LIMIT: usize = 4 * 1024 * 1024;
     line.set_read_timeout(Some(Duration::from_secs(1)))?;
     let mut chrome = BufReader::new(line);
-    chrome
-        .get_mut()
-        .write_all(b"GET /json/list HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?;
+    let ask = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    chrome.get_mut().write_all(ask.as_bytes())?;
     // Chrome keeps the connection open: only the length tells the end.
     let mut length = 0;
     loop {
@@ -232,7 +231,12 @@ pub(super) fn listed_pages(line: Line) -> std::io::Result<Vec<ListedPage>> {
     }
     let mut body = vec![0; length.min(LIMIT)];
     chrome.read_exact(&mut body)?;
-    let pages: Vec<Value> = serde_json::from_slice(&body)?;
+    Ok(body)
+}
+
+/// Ask Chrome for its pages.
+pub(super) fn listed_pages(line: Line) -> std::io::Result<Vec<ListedPage>> {
+    let pages: Vec<Value> = serde_json::from_slice(&chrome_answer(line, "/json/list")?)?;
     let text = |page: &Value, key: &str| page[key].as_str().map(str::to_owned);
     Ok(pages
         .iter()

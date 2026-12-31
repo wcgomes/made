@@ -172,6 +172,32 @@ fn agents_notice(ui: &mut Ui) {
 }
 
 impl Workbench {
+    /// Whether sites are told that this is an ordinary Chrome.
+    pub(super) fn browser_name_button(&mut self, ui: &mut Ui, page: &PageState) {
+        let Some(ordinary) = self.browser().has_ordinary_name().filter(|_| page.running) else {
+            return;
+        };
+        let about = if ordinary {
+            "Sites are told this is an ordinary Chrome. Click to go back (reloads the page)"
+        } else {
+            "A site blocks this browser? Tell it this is an ordinary Chrome (reloads the page)"
+        };
+        let id = self.browser_id("name");
+        let button = theme::icon_action(
+            ui,
+            id,
+            IconGlyph::Person,
+            about,
+            ordinary,
+            24.0,
+            theme::BG_HEADER,
+        );
+        if button.activated {
+            self.browser().choose_name(!ordinary, page);
+            ui.ctx().request_repaint();
+        }
+    }
+
     /// Whether the page is dark or light, which opens the menu.
     pub(super) fn page_scheme_button(&mut self, ui: &mut Ui, page: &PageState) {
         let Some(choice) = self.browser().scheme().filter(|_| page.running) else {

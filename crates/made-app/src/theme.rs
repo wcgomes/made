@@ -1342,6 +1342,8 @@ pub enum IconGlyph {
     PageSize,
     /// A disc, half of it filled: a dark or light page.
     Contrast,
+    /// Head and shoulders: the browser as one that a person uses.
+    Person,
     /// Simple app-drawn plus: open another workspace.
     Plus,
     /// Outlined panel with a right column: show/hide the explorer.
@@ -2594,6 +2596,14 @@ fn paint_icon_with(
                 color,
                 Stroke::NONE,
             ));
+        }
+        IconGlyph::Person => {
+            painter.circle_stroke(point(0.0, -3.0), 2.8, stroke);
+            let shoulders = (0..=12).map(|step| {
+                let angle = std::f32::consts::PI * (1.0 + step as f32 / 12.0);
+                point(5.5 * angle.cos(), 6.0 + 4.5 * angle.sin())
+            });
+            line(shoulders.collect());
         }
         IconGlyph::Up => {
             line(vec![point(0.0, 5.5), point(0.0, -5.0)]);

@@ -596,3 +596,14 @@ A look that the agent set in a tab MUST stay until the user chooses one or the l
 - Given a page that follows the system
 - When the user chooses `Light`, shows another tab of the page, and the system changes
 - Then both tabs are light, and what was typed in the page is still there
+
+### Requirement: Browser that a site refuses (AB-18)
+
+The browser tells sites the name that Chrome gives itself without a window, for which some sites refuse it. While a page is shown, the panel's toolbar MUST offer to tell sites the name that the same Chrome has with a window, and back, marked while it does. In a narrow panel it MAY give way to the address field. Every browser MUST start with Chrome's own name, and the choice ends with its browser.
+
+The choice MUST load the page on screen again, MUST NOT start the browser again or end its sign-ins, and MUST apply to every tab from the next page that it loads once it was shown; the first page of a tab that a page opens itself, and what workers and embedded pages of other sites request, still have the browser's own name (accepted limits). It takes the place of request headers that the agent set in a tab, and partly that of the name of a device that the agent sets there. When it cannot be made, the panel MUST say so and show the choice as it was, and a page that does not answer MUST NOT be lost by it. Only the name in requests changes: Made MUST NOT hide other signs of an automated browser, `navigator.userAgent` included, nor answer a site's check for one, so a site MAY still refuse it.
+
+#### Scenario: Site that refuses a Chrome without a window
+- Given a signed-in page in one tab and a site that refuses browsers called `HeadlessChrome` in another
+- When the user chooses the ordinary name there
+- Then the site opens, and the other tab is still signed in and was not loaded again
