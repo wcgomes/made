@@ -16,6 +16,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Files and lines for a backtrace, no more: less to build and to cache.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
   TARGET: x86_64-unknown-linux-gnu
 
 jobs:

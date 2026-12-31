@@ -21,7 +21,9 @@ impl Beside {
 
     /// Writes `text` and ends.
     fn ends(mut self, text: &str, code: i32) {
-        writeln!(self.says, "{}\n!exit {code}", text.trim_end()).unwrap();
+        let said = writeln!(self.says, "{}\n!exit {code}", text.trim_end());
+        // One that says more than 256 KiB is ended while it still reads this.
+        assert!(said.is_ok() || text.len() > 256 * 1024, "{said:?}");
         // Hanging up before it has read all of this could take the rest away
         // from it.
         self.wait_for_end();

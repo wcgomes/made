@@ -20,7 +20,8 @@ macOS machines are scarce: GitHub cancels a job that gets none within about 15 m
 
 - A step there runs even if an earlier one failed, so one run shows every failure.
 - `main` runs no tests: a PR is tested on the result of its merge. If `main` moved after the PR's last run, start the five workflows of a PR by hand (**Run workflow**) before a release: `ci.yml`, `ci-macos.yml`, `ci-windows.yml`, `ci-linux.yml` and `ci-ssh-remote.yml`.
-- One cache per system, written only by `main`: a cache saved by a PR serves no other PR, and the repository has 10 GB for all. The environment variables `RUST*` and `CARGO*` are part of its key, so they are the same in every workflow. The companion jobs have no cache: they took as long with one.
+- One cache per system, written only by `main`: a cache saved by a PR serves no other PR, and the repository has 10 GB for all. The environment variables `RUST*` and `CARGO*` are part of its key, so they are the same in every workflow that uses the cache. The companion jobs have no cache: they took as long with one.
+- On macOS and Linux the suite runs eight tests at a time on three or four processors, because most tests wait more than they compute. Windows runs four: with eight, a different test failed in each of three runs (2026-12-30). The libraries are built optimized in debug builds too (`Cargo.toml`): the tests that draw spent most of their processor time in the layout code of egui. See [how the tests that measure time are kept apart](../testing/ci-platform-quirks.md#timing-and-budgets).
 
 CI jobs deliberately record “manual validation required” instead of claiming native behavior they cannot exercise.
 

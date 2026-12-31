@@ -19,6 +19,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Files and lines for a backtrace, no more: less to build and to cache.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
   # Part of the build on macOS, and so of the cache; the other systems ignore it.
   MACOSX_DEPLOYMENT_TARGET: "12.0"
 
@@ -126,14 +128,17 @@ jobs:
             target: aarch64-apple-darwin
             artifact: made-macos-arm64
             exe: ""
+            tests: 8
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             artifact: made-linux-x64
             exe: ""
+            tests: 8
           - os: windows-2025
             target: x86_64-pc-windows-msvc
             artifact: made-windows-x64
             exe: ".exe"
+            tests: 4
     steps:
       - name: Check out the repository
         uses: actions/checkout@v7
@@ -173,14 +178,18 @@ jobs:
       # nextest runs every test in its own process (and process group on
       # Unix), with the binaries in parallel; the `ci` profile in
       # .config/nextest.toml kills a test that hangs after 15 minutes, so a
-      # hang fails the test with its log instead of the job.
+      # hang fails the test with its log instead of the job. On macOS
+      # and Linux more tests run at a time than there are processors (3 or 4):
+      # most of them wait for most of their time, for a process, a file or a
+      # timer. Windows starts processes too slowly for that: with eight, another
+      # test failed in every run.
       - name: Test the workspace
         timeout-minutes: 45
         shell: bash
         run: |
           set -euo pipefail
           cargo nextest run --workspace --locked --no-fail-fast \
-            --profile ci --target "${{ matrix.target }}"
+            --profile ci --test-threads ${{ matrix.tests }} --target "${{ matrix.target }}"
 
       # nextest does not run doctests.
       - name: Test the documentation examples

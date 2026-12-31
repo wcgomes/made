@@ -1823,6 +1823,8 @@ fn delete_asks_with_the_trash_wording_the_count_and_the_unsaved_edits_warning() 
             .dialog()
             .is_some_and(|dialog| dialog.items().is_some())
     });
+    // The Trash answers on its own, before or after the count.
+    tree.wait_for_stage(DeleteStage::Trash);
     let output = tree.settle();
 
     let dialog = tree.pane.file_ops().dialog().expect("the confirmation");

@@ -64,6 +64,8 @@ Distilled from the 2026-10-27/28 cross-platform CI stabilization. These are non-
 
 - egui creates tooltip areas one pass after hover; loaded runners need retries until the exact text appears. Retry readiness, never relax the assertion.
 - The 10k-row selection guard (median of three p95 batches) is 16 ms on Windows debug runners and 5 ms on Linux and macOS arm64; the no-rebuild assertion guards every platform. The product contract remains frame p95 below 16.667 ms. Treat the test guard as runner headroom, not the product budget.
+- CI runs more tests at a time than there are processors on macOS and Linux. When a test that asserts how soon something happens is late only there, add its binary to the `threads-required` list of [`nextest.toml`](../../.config/nextest.toml), so that fewer tests run beside it; do not raise its limit instead.
+- A test that finds a control and then presses it must first wait for what a thread still fills in: the name of the computer widens its button and moves the next ones (`Headless::render` in `ui_model.rs`).
 - Sources: [`ui_model.rs`](../../crates/made-app/tests/ui_model.rs) `hover_until_text`, [`explorer_view.rs`](../../crates/made-app/src/explorer_view.rs), [Performance](../performance.md).
 
 ## Terminal view selection tests
@@ -76,6 +78,7 @@ Distilled from the 2026-10-27/28 cross-platform CI stabilization. These are non-
 ## Windows watched-root deletion
 
 - Recursive deletion can fail with a sharing violation while a watcher handle is open even though `notify` uses `FILE_SHARE_DELETE`. The unavailable-root test renames the root on Windows and deletes recursively on Unix; this simulates loss of the watched path without weakening product cleanup.
+- `notify` before 8.2.2 could hang the program: a stopped watch read again through its closed handle, whose number Windows had given to another open folder, and both threads waited for ever. A hung child with two threads in `Wait Executive` and no process below it looks like this; `cdb` on the runner (`Windows Kits\10\Debuggers\x64`) shows the stacks.
 - Test: [`workspace_tabs.rs`](../../crates/made-app/tests/workspace_tabs.rs).
 
 ## Windows CRLF checkouts
