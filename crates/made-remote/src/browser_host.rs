@@ -15,7 +15,7 @@ use crate::{
 use made_platform::{
     browser_chrome::{self, Chrome, Step},
     browser_endpoint::{Answer, Claim, Endpoint, Incoming, Reply, Request, Tool},
-    browser_folder::Folder,
+    browser_folder::{run_folder, Folder},
     AppPaths, Environment,
 };
 use sha2::{Digest, Sha256};
@@ -71,6 +71,9 @@ pub struct Places {
     pub data: PathBuf,
     /// One folder per browser goes here.
     pub run: PathBuf,
+    /// Where they went before [`run_folder`] could choose another place. A Made
+    /// that was killed may have left some there.
+    pub former_run: PathBuf,
     /// Looks for a Chrome that the user installed.
     pub chrome: fn() -> Option<PathBuf>,
     /// The user's home folder, where a download goes.
@@ -81,7 +84,8 @@ impl Places {
     pub fn new(paths: &AppPaths) -> Self {
         Self {
             data: paths.data_dir.clone(),
-            run: paths.temp_dir.join("browser"),
+            run: run_folder(&paths.temp_dir),
+            former_run: paths.temp_dir.join("browser"),
             chrome: made_platform::installed_chrome,
             home: std::env::home_dir().unwrap_or_else(|| paths.data_dir.clone()),
         }
@@ -289,10 +293,12 @@ impl BrowserHost {
             environment: Environment::current(),
         });
         let (run, left) = (inner.places.run.clone(), cli);
+        let former_run = inner.places.former_run.clone();
         let store = inner.places.store();
         let old = inner.places.download(&left);
         spawn("made-browser-cleanup", move || {
             Folder::discard_left(&run, &left);
+            Folder::discard_left(&former_run, &left);
             discard_parts(&store);
             old.remove_old();
         });
@@ -1221,6 +1227,7 @@ echo "$@ with $AGENT_BROWSER_EXECUTABLE_PATH"
         Places {
             data: temp.path().join("data"),
             run: temp.path().join("run"),
+            former_run: temp.path().join("former"),
             chrome,
             home: temp.path().join("home"),
         }
@@ -1759,5 +1766,23 @@ echo "$@ with $AGENT_BROWSER_EXECUTABLE_PATH"
             ..Tab::request("c")
         };
         assert_eq!(inner.claim(&stranger), Claim::None);
+    }
+
+    #[test]
+    fn what_a_killed_tab_left_in_the_former_place_is_removed() {
+        // No process has this number.
+        let mut left = PathBuf::new();
+        let tab = Tab::new(|temp| {
+            let places = places(temp);
+            left = places.former_run.join("7fffffff-0-1");
+            fs::create_dir_all(left.join("profile")).unwrap();
+            places
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while left.exists() {
+            assert!(Instant::now() < deadline, "still there");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(tab);
     }
 }

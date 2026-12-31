@@ -73,6 +73,7 @@ pub(crate) fn pool(temp: &Path, desktops: Desktops, wake: &AppWake) -> Arc<Pool>
     let places = crate::browser::Places {
         tools: None,
         run: temp.join("run"),
+        former_run: temp.join("former"),
         notes: temp.join("notes"),
         home: temp.join("home"),
     };
@@ -273,6 +274,7 @@ fn asking_again_wakes_the_window_only_for_news() {
         crate::browser::Places {
             tools: None,
             run: "run".into(),
+            former_run: "former".into(),
             notes: "notes".into(),
             home: "home".into(),
         },
@@ -405,6 +407,7 @@ fn each_tool_is_there_without_the_other() {
             cli: temp.path().join("agent-browser"),
         }),
         run: temp.path().join("run"),
+        former_run: temp.path().join("former"),
         notes: temp.path().join("notes"),
         home: temp.path().join("home"),
     };

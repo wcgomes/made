@@ -16,6 +16,16 @@ use std::{
 pub const IDLE_TIMEOUT_MS: &str = "600000";
 /// macOS limits a socket path to 104 bytes, Linux to 108.
 const MAX_SOCKET_PATH: usize = 100;
+/// Chrome refuses to start on Linux when the path of its own socket is longer:
+/// the 108 bytes include the end of the text.
+const MAX_CHROME_SOCKET_PATH: usize = 107;
+/// What Chrome adds to its temporary folder for that socket, such as
+/// `/org.chromium.Chromium.I2N56z/SingletonSocket`, with room for the longer
+/// name of another build.
+const CHROME_SOCKET: usize = "/com.google.chrome.for.testing.XXXXXX/SingletonSocket".len();
+/// The longest name that [`Folder::new_in`] gives on Linux, where a process
+/// number has up to 6 hexadecimal digits.
+const LONGEST_NAME: usize = "/400000-fff-fffff".len();
 /// The CLI's name of the browser. Each one has a folder of its own, so that a
 /// command for all of a folder's browsers reaches no other conversation's.
 const SESSION: &str = "b";
@@ -33,6 +43,39 @@ if (location.protocol === 'file:' && /^(audio|video)\\//.test(document.contentTy
     }).observe(document, { childList: true, subtree: true });
 }
 ";
+
+/// Where the folders of the browsers go: in Made's temporary folder, or right
+/// below `/tmp` where that one is too deep for Chrome's socket on Linux. The
+/// same for every process of the user, so that each finds what another left.
+#[must_use]
+pub fn run_folder(temp_dir: &Path) -> PathBuf {
+    let family = PlatformFamily::current();
+    run_folder_of(family, temp_dir, &crate::current_user_token(family))
+}
+
+fn run_folder_of(family: PlatformFamily, temp_dir: &Path, user: &str) -> PathBuf {
+    let run = temp_dir.join("browser");
+    let longest = run.as_os_str().len() + LONGEST_NAME + CHROME_SOCKET;
+    if family == PlatformFamily::Linux && longest > MAX_CHROME_SOCKET_PATH {
+        return Path::new("/tmp").join(format!("made-browser-{user}"));
+    }
+    run
+}
+
+/// Whether `run` is a folder of this user. Anyone may make one in `/tmp`.
+pub(crate) fn is_own(run: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        // SAFETY: getuid only reads the real user id.
+        let user = unsafe { libc::getuid() };
+        std::fs::symlink_metadata(run).is_ok_and(|run| run.is_dir() && run.uid() == user)
+    }
+    #[cfg(not(unix))]
+    {
+        run.is_dir()
+    }
+}
 
 /// The files of one browser, in its own folder: the CLI's files, and Chrome's
 /// temporary profile, by which its processes are recognized.
@@ -72,6 +115,19 @@ impl Folder {
                 "browser unavailable: the socket path is too long ({} bytes)",
                 socket.as_os_str().len()
             ));
+        }
+        if PlatformFamily::current() == PlatformFamily::Linux {
+            let longest = self.0.as_os_str().len() + CHROME_SOCKET;
+            if longest > MAX_CHROME_SOCKET_PATH {
+                return Err(format!(
+                    "browser unavailable: the path of Chrome's socket is too long ({longest} bytes)"
+                ));
+            }
+            // Below `/tmp` another user could have made it first.
+            if let Some(run) = self.0.parent() {
+                crate::ensure_app_directory(run)
+                    .map_err(|error| format!("browser unavailable: {error}"))?;
+            }
         }
         crate::ensure_app_directory(&self.0)
             .map_err(|error| format!("browser unavailable: {error}"))?;
@@ -234,6 +290,9 @@ impl Folder {
     /// End the browsers in `run` of a Made that was killed, and remove what
     /// they left.
     pub fn discard_left(run: &Path, cli: &Path) {
+        if !is_own(run) {
+            return;
+        }
         for entry in std::fs::read_dir(run).into_iter().flatten().flatten() {
             let name = entry.file_name();
             let owner = name
@@ -245,5 +304,74 @@ impl Folder {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chrome_can_make_its_socket_with_the_longest_process_number() {
+        let run = |temp: &str| run_folder_of(PlatformFamily::Linux, Path::new(temp), "1000");
+        // The folder of a server without `XDG_RUNTIME_DIR`, and a deeper one.
+        for temp in [
+            "/home/vscode/.local/share/made/temp-1000",
+            "/home/a.long.name@example.com/.local/share/made/temp-1000",
+        ] {
+            assert_eq!(run(temp), Path::new("/tmp/made-browser-1000"));
+        }
+        assert_eq!(
+            run("/run/user/1000/made-1000"),
+            Path::new("/run/user/1000/made-1000/browser"),
+            "one that is short enough stays"
+        );
+        let user = u32::MAX.to_string();
+        for temp in [
+            "/run/user/1000/made-1000",
+            "/a/folder/that/is/too/deep/for/it",
+        ] {
+            let run = run_folder_of(PlatformFamily::Linux, Path::new(temp), &user);
+            let socket = format!(
+                "{}/3fffff-fff-fffff/org.chromium.Chromium.I2N56z/SingletonSocket",
+                run.display()
+            );
+            assert!(socket.len() <= MAX_CHROME_SOCKET_PATH, "{socket}");
+        }
+    }
+
+    #[test]
+    fn other_systems_keep_the_browsers_in_the_temporary_folder() {
+        let temp = Path::new("/var/folders/ab/abcdefghijklmnopqrstuvwxyz0123/T/made-501");
+        for family in [PlatformFamily::MacOs, PlatformFamily::Windows] {
+            assert_eq!(run_folder_of(family, temp, "501"), temp.join("browser"));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_too_deep_for_the_socket_of_chrome_is_refused() {
+        let temp = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+        let folder = Folder(temp.path().join("x".repeat(40)));
+        let error = folder.create().unwrap_err();
+        assert!(error.contains("Chrome's socket is too long"), "{error}");
+        assert!(!folder.0.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_the_place_of_the_folders_is_not_followed() {
+        let temp = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+        // No process has this number.
+        let left = temp.path().join("real/7fffffff-0-1");
+        std::fs::create_dir_all(&left).unwrap();
+        let run = temp.path().join("run");
+        std::os::unix::fs::symlink(temp.path().join("real"), &run).unwrap();
+        Folder::discard_left(&run, Path::new("/cli"));
+        assert!(left.exists());
+        #[cfg(target_os = "linux")]
+        assert!(Folder::new_in(&run).create().is_err());
+        Folder::discard_left(&temp.path().join("real"), Path::new("/cli"));
+        assert!(!left.exists());
     }
 }

@@ -902,6 +902,7 @@ fn the_artifacts_of_a_server_are_gone_through() {
             cli: temp.path().join("agent-browser"),
         }),
         run: temp.path().join("run"),
+        former_run: temp.path().join("former"),
         notes: temp.path().join("notes"),
         home: temp.path().join("home"),
     };

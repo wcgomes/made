@@ -2211,6 +2211,7 @@ mod editing {
         let places = made_remote::browser_host::Places {
             data: folder.path().join("data"),
             run: folder.path().join("run"),
+            former_run: folder.path().join("former"),
             chrome: || None,
             home: folder.path().join("home"),
         };
