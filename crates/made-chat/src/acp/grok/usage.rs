@@ -47,7 +47,7 @@ pub(super) fn stock_route(command: &Command, report: &Value) -> bool {
             })
 }
 
-fn read_config(path: &str) -> Option<toml::Table> {
+pub(super) fn read_config(path: &str) -> Option<toml::Table> {
     let path = Path::new(path);
     if !path.is_absolute() || !path.metadata().ok()?.is_file() {
         return None;

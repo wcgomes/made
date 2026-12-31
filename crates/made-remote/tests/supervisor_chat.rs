@@ -10,6 +10,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread;
@@ -23,6 +24,7 @@ use made_remote::chat_agents::{ChatAgent, Recorded};
 use made_remote::chat_link::{self, Answer, ChildChange, Question, Spec};
 use made_remote::chat_panel::ChatPanel;
 use made_remote::client::{ClientStream, RemoteClient};
+use made_remote::kept::{Record, Standing};
 use made_remote::protocol::*;
 use made_remote::supervisor::{capability_bytes, ChildLaunch, Endpoint, Supervisor};
 use made_terminal::{PtyEvent, TerminalCore, TerminalSize, TerminalTransport};
@@ -237,6 +239,20 @@ impl Tab {
         wait("the end of the channel", || !self.panel.is_connected());
     }
 
+    /// Made quits; what the server answers.
+    fn leave(&mut self) -> Operation {
+        let client = self.client.take().unwrap();
+        let id = client.request(Operation::Leave, None).unwrap();
+        let mut answer = None;
+        wait("the answer", || {
+            let reply = client.poll_reply().filter(|reply| reply.request_id == id);
+            answer = reply.map(|reply| reply.operation);
+            answer.is_some()
+        });
+        client.disconnect();
+        answer.unwrap()
+    }
+
     fn connect_again(&mut self) {
         self.identity.epoch += 1;
         self.screen = TerminalCore::with_size(TerminalSize { rows: 24, cols: 80 }, 1_000);
@@ -442,6 +458,137 @@ fn the_end_of_the_lease_ends_the_agent() {
     assert!(started.split(' ').all(is_alive), "it goes on without Made");
     tab.runner.join().unwrap().unwrap();
     assert!(!started.split(' ').any(is_alive));
+}
+
+/// SSH-20: what works goes on past the lease, and ends once it has finished.
+#[test]
+fn an_agent_that_works_goes_on_after_made_left_until_it_has_finished() {
+    if isolated("an_agent_that_works_goes_on_after_made_left_until_it_has_finished") {
+        return;
+    }
+    let agent = FakeAgent::silent();
+    let mut tab = Tab::with(scripted(&agent), PROGRAM, true, |supervisor| {
+        supervisor
+            .with_waits(Duration::from_secs(1), Duration::from_secs(60))
+            .with_left_rest(Duration::from_millis(300))
+    });
+    let (_connection, events) = tab.open();
+    wait("the agent", || !agent.opened().is_empty());
+    agent.say(Event::Activity(Activity::Working));
+    assert_eq!(activity(&events), Activity::Working);
+    assert_eq!(tab.leave(), Operation::Left);
+    thread::sleep(Duration::from_millis(1500));
+    assert!(agent.is_open() && !tab.runner.is_finished());
+    agent.say(Event::Activity(Activity::Idle(Outcome::Completed)));
+    tab.runner.join().unwrap().unwrap();
+    assert!(!agent.is_open());
+}
+
+/// SSH-20: nothing but the agent wakes the server part by then.
+#[test]
+fn what_the_agent_does_after_made_left_is_known_at_once() {
+    if isolated("what_the_agent_does_after_made_left_is_known_at_once") {
+        return;
+    }
+    // Where Grok is on the computer, the supervisor looks every second for it.
+    std::env::set_var("PATH", "/usr/bin:/bin");
+    let agent = FakeAgent::silent();
+    let mut tab = Tab::with(scripted(&agent), PROGRAM, true, |supervisor| {
+        supervisor.with_left_rest(Duration::from_millis(300))
+    });
+    let (_connection, events) = tab.open();
+    wait("the agent", || !agent.opened().is_empty());
+    agent.say(Event::Activity(Activity::Working));
+    assert_eq!(activity(&events), Activity::Working);
+    assert_eq!(tab.leave(), Operation::Left);
+    // Longer than whatever the leaving itself makes it look for.
+    thread::sleep(Duration::from_secs(2));
+    let runtime = tab
+        .temp
+        .path()
+        .join("remote/runtime/sha256-0123456789abcdef");
+    let standing = || Record::read(&runtime).unwrap().session.standing;
+    assert_eq!(standing(), Standing::Works);
+    let question = made_chat::RequestKind::Unknown {
+        name: "new".into(),
+        choices: Vec::new(),
+    };
+    agent.say(Event::Request(made_chat::Request::new("r", question)));
+    wait("the question", || standing() == Standing::Waits);
+    agent.say(Event::RequestEnded("r".into()));
+    agent.say(Event::Activity(Activity::Idle(Outcome::Completed)));
+    wait("the end", || tab.runner.is_finished());
+}
+
+/// SSH-20: an agent that cannot open after Made left leaves no session.
+#[test]
+fn an_agent_that_fails_to_open_after_made_left_ends_the_session() {
+    if isolated("an_agent_that_fails_to_open_after_made_left_ends_the_session") {
+        return;
+    }
+    std::env::set_var("PATH", "/usr/bin:/bin");
+    let begins = Arc::new(AtomicBool::new(false));
+    let began = Arc::clone(&begins);
+    let agent = ChatAgent {
+        open: Arc::new(move |_, _, _| {
+            began.store(true, Ordering::Relaxed);
+            // Longer than whatever the leaving itself makes the server look for.
+            thread::sleep(Duration::from_secs(3));
+            Err(made_chat::Reason::NotStarted.into())
+        }),
+        ..scripted(&FakeAgent::silent())
+    };
+    let mut tab = Tab::with(agent, PROGRAM, true, |supervisor| {
+        supervisor.with_left_rest(Duration::from_millis(300))
+    });
+    let _chat = tab.open();
+    wait("the opening", || begins.load(Ordering::Relaxed));
+    assert_eq!(tab.leave(), Operation::Left);
+    wait("the end", || tab.runner.is_finished());
+}
+
+/// SSH-20: a question waits for the user as long as a session without Made.
+#[test]
+fn a_question_after_made_left_waits_for_the_lease() {
+    if isolated("a_question_after_made_left_waits_for_the_lease") {
+        return;
+    }
+    let agent = FakeAgent::silent();
+    let mut tab = Tab::with(scripted(&agent), PROGRAM, true, |supervisor| {
+        supervisor
+            .with_waits(Duration::from_secs(2), Duration::from_secs(60))
+            .with_left_rest(Duration::from_millis(100))
+    });
+    let (_connection, events) = tab.open();
+    wait("the agent", || !agent.opened().is_empty());
+    agent.say(Event::Activity(Activity::Working));
+    assert_eq!(activity(&events), Activity::Working);
+    assert_eq!(tab.leave(), Operation::Left);
+    let asked = Instant::now();
+    let question = made_chat::RequestKind::Unknown {
+        name: "new".into(),
+        choices: Vec::new(),
+    };
+    agent.say(Event::Request(made_chat::Request::new("r", question)));
+    tab.runner.join().unwrap().unwrap();
+    assert!(asked.elapsed() >= Duration::from_secs(2));
+}
+
+/// SSH-20: nothing is left behind of an agent that rests.
+#[test]
+fn an_agent_that_rests_ends_when_made_leaves() {
+    if isolated("an_agent_that_rests_ends_when_made_leaves") {
+        return;
+    }
+    let agent = FakeAgent::silent();
+    let mut tab = Tab::new(scripted(&agent), PROGRAM, true);
+    let _chat = tab.open();
+    wait("the agent", || !agent.opened().is_empty());
+    agent.say(Event::Activity(Activity::Idle(Outcome::Completed)));
+    thread::sleep(Duration::from_millis(100));
+    assert!(matches!(tab.leave(), Operation::Closed { .. }));
+    tab.runner.join().unwrap().unwrap();
+    assert!(!agent.is_open());
 }
 
 #[test]

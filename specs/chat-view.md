@@ -447,7 +447,7 @@ An idle chat MUST run no frames, under the terms of RE-01, and MUST NOT poll. A 
 
 On the reference machine, with a conversation of 2,000 messages: drawing an arriving answer SHOULD use no more CPU than 1.2 times what Made's terminal uses for the same text at the same frame limit; 95% of the frames while scrolling, and while an answer arrives, SHOULD take less than 8 ms of work and none more than 16 ms; and the conversation SHOULD add less than 40 MB of memory without images. Memory for images and for tool output MUST be bounded.
 
-In chat mode Made MUST start no more than one lasting process of its own choice per tab for the agent, besides those that the agent starts and short commands of the agent about its MCP servers (CV-18). That process and those it started MUST have ended 5 seconds after the tab closes, also when they do not react, unless the user let the agent work on in the background (CV-15); then this counts from the end of that work.
+In chat mode Made MUST start no more than one lasting process of its own choice per tab for the agent, besides those that the agent starts, Codex's shared server (CV-15) and short commands of the agent about its MCP servers (CV-18). That process and those it started MUST have ended 5 seconds after the tab closes, also when they do not react, unless the agent works on in the background (CV-15); then this counts from the end of that work.
 
 #### Scenario: Idle chat
 - Given a chat with 2,000 messages, visible and idle for one second
@@ -465,7 +465,7 @@ In chat mode Made MUST start no more than one lasting process of its own choice 
 - Then no frame is run for its text, the tab's status is right, and showing the tab shows the whole answer at once
 
 #### Scenario: Closing
-- Given a chat whose agent process does not react
+- Given a chat at rest whose agent process does not react
 - When the user closes the tab
 - Then the tab closes at once and the process and its children have ended within 5 seconds
 
@@ -487,11 +487,45 @@ Conversation content, message text not yet sent, and credentials of an agent's c
 
 ### Requirement: The rest of the tab in chat mode (CV-15)
 
-In chat mode the tab's name, mark and status, the explorer's root and following, the Git view, the browser and its panel, page feedback, the session list, groups, closing questions and restart MUST work for the conversation as they do in terminal mode, from what the connection reports. `Add to message` of AB-14 MUST put the image and text into the chat's message field without sending. Links opened by an agent process that Made started MUST reach the question of `URL Open Confirmation Card`; those of a shared service, which outlives the tab and serves other windows, open as that service opens them. The agent MUST be able to use the conversation's browser as AB-10 and AB-11 define, and MUST be told of it also where that is done today by a plugin inside the agent's own interface. Closing an agent tab is defined below. Every control of the chat MUST follow `Keyboard Focus and Accessibility`, and the chat MUST remain usable at 720×480 and with the browser beside it.
+In chat mode the tab's name, mark and status, the explorer's root and following, the Git view, the browser and its panel, page feedback, the session list, groups, closing and restart MUST work for the conversation as they do in terminal mode, from what the connection reports. `Add to message` of AB-14 MUST put the image and text into the chat's message field without sending. Links opened by an agent process that Made started MUST reach the question of `URL Open Confirmation Card`; those of a shared service, which outlives the tab and serves other windows, open as that service opens them. The agent MUST be able to use the conversation's browser as AB-10 and AB-11 define, and MUST be told of it also where that is done today by a plugin inside the agent's own interface. Closing an agent tab is defined below. Every control of the chat MUST follow `Keyboard Focus and Accessibility`, and the chat MUST remain usable at 720×480 and with the browser beside it.
 
-Closing a tab whose agent works, in either mode, or whose chat has background work, MUST ask in a popover that hangs from the tab, with `Keep running in background`, `Stop and close` and `Cancel`. Escape and a click elsewhere cancel. The popover MUST have the keyboard, and MUST say when quitting Made would stop the work. An agent at rest closes without a question, also when it comes to rest while the question is open, and also after an error. Work that a switch is taking to the other mode, and messages that wait for the agent there, count as work. With `Keep running in background` the tab MUST leave the strip and the agent MUST go on; opening its conversation MUST bring the same tab back, and otherwise it MUST end soon after the work has finished. With `Stop and close` the work MUST stop, also where a service of the agent does it. Quitting Made ends what works in the background, except in such a service.
+Closing a tab whose agent works, in either mode, or whose chat has background work, MUST NOT ask: the tab MUST leave the strip at once and the agent MUST go on in the background. An agent at rest ends with its tab, also after an error. Work that a switch is taking to the other mode, and messages that wait for the agent there, count as work. Until then the session list of its host MUST show it among the active sessions, also while the agent has not named the conversation, and opening it there MUST bring the same tab back; otherwise it MUST end soon after the work has finished. The same holds for a terminal without an agent whose shell runs a command in the foreground: it MUST go on and be listed with a terminal's mark and the name of its tab. When its command has finished it MUST stay for 24 hours, so that what it shows can be read; a terminal whose shell runs nothing ends with its tab. An agent that the user started in such a terminal counts as in its own tab as soon as it tells what it does: it goes on while it works, and at rest it ends with the terminal. Where the system does not tell whether a shell runs a command, as on Windows, a terminal ends with its tab. What happens when Made quits is defined below. Unsaved edits of the tab's file view are asked about first, as everywhere.
 
-The popover of the closing question MUST be small, with one line for each answer, and MUST show a focus ring only after the keyboard moved the choice.
+When Made quits, also to update, its terminals on this computer end, and an agent that works there, or whose chat has background work, MUST go on without Made as follows, without a question and without holding the window for more than 5 seconds:
+
+| | In the chat | In the terminal |
+|---|---|---|
+| OpenCode | in its service | in its service |
+| Codex, except on Windows | in its shared server | in its shared server, where its interface uses that |
+| Claude Code | Made only leaves it, and it finishes on its own; on Windows as in the terminal | in Claude Code's own background service |
+| Grok Build, Antigravity | in a run of their own without an interface, which ends with the answer | as in the chat |
+
+Made MUST have Codex start its shared server for a chat where none runs, and MUST use a process of its own where that fails; it never stops the server. What Made only leaves MUST NOT be interrupted: a running command goes on, and messages that waited for the end of the answer reach the agent first. It has nobody to ask, so a permission that it needs later is refused; the same holds for the runs of Grok Build and Antigravity, also for what they asked when Made quit. A chat of Claude Code that already waits for the user therefore goes to the background service, where the question waits. Going to the background service or to such a run interrupts a running command, so the agent MUST be told that closing Made interrupted it and to check what is done before it repeats a command; it MUST keep the conversation's identifier, the model and effort of its last answer, and the permission mode, which MUST NOT become less strict than the one in which that answer began, or than one that the user chose since where Made knows of it. Where Made does not know that mode, it MUST use the one that asks. Antigravity keeps no model with a conversation: a model or effort that the user chose in its interface MAY be lost, and what Made gave it, or else the user's default, applies. Such a run MUST NOT start or join a service that the agent shares between windows. Waiting messages of plain text go there with it; one with an image, a mention or a command may be lost. The same holds for an agent at work that the user started in a terminal, where Made knows its conversation. For a chat in a folder that the user has not trusted (CV-11) Made MUST send nothing and MUST NOT start the background service or such a run: only an answer that finishes on its own goes on there. Work that a switch has brought to the other mode goes on as well; while the switch still ends the first mode or connects the chat, it or a message written meanwhile may be lost. An agent at rest ends with Made. What goes on MUST be found among the active sessions as its agent lists it, and Made MUST NOT open a second process on it, also where the agent does not say whether another one has it. On a server the session goes on as it is (SSH-20). When Made crashes, what runs on this computer may end.
+
+#### Scenario: Made quits during an answer in the chat
+- Given a chat with Claude Code or Codex whose agent runs a command and has more to do after it, and a message that waits
+- When the user quits Made
+- Then the command is not started again, the agent does the rest and answers the message, and the conversation has it all when it is opened later
+
+#### Scenario: Made quits while the agent waits for the user
+- Given a chat with Claude Code that asks for a permission
+- When the user quits Made and starts it again
+- Then the conversation is among the active sessions with `Needs attention`, and opening it shows the question
+
+#### Scenario: Made quits during an answer of Grok Build or Antigravity
+- Given one of them at work in the mode `auto`, in the chat or in the terminal
+- When the user quits Made
+- Then the same conversation goes on in the mode `auto` without an interface, was told to check what is done, and its process ends with the answer
+
+#### Scenario: Made quits with a message for a folder that is not trusted
+- Given a chat with Claude Code whose agent moved to a folder that is not trusted, still works, and has a message that waits
+- When the user quits Made
+- Then the answer goes on and the message is not sent
+
+#### Scenario: Made quits during an answer in the terminal
+- Given Claude Code at work in a terminal in the permission mode `auto`
+- When the user quits Made
+- Then the same conversation goes on in Claude Code's background service in the mode `auto`, and it was told to check what is done
 
 #### Scenario: Explorer follows
 - Given a chat whose agent changes to another worktree in a way Made follows in terminal mode
@@ -513,10 +547,15 @@ The popover of the closing question MUST be small, with one line for each answer
 - When the user works with the keyboard alone at 720×480
 - Then the request, the message field, the switch and an opened tool call can each be reached, used and left, with visible focus
 
-#### Scenario: Small question
+#### Scenario: Closing a tab whose agent works
 - Given a tab whose agent works
-- When the user closes it with the pointer
-- Then the popover is no wider than 240 points and no higher than 140, no ring is shown, and Enter keeps the agent running
+- When the user closes it, and later opens its conversation from the session list
+- Then no question is shown, the tab leaves the strip and the agent works on, and the same tab comes back with everything that happened meanwhile
+
+#### Scenario: Closing a terminal that runs a command
+- Given a terminal in `/work/api` whose shell runs a build, on a computer with or without agents, and one whose shell rests
+- When the user closes both tabs
+- Then the build goes on and is listed as `api` with `In background · Running`, opening it brings the same terminal back, it says `Idle` once the build has ended, and the other shell has ended
 
 ### Requirement: Taking back messages and branching (CV-16)
 
@@ -683,7 +722,7 @@ Files, images and artifacts that the chat names MUST be those of the server, rea
 
 While the connection is lost, the conversation MUST stay readable, sending and answering MUST be unavailable, what the user writes MUST be kept, and the agent MUST go on with its answer. After the reconnect the chat MUST show everything that happened meanwhile, each item once and in order; what is more than the server keeps for it (32 MB) MUST be told, and shown once the agent is at rest. A request that still waits MUST be answerable. An answer to a request, a message or a stop MUST reach the agent at most once. When the session on the server is gone, the chat MUST say so and offer to open the stored conversation again.
 
-A switch in an SSH tab MUST keep the tab's connection, and MUST follow CV-03. Closing with `Keep running in background` MUST keep the tab connected until the work has finished; `Stop and close` and quitting Made MUST end the agent on the server as SSH-07 requires. Quitting without a connection leaves it to the lease of SSH-07.
+A switch in an SSH tab MUST keep the tab's connection, and MUST follow CV-03. Closing it while the agent works MUST keep the tab connected in the background until the work has finished; closing it at rest MUST end the agent on the server as SSH-07 requires. When Made quits or is lost, an agent that works goes on there, and Made can open it again, as SSH-20 defines.
 
 #### Scenario: Conversation on a server
 - Given a server with a signed-in agent
@@ -721,8 +760,8 @@ A switch in an SSH tab MUST keep the tab's connection, and MUST follow CV-03. Cl
 - Then it opens in the terminal, and the switch is disabled and says why
 
 #### Scenario: Closing
-- Given an SSH chat whose agent process does not react
-- When the user stops and closes it while connected
+- Given an SSH chat at rest whose agent process does not react
+- When the user closes it while connected
 - Then that process and its children have ended on the server within 5 seconds, and other tabs of the server go on
 
 ### Requirement: Name of a chat without a title
@@ -761,7 +800,7 @@ The indicator MUST sit immediately to the right of the context ring, or in the s
 
 When the provider confirms that an exhausted quota window switched this session to paid credits, the popover MUST identify that window. If it has a visible track, its empty track MUST have a blue outline. A visible track for a confirmed exhausted window without a confirmed switch MUST be empty and neutral. When API billing is confirmed as the session's sole billing source, show a blue dollar-sign glyph in place of the tracks, including for metered API billing without a known prepaid balance. If paid usage is confirmed for a subscription session but the triggering window is unknown, state the billing source in the popover and leave any tracks in their ordinary quota colors. If the session has no displayable quota windows but has an applicable balance or confirmed paid usage, use a dollar sign. Use blue only when paid usage is confirmed, and a neutral stroke otherwise.
 
-The indicator MUST have an accessible name and support a tooltip on hover or keyboard focus and a details popover on click or keyboard activation. The popover MUST show the effective provider and plan when known, remaining percentages and renewal times for known quota windows, and the applicable credit or billing source. For a known balance, show the amount and provider-reported unit. Distinguish credits for extra plan usage, API credits, and metered billing. Distinguish credits merely available from billing currently in use, and explain whether automatic fallback is enabled when the provider reports it. An unknown balance MUST be distinguishable from a confirmed zero balance. A verified applicable balance may be shown even when the active billing source is unknown.
+The indicator MUST have an accessible name, which a tooltip shows on keyboard focus, and a details popover. The popover, and that of the context ring, MUST open without a click when the pointer rests on its control, in place of a tooltip, MUST stay while the pointer is on the control or in the popover, and MUST close shortly after it leaves; the popover of the one control gives way to that of the other. A popover that only hover opened MUST NOT take a key from the chat: Escape stops the answer as without it. A click or keyboard activation MUST keep the popover open without the pointer, until another one, Escape or a click elsewhere closes it. The usage popover MUST show the effective provider and plan when known, remaining percentages and renewal times for known quota windows, and the applicable credit or billing source. For a known balance, show the amount and provider-reported unit. Distinguish credits for extra plan usage, API credits, and metered billing. Distinguish credits merely available from billing currently in use, and explain whether automatic fallback is enabled when the provider reports it. An unknown balance MUST be distinguishable from a confirmed zero balance. A verified applicable balance may be shown even when the active billing source is unknown.
 
 At 360 logical px of chat-view width, the composer MUST keep the quota and context controls beside each other in the same action row as Stop and Send when both are present. At that width, the toolbar with attachment, model, and effort controls MUST fit on one row with those actions and indicators. Use shortened selector labels as needed, with their full labels available on demand. All controls MUST remain reachable without overlap or horizontal clipping. The popover MUST fit within the visible chat area at that width. The usage control MUST remain independently operable by pointer and keyboard.
 
@@ -806,7 +845,7 @@ Collection MUST use the session's execution environment and the agent's existing
 - When the user types a message so Stop and Send both appear
 - Then the attachment, model, effort, indicators, and both action buttons share one row and all controls remain reachable
 - And the quota glyph has no text at rest, immediately follows the context ring, and uses the ring’s height and stroke thickness
-- And pointer hover and keyboard focus show the tooltip, and click and keyboard activation each open the popover within the visible chat area
+- And pointer hover, click and keyboard activation each open the popover within the visible chat area, keyboard focus shows the tooltip, and a popover that only hover opened closes after the pointer leaves
 
 #### Scenario: Billing scope changes
 - Given a displayed reading for one account or model provider

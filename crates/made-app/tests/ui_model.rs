@@ -16407,6 +16407,45 @@ fn set_as_terminal_folder_moves_the_shell() {
     );
 }
 
+/// Spec `Take the terminal to the viewed worktree`: the strip offers it in a
+/// shell's tab, and the viewed worktree becomes the session's.
+#[cfg(unix)]
+#[test]
+fn the_peek_strip_takes_the_shell_to_the_viewed_worktree() {
+    if isolated("the_peek_strip_takes_the_shell_to_the_viewed_worktree") {
+        return;
+    }
+    let (_temp, mut headless, ids) = running_workspaces(1280.0, 800.0, 1);
+    let a = ids[0];
+    let tab = |model: &AppModel| model.workspace(a).unwrap().shell_cwd().to_path_buf();
+    let root = headless.model.workspace(a).unwrap().explorer_root();
+    let root = root.unwrap().to_path_buf();
+    assert!(git(&root, &["init", "-q"]));
+    assert!(git(&root, &["add", "."]));
+    assert!(git(&root, &["commit", "-qm", "first"]));
+    let other = root.with_file_name("other tree");
+    let place = other.to_str().unwrap();
+    assert!(git(&root, &["worktree", "add", "-q", "--detach", place]));
+    let other = other.canonicalize().unwrap();
+    // The shell reports its folder once its prompt is up.
+    headless.pump_until(|model| tab(model) == root);
+
+    let workspace = headless.model.workspace_mut(a).unwrap();
+    workspace.peek_worktree(other.clone());
+    let output = headless.render();
+    assert!(output_text(&output).contains("Outside terminal session (tab-0)"));
+    let scope = headless.model.workspace(a).unwrap().explorer();
+    let scope = scope.unwrap().ui_scope();
+    let strip = made_app::worktree_section::WorktreeSectionIds::new(scope);
+    headless.click(strip.peek_terminal_folder());
+    headless.pump_until(|model| tab(model) == other);
+    let workspace = headless.model.workspace(a).unwrap();
+    assert!(workspace.peek_root().is_none());
+    assert_eq!(workspace.explorer_root(), Some(other.as_path()));
+    let output = headless.render();
+    assert!(!output_text(&output).contains("Outside"));
+}
+
 /// Spec `Members of a group are keyboard reachable`, the Menu key and the
 /// accessible names of the icons.
 #[cfg(unix)]

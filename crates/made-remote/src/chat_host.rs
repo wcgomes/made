@@ -12,11 +12,12 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use made_chat::{
     Action, Activity, ChatError, Connection, Conversation, ConversationId, Event, Item, ItemId,
-    ItemKind, ItemState, Notice, NoticeKind, Open, Reason, RequestId, TaskId, ValueId,
+    ItemKind, ItemState, Notice, NoticeKind, Open, Reason, RequestId, Task, TaskId, TaskState,
+    ValueId,
 };
 
 use crate::chat_agents::ChatAgent;
@@ -27,6 +28,7 @@ use crate::chat_link::{
 };
 use crate::filesystem::{native, remote};
 use crate::folder_trust::Coverage;
+use crate::kept::Standing;
 use crate::protocol::RemotePath;
 use made_explorer::media::MEDIA_SIZE_LIMIT;
 use made_explorer::paths::{PathError, PathGuard};
@@ -111,8 +113,11 @@ struct State {
     early: Vec<Action>,
     /// Whether the agent goes on without the tab, as it was told last.
     outlives: bool,
-    /// Knows only what the agent can do, for what a refused action becomes.
-    abilities: Conversation,
+    /// All that the agent said, for what a refused action becomes and for
+    /// another Made that goes on with it.
+    conversation: Conversation,
+    /// Another Made has the tab since the last link, and knows nothing yet.
+    passed_on: bool,
     /// The last action that was given to the agent.
     taken: u64,
     /// The last event of the agent.
@@ -127,6 +132,9 @@ struct State {
     /// The items that began since then. Nothing is added to another one: it
     /// would have a hole.
     whole: Option<HashSet<ItemId>>,
+    /// What the supervisor was woken for last: what the agent does, and in
+    /// which conversation.
+    shown: (Option<Standing>, Option<String>),
     /// Connections whose processes are still ending.
     closing: Vec<u64>,
     questions: usize,
@@ -192,6 +200,7 @@ impl Role {
             | Event::AnswerRefused { .. }
             | Event::PromptAccepted(_)
             | Event::PromptRefused { .. }
+            | Event::Given { .. }
             | Event::OptionRefused { .. }
             | Event::ServerRefused { .. }
             | Event::Preview { .. }
@@ -203,7 +212,7 @@ impl Role {
 
 /// An event of the agent, ready to be kept.
 struct Said {
-    opened: Option<Event>,
+    event: Event,
     /// The item that it adds or gives whole.
     item: Option<ItemId>,
     body: Body,
@@ -213,7 +222,7 @@ struct Said {
 
 impl From<Event> for Said {
     fn from(event: Event) -> Self {
-        let opened = matches!(event, Event::Opened(_)).then(|| event.clone());
+        let whole = event.clone();
         let role = Role::of(&event);
         let item = match &event {
             Event::Item(item) => Some(item.id.clone()),
@@ -232,7 +241,7 @@ impl From<Event> for Said {
             }
         };
         Self {
-            opened,
+            event: whole,
             item,
             body,
             size,
@@ -293,7 +302,29 @@ impl ChatHost {
         self.inner.changed.notify_all();
     }
 
-    /// Call `wake` when [`Self::take_change`] has something.
+    /// Another Made has the tab: nothing that the earlier one counted is known
+    /// to it.
+    pub fn pass_on(&self) {
+        self.detach();
+        let mut changes = self.inner.changes();
+        changes.last = 0;
+        changes.answer = None;
+        drop(changes);
+        self.inner.state().passed_on = true;
+    }
+
+    /// What the agent of the chat does now. `None` while there is none.
+    pub fn standing(&self) -> Option<Standing> {
+        self.inner.state().standing()
+    }
+
+    /// Which conversation the chat has open.
+    pub fn conversation(&self) -> Option<String> {
+        self.inner.state().open_conversation().map(str::to_owned)
+    }
+
+    /// Call `wake` when [`Self::take_change`] has something, and when
+    /// [`Self::standing`] or [`Self::conversation`] changed.
     pub fn set_wake(&self, wake: Wake) {
         self.inner.changes().wake = Some(wake);
     }
@@ -388,7 +419,8 @@ impl Drop for ChatHost {
 impl State {
     /// Give an action to the agent. What it refuses comes back as an event.
     fn give(&mut self, action: Action) {
-        let refusal = self.abilities.refusal(&action);
+        let refusal = self.conversation.refusal(&action);
+        self.conversation.note_action(&action);
         let sent = match &self.connection {
             Some(connection) => connection.send(action),
             None => Err(Reason::Ended.into()),
@@ -410,9 +442,70 @@ impl State {
         }
     }
 
-    fn keep(&mut self, said: Said) {
+    fn is_live(&self) -> bool {
+        self.connection.is_some() || !self.opening.is_empty()
+    }
+
+    fn standing(&self) -> Option<Standing> {
+        if !self.is_live() {
+            return None;
+        }
+        let conversation = &self.conversation;
+        let runs = |task: &Task| task.state == TaskState::Running;
+        Some(if conversation.needs_attention() {
+            Standing::Waits
+        } else if conversation.is_working()
+            || !self.opening.is_empty()
+            || conversation.tasks().iter().any(runs)
+        {
+            Standing::Works
+        } else {
+            Standing::Rests
+        })
+    }
+
+    fn open_conversation(&self) -> Option<&str> {
+        let id = self.conversation.id().filter(|_| self.is_live())?;
+        Some(id.as_str())
+    }
+
+    /// Whether the supervisor knows another standing or conversation.
+    fn looks_different(&mut self) -> bool {
+        let standing = self.standing();
+        let id = self.open_conversation();
+        if (standing, id) == (self.shown.0, self.shown.1.as_deref()) {
+            return false;
+        }
+        self.shown = (standing, id.map(str::to_owned));
+        true
+    }
+
+    fn keep(&mut self, mut said: Said) {
+        let event = std::mem::replace(&mut said.event, Event::Compacting(false));
+        self.conversation.tell_time(SystemTime::now());
+        self.conversation.apply(event);
+        self.push(said);
+    }
+
+    /// Everything from the beginning for a Made that has nothing. It is the
+    /// number of the event before it.
+    fn begin_again(&mut self) -> u64 {
+        self.kept.clear();
+        self.kept_bytes = 0;
+        self.behind = false;
+        self.whole = None;
+        let before = self.said;
+        self.sent = before;
+        self.ever_sent = before;
+        for event in self.conversation.replay() {
+            self.push(event.into());
+        }
+        before
+    }
+
+    fn push(&mut self, said: Said) {
         let Said {
-            opened,
+            event: _,
             item,
             body,
             size,
@@ -425,9 +518,6 @@ impl State {
                     return;
                 }
             }
-        }
-        if let Some(opened) = opened {
-            self.abilities.apply(opened);
         }
         let unsent = self.kept.back_mut();
         let unsent = unsent.filter(|kept| kept.number > self.ever_sent);
@@ -603,6 +693,18 @@ impl Inner {
         self.changes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Something changed for the threads of the chat, and maybe for the
+    /// supervisor, which nothing else wakes while no Made is there.
+    fn tell(&self, mut state: MutexGuard<'_, State>) {
+        let different = state.looks_different();
+        drop(state);
+        self.changed.notify_all();
+        let wake = self.changes().wake.clone().filter(|_| different);
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+
     /// Made wants something of the terminal, or asks again for the last.
     fn change(&self, id: u64, change: ChildChange) {
         let mut changes = self.changes();
@@ -688,6 +790,10 @@ impl Inner {
                     self.greet(link, generation, seen);
                     true
                 }
+                ToHost::TakeOver => {
+                    self.hand_over(link);
+                    true
+                }
                 ToHost::Seen { generation, number } => {
                     let mut state = self.state();
                     if state.generation == generation {
@@ -717,10 +823,48 @@ impl Inner {
         }
     }
 
+    /// Give a Made that has nothing the connection that goes on.
+    fn hand_over(&self, link: &HostLink) {
+        let mut state = self.state();
+        if !state.link.as_ref().is_some_and(|known| known.is(link)) {
+            return;
+        }
+        if !state.is_live() {
+            return state.say(&ToPanel::Hello {
+                generation: 0,
+                taken: 0,
+            });
+        }
+        state.passed_on = false;
+        let seen = state.begin_again();
+        let generation = state.generation;
+        state.say(&ToPanel::TakenOver {
+            generation,
+            taken: state.taken,
+            seen,
+        });
+        state.greeted = true;
+        if state.connection.is_some() {
+            state.tell_opened();
+        }
+        if state.behind {
+            state.say(&ToPanel::Behind { generation });
+        }
+        self.tell(state);
+    }
+
     fn greet(&self, link: &HostLink, generation: u64, seen: u64) {
         let mut state = self.state();
         if !state.link.as_ref().is_some_and(|known| known.is(link)) {
             return;
+        }
+        if state.passed_on {
+            // What there is stays until that Made opens another one.
+            state.greeted = false;
+            return state.say(&ToPanel::Hello {
+                generation: 0,
+                taken: 0,
+            });
         }
         if generation == state.generation {
             state.forget(seen);
@@ -742,19 +886,14 @@ impl Inner {
                 state.say(&ToPanel::Behind { generation });
             }
         }
-        drop(state);
-        self.changed.notify_all();
+        self.tell(state);
     }
 
-    fn open(self: &Arc<Self>, generation: u64, spec: Spec) {
-        let mut state = self.state();
-        if state.ended || generation <= state.generation {
-            return;
-        }
+    /// Begin with `generation`, and end the connection before it.
+    fn replace(self: &Arc<Self>, state: &mut State, generation: u64) {
         let earlier = state.connection.take().map(|it| (state.generation, it));
         let state_now = State {
             link: state.link.take(),
-            greeted: true,
             generation,
             closing: std::mem::take(&mut state.closing),
             opening: std::mem::take(&mut state.opening),
@@ -763,10 +902,19 @@ impl Inner {
         };
         *state = state_now;
         if let Some((generation, connection)) = earlier {
-            self.end_connection(&mut state, generation, connection, REPLACED);
+            self.end_connection(state, generation, connection, REPLACED);
         }
+    }
+
+    fn open(self: &Arc<Self>, generation: u64, spec: Spec) {
+        let mut state = self.state();
+        if state.ended || (generation <= state.generation && !state.passed_on) {
+            return;
+        }
+        self.replace(&mut state, generation);
+        state.greeted = true;
         state.opening.push((generation, None));
-        drop(state);
+        self.tell(state);
         let (sender, events) = mpsc::channel();
         let opened = native(&spec.folder)
             .ok()
@@ -802,8 +950,7 @@ impl Inner {
                 Ok(connection) => self.end_connection(&mut state, generation, connection, limit),
                 Err(_) => state.say(&ToPanel::Closed { generation }),
             }
-            drop(state);
-            return self.changed.notify_all();
+            return self.tell(state);
         }
         let early = std::mem::take(&mut state.early);
         match opened {
@@ -814,8 +961,7 @@ impl Inner {
                 for action in early {
                     state.give(action);
                 }
-                drop(state);
-                self.changed.notify_all();
+                self.tell(state);
                 let host = Arc::clone(self);
                 spawn("made-chat-agent", move || host.listen(generation, &events));
             }
@@ -824,8 +970,7 @@ impl Inner {
                     state.give(action);
                 }
                 state.keep(Event::Activity(Activity::Ended(error)).into());
-                drop(state);
-                self.changed.notify_all();
+                self.tell(state);
             }
         }
     }
@@ -849,16 +994,14 @@ impl Inner {
             for said in said {
                 state.keep(said);
             }
-            drop(state);
-            self.changed.notify_all();
+            self.tell(state);
         }
         let mut state = self.state();
         // One that Made closed tells it in another way.
         if state.generation == generation && !told && state.connection.is_some() {
             state.keep(Event::Activity(Activity::Ended(Reason::Ended.into())).into());
         }
-        drop(state);
-        self.changed.notify_all();
+        self.tell(state);
     }
 
     fn act(&self, generation: u64, number: u64, action: Action) {
@@ -875,8 +1018,7 @@ impl Inner {
             state.give(action);
         }
         state.say(&ToPanel::Taken { generation, number });
-        drop(state);
-        self.changed.notify_all();
+        self.tell(state);
     }
 
     fn close(self: &Arc<Self>, generation: u64, limit: Duration) {
@@ -899,6 +1041,7 @@ impl Inner {
             Some(connection) => self.end_connection(&mut state, generation, connection, limit),
             None => state.say(&ToPanel::Closed { generation }),
         }
+        self.tell(state);
     }
 
     /// End a connection on a thread of its own, and tell Made after it.
@@ -918,8 +1061,7 @@ impl Inner {
             let mut state = host.state();
             state.closing.retain(|closing| *closing != generation);
             state.say(&ToPanel::Closed { generation });
-            drop(state);
-            host.changed.notify_all();
+            host.tell(state);
         });
         if !started {
             state.closing.retain(|closing| *closing != generation);

@@ -1,5 +1,6 @@
 //! Follows a browser's presence and, while it is on screen, its page images.
 
+use super::pointer_shape::pointer_place;
 use super::*;
 
 /// How often a running browser is checked, and one that may be starting.
@@ -13,6 +14,8 @@ pub(super) enum Signal {
     Look,
     /// The user's input for the page.
     Input(Value),
+    /// Another page may be under the pointer.
+    PageChanged,
     /// Connect to the stream again.
     Restart,
     /// The connection of this number ended.
@@ -75,6 +78,7 @@ impl Watcher {
                 if now.is_some() && now != process {
                     *lock(&self.shared.sizing) = Sizing::default();
                     *lock(&self.shared.scheme) = Scheme::default();
+                    *lock(&self.shared.name) = Name::default();
                     process = now;
                     imageless = 0;
                 }
@@ -159,6 +163,7 @@ impl Watcher {
             lock(&self.shared.frame).1 = None;
             *lock(&self.shared.sizing) = Sizing::default();
             *lock(&self.shared.scheme) = Scheme::default();
+            *lock(&self.shared.name) = Name::default();
         }
         drop(page);
         self.wake.wake();
@@ -196,9 +201,12 @@ impl Watcher {
             .map_err(|error| text(&error))?;
         let mut writer = WebSocket::from_raw_socket(connection.clone(), Role::Client, None);
         let (ended, end) = mpsc::channel::<()>();
+        let (places, pointer) = mpsc::channel();
+        let mut place = None;
         let mut again = false;
         std::thread::scope(|scope| {
             scope.spawn(move || self.follow_titles(&end));
+            scope.spawn(move || self.follow_pointer(&pointer));
             scope.spawn(move || {
                 self.read_stream(&mut reader);
                 lock(&self.shared.sizing).disconnect();
@@ -206,7 +214,17 @@ impl Watcher {
             });
             while self.watching() {
                 match signals.recv() {
-                    Ok(Signal::Input(event)) if send(&mut writer, &event).is_ok() => {}
+                    Ok(Signal::Input(event)) if send(&mut writer, &event).is_ok() => {
+                        place = pointer_place(&event).or(place);
+                        if let (Some(place), true) = (place, event["type"] == "input_mouse") {
+                            let _ = places.send(place);
+                        }
+                    }
+                    Ok(Signal::PageChanged) => {
+                        if let Some(place) = place {
+                            let _ = places.send(place);
+                        }
+                    }
                     Ok(Signal::Look) => {}
                     Ok(Signal::StreamEnded(ended)) if ended != number => {}
                     Ok(Signal::Restart) => {
@@ -216,7 +234,7 @@ impl Watcher {
                     Ok(Signal::Input(_) | Signal::StreamEnded(_)) | Err(_) => break,
                 }
             }
-            drop(ended);
+            drop((ended, places));
             connection.line.shutdown();
         });
         Ok(again)
@@ -295,6 +313,9 @@ impl Watcher {
                     });
                 }
                 self.set_url(message["url"].as_str()?, true);
+                lock(&self.shared.scheme).tabs().arrive();
+                lock(&self.shared.name).tabs().arrive();
+                let _ = self.signals.send(Signal::PageChanged);
                 None
             }
             "tabs" => {
@@ -312,6 +333,9 @@ impl Watcher {
                 self.set_tabs(listed);
                 let active = tabs.iter().find(|tab| tab["active"] == true)?;
                 self.set_url(active["url"].as_str()?, switched);
+                if switched {
+                    let _ = self.signals.send(Signal::PageChanged);
+                }
                 None
             }
             _ => None,

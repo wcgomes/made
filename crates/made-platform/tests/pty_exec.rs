@@ -24,6 +24,7 @@ fn main() {
         return;
     }
     macos::a_direct_child_has_the_terminal_its_signals_and_the_exact_setup();
+    macos::hanging_up_ends_the_program_in_the_shell_and_leaves_the_shell();
     macos::a_failed_exec_is_a_spawn_error();
     macos::a_script_without_an_interpreter_line_runs_with_sh();
     macos::run_from_a_copy_that_is_removed_and_replaced();
@@ -148,6 +149,29 @@ mod macos {
         std::fs::write(&path, text).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
+    }
+
+    pub fn hanging_up_ends_the_program_in_the_shell_and_leaves_the_shell() {
+        let request = request(Path::new("/bin/sh"), &["-i"]);
+        let session = host_platform().spawn_pty(&request).unwrap();
+        let mut output = Output::of(&*session);
+        let mut input = session.take_writer().unwrap();
+        // The quotes keep the words out of the echo of the command.
+        let mut run = |trap: &str, ready: &str| {
+            let program = format!("trap \"{trap}\" HUP; echo {ready}; while :; do sleep 0.1; done");
+            input
+                .write_all(format!("/bin/sh -c '{program}'\n").as_bytes())
+                .unwrap();
+        };
+        run("sleep 0.3; echo LA\"\"ST; exit", "REA\"\"DY");
+        output.until("READY");
+        assert!(session.hang_up(Duration::from_secs(10)));
+        output.until("LAST");
+        assert_eq!(session.try_wait().unwrap(), None, "the shell stays");
+        run("", "DE\"\"AF");
+        output.until("DEAF");
+        assert!(!session.hang_up(Duration::from_millis(300)));
+        session.kill().unwrap();
     }
 
     pub fn a_failed_exec_is_a_spawn_error() {

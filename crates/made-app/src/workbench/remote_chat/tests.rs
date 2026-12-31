@@ -18,8 +18,9 @@ use made_chat::{
 use made_platform::ssh::SshEvent;
 use made_platform::PlatformFamily;
 use made_remote::chat_agents::{ChatAgent, Recorded};
+use made_remote::kept::KeptSession;
 use made_remote::protocol::{
-    ErrorCode, Identity, LaunchTarget, Operation, RemotePath, WireEnvelope,
+    AuthorityId, ErrorCode, Identity, LaunchTarget, Operation, RemotePath, WireEnvelope,
 };
 use made_remote::sessions::SessionProgram;
 use made_remote::supervisor::{capability_bytes, ChildLaunch, Endpoint, Supervisor};
@@ -92,6 +93,8 @@ struct Bench {
 struct Session {
     /// The tab whose it is.
     tab: TabCapability,
+    /// The Made that opened it, for which it listens.
+    listener: AuthorityId,
     /// Where it listens.
     endpoint: Endpoint,
     runner: thread::JoinHandle<Result<(), ErrorCode>>,
@@ -177,10 +180,32 @@ impl Bench {
             .arg(temp.path().join("say"))
             .status();
         assert!(made.unwrap().success());
+        let mut bench = Self {
+            tab: Self::tab(&folder, mode, resume, None),
+            ctx: Default::default(),
+            agent: FakeAgent::silent(),
+            temp,
+            folder,
+            session: None,
+        };
+        bench.connect_as(provisioned);
+        bench
+    }
+
+    /// The tab of a Made that knows the server, before it is reached.
+    fn tab(
+        folder: &Path,
+        mode: TabMode,
+        resume: Option<&str>,
+        kept: Option<KeptSession>,
+    ) -> Workbench {
         let snapshot = snapshot();
         let authority = snapshot.server().id();
-        let mut remote = RemoteTab::connecting(snapshot, remote_path(&folder)).unwrap();
+        let mut remote = RemoteTab::connecting(snapshot, remote_path(folder)).unwrap();
         remote.claude = true;
+        if let Some(kept) = kept {
+            remote.take_over(kept).unwrap();
+        }
         let mut tab = Workbench::start_with(
             PRODUCT,
             None,
@@ -202,16 +227,40 @@ impl Bench {
         );
         let modes = tab.modes.shared.clone();
         tab.share_modes(&modes);
-        let mut bench = Self {
-            tab,
-            ctx: Default::default(),
-            agent: FakeAgent::silent(),
-            temp,
-            folder,
-            session: None,
+        tab
+    }
+
+    /// Made ends, without a word when it crashes.
+    fn made_ends(&mut self, crashes: bool) {
+        if crashes {
+            let remote = self.tab.remote.as_mut().unwrap();
+            remote.client.take().unwrap().disconnect();
+            return;
+        }
+        let left = self.tab.leave_remote_session().unwrap();
+        self.tab.shutdown();
+        let report = left.recv_timeout(LIMIT).unwrap();
+        assert_eq!(report, crate::remote_session::CloseReport::Confirmed);
+    }
+
+    /// Another Made goes on with the session that the server kept.
+    fn another_made(&mut self) {
+        let root = self.temp.path().join("remote/runtime");
+        let limit = Instant::now() + LIMIT;
+        let kept = loop {
+            if let Some(kept) = made_remote::kept::read_kept(&root).sessions.pop() {
+                break kept;
+            }
+            assert!(Instant::now() < limit, "the server kept nothing");
+            thread::sleep(Duration::from_millis(5));
         };
-        bench.connect_as(provisioned);
-        bench
+        let mode = match kept.chat {
+            Some(_) => TabMode::Chat,
+            None => TabMode::Terminal,
+        };
+        let conversation = kept.conversation.clone();
+        self.tab = Self::tab(&self.folder, mode, conversation.as_deref(), Some(kept));
+        self.connect();
     }
 
     /// The attempt that is under way reaches the server.
@@ -238,7 +287,7 @@ impl Bench {
         stream
             .write_all(&capability_bytes(&identity).unwrap())
             .unwrap();
-        stream.write_all(&identity.authority.0).unwrap();
+        stream.write_all(&session.listener.0).unwrap();
         stream.write_all(&identity.epoch.to_be_bytes()).unwrap();
         let mut reads = stream.try_clone().unwrap();
         let (sender, received) = mpsc::channel();
@@ -274,7 +323,7 @@ impl Bench {
             chat,
         };
         let program = PathBuf::from("/bin/agent");
-        let tab = identity.tab.clone();
+        let (tab, listener) = (identity.tab.clone(), identity.authority);
         let supervisor = Supervisor::create(
             &WireEnvelope::new(identity, 1, first),
             runtime.clone(),
@@ -308,6 +357,7 @@ impl Bench {
         };
         self.session = Some(Session {
             tab,
+            listener,
             endpoint,
             runner,
         });
@@ -529,6 +579,24 @@ fn a_tab_on_a_server_opens_in_the_chat_once_its_folder_is_trusted() {
     bench.until("the answer", |_| agent.taken().len() == 2);
     assert!(bench.started().is_empty(), "no terminal for a chat");
     assert_eq!(bench.tab.content(), Content::Chat { live: true });
+    bench.close();
+}
+
+/// A message that waits for the user's trust is no work to go on with.
+#[test]
+fn a_chat_that_is_not_trusted_yet_is_not_at_work() {
+    if runs_elsewhere("a_chat_that_is_not_trusted_yet_is_not_at_work") {
+        return;
+    }
+    let mut bench = Bench::new(TabMode::Chat, None);
+    bench.send("Build it");
+    assert!(bench.tab.works(), "it goes out once the chat is open");
+    bench.until("the question", |tab| tab.tab_card().is_some());
+    assert!(!bench.tab.works());
+    bench.trust();
+    assert!(bench.tab.works());
+    bench.agent_opens(1, "c1");
+    bench.agent_takes_message();
     bench.close();
 }
 
@@ -985,6 +1053,146 @@ fn a_chat_whose_session_is_gone_opens_again_in_another_one() {
     bench.close();
 }
 
+fn answers(tab: &Workbench) -> Vec<String> {
+    let items = tab.conversation().unwrap().items(None).iter();
+    items
+        .filter_map(|item| match &item.kind {
+            ItemKind::Answer(answer) => Some(answer.text.as_str().to_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// SSH-20, `Quit while the agent works` and `Take a session over`.
+#[test]
+fn a_chat_that_works_goes_on_without_made_and_another_one_takes_it_over() {
+    if runs_elsewhere("a_chat_that_works_goes_on_without_made_and_another_one_takes_it_over") {
+        return;
+    }
+    let mut bench = Bench::chatting();
+    bench.send("Build it");
+    bench.agent_takes_message();
+    bench.agent.say(Event::Activity(Activity::Working));
+    bench.agent.say(answer("a"));
+    bench.agent.say(append("a", "Half "));
+    bench.until("the answer", |tab| answers(tab) == ["Half "]);
+    bench.made_ends(false);
+    bench.agent.say(append("a", "and the rest"));
+    bench.agent.say(permission());
+
+    bench.another_made();
+    bench.until("the conversation", |tab| {
+        !tab.conversation().unwrap().requests().is_empty()
+    });
+    assert_eq!(answers(&bench.tab), ["Half and the rest"]);
+    assert_eq!(bench.tab.tab_card(), None, "nothing is asked again");
+    assert!(bench.tab.has_session(SessionProgram::Claude, "c1"));
+    assert_eq!(bench.agent.opened().len(), 1, "it is the same agent");
+    let ticket = bench.tab.conversation().unwrap().requests()[0].ticket();
+    bench.tab.carry_out(ChatIntent::Answer {
+        ticket,
+        answer: Answer::Choice {
+            choice: "yes".into(),
+            reason: None,
+        },
+    });
+    let agent = bench.agent.clone();
+    bench.until("the answer", |_| agent.taken().len() == 2);
+    // It is this tab's now, also after a lost connection.
+    bench.lose_connection();
+    bench.connect();
+    bench.until("the connection", |tab| tab.chat_reaches_agent());
+    assert_eq!(bench.agent.opened().len(), 1);
+    bench.close();
+}
+
+/// SSH-20, `Quit at rest`: closing waits for the session to end.
+#[test]
+fn a_chat_at_rest_ends_with_made() {
+    if runs_elsewhere("a_chat_at_rest_ends_with_made") {
+        return;
+    }
+    let mut bench = Bench::chatting();
+    bench.made_ends(false);
+    let session = bench.session.take().unwrap();
+    session.runner.join().unwrap().unwrap();
+}
+
+/// SSH-20, `Made crashes`: the terminal comes back with its screen.
+#[test]
+fn a_terminal_is_there_for_another_made_after_a_crash() {
+    if runs_elsewhere("a_terminal_is_there_for_another_made_after_a_crash") {
+        return;
+    }
+    let mut bench = Bench::new(TabMode::Terminal, Some("c1"));
+    bench.until_shown("The agent is here");
+    bench.made_ends(true);
+    bench.program_says("and goes on");
+    bench.another_made();
+    bench.until_shown("and goes on");
+    bench.until_shown("The agent is here");
+    assert_eq!(bench.started().len(), 1, "it is the same program");
+    bench.close();
+}
+
+/// A tab that closes before it reached the session leaves it as it was.
+#[test]
+fn a_session_that_is_only_being_taken_over_does_not_end_with_the_tab() {
+    if runs_elsewhere("a_session_that_is_only_being_taken_over_does_not_end_with_the_tab") {
+        return;
+    }
+    let mut bench = Bench::new(TabMode::Terminal, Some("c1"));
+    bench.until_shown("The agent is here");
+    bench.made_ends(true);
+    bench.another_made();
+    assert!(bench.tab.take_remote_close().is_none());
+    bench.tab.shutdown();
+    bench.another_made();
+    bench.until_shown("The agent is here");
+    assert_eq!(bench.started().len(), 1);
+    bench.close();
+}
+
+/// The same while the conversation is still on its way, whatever the agent does.
+#[test]
+fn a_chat_that_closes_before_it_is_shown_leaves_the_agent_as_it_was() {
+    if runs_elsewhere("a_chat_that_closes_before_it_is_shown_leaves_the_agent_as_it_was") {
+        return;
+    }
+    for works in [true, false] {
+        let mut bench = Bench::chatting();
+        bench.agent.say(Event::Activity(Activity::Working));
+        bench.agent.say(answer("a"));
+        let long = "x".repeat(8 << 20);
+        bench.agent.say(append("a", &long));
+        if !works {
+            let rests = Activity::Idle(Outcome::Completed);
+            bench.agent.say(Event::Activity(rests));
+        }
+        bench.until("the answer", |tab| {
+            answers(tab).iter().any(|text| text.len() == long.len())
+                && (activity(tab) == Activity::Working) == works
+        });
+        bench.made_ends(!works);
+        bench.another_made();
+        bench.until("the attachment", |tab| {
+            let remote = tab.remote.as_ref().unwrap();
+            remote.attached_once && !remote.holding_input
+        });
+        assert_eq!(activity(&bench.tab), Activity::Connecting);
+        assert!(bench.tab.take_remote_close().is_none());
+        bench.tab.shutdown();
+        assert!(bench.agent.is_open());
+
+        bench.another_made();
+        bench.until("the conversation", |tab| {
+            (activity(tab) == Activity::Working) == works && !answers(tab).is_empty()
+        });
+        assert_eq!(bench.agent.opened().len(), 1);
+        bench.close();
+    }
+}
+
 /// CV-20, `Older companion`.
 #[test]
 fn a_companion_without_a_chat_leaves_the_terminal() {
@@ -1360,8 +1568,6 @@ fn a_tab_that_keeps_running_stays_connected_until_it_is_closed() {
     let mut bench = Bench::chatting();
     bench.agent.say(Event::Activity(Activity::Working));
     bench.until("the work", Workbench::works);
-    bench.tab.leave_tab(true);
-    assert!(bench.tab.take_close_tab_ready() && bench.tab.keeps_running());
     bench.tab.set_visible(false);
     bench.settle();
     assert!(bench.tab.chat_reaches_agent() && bench.tab.works());

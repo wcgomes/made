@@ -500,6 +500,12 @@ fn events() -> Vec<Event> {
             prompt: prompt().0,
             error: error(),
         },
+        Event::Given {
+            task: Some("t".into()),
+            id: prompt().0,
+            prompt: prompt().1,
+            refused: Some(error()),
+        },
         Event::Options(options()),
         Event::OptionRefused {
             option: OptionKind::Effort,
@@ -730,6 +736,7 @@ fn event_number(event: &Event) -> usize {
         Event::Earlier { .. } => 32,
         Event::Made { .. } => 33,
         Event::ProviderUsage(_) => 34,
+        Event::Given { .. } => 35,
     }
 }
 
@@ -767,7 +774,7 @@ fn assert_all(numbers: impl Iterator<Item = usize>, count: usize) {
 
 #[test]
 fn every_event_arrives_as_it_was_sent() {
-    assert_all(events().iter().map(event_number), 35);
+    assert_all(events().iter().map(event_number), 36);
     for event in events() {
         let arrived = there_and_back(&event);
         // The lengths of everything, and with items and requests all of it.

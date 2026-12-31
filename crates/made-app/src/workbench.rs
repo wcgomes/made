@@ -30,6 +30,7 @@ use made_explorer::root_switch::RootGeneration;
 use made_platform::{
     host_platform, AppPaths, LogIssue, LogIssueSeverity, Platform, PlatformFamily, PtySize,
 };
+use made_remote::kept::KeptSession;
 use made_remote::sessions::SessionProgram;
 
 use crate::app::WorkspaceId;
@@ -419,6 +420,8 @@ pub struct RemoteStart {
     pub resume: Option<ResumeSession>,
     pub modes: TabModes,
     pub mode: TabMode,
+    /// The session on the server that it goes on with, in place of a new one.
+    pub kept: Option<KeptSession>,
 }
 
 struct RemoteTab {
@@ -525,6 +528,10 @@ struct RemoteTab {
     /// Only then can the automatic Grok plugin installer find its helper.
     companion_provisioned: bool,
     session_open: crate::remote_session::SessionOpen,
+    /// It took the session over and has not shown yet what runs there.
+    unseen: bool,
+    /// The session goes on on the server when Made says that it leaves.
+    leaves: bool,
     /// Epoch stamped on the next client. The workspace epoch stays put until Attached.
     client_epoch: u64,
     attach_request: Option<u64>,
@@ -809,6 +816,18 @@ impl RemoteTab {
                     .is_some_and(|reconnect| reconnect.state == ReconnectState::Attempting))
     }
 
+    /// Go on with `kept` in place of a session of its own.
+    fn take_over(&mut self, kept: KeptSession) -> Result<(), String> {
+        let epoch = kept.epoch.checked_add(1).ok_or("the session is unusable")?;
+        self.workspace.adopt_session(kept.tab, epoch);
+        self.client_epoch = epoch;
+        self.session_open = crate::remote_session::SessionOpen::TakeOver;
+        self.leaves = true;
+        self.unseen = true;
+        self.chat.take_over(kept.chat.is_some());
+        Ok(())
+    }
+
     fn connecting(
         snapshot: crate::ssh_servers::ServerSnapshot,
         directory: made_remote::protocol::RemotePath,
@@ -883,6 +902,8 @@ impl RemoteTab {
             consent_persist: false,
             companion_provisioned: false,
             session_open: crate::remote_session::SessionOpen::New,
+            unseen: false,
+            leaves: false,
             client_epoch: 1,
             attach_request: None,
             attached_once: false,
@@ -1591,6 +1612,7 @@ impl Workbench {
             resume: None,
             modes: TabModes::default(),
             mode: TabMode::Terminal,
+            kept: None,
         };
         Self::start_remote_in(PRODUCT, snapshot, directory, target, start, started_at)
     }
@@ -1610,9 +1632,13 @@ impl Workbench {
             resume,
             modes,
             mode,
+            kept,
         } = start;
         let wake = AppWake::new();
         let mut remote = RemoteTab::connecting(snapshot.clone(), directory)?;
+        if let Some(kept) = kept {
+            remote.take_over(kept)?;
+        }
         // BEGIN remote-path (AIA-02)
         remote.opencode = matches!(target, TerminalTarget::RemoteOpenCode { .. });
         remote.grok = matches!(target, TerminalTarget::RemoteGrok { .. });
@@ -1716,6 +1742,8 @@ impl Workbench {
             consent_persist: false,
             companion_provisioned: false,
             session_open: crate::remote_session::SessionOpen::New,
+            unseen: false,
+            leaves: false,
             client_epoch: 1,
             attach_request: None,
             attached_once: false,
@@ -2896,6 +2924,9 @@ impl Workbench {
             .unwrap_or(false);
         Some(PeekInfo {
             viewed_folder: worktree_folder_name(peek),
+            viewed_path: peek.to_path_buf(),
+            agent: self.is_agent_tab(),
+            terminal_folder_offered: self.terminal_folder_offered(),
             session_worktree_folder,
             session_root_name: worktree_folder_name(session),
             session_root_path: session.to_path_buf(),
@@ -3006,20 +3037,23 @@ impl Workbench {
         self.terminal_target
     }
 
+    /// Whether the tab belongs to an agent, started directly or in its shell,
+    /// as a TUI or as a chat.
+    pub(crate) fn is_agent_tab(&self) -> bool {
+        !self.terminal_target.is_shell() || crate::ui::tab_brand(self).is_some()
+    }
+
     /// Whether the Explorer offers `Set as terminal folder`: the tab's
     /// terminal is a running shell, here or on its server, with no agent
     /// session branding the tab and no full-screen program on it. Made cannot
     /// see the shell's prompt or foreground job, so a line-mode program run
     /// from the shell (a REPL, a `read` prompt) would get the line instead.
     pub fn terminal_folder_offered(&self) -> bool {
-        matches!(
-            self.terminal_target,
-            TerminalTarget::Shell | TerminalTarget::RemoteShell { .. }
-        ) && self
-            .terminal
-            .as_ref()
-            .is_some_and(|terminal| terminal.is_running() && !terminal.alternate_screen())
-            && crate::ui::tab_brand(self).is_none()
+        !self.is_agent_tab()
+            && self
+                .terminal
+                .as_ref()
+                .is_some_and(|terminal| terminal.is_running() && !terminal.alternate_screen())
     }
 
     /// The folder the remote Explorer's `Set as terminal folder` chose.
@@ -3479,7 +3513,6 @@ impl Workbench {
             .as_mut()
             .is_some_and(ExplorerPane::take_close_tab_ready)
             || std::mem::take(&mut self.remote_close_tab_ready)
-            || self.take_chat_close()
     }
 
     /// Start saving the document with unsaved edits for the quit prompt.
@@ -4297,6 +4330,12 @@ impl Workbench {
             .map(|remote| remote.snapshot.server().id())
     }
 
+    /// What names the tab's session to its server.
+    pub(crate) fn remote_session(&self) -> Option<&made_remote::protocol::TabCapability> {
+        let remote = self.remote.as_ref()?;
+        Some(&remote.workspace.identity().tab)
+    }
+
     pub fn remote_needs_consent(&self) -> bool {
         self.remote
             .as_ref()
@@ -4680,6 +4719,39 @@ impl Workbench {
     /// Hand the live client to a worker that sends Close and waits at most 2s.
     /// The UI thread does not wait. Call this before [`Self::shutdown`].
     pub fn take_remote_close(&mut self) -> Option<Receiver<crate::remote_session::CloseReport>> {
+        self.end_remote_session(false)
+    }
+
+    /// The same when Made ends: what works on the server goes on there, and
+    /// the server closes what rests.
+    pub(crate) fn leave_remote_session(
+        &mut self,
+    ) -> Option<Receiver<crate::remote_session::CloseReport>> {
+        self.end_remote_session(true)
+    }
+
+    /// The server lets a session go on. Test-only.
+    #[cfg(test)]
+    pub(crate) fn hold_leaving(&mut self) {
+        self.remote.as_mut().expect("a tab on a server").leaves = true;
+    }
+
+    /// Whether the tab shows by now what runs in the session it took over.
+    fn note_taken_session(&mut self) {
+        let chat = self.modes.chat.as_ref();
+        let connects = chat
+            .is_some_and(|chat| *chat.conversation.activity() == made_chat::Activity::Connecting);
+        if let Some(remote) = self.remote.as_mut() {
+            let shown = remote.attached_once && !remote.holding_input;
+            remote.unseen &= !shown || connects || remote.chat.is_taking_over();
+        }
+    }
+
+    fn end_remote_session(
+        &mut self,
+        leaves: bool,
+    ) -> Option<Receiver<crate::remote_session::CloseReport>> {
+        self.note_taken_session();
         let remote = self.remote.as_mut()?;
         remote.cancel.store(true, Ordering::Release);
         remote.closing = true;
@@ -4691,6 +4763,17 @@ impl Workbench {
         }
         let (tx, rx) = crate::wake::WakingSender::channel(self.wake.clone());
         if let Some(client) = remote.client.take() {
+            // Until the tab has shown what it took over, nobody knows here
+            // whether that works: it stays as it is.
+            if remote.unseen {
+                client.disconnect();
+                return None;
+            }
+            let end = if remote.leaves && leaves {
+                made_remote::protocol::Operation::Leave
+            } else {
+                made_remote::protocol::Operation::Close
+            };
             // Only what the user confirmed goes before the close, and requests
             // that a busy server has not answered leave it room. An attachment
             // goes out first: a close means nothing without it.
@@ -4705,7 +4788,7 @@ impl Workbench {
             let _ = thread::Builder::new()
                 .name("made-ssh-close".to_owned())
                 .spawn(move || {
-                    let report = crate::remote_session::await_close(client);
+                    let report = crate::remote_session::await_close(client, end);
                     let _ = tx.send(report);
                 });
             return Some(rx);
@@ -5018,6 +5101,9 @@ impl Workbench {
             .unwrap_or(false);
         Some(PeekInfo {
             viewed_folder: folder_of(peek),
+            viewed_path: crate::explorer_file_ops::remote_display_path(peek),
+            agent: self.is_agent_tab(),
+            terminal_folder_offered: self.terminal_folder_offered(),
             session_worktree_folder,
             session_root_name: folder_of(session),
             session_root_path: PathBuf::from(crate::explorer_view::remote_path_text(session)),
@@ -7004,6 +7090,7 @@ impl Workbench {
             }
         }
         self.pump_remote_client();
+        self.note_taken_session();
         self.process_remote_file();
         self.sync_remote_discards(Instant::now());
         self.sync_remote_branches();
@@ -7721,6 +7808,7 @@ impl Workbench {
                                     .set_tui_roots(capabilities.tui_roots.clone());
                             }
                             remote.start_shell = Some(capabilities.start_shell);
+                            remote.leaves = capabilities.leave;
                             if self.terminal_target.agent().is_some() {
                                 Self::note_server_abilities(
                                     remote,
@@ -8434,9 +8522,15 @@ impl Workbench {
                     .log_mut()
                     .record(LogLevel::Error, format!("remote attach error: {code:?}"));
                 remote.phase = RemotePhase::Failed;
-                remote.detail = crate::remote_session::classify_error(code)
-                    .detail()
-                    .to_owned();
+                let class = match (remote.session_open, code) {
+                    // Another Made was faster.
+                    (
+                        crate::remote_session::SessionOpen::TakeOver,
+                        made_remote::protocol::ErrorCode::Stale,
+                    ) => crate::remote_session::SshFailureClass::SessionUnavailable,
+                    _ => crate::remote_session::classify_error(code),
+                };
+                remote.detail = class.detail().to_owned();
                 remote.companion_provisioned = false;
                 remote
                     .workspace
@@ -8444,7 +8538,7 @@ impl Workbench {
                 if let Some(client) = remote.client.take() {
                     client.disconnect();
                 }
-                self.note_session_end(crate::remote_session::classify_error(code));
+                self.note_session_end(class);
                 return;
             }
             _ => {
@@ -8464,10 +8558,15 @@ impl Workbench {
         remote.secret.authenticated();
         remote.session_gone = false;
         let attached = match open {
-            crate::remote_session::SessionOpen::New if !remote.attached_once => remote
-                .workspace
-                .mark_attached()
-                .and_then(|()| remote.workspace.begin_resnapshot()),
+            crate::remote_session::SessionOpen::New
+            | crate::remote_session::SessionOpen::TakeOver
+                if !remote.attached_once =>
+            {
+                remote
+                    .workspace
+                    .mark_attached()
+                    .and_then(|()| remote.workspace.begin_resnapshot())
+            }
             // Also another session in the place of one that is gone.
             _ => remote.workspace.reattach(epoch.unwrap_or(0)),
         };
@@ -13317,6 +13416,7 @@ mod tests {
             }
         };
 
+        let globe = ctx.read_response(workbench.browser_id("open")).unwrap();
         click(&mut workbench, "open");
         assert_eq!(workbench.browser().layout(), BrowserLayout::Full);
         assert!(!workbench.terminal_on_screen());
@@ -13391,16 +13491,29 @@ mod tests {
         frame(&mut workbench, Vec::new());
         frame(&mut workbench, Vec::new());
 
-        click(&mut workbench, "split");
+        // The way back is where the globe was, and the two views of the browser
+        // share a place too.
+        let place = |workbench: &Workbench, part: &str| {
+            let control = ctx.read_response(workbench.browser_id(part)).unwrap();
+            control.rect
+        };
+        let back = place(&workbench, "terminal");
+        assert_eq!(back.x_range(), globe.rect.x_range());
+        assert!((back.center().y - globe.rect.center().y).abs() <= 3.0);
+        let share = place(&workbench, "share");
+
+        click(&mut workbench, "share");
         assert_eq!(workbench.browser().layout(), BrowserLayout::Split);
         assert!(workbench.terminal_on_screen());
-        click(&mut workbench, "full");
+        assert_eq!(place(&workbench, "terminal"), back);
+        assert_eq!(place(&workbench, "share"), share);
+        click(&mut workbench, "share");
         assert_eq!(workbench.browser().layout(), BrowserLayout::Full);
         assert!(!workbench.terminal_on_screen());
         // A file opened meanwhile covers both, and the browser stays behind it.
         assert!(!workbench.browser().shows_terminal(LeftSurface::Preview));
 
-        click(&mut workbench, "split");
+        click(&mut workbench, "share");
         assert!(workbench.terminal_on_screen());
         click(&mut workbench, "terminal");
         assert_eq!(workbench.browser().layout(), BrowserLayout::Hidden);
@@ -13421,6 +13534,7 @@ mod tests {
             ..crate::browser::PageTab::empty()
         };
         crate::browser::Pretend {
+            pointer: egui::CursorIcon::Default,
             page: crate::browser::PageState {
                 running: true,
                 url: "https://example.com/".to_owned(),
@@ -13437,6 +13551,7 @@ mod tests {
             in_use: false,
             sizing: Mutex::default(),
             scheme: Mutex::default(),
+            name: Mutex::default(),
             system: None,
             looks: Mutex::default(),
             question: None,
@@ -13997,7 +14112,7 @@ mod tests {
         made_chat::ImageLimits {
             bytes: 1 << 20,
             per_prompt: 1,
-            media_types: &["image/png"],
+            media_types: &["image/png", "image/jpeg"],
         }
     }
 
@@ -14079,6 +14194,35 @@ mod tests {
             assert_eq!(images.len(), before);
             assert!(!text.contains("Comments"), "{text}");
         }
+
+        // One that is only too large as it is gets smaller.
+        let mut panel = Commenting::new(BrowserLayout::Split);
+        let feedback = panel.bench.browser_mut().feedback.as_mut().unwrap();
+        let size = feedback.image.size;
+        let mut state = 1_u32;
+        let noise = std::iter::repeat_with(|| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let [_, r, g, b] = state.to_le_bytes();
+            egui::Color32::from_rgb(r, g, b)
+        });
+        let noise = noise.take(size[0] * size[1]).collect();
+        feedback.image = Arc::new(egui::ColorImage::new(size, noise));
+        let limits = made_chat::ImageLimits {
+            bytes: size[0] * size[1] * 2,
+            ..chat_images()
+        };
+        let _agent = panel
+            .bench
+            .pretend_chat(&folder, Some("one"), Some(limits.clone()));
+        panel.click_page(10.0, 10.0);
+        panel.write("here");
+        assert_eq!(panel.add(), "");
+        let (_, images) = panel.bench.chat_view().draft();
+        let made_chat::ImageSource::Data { media_type, bytes } = &images[0].source else {
+            panic!("{images:?}");
+        };
+        assert_eq!(media_type.as_str(), "image/jpeg");
+        assert!(bytes.len() <= limits.bytes);
 
         // The agent ended.
         let mut panel = Commenting::new(BrowserLayout::Split);
@@ -15159,6 +15303,9 @@ mod tests {
         }
         let (_temp, mut workbench, _) = browser_workbench();
         let card = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let on_server = TerminalTarget::RemoteShell {
+            authority: made_remote::protocol::AuthorityId([7; 16]),
+        };
         for (page, shown) in [
             (PageState::default(), false),
             (
@@ -15195,11 +15342,14 @@ mod tests {
                 page,
                 ..Default::default()
             });
-            assert_eq!(
-                workbench.browser_button_rect(card).is_some(),
-                shown,
-                "{what}"
-            );
+            for target in [TerminalTarget::Shell, on_server] {
+                workbench.terminal_target = target;
+                assert_eq!(
+                    workbench.browser_button_rect(card).is_some(),
+                    shown,
+                    "{target:?}: {what}"
+                );
+            }
         }
     }
 
@@ -15457,6 +15607,36 @@ mod tests {
     }
 
     #[test]
+    fn the_browser_shows_whether_sites_are_told_its_ordinary_name() {
+        use crate::browser::BrowserLayout;
+        if crate::isolated_home::isolated(
+            "workbench::tests::the_browser_shows_whether_sites_are_told_its_ordinary_name",
+        ) {
+            return;
+        }
+        let mut panel = Commenting::new(BrowserLayout::Full);
+        panel.press_cancel();
+        for (ordinary, says) in [
+            (false, "A site blocks this browser?"),
+            (true, "Sites are told this is an ordinary Chrome"),
+            (false, "A site blocks this browser?"),
+        ] {
+            assert_eq!(panel.bench.browser().has_ordinary_name(), Some(ordinary));
+            let at = panel.bench.browser_id("name");
+            let at = panel.ctx.read_response(at).unwrap().rect.center();
+            // A click hides the tooltip until the pointer comes back.
+            panel.frame(vec![egui::Event::PointerMoved(egui::pos2(2.0, 300.0))]);
+            panel.idle();
+            panel.frame(vec![egui::Event::PointerMoved(at)]);
+            for _ in 0..60 {
+                panel.frame(Vec::new());
+            }
+            assert!(text_rect(&panel.idle(), says).is_some(), "{says}");
+            panel.press("name");
+        }
+    }
+
+    #[test]
     fn the_page_gets_the_theme_that_the_user_chooses() {
         use crate::browser::BrowserLayout;
         use made_platform::system_theme::SystemTheme::{Dark, Light};
@@ -15596,13 +15776,21 @@ mod tests {
             .find(|event| event["eventType"] == "mousePressed");
         let at = |side: &str| pressed.expect("no click")[side].as_f64().unwrap();
         assert!((at("x") - 300.0).abs() < 2.0 && (at("y") - 450.0).abs() < 2.0);
+        // The pointer has the page's shape over the page, and only there.
+        let pretend = panel.bench.browser_mut().pretend.as_mut().unwrap();
+        pretend.pointer = egui::CursorIcon::Grab;
+        let over = panel.on_page(50.0, 50.0);
+        let output = panel.frame(vec![egui::Event::PointerMoved(over)]);
+        assert_eq!(output.platform_output.cursor_icon, egui::CursorIcon::Grab);
+        let output = panel.frame(vec![egui::Event::PointerMoved(egui::pos2(2.0, 2.0))]);
+        assert_ne!(output.platform_output.cursor_icon, egui::CursorIcon::Grab);
         panel.press("terminal");
         panel.press("open");
         assert_eq!(panel.obeyed(), (600, 900));
 
         // The agent's stays, and says so, until the user takes over.
         panel.told((390, 844));
-        assert!(shows(&mut panel, "390×844 · agent"));
+        assert!(shows(&mut panel, "Agent · 390×844"));
         panel.size.x -= 100.0;
         panel.idle();
         panel.press("size");
@@ -15610,7 +15798,7 @@ mod tests {
         assert!(shows(&mut panel, "Changing it may affect its work"));
         panel.press("size-auto");
         assert_eq!(panel.obeyed(), auto);
-        assert!(shows(&mut panel, &named) && !shows(&mut panel, "agent"));
+        assert!(shows(&mut panel, &named) && !shows(&mut panel, "Agent · "));
         // Rotating what follows the panel does nothing.
         panel.press("size");
         panel.press("size-rotate");
@@ -15646,6 +15834,7 @@ mod tests {
                 "size-iPad",
                 "size-iPad Pro",
                 "size-Laptop",
+                "size-Small desktop",
                 "size-Desktop",
                 "size-width",
                 "size-height",
@@ -15692,8 +15881,8 @@ mod tests {
         workbench.browser_mut().pretend = Some(pretend_page());
         let small = egui::vec2(720.0, 480.0);
         let mut left: Vec<&str> = vec![
-            "tab-1", "close-1", "tab-2", "close-2", "new-tab", "quit", "terminal", "split", "full",
-            "back", "forward", "reload", "address", "size", "scheme", "external", "splitter",
+            "tab-1", "close-1", "tab-2", "close-2", "new-tab", "quit", "terminal", "share", "back",
+            "forward", "reload", "address", "size", "scheme", "name", "external", "splitter",
         ];
         let sizing = |workbench: &Workbench, size| {
             let browser = workbench.browser();
@@ -15711,6 +15900,11 @@ mod tests {
                 .unwrap_or_else(|| panic!("{part}"))
                 .rect;
             assert!(window.contains_rect(rect), "{part}: {rect:?}");
+        }
+        // The rows of the panel share their columns.
+        for (above, below) in [("terminal", "comment"), ("share", "scheme")] {
+            let place = |part| ctx.read_response(workbench.browser_id(part)).unwrap().rect;
+            assert_eq!(place(above).x_range(), place(below).x_range(), "{below}");
         }
         let first = workbench.browser_id("back");
         ctx.memory_mut(|memory| memory.request_focus(first));
@@ -34110,7 +34304,7 @@ branch refs/heads/feat/subagent-auth
             );
             assert!(text.contains("(2)"), "WORKTREES count must render: {text}");
             assert!(
-                text.contains("Outside session (made)"),
+                text.contains("Outside agent session (made)"),
                 "EXPLORER peek strip must render: {text}"
             );
             assert!(text.contains("subagent-auth"), "{text}");
@@ -34145,7 +34339,7 @@ branch refs/heads/feat/subagent-auth
                 "WORKTREES section must NOT render in REPOS: {text2}"
             );
             assert!(
-                text2.contains("Outside session (made)"),
+                text2.contains("Outside agent session (made)"),
                 "REPOS peek strip must render: {text2}"
             );
             // Check BranchSwitcher worktree hints were populated for `main` (in session worktree)

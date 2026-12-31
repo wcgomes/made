@@ -20,18 +20,18 @@ use std::time::{Duration, Instant};
 
 use app_harness::{isolated, AppHarness};
 use eframe::egui;
-use made_app::app::{AppModel, AppOptions, CloseAnswer, WorkspaceId};
+use made_app::app::{AppModel, AppOptions, WorkspaceId};
 use made_app::chat_view::ChatIntent;
 use made_app::integrations::{
-    ChatDecl, ChatProcess, Descriptor, EnvContribution, EnvPolicy, FollowKind, FollowPolicy,
-    Integration, IntegrationList, LaunchCtx, Mark, OnUnusable, PermissionScope, Presentation,
-    PresentationCtx, Rank, RecordedPermission, TabInit, TabState, WhileOutranked,
+    Background, ChatDecl, ChatProcess, Descriptor, EnvContribution, EnvPolicy, FollowKind,
+    FollowPolicy, GoOn, Integration, IntegrationList, LaunchCtx, Mark, OnUnusable, PermissionScope,
+    Presentation, PresentationCtx, Rank, RecordedPermission, TabInit, TabState, WhileOutranked,
 };
 use made_app::preferences::{PreferenceStore, CONVERSATIONS_FILE, PREFERENCES_FILE};
 use made_app::session_map::SessionActivity;
 use made_app::tab_mode::{TabMode, TabModes};
 use made_app::tui::ResumeSession;
-use made_app::ui::workspace_tab_summaries;
+use made_app::ui::{file_prompt_action_id, workspace_tab_summaries};
 use made_app::workbench::{tab_mode_action_id, LeftSurface, Reply};
 use made_app::workspace::{LaunchPlan, WorkspaceLaunch, WorkspaceSource};
 use made_app::{TerminalTarget, Workbench};
@@ -71,7 +71,17 @@ static DOT: Mutex<Option<SessionActivity>> = Mutex::new(None);
 /// The dot stands for an error, not a question.
 static BY_ERROR: AtomicBool = AtomicBool::new(false);
 
-struct Counted(Option<Box<dyn Connection>>);
+/// What went to the background of the agent.
+static GONE_ON: Mutex<Vec<GoOn>> = Mutex::new(Vec::new());
+/// The agent finishes its work without the connection.
+static FINISHES_ALONE: AtomicBool = AtomicBool::new(false);
+/// How many connections were left at work.
+static LEFT: AtomicUsize = AtomicUsize::new(0);
+
+/// Connections that ended while nobody read them.
+static UNREAD: AtomicUsize = AtomicUsize::new(0);
+
+struct Counted(Option<Box<dyn Connection>>, Sender<Event>);
 
 impl Connection for Counted {
     fn send(&self, action: Action) -> Result<(), ChatError> {
@@ -82,9 +92,21 @@ impl Connection for Counted {
         JOINS.load(Ordering::SeqCst)
     }
 
+    fn can_leave(&self) -> bool {
+        FINISHES_ALONE.load(Ordering::SeqCst)
+    }
+
+    fn leave_at_work(self: Box<Self>, limit: Duration) {
+        LEFT.fetch_add(1, Ordering::SeqCst);
+        self.close(limit);
+    }
+
     fn close(mut self: Box<Self>, limit: Duration) {
         let takes = Duration::from_millis(CLOSE_TAKES.load(Ordering::SeqCst));
         std::thread::sleep(takes.min(limit));
+        if self.1.send(Event::Title("Late".into())).is_err() {
+            UNREAD.fetch_add(1, Ordering::SeqCst);
+        }
         self.0.take().unwrap().close(limit);
     }
 }
@@ -97,9 +119,9 @@ impl Drop for Counted {
 
 fn open(open: Open, events: Sender<Event>, waker: Waker) -> Result<Box<dyn Connection>, ChatError> {
     let agent = AGENT.lock().unwrap().clone().unwrap();
-    let inner = agent.open(open, events, waker)?;
+    let inner = agent.open(open, events.clone(), waker)?;
     LIVE.fetch_add(1, Ordering::SeqCst);
-    Ok(Box::new(Counted(Some(inner))))
+    Ok(Box::new(Counted(Some(inner), events)))
 }
 
 fn look(open: &Open) -> Option<made_chat::Found> {
@@ -153,6 +175,7 @@ struct Scripted {
     process: ChatProcess,
     permission: PermissionScope,
     recorded: Option<RecordedPermission>,
+    background: Option<fn(GoOn)>,
 }
 
 static OWN: Scripted = Scripted {
@@ -161,6 +184,7 @@ static OWN: Scripted = Scripted {
     process: ChatProcess::OfTab,
     permission: PermissionScope::Process,
     recorded: None,
+    background: None,
 };
 
 static SERVICE: Scripted = Scripted {
@@ -169,6 +193,7 @@ static SERVICE: Scripted = Scripted {
     process: ChatProcess::Shared,
     permission: PermissionScope::Conversation,
     recorded: None,
+    background: None,
 };
 
 /// Like the first, but its interface writes its permission mode at its end.
@@ -181,11 +206,16 @@ static RECORDS: Scripted = Scripted {
         length: |_, _| Some(7),
         nothing: |_| false,
         since: |_, id, from| {
-            assert_eq!((id, from), ("conversation-1", 7));
-            RECORDED.lock().unwrap().clone()
+            assert_eq!(id, "conversation-1");
+            match from {
+                0 => Some("as before".to_owned()),
+                7 => RECORDED.lock().unwrap().clone(),
+                _ => panic!("from {from}"),
+            }
         },
         strictest: "ask",
     }),
+    background: Some(|work| GONE_ON.lock().unwrap().push(work)),
 };
 
 /// Like the first, but it stores nothing of a branch before its first message.
@@ -200,6 +230,7 @@ static LATE: Scripted = Scripted {
         since: |_, _, _| None,
         strictest: "ask",
     }),
+    background: None,
 };
 
 const LIST: IntegrationList = &[&OWN, &SERVICE];
@@ -245,6 +276,10 @@ impl Integration for Scripted {
                 &[]
             },
             permission: self.permission,
+            background: self.background.map(|go_on| Background {
+                go_on,
+                recorded: self.recorded,
+            }),
             recorded: self.recorded,
         })
     }
@@ -2069,32 +2104,246 @@ fn a_hidden_tab_receives_without_drawing() {
 }
 
 #[test]
-fn closing_asks_while_the_agent_works_and_does_not_wait_for_its_end() {
-    if isolated("closing_asks_while_the_agent_works_and_does_not_wait_for_its_end") {
+fn quitting_ends_what_works_in_the_background_and_does_not_wait_long() {
+    if isolated("quitting_ends_what_works_in_the_background_and_does_not_wait_long") {
         return;
     }
     let mut it = Fixture::new(TabModes::always(TabMode::Chat));
     let folder = it.folder("project");
     let id = it.chat(&OWN, &folder);
     it.begin_answer(id, "hello", "conversation-1");
-    assert!(!it.app.model.close_workspace(id));
-    assert_eq!(it.app.model.close_question(), Some(id));
-    it.app.model.answer_close(CloseAnswer::Cancel);
-    it.app.settle();
-    assert_eq!(it.app.model.close_question(), None);
-    assert_eq!(it.app.model.tab_slots().len(), 1);
-
     CLOSE_TAKES.store(2500, Ordering::SeqCst);
-    assert!(!it.app.model.close_workspace(id));
-    it.app.model.answer_close(CloseAnswer::Stop);
-    let began = Instant::now();
+    assert!(it.app.model.close_workspace(id));
     it.app.render();
-    assert_eq!(it.app.model.workspace_count(), 0);
-    assert!(began.elapsed() < Duration::from_secs(2), "it blocked");
-    // The window waits for what still ends, and not for long.
+    assert_eq!(LIVE.load(Ordering::SeqCst), 1, "it works on");
+    let began = Instant::now();
     it.app.model.shutdown();
     assert_eq!(LIVE.load(Ordering::SeqCst), 0);
+    assert_eq!(UNREAD.load(Ordering::SeqCst), 0);
     assert!(began.elapsed() < Duration::from_secs(5));
+}
+
+/// An agent asks for permission.
+fn asks(it: &Fixture) {
+    it.agent.say(Event::Request(Request::new(
+        "request-1",
+        RequestKind::Unknown {
+            name: "something".into(),
+            choices: Vec::new(),
+        },
+    )));
+}
+
+#[test]
+fn quitting_leaves_an_answer_to_an_agent_that_finishes_alone() {
+    if isolated("quitting_leaves_an_answer_to_an_agent_that_finishes_alone") {
+        return;
+    }
+    let mut it = Fixture::new(TabModes::always(TabMode::Chat));
+    let folder = it.folder("project");
+    let id = it.chat(&RECORDS, &folder);
+    it.agent.say(Event::Opened(Opened {
+        conversation: None,
+        version: Some("9.9.9".into()),
+        capabilities: Capabilities {
+            prompt_during_answer: true,
+            ..Capabilities::default()
+        },
+    }));
+    it.begin_answer(id, "hello", "conversation-1");
+    it.agent.say(Event::Activity(Activity::Working));
+    it.app.render();
+    it.send(id, "and then this");
+    assert_eq!(it.prompts().len(), 1, "it waits for the end of the answer");
+    FINISHES_ALONE.store(true, Ordering::SeqCst);
+    CLOSE_TAKES.store(200, Ordering::SeqCst);
+    it.app.model.shutdown();
+    assert_eq!(LEFT.load(Ordering::SeqCst), 1);
+    assert_eq!(UNREAD.load(Ordering::SeqCst), 0, "it was left, not lost");
+    assert_eq!(LIVE.load(Ordering::SeqCst), 0);
+    assert_eq!(it.prompts().len(), 2, "what waited went to the agent");
+    assert!(!it.agent.taken().contains(&Action::Stop));
+    assert!(GONE_ON.lock().unwrap().is_empty());
+}
+
+/// A chat at work in a folder that the user has not trusted, with a message
+/// that waits.
+fn works_elsewhere(it: &mut Fixture) -> WorkspaceId {
+    let folder = it.folder("project");
+    let other = it.folder("other");
+    let id = it.chat(&RECORDS, &folder);
+    it.begin_answer(id, "hello", "conversation-1");
+    it.agent.say(Event::Activity(Activity::Working));
+    it.app.render();
+    it.send(id, "and then this");
+    it.agent.say(Event::Directory(other.into()));
+    it.app.settle();
+    assert_eq!(it.prompts().len(), 1);
+    FINISHES_ALONE.store(true, Ordering::SeqCst);
+    id
+}
+
+#[test]
+fn quitting_sends_no_message_to_a_folder_that_is_not_trusted() {
+    if isolated("quitting_sends_no_message_to_a_folder_that_is_not_trusted") {
+        return;
+    }
+    let mut it = Fixture::new(TabModes::always(TabMode::Chat));
+    works_elsewhere(&mut it);
+    it.app.model.shutdown();
+    assert_eq!(LEFT.load(Ordering::SeqCst), 1, "the answer goes on");
+    assert_eq!(it.prompts().len(), 1);
+}
+
+#[test]
+fn quitting_starts_nothing_in_a_folder_that_is_not_trusted() {
+    if isolated("quitting_starts_nothing_in_a_folder_that_is_not_trusted") {
+        return;
+    }
+    let mut it = Fixture::new(TabModes::always(TabMode::Chat));
+    works_elsewhere(&mut it);
+    asks(&it);
+    it.app.render();
+    it.app.model.shutdown();
+    assert_eq!(LEFT.load(Ordering::SeqCst), 0);
+    assert_eq!(it.prompts().len(), 1);
+    assert!(GONE_ON.lock().unwrap().is_empty());
+}
+
+#[test]
+fn quitting_takes_what_a_switch_brings_to_the_background() {
+    if isolated("quitting_takes_what_a_switch_brings_to_the_background") {
+        return;
+    }
+    let mut it = Fixture::new(TabModes::always(TabMode::Chat));
+    let folder = it.folder("project");
+    let id = it.chat(&RECORDS, &folder);
+    it.begin_answer(id, "hello", "conversation-1");
+    it.agent.say(Event::Activity(Activity::Working));
+    it.app.render();
+    it.toggle(id);
+    it.wait(|it| it.shows_terminal(id));
+    // The terminal has not said yet that it works.
+    it.app.model.shutdown();
+    let gone_on = GONE_ON.lock().unwrap();
+    let [work] = gone_on.as_slice() else {
+        panic!("{} went on", gone_on.len());
+    };
+    assert_eq!(work.conversation, "conversation-1");
+    assert!(work.message.starts_with("Continue where you left off."));
+}
+
+#[test]
+fn quitting_ends_a_chat_at_rest() {
+    if isolated("quitting_ends_a_chat_at_rest") {
+        return;
+    }
+    let mut it = Fixture::new(TabModes::always(TabMode::Chat));
+    let folder = it.folder("project");
+    let id = it.chat(&RECORDS, &folder);
+    it.talk(id, "hello", "conversation-1");
+    FINISHES_ALONE.store(true, Ordering::SeqCst);
+    it.app.model.shutdown();
+    assert_eq!(LEFT.load(Ordering::SeqCst), 0);
+    assert_eq!(LIVE.load(Ordering::SeqCst), 0);
+    assert!(GONE_ON.lock().unwrap().is_empty());
+}
+
+#[test]
+fn quitting_takes_a_chat_that_waits_for_the_user_to_the_background() {
+    if isolated("quitting_takes_a_chat_that_waits_for_the_user_to_the_background") {
+        return;
+    }
+    let mut it = Fixture::new(TabModes::always(TabMode::Chat));
+    let folder = it.folder("project");
+    let id = it.chat(&RECORDS, &folder);
+    it.mode_is("ask");
+    it.begin_answer(id, "hello", "conversation-1");
+    it.send(id, "and then this");
+    asks(&it);
+    it.app.render();
+    FINISHES_ALONE.store(true, Ordering::SeqCst);
+    it.app.model.shutdown();
+    assert_eq!(
+        LEFT.load(Ordering::SeqCst),
+        0,
+        "it would have nobody to ask"
+    );
+    assert_eq!(LIVE.load(Ordering::SeqCst), 0);
+    let gone_on = GONE_ON.lock().unwrap();
+    let [work] = gone_on.as_slice() else {
+        panic!("{} went on", gone_on.len());
+    };
+    assert_eq!(work.conversation, "conversation-1");
+    assert_eq!(work.folder, folder);
+    assert!(work
+        .options
+        .contains(&(OptionKind::Permission, "ask".into())));
+    let told = &work.message;
+    assert!(told.contains("Closing Made interrupted you"), "{told}");
+    assert!(told.ends_with("and then this"), "{told}");
+}
+
+#[test]
+fn quitting_takes_a_working_interface_to_the_background_in_its_permission_mode() {
+    if isolated("quitting_takes_a_working_interface_to_the_background_in_its_permission_mode") {
+        return;
+    }
+    let mut it = Fixture::new(TabModes::always(TabMode::Terminal));
+    let folder = it.folder("project");
+    let id = it.terminal(&RECORDS, &folder);
+    it.submit(id);
+    report(Some("conversation-1"));
+    dot(SessionActivity::Busy);
+    *RECORDED.lock().unwrap() = Some("edits".into());
+    it.app.render();
+    it.app.model.shutdown();
+    let gone_on = GONE_ON.lock().unwrap();
+    let [work] = gone_on.as_slice() else {
+        panic!("{} went on", gone_on.len());
+    };
+    assert_eq!(work.conversation, "conversation-1");
+    assert_eq!(work.options, [(OptionKind::Permission, "edits".into())]);
+    let began = work.began.as_ref().unwrap();
+    assert!(began.at <= std::time::SystemTime::now());
+    assert!(work.message.starts_with("Continue where you left off."));
+}
+
+#[test]
+fn quitting_takes_the_interface_behind_a_chat_to_the_background() {
+    if isolated("quitting_takes_the_interface_behind_a_chat_to_the_background") {
+        return;
+    }
+    let mut it = Fixture::new(TabModes::always(TabMode::Terminal));
+    let id = behind(&mut it);
+    it.send(id, "next");
+    it.app.model.shutdown();
+    let gone_on = GONE_ON.lock().unwrap();
+    let [work] = gone_on.as_slice() else {
+        panic!("{} went on", gone_on.len());
+    };
+    assert_eq!(work.conversation, "conversation-1");
+    // It ended by itself and wrote down no change.
+    assert_eq!(work.options, [(OptionKind::Permission, "as before".into())]);
+    let told = &work.message;
+    assert!(told.contains("interrupted you"), "{told}");
+    assert!(told.ends_with("next"), "{told}");
+}
+
+#[test]
+fn quitting_ends_an_interface_at_rest() {
+    if isolated("quitting_ends_an_interface_at_rest") {
+        return;
+    }
+    let mut it = Fixture::new(TabModes::always(TabMode::Terminal));
+    let folder = it.folder("project");
+    let id = it.terminal(&RECORDS, &folder);
+    it.submit(id);
+    report(Some("conversation-1"));
+    dot(SessionActivity::Idle);
+    it.app.render();
+    it.app.model.shutdown();
+    assert!(GONE_ON.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -2106,8 +2355,7 @@ fn a_closed_tab_works_on_and_comes_back_with_its_conversation() {
     let folder = it.folder("project");
     let id = it.chat(&OWN, &folder);
     it.begin_answer(id, "hello", "conversation-1");
-    assert!(!it.app.model.close_workspace(id));
-    it.app.model.answer_close(CloseAnswer::KeepRunning);
+    assert!(it.app.model.close_workspace(id));
     it.app.render();
     assert!(it.app.model.tab_slots().is_empty());
     assert_eq!(LIVE.load(Ordering::SeqCst), 1, "it works on");
@@ -2121,8 +2369,7 @@ fn a_closed_tab_works_on_and_comes_back_with_its_conversation() {
     assert_eq!(it.agent.opened().len(), 1, "the same connection");
 
     // One that has finished ends by itself.
-    assert!(!it.app.model.close_workspace(id));
-    it.app.model.answer_close(CloseAnswer::KeepRunning);
+    assert!(it.app.model.close_workspace(id));
     it.app.render();
     it.agent
         .say(Event::Activity(Activity::Idle(Outcome::Completed)));
@@ -2130,49 +2377,68 @@ fn a_closed_tab_works_on_and_comes_back_with_its_conversation() {
 }
 
 #[test]
-fn a_service_is_stopped_before_its_tab_closes() {
-    if isolated("a_service_is_stopped_before_its_tab_closes") {
+fn a_working_tab_with_unsaved_edits_asks_about_them_and_then_works_on() {
+    if isolated("a_working_tab_with_unsaved_edits_asks_about_them_and_then_works_on") {
         return;
     }
     let mut it = Fixture::new(TabModes::always(TabMode::Chat));
     let folder = it.folder("project");
-    let id = it.chat(&SERVICE, &folder);
+    fs::write(folder.join("a.txt"), "alpha\n").unwrap();
+    let id = it.chat(&OWN, &folder);
     it.begin_answer(id, "hello", "conversation-1");
-    assert!(!it.app.model.close_workspace(id));
-    it.app.model.answer_close(CloseAnswer::Stop);
-    it.app.render();
-    assert!(it.agent.taken().contains(&Action::Stop));
-    assert_eq!(it.app.model.workspace_count(), 1);
-    it.agent
-        .say(Event::Activity(Activity::Idle(Outcome::Stopped)));
-    it.wait(|it| it.app.model.workspace_count() == 0);
+    it.app.pump_until(|app| app.explorer(id).is_root_ready());
+    let row = it.app.explorer(id).row_widget_id(0);
+    it.app.click(row);
+    it.app
+        .pump_until(|app| app.explorer(id).preview_document().is_some());
+    let editor = it.app.explorer(id).editor_id();
+    it.app.ctx.memory_mut(|memory| memory.request_focus(editor));
+    it.app.settle();
+    it.app
+        .render_events(vec![egui::Event::Text("one".to_owned())]);
+    it.app.settle();
+    assert!(it.tab(id).has_unsaved_edits());
+
+    let pane = it.tab(id).pane_id().to_owned();
+    for (answer, tabs) in [("cancel", 1), ("dont-save", 0)] {
+        assert!(!it.app.model.close_workspace(id));
+        it.app.settle();
+        it.app.click(file_prompt_action_id(&pane, answer));
+        it.app.settle();
+        assert_eq!(it.app.model.tab_slots().len(), tabs, "{answer}");
+        assert_eq!(it.app.model.workspace_count(), 1, "{answer}");
+    }
+    assert!(it.tab(id).works());
+    assert_eq!(fs::read(folder.join("a.txt")).unwrap(), b"alpha\n");
 }
 
 #[test]
-fn stopping_during_a_switch_reaches_a_service() {
-    if isolated("stopping_during_a_switch_reaches_a_service") {
+fn a_tab_in_the_background_comes_back_before_its_conversation_has_a_name() {
+    if isolated("a_tab_in_the_background_comes_back_before_its_conversation_has_a_name") {
         return;
     }
     let mut it = Fixture::new(TabModes::always(TabMode::Terminal));
     let folder = it.folder("project");
-    let id = it.terminal(&SERVICE, &folder);
-    it.submit(id);
-    report(Some("conversation-1"));
-    *DOT.lock().unwrap() = Some(SessionActivity::Busy);
+    let id = it.terminal(&OWN, &folder);
+    report(None);
+    dot(SessionActivity::Attention);
     it.app.render();
-    it.toggle(id);
-    it.answer(id, Reply::Trust);
+    assert!(it.app.model.close_workspace(id));
     it.app.render();
-    assert!(!it.app.model.close_workspace(id));
-    it.app.model.answer_close(CloseAnswer::Stop);
-    it.wait_opened(1);
-    assert_eq!(it.app.model.workspace_count(), 1);
-    it.greet(Some("conversation-1"));
-    it.agent.say(Event::Activity(Activity::Working));
-    it.wait(|it| it.agent.taken().contains(&Action::Stop));
-    it.agent
-        .say(Event::Activity(Activity::Idle(Outcome::Stopped)));
-    it.wait(|it| it.app.model.workspace_count() == 0);
+    assert!(it.app.model.tab_slots().is_empty());
+
+    it.list(&folder, &[], &[]);
+    it.app.settle();
+    let sessions = it.app.model.screen_sessions().expect("the screen");
+    assert_eq!(sessions.len(), 1);
+    let row = sessions.row(0).unwrap();
+    assert_eq!(row.status_word(), Some("Needs attention"));
+    assert!(row.in_background());
+    assert!(!row.can_delete(), "it has no name to delete it by");
+    it.app.model.screen_open_session(0);
+    it.app.render();
+    assert_eq!(it.app.model.active_workspace_id(), Some(id));
+    assert_eq!(it.app.model.tab_slots().len(), 1);
 }
 
 #[test]
@@ -2190,72 +2456,6 @@ fn a_failed_terminal_that_is_shown_is_not_at_work() {
     it.answer(id, Reply::ShowTerminal);
     it.app.settle();
     assert!(!it.tab(id).works());
-}
-
-#[test]
-fn the_closing_question_is_answered_with_the_keyboard() {
-    if isolated("the_closing_question_is_answered_with_the_keyboard") {
-        return;
-    }
-    let mut it = Fixture::new(TabModes::always(TabMode::Chat));
-    let folder = it.folder("project");
-    let id = it.chat(&OWN, &folder);
-    it.begin_answer(id, "hello", "conversation-1");
-    let part = made_app::close_question_ui::close_question_id;
-    it.app.model.close_workspace(id);
-    it.app.render();
-    let output = it.app.render();
-    let words = drawn(&output).join("\n");
-    for text in [
-        "Scripted is still working",
-        "Keep running in background",
-        "Stop and close",
-    ] {
-        assert!(words.contains(text), "{words}");
-    }
-    let focused = |it: &Fixture| it.app.ctx.memory(egui::Memory::focused);
-    assert_eq!(focused(&it), Some(part("keep")));
-    it.app.render_events(vec![key(egui::Key::ArrowDown)]);
-    it.app.render();
-    assert_eq!(focused(&it), Some(part("stop")));
-    it.app.render_events(vec![key(egui::Key::Escape)]);
-    assert_eq!(it.app.model.close_question(), None);
-    assert_eq!(it.app.model.tab_slots().len(), 1);
-
-    it.app.model.close_workspace(id);
-    it.app.render();
-    it.app.render();
-    it.app.render_events(vec![key(egui::Key::Enter)]);
-    it.app.render();
-    assert!(it.app.model.tab_slots().is_empty());
-    assert_eq!(it.app.model.background_workspaces().count(), 1);
-}
-
-/// *Small question*.
-#[test]
-fn the_closing_question_is_small_and_has_no_ring_before_a_key() {
-    if isolated("the_closing_question_is_small_and_has_no_ring_before_a_key") {
-        return;
-    }
-    let mut it = Fixture::new(TabModes::always(TabMode::Chat));
-    let folder = it.folder("project");
-    let id = it.chat(&OWN, &folder);
-    it.begin_answer(id, "hello", "conversation-1");
-    it.app.model.close_workspace(id);
-    pump(&mut it, 400);
-    let card = made_app::close_question_ui::close_question_id("card");
-    let rect = it.app.ctx.memory(|memory| memory.area_rect(card)).unwrap();
-    assert!(rect.width() <= 240.0 && rect.height() <= 140.0, "{rect:?}");
-    let ring = |output: &egui::FullOutput| {
-        output.shapes.iter().any(|clipped| {
-            matches!(&clipped.shape, egui::Shape::Rect(shape)
-                if shape.stroke.color == made_app::theme::FOCUS && rect.contains_rect(shape.rect))
-        })
-    };
-    assert!(!ring(&it.app.render()));
-    it.app.render_events(vec![key(egui::Key::ArrowDown)]);
-    it.app.render();
-    assert!(ring(&it.app.render()), "a key moved the choice");
 }
 
 // ---- CV-16 ----
@@ -2602,8 +2802,8 @@ fn first_prompt(it: &Fixture) -> String {
 }
 
 #[test]
-fn closing_during_a_switch_asks() {
-    if isolated("closing_during_a_switch_asks") {
+fn work_that_a_switch_takes_along_goes_on_without_the_tab() {
+    if isolated("work_that_a_switch_takes_along_goes_on_without_the_tab") {
         return;
     }
     let mut it = Fixture::new(TabModes::always(TabMode::Chat));
@@ -2614,9 +2814,8 @@ fn closing_during_a_switch_asks() {
     CLOSE_TAKES.store(500, Ordering::SeqCst);
     it.toggle(id);
     it.app.render();
-    assert!(!it.app.model.close_workspace(id));
-    assert_eq!(it.app.model.close_question(), Some(id));
-    it.app.model.answer_close(CloseAnswer::Cancel);
+    assert!(it.app.model.close_workspace(id));
+    assert_eq!(it.app.model.background_workspaces().count(), 1);
     it.wait(|it| it.shows_terminal(id));
     // Its interface has not reported yet.
     assert!(it.tab(id).works());
@@ -2629,8 +2828,8 @@ fn closing_during_a_switch_asks() {
 }
 
 #[test]
-fn a_tab_at_rest_closes_during_a_switch_without_a_question() {
-    if isolated("a_tab_at_rest_closes_during_a_switch_without_a_question") {
+fn a_tab_at_rest_ends_when_it_closes_during_a_switch() {
+    if isolated("a_tab_at_rest_ends_when_it_closes_during_a_switch") {
         return;
     }
     let mut it = Fixture::new(TabModes::always(TabMode::Chat));
@@ -2641,24 +2840,7 @@ fn a_tab_at_rest_closes_during_a_switch_without_a_question() {
     it.toggle(id);
     it.app.render();
     assert!(it.app.model.close_workspace(id));
-}
-
-#[test]
-fn a_message_goes_after_the_hand_over_while_the_closing_question_is_open() {
-    if isolated("a_message_goes_after_the_hand_over_while_the_closing_question_is_open") {
-        return;
-    }
-    let mut it = Fixture::new(TabModes::always(TabMode::Terminal));
-    let id = behind(&mut it);
-    it.send(id, "next");
-    assert!(!it.app.model.close_workspace(id));
-    dot(SessionActivity::Idle);
-    await_that(&mut it, |it| it.agent.opened().len() == 2);
-    pump(&mut it, 200);
-    assert_eq!(it.app.model.close_question(), Some(id));
-    it.greet(Some("conversation-1"));
-    it.wait(|it| it.prompts().len() == 1);
-    assert_eq!(it.app.model.workspace_count(), 1);
+    assert_eq!(it.app.model.workspace_count(), 0);
 }
 
 #[test]
@@ -2669,8 +2851,7 @@ fn a_background_tab_waits_for_a_slow_hand_over() {
     let mut it = Fixture::new(TabModes::always(TabMode::Terminal));
     let id = behind(&mut it);
     it.send(id, "next");
-    assert!(!it.app.model.close_workspace(id));
-    it.app.model.answer_close(CloseAnswer::KeepRunning);
+    assert!(it.app.model.close_workspace(id));
     it.app.render();
     dot(SessionActivity::Idle);
     pump(&mut it, 7_500);
@@ -2929,8 +3110,8 @@ fn an_idle_interface_with_background_work_is_not_ended() {
 }
 
 #[test]
-fn background_work_in_a_service_asks_and_is_stopped_with_the_tab() {
-    if isolated("background_work_in_a_service_asks_and_is_stopped_with_the_tab") {
+fn background_work_in_a_service_goes_on_without_the_tab() {
+    if isolated("background_work_in_a_service_goes_on_without_the_tab") {
         return;
     }
     let mut it = Fixture::new(TabModes::always(TabMode::Chat));
@@ -2942,11 +3123,10 @@ fn background_work_in_a_service_asks_and_is_stopped_with_the_tab() {
     task.can_stop = true;
     it.agent.say(Event::Task(task.clone()));
     it.app.render();
-    assert!(!it.app.model.close_workspace(id), "it asks");
-    it.app.model.answer_close(CloseAnswer::Stop);
+    assert!(it.app.model.close_workspace(id));
     it.app.render();
     let taken = it.agent.taken();
-    assert!(taken.contains(&Action::StopTask("task-1".into())));
+    assert!(!taken.contains(&Action::StopTask("task-1".into())));
     assert_eq!(it.app.model.workspace_count(), 1);
     task.state = made_chat::TaskState::Stopped;
     it.agent.say(Event::Task(task));

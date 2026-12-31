@@ -9,7 +9,7 @@
 
 use std::io::{BufReader, Read, Write};
 use std::process::{Command, ExitStatus};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -42,6 +42,16 @@ pub(crate) struct Process {
     lines: Option<Sender<Vec<u8>>>,
     errors: Arc<Mutex<Vec<u8>>>,
     inputs: Sender<Input>,
+    leaving: Arc<Leaving>,
+}
+
+/// Whether the agent goes on when the connection is left.
+#[derive(Default)]
+struct Leaving {
+    /// The engine knows an agent that does.
+    can: AtomicBool,
+    /// The owner wants it.
+    asked: AtomicBool,
 }
 
 /// The agent's process, which its engine may replace.
@@ -49,6 +59,8 @@ struct Held {
     child: AgentChild,
     /// The connection is closed: nothing may start any more.
     closed: bool,
+    /// Ends when everything for the agent was written.
+    written: Receiver<()>,
 }
 
 /// Starts `command` and gives its process to `engine`, which runs on a thread
@@ -72,21 +84,27 @@ pub(crate) fn launch(
 ) -> Result<(Process, Box<dyn Connection>), ChatError> {
     let failed = |_| ChatError::from(Reason::NotStarted);
     let (child, pipes) = AgentChild::spawn(command).map_err(failed)?;
-    let closed = false;
     let id = Arc::new(AtomicU32::new(child.id()));
-    let child = Arc::new(Mutex::new(Held { child, closed }));
-    let (lines, errors) = attend(pipes, inputs.clone())?;
+    let (lines, errors, written) = attend(pipes, inputs.clone())?;
+    let child = Arc::new(Mutex::new(Held {
+        child,
+        closed: false,
+        written,
+    }));
+    let leaving = Arc::new(Leaving::default());
     let process = Process {
         child: child.clone(),
         id: id.clone(),
         lines: Some(lines),
         errors,
         inputs: inputs.clone(),
+        leaving: leaving.clone(),
     };
     let connection = ProcessConnection {
         inputs,
         child,
         id,
+        leaving,
         closed: false,
     };
     Ok((process, Box::new(connection)))
@@ -96,6 +114,7 @@ pub(crate) fn launch(
 fn attend(pipes: AgentPipes, messages: Sender<Input>) -> Result<Attended, ChatError> {
     let errors = Arc::new(Mutex::new(Vec::new()));
     let (lines, to_write) = channel::<Vec<u8>>();
+    let (writes, written) = channel::<()>();
     start("made-chat-read", move || {
         let mut reader = MessageReader::new(BufReader::with_capacity(64 * 1024, pipes.output));
         while let Ok(Some(message)) = reader.read() {
@@ -117,6 +136,7 @@ fn attend(pipes: AgentPipes, messages: Sender<Input>) -> Result<Attended, ChatEr
         }
     })?;
     start("made-chat-write", move || {
+        let _writes = writes;
         let mut output = pipes.input;
         for line in to_write {
             // The reader notices when the agent has ended.
@@ -129,11 +149,12 @@ fn attend(pipes: AgentPipes, messages: Sender<Input>) -> Result<Attended, ChatEr
             }
         }
     })?;
-    Ok((lines, errors))
+    Ok((lines, errors, written))
 }
 
-/// What is to be written, and what was read of the errors.
-type Attended = (Sender<Vec<u8>>, Arc<Mutex<Vec<u8>>>);
+/// What is to be written, what was read of the errors, and what ends when all
+/// was written.
+type Attended = (Sender<Vec<u8>>, Arc<Mutex<Vec<u8>>>, Receiver<()>);
 
 pub(crate) fn start(name: &str, run: impl FnOnce() + Send + 'static) -> Result<(), ChatError> {
     thread::Builder::new()
@@ -159,7 +180,8 @@ impl Process {
         let (child, pipes) = AgentChild::spawn(command).map_err(failed)?;
         self.id.store(child.id(), Ordering::Relaxed);
         held.child = child;
-        let (lines, errors) = attend(pipes, self.inputs.clone())?;
+        let (lines, errors, written) = attend(pipes, self.inputs.clone())?;
+        held.written = written;
         self.lines = Some(lines);
         self.errors = errors;
         Ok(())
@@ -177,6 +199,17 @@ impl Process {
     /// Ends the agent's input after what was written.
     pub(crate) fn close_input(&mut self) {
         self.lines = None;
+    }
+
+    /// Says that this agent finishes its work when its input ends.
+    pub(crate) fn finishes_alone(&self) {
+        let can = made_platform::AGENTS_OUTLIVE_OWNER;
+        self.leaving.can.store(can, Ordering::Release);
+    }
+
+    /// Lets the agent go on when the owner wants that. Whether it does.
+    pub(crate) fn let_go(&self) -> bool {
+        self.leaving.asked.load(Ordering::Acquire) && lock(&self.child).child.let_go()
     }
 
     /// Notes what the agent has started, see [`AgentChild::remember`]. For
@@ -215,6 +248,7 @@ struct ProcessConnection {
     child: Arc<Mutex<Held>>,
     /// The process of `child`, which is held for long at times.
     id: Arc<AtomicU32>,
+    leaving: Arc<Leaving>,
     closed: bool,
 }
 
@@ -229,6 +263,21 @@ impl Connection for ProcessConnection {
         Some(self.id.load(Ordering::Relaxed))
     }
 
+    fn can_leave(&self) -> bool {
+        self.leaving.can.load(Ordering::Acquire)
+    }
+
+    fn leave_at_work(self: Box<Self>, limit: Duration) {
+        let began = Instant::now();
+        self.leaving.asked.store(true, Ordering::Release);
+        let child = self.child.clone();
+        // The engine lets it go instead of ending it, and `close` returns.
+        self.close(limit);
+        // Nothing is ever sent: this waits until the last line was written.
+        let left = limit.saturating_sub(began.elapsed());
+        let _ = lock(&child).written.recv_timeout(left);
+    }
+
     /// The agent gets two fifths of the time to end by itself and as much
     /// again after it was asked to. The rest is for ending it by force.
     fn close(mut self: Box<Self>, limit: Duration) {
@@ -240,7 +289,8 @@ impl Connection for ProcessConnection {
         loop {
             let mut held = lock(&self.child);
             let child = &mut held.child;
-            if !matches!(child.try_wait(), Ok(None)) || began.elapsed() >= limit * 4 / 5 {
+            let gone = child.is_free() || !matches!(child.try_wait(), Ok(None));
+            if gone || began.elapsed() >= limit * 4 / 5 {
                 break;
             }
             if looked.is_none_or(|at: Instant| at.elapsed() >= Duration::from_millis(100)) {

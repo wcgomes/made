@@ -4028,12 +4028,19 @@ pub(crate) fn workspace_tab_label(workbench: &Workbench) -> String {
     let label = match tab_brand(workbench) {
         Some((entry, presentation)) => branded_session_title(workbench, entry, &presentation)
             .unwrap_or_else(|| entry.descriptor().label.to_owned()),
-        None => match workbench.remote_cwd_label() {
-            Some(cwd) => folder_name(&cwd),
-            None => folder_name(&workbench.shell_cwd().display().to_string()),
-        },
+        None => {
+            let cwd = workbench.remote_cwd_label();
+            return folder_label(
+                &cwd.unwrap_or_else(|| workbench.shell_cwd().display().to_string()),
+            );
+        }
     };
     bounded_label(&label).unwrap_or_else(|| "Workspace".to_owned())
+}
+
+/// The label of a terminal without an agent, in the folder `path`.
+pub(crate) fn folder_label(path: &str) -> String {
+    bounded_label(&folder_name(path)).unwrap_or_else(|| "Workspace".to_owned())
 }
 
 fn workspace_tab_info(id: WorkspaceId, workbench: &Workbench) -> WorkspaceTabInfo {
@@ -5067,12 +5074,6 @@ pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui, chrome: &ChromeLayout)
     if let Some(id) = frame.close {
         model.close_workspace(id);
     }
-    let closing = model.close_question().and_then(|id| {
-        let index = model.tab_strip_slot(id)?;
-        let close = tab_slot_close_id(&model.tab_slots()[index]);
-        ui.ctx().read_response(close).map(|response| response.rect)
-    });
-    crate::close_question_ui::show(model, ui.ctx(), closing);
     if let Some(notice) = model.remote_close_notice() {
         // A floating notice in the window's bottom-left corner, never a label
         // in the strip's layout flow.
@@ -7515,8 +7516,10 @@ impl Workbench {
                         );
                         content_ui.set_clip_rect(rect.intersect(ui.clip_rect()));
                         let terminal_folder_offered = self.terminal_folder_offered();
+                        let agent = self.is_agent_tab();
                         if let Some(explorer) = explorer.as_mut() {
                             explorer.set_native_backdrop_applied(native_backdrop_applied);
+                            explorer.set_peek_session(agent, terminal_folder_offered);
                             explorer
                                 .file_ops_mut()
                                 .set_terminal_folder_offered(terminal_folder_offered);

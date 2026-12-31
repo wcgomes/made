@@ -131,6 +131,107 @@ impl Default for Conversation {
 
 static NO_ITEMS: VecDeque<Item> = VecDeque::new();
 
+/// For one that goes on without a view, until another view takes it over.
+impl Conversation {
+    /// An empty conversation for a connection that another view opened. Its
+    /// messages get other identifiers than those of that view, whose last one
+    /// the agent may not have accepted yet.
+    pub fn taking_over() -> Self {
+        let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        let since = since.map_or(0, |since| since.as_millis());
+        Self {
+            prompts: u64::try_from(since).unwrap_or(0),
+            ..Self::new()
+        }
+    }
+
+    /// Notes what a view elsewhere told the agent, as that view does.
+    pub fn note_action(&mut self, action: &Action) {
+        match action {
+            Action::Prompt { id, prompt } => {
+                // What the agent refused is again with the view that sent it.
+                self.queue
+                    .retain(|queued| queued.state == QueuedState::Sending);
+                self.queue.push(Queued {
+                    id: *id,
+                    prompt: prompt.clone(),
+                    state: QueuedState::Sending,
+                });
+            }
+            Action::PromptTask { task, id, prompt } => {
+                self.told
+                    .retain(|(_, queued)| queued.state == QueuedState::Sending);
+                let queued = Queued {
+                    id: *id,
+                    prompt: prompt.clone(),
+                    state: QueuedState::Sending,
+                };
+                self.told.push((task.clone(), queued));
+            }
+            Action::Answer { request, .. } => {
+                let mut known = self.requests.iter();
+                if let Some(index) = known.position(|known| known.id == *request) {
+                    self.closed.insert(request.clone());
+                    self.answered.push(self.requests.remove(index));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The events that bring an empty conversation to where this one is. What a
+    /// view asked for itself, such as a list of points, is not part of it.
+    pub fn replay(&self) -> Vec<Event> {
+        let mut events = vec![Event::Opened(crate::Opened {
+            conversation: self.id.clone(),
+            version: self.version.clone(),
+            capabilities: self.capabilities.clone(),
+        })];
+        events.extend(self.title.clone().map(Event::Title));
+        events.extend(self.directory.clone().map(Event::Directory));
+        // The main list first: it takes the place of every other.
+        let tasks = self.items.tasks().map(Some);
+        for parent in std::iter::once(None).chain(tasks) {
+            events.push(Event::History {
+                parent: parent.cloned(),
+                items: self.items(parent).iter().cloned().collect(),
+                more: self.older(parent) != Older::No,
+            });
+        }
+        events.extend(self.tasks.iter().cloned().map(Event::Task));
+        events.push(Event::Options(self.options.clone()));
+        events.push(Event::Commands(self.commands.clone()));
+        events.push(Event::OnlyThere(self.only_there.clone()));
+        events.extend(self.servers.clone().map(Event::Servers));
+        events.push(Event::Context(self.context.clone()));
+        events.push(Event::ProviderUsage(self.provider_usage.clone()));
+        events.extend(self.cost.map(Event::Cost));
+        events.push(Event::Restorable(self.restorable));
+        events.extend(self.requests.iter().cloned().map(Event::Request));
+        let queue = self.queue.iter().map(|queued| (None, queued));
+        let told = self.told.iter();
+        let told = told.map(|(task, queued)| (Some(task.clone()), queued));
+        events.extend(queue.chain(told).filter_map(|(task, queued)| {
+            let refused = match &queued.state {
+                QueuedState::Sending => None,
+                QueuedState::Refused(error) => Some(error.clone()),
+                QueuedState::Waiting | QueuedState::Held => return None,
+            };
+            Some(Event::Given {
+                task,
+                id: queued.id,
+                prompt: queued.prompt.clone(),
+                refused,
+            })
+        }));
+        events.push(Event::Activity(self.activity.clone()));
+        // The activity ends what these tell.
+        events.push(Event::Compacting(self.compacting));
+        events.extend(self.suggestion.clone().map(Event::Suggestion));
+        events
+    }
+}
+
 /// What the view reads.
 impl Conversation {
     /// An empty conversation that is being opened.
@@ -887,6 +988,21 @@ impl Conversation {
                     change.queue = true;
                     change.status = true;
                 }
+            }
+            Event::Given {
+                task,
+                id,
+                prompt,
+                refused,
+            } => {
+                let state = refused.map_or(QueuedState::Sending, QueuedState::Refused);
+                let queued = Queued { id, prompt, state };
+                match task {
+                    Some(task) => self.told.push((task, queued)),
+                    None => self.queue.push(queued),
+                }
+                change.queue = true;
+                change.status = true;
             }
             Event::Options(options) => change.options = replace(&mut self.options, options),
             Event::OptionRefused { option, error } => {

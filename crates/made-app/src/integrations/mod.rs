@@ -259,8 +259,38 @@ pub struct ChatDecl {
     /// goes before its value, as an argument of its own.
     pub options: &'static [(made_chat::OptionKind, &'static str)],
     pub permission: PermissionScope,
+    /// Has the program go on with a conversation in the background, after the
+    /// process that had it has ended. It takes a moment, and what it starts
+    /// outlives Made. `None` where its processes work in a service anyway.
+    pub background: Option<Background>,
     /// How the permission mode of an interface that has ended is learned.
     pub recorded: Option<RecordedPermission>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Background {
+    pub go_on: fn(GoOn),
+    /// How the permission mode is learned in which an interface worked that
+    /// Made has ended. Where this is `None`, `go_on` finds it out.
+    pub recorded: Option<RecordedPermission>,
+}
+
+/// Work that goes on without Made.
+pub struct GoOn {
+    pub folder: PathBuf,
+    pub conversation: String,
+    /// What is known to have been in use.
+    pub options: Vec<(made_chat::OptionKind, made_chat::ValueId)>,
+    /// What the agent is told.
+    pub message: String,
+    /// How the interface in the terminal began, where Made started one.
+    pub began: Option<Began>,
+}
+
+pub struct Began {
+    pub at: std::time::SystemTime,
+    /// What it was told to use.
+    pub options: Vec<(made_chat::OptionKind, made_chat::ValueId)>,
 }
 
 /// Reads the permission mode that a program writes into its stored

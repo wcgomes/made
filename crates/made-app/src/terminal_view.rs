@@ -628,6 +628,12 @@ impl TerminalPane {
             .unwrap_or(false)
     }
 
+    /// Whether the shell of a local terminal runs a command that has the
+    /// terminal.
+    pub fn runs_command(&self) -> bool {
+        self.pty.as_ref().is_some_and(|pty| pty.runs_command())
+    }
+
     /// Whether a child exists at all.
     pub fn has_child(&self) -> bool {
         self.pty.is_some() || self.remote_transport.is_some()

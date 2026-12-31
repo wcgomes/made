@@ -1,4 +1,5 @@
 //! Remote-only config composition and persistent plugin bridge ownership.
+use crate::kept::Standing;
 use crate::protocol::{ErrorCode, Operation};
 use made_bridge::{
     config::{self, ComposeOptions, ComposedConfig},
@@ -75,6 +76,20 @@ impl Integration {
             .map(|snapshot| Operation::SessionSnapshot { snapshot })
             .ok_or(ErrorCode::Unavailable)
     }
+    /// The session on screen, and what any does.
+    pub fn standing(&self) -> Option<(Standing, Option<String>)> {
+        let snapshot = self.snapshot.as_ref()?;
+        let sessions = &snapshot.sessions;
+        let standing = if sessions.iter().any(|session| session.attention) {
+            Standing::Waits
+        } else if sessions.iter().any(|session| session.busy) {
+            Standing::Works
+        } else {
+            Standing::Rests
+        };
+        Some((standing, snapshot.active_session_id.clone()))
+    }
+
     pub fn focus(&mut self, request: u64, session: &str) -> Result<(), ErrorCode> {
         if self.focus.len() >= 16 {
             return Err(ErrorCode::Limit);

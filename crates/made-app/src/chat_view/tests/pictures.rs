@@ -84,7 +84,7 @@ pub(super) fn context(split: bool) -> Event {
 }
 
 /// The quota of a plan, or one that is used up and goes on with credits.
-fn quota(paid: bool) -> Event {
+pub(super) fn quota(paid: bool) -> Event {
     let now = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs();
     let window = |id: &str, label: &str, minutes, left, after: u64| made_chat::UsageWindow {
         id: id.into(),

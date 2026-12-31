@@ -149,6 +149,7 @@ impl AuthorityId {
 }
 
 /// Per-live-tab bearer capability. Never persist on the desktop or use in argv.
+/// Its supervisor keeps it in a private file of the server ([`crate::kept`]).
 #[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TabCapability([u8; 32]);
 impl TabCapability {
@@ -156,6 +157,9 @@ impl TabCapability {
         let mut bytes = [0; 32];
         getrandom::fill(&mut bytes).map_err(|_| ProtocolError::Random)?;
         Ok(Self(bytes))
+    }
+    pub(crate) fn bytes(&self) -> &[u8; 32] {
+        &self.0
     }
     /// Constant-work comparison for the privileged authentication boundary.
     pub fn authenticates(&self, other: &Self) -> bool {
@@ -471,6 +475,10 @@ pub struct Capabilities {
     /// when it has the same one.
     #[serde(default)]
     pub chat: u32,
+    /// The supervisor decodes `Leave`. Additive within major 1, like the
+    /// others: a client sends it `Close` without it.
+    #[serde(default)]
+    pub leave: bool,
 }
 impl Capabilities {
     /// A helper that claims nothing: a literal built on this names only what
@@ -503,6 +511,7 @@ impl Capabilities {
             git_history: false,
             git_worktrees: false,
             chat: 0,
+            leave: false,
         }
     }
 }
@@ -1108,7 +1117,17 @@ pub enum Operation {
         rows: u16,
         cols: u16,
     },
+    /// Attach to a session that another Made opened, which then cannot come
+    /// back to it by itself.
+    TakeOver {
+        rows: u16,
+        cols: u16,
+    },
     Attached,
+    /// Made quits. A session whose agent works, or whose shell runs a command,
+    /// goes on and answers `Left`; any other one closes.
+    Leave,
+    Left,
     Close,
     Closed {
         confirmed: bool,
@@ -1708,6 +1727,7 @@ impl Operation {
         match self {
             Self::Open { rows, cols, .. }
             | Self::Attach { rows, cols }
+            | Self::TakeOver { rows, cols }
             | Self::TerminalResize { rows, cols }
                 if *rows == 0 || *cols == 0 =>
             {
@@ -2205,6 +2225,8 @@ impl WireEnvelope {
             | ReleaseRoot
             | Capabilities
             | Attach { .. }
+            | TakeOver { .. }
+            | Leave
             | Close
             | Heartbeat
             | Cancel { .. }
@@ -2243,8 +2265,9 @@ impl WireEnvelope {
         let valid = match (&request.operation, &self.operation) {
             (_, Error { .. }) => true,
             (Capabilities, CapabilitiesResult { .. })
-            | (Open { .. } | Attach { .. }, Attached)
-            | (Close, Closed { .. })
+            | (Open { .. } | Attach { .. } | TakeOver { .. }, Attached)
+            | (Leave, Left)
+            | (Leave | Close, Closed { .. })
             | (
                 Heartbeat
                 | Cancel { .. }
@@ -2490,6 +2513,8 @@ impl ReplyProgress {
             Capabilities
                 | Open { .. }
                 | Attach { .. }
+                | TakeOver { .. }
+                | Leave
                 | Close
                 | Heartbeat
                 | Cancel { .. }
@@ -2995,8 +3020,22 @@ pub enum BrowseOperation {
     BrowseActiveSessions {
         program: SessionProgram,
     },
-    /// The serialized [`crate::sessions::SessionList`], or
-    /// [`crate::sessions::ActiveList`] for active sessions, chunked.
+    /// Ask which sessions of this server's user go on without the Made that
+    /// opened them. The answer has what is needed to attach to them.
+    BrowseKeptSessions,
+    /// End the terminal without an agent that goes on as `tab`, last attached
+    /// to with `epoch`.
+    BrowseKeptEnd {
+        tab: TabCapability,
+        epoch: u64,
+    },
+    BrowseKeptEnded {
+        tab: TabCapability,
+        ended: bool,
+    },
+    /// The serialized [`crate::sessions::SessionList`],
+    /// [`crate::sessions::ActiveList`] for active sessions or
+    /// [`crate::kept::KeptList`] for kept ones, chunked.
     BrowseSessionsResult {
         offset: u64,
         data: Chunk,
@@ -3088,6 +3127,12 @@ impl BrowseOperation {
             {
                 return Err(ProtocolError::Identity);
             }
+            Self::BrowseKeptEnd {
+                epoch: 0 | u64::MAX,
+                ..
+            } => {
+                return Err(ProtocolError::Identity);
+            }
             Self::BrowseWorktreeAdd { name, base, .. }
                 if name.len() > crate::git_branch::MAX_MESSAGE_CHARS || !base.is_bounded() =>
             {
@@ -3115,6 +3160,8 @@ impl BrowseOperation {
                 | Self::BrowseWorktreeAdd { .. }
                 | Self::BrowseSessions { .. }
                 | Self::BrowseActiveSessions { .. }
+                | Self::BrowseKeptSessions
+                | Self::BrowseKeptEnd { .. }
                 | Self::BrowseResumeCheck { .. }
                 | Self::BrowseSessionDelete { .. }
         )
@@ -3178,9 +3225,10 @@ impl BrowseEnvelope {
             ) => a == b,
             (BrowseWorktreeAdd { name: a, .. }, BrowseWorktreeAdded { name: b, .. }) => a == b,
             (BrowseBranchList { path: a }, BrowseBranchListResult { path: b, .. }) => a == b,
-            (BrowseSessions { .. } | BrowseActiveSessions { .. }, BrowseSessionsResult { .. }) => {
-                true
-            }
+            (
+                BrowseSessions { .. } | BrowseActiveSessions { .. } | BrowseKeptSessions,
+                BrowseSessionsResult { .. },
+            ) => true,
             (
                 BrowseResumeCheck {
                     program: a,
@@ -3200,6 +3248,7 @@ impl BrowseEnvelope {
                     program: b, id: d, ..
                 },
             ) => a == b && c == d,
+            (BrowseKeptEnd { tab: a, .. }, BrowseKeptEnded { tab: b, .. }) => a == b,
             (BrowseList { path: a }, BrowseListed { path: b, .. })
             | (BrowseCheck { path: a }, BrowseChecked { requested: b, .. }) => a == b,
             (

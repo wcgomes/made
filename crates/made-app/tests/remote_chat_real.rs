@@ -69,6 +69,7 @@ impl Tab {
             RemotePath::new(told("MADE_TEST_SERVER_FOLDER")).unwrap(),
             TerminalTarget::RemoteOpenCode { authority },
             RemoteStart {
+                kept: None,
                 resume: None,
                 modes: TabModes::always(TabMode::Chat),
                 mode: TabMode::Chat,

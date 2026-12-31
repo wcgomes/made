@@ -366,7 +366,11 @@ impl State {
         }
         frame.validate_request(&self.root, grant)?;
         // A close has room of its own behind a full queue.
-        let room = MAX_IN_FLIGHT + usize::from(matches!(frame.operation, Operation::Close));
+        let room = MAX_IN_FLIGHT
+            + usize::from(matches!(
+                frame.operation,
+                Operation::Close | Operation::Leave
+            ));
         if self.pending.len() >= room || self.control.len() >= room {
             return Err(ProtocolError::Limit);
         }
@@ -374,14 +378,14 @@ impl State {
         self.external_id = frame.request_id;
         let attach_request = matches!(
             &frame.operation,
-            Operation::Open { .. } | Operation::Attach { .. }
+            Operation::Open { .. } | Operation::Attach { .. } | Operation::TakeOver { .. }
         );
         self.pending.insert(
             frame.request_id,
             Pending {
                 request: frame.clone(),
                 deadline: now
-                    + if matches!(frame.operation, Operation::Close) {
+                    + if matches!(frame.operation, Operation::Close | Operation::Leave) {
                         CLOSE_TIMEOUT
                     } else {
                         self.rpc_timeout
@@ -527,11 +531,12 @@ impl State {
                 }
                 // A tab that closes takes no more output. What waits would
                 // hold back the answer to the close behind it.
-                if self
-                    .pending
-                    .values()
-                    .any(|pending| matches!(pending.request.operation, Operation::Close))
-                {
+                if self.pending.values().any(|pending| {
+                    matches!(
+                        pending.request.operation,
+                        Operation::Close | Operation::Leave
+                    )
+                }) {
                     self.terminal.clear();
                     return Ok(());
                 }
@@ -735,10 +740,13 @@ impl State {
         let attachment_failed =
             done && matches!(
                 pending.request.operation,
-                Operation::Open { .. } | Operation::Attach { .. }
+                Operation::Open { .. } | Operation::Attach { .. } | Operation::TakeOver { .. }
             ) && !matches!(correlated.operation, Operation::Attached);
         let id = correlated.request_id;
-        let closed = matches!(correlated.operation, Operation::Closed { .. });
+        let closed = matches!(
+            correlated.operation,
+            Operation::Closed { .. } | Operation::Left
+        );
         // An error overtakes the frames of a reply in parts. A reply of one
         // frame has none on its way.
         let overtaken = matches!(correlated.operation, Operation::Error { .. })
@@ -1214,10 +1222,9 @@ fn run(mut stream: impl ClientStream, weak: Weak<Mutex<State>>, heartbeat_interv
             .map(|(id, _)| *id)
             .collect();
         for id in expired {
-            let stop = state
-                .pending
-                .get(&id)
-                .is_some_and(|p| matches!(p.request.operation, Operation::Close));
+            let stop = state.pending.get(&id).is_some_and(|p| {
+                matches!(p.request.operation, Operation::Close | Operation::Leave)
+            });
             let frame = WireEnvelope::new(
                 state.identity.clone(),
                 id,

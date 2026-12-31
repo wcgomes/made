@@ -38,8 +38,8 @@ const MARK: f32 = 22.0;
 const BADGE: f32 = 105.0;
 /// How long the pointer rests before the panel opens, and how long it may be
 /// away before that closes.
-const REST: f64 = 0.25;
-const AWAY: f64 = 0.3;
+pub(super) const REST: f64 = 0.25;
+pub(super) const AWAY: f64 = 0.3;
 /// A press on what just appeared was not meant for it.
 const SEEN: f64 = 0.3;
 const PILLS: f32 = 38.0;

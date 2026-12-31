@@ -519,6 +519,31 @@ fn codex_title_precedence() {
 }
 
 #[test]
+fn antigravity_tells_how_its_answers_began() {
+    let host = Host::new();
+    let folder = host.antigravity_root().join("conversations");
+    fs::create_dir_all(&folder).unwrap();
+    let answers = |id: &str| {
+        let limit = Duration::from_secs(10);
+        sessions::antigravity_answers(&host.environment(), id, limit)
+    };
+    assert_eq!(answers("../one"), None);
+    let store = Connection::open(folder.join("one.db")).unwrap();
+    store
+        .execute_batch("CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob)")
+        .unwrap();
+    assert_eq!(answers("one"), Some((0, false)), "no answer has ended");
+    let begins = [("default", false), ("auto", true), ("default", false)];
+    for (count, (mode, auto)) in (1..).zip(begins) {
+        let data = format!("\u{1}\0jetski_mode_{mode}\u{2}").into_bytes();
+        store
+            .execute("INSERT INTO executor_metadata (data) VALUES (?1)", [data])
+            .unwrap();
+        assert_eq!(answers("one"), Some((count, auto)));
+    }
+}
+
+#[test]
 fn grok_antigravity_and_opencode_title_precedence() {
     let host = Host::new();
     let summary = format!("S{}", "s".repeat(300));

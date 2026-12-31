@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use crate::items::images_mut;
 use crate::{
     AgentOption, Branch, ChatError, Command, ConversationId, FilePath, Image, Item, ItemId,
-    ItemState, Made, OptionKind, OwnFunctions, PointId, Points, Preview, PromptId, Request,
+    ItemState, Made, OptionKind, OwnFunctions, PointId, Points, Preview, Prompt, PromptId, Request,
     RequestId, Rewound, ServerId, Servers, Task, TaskId, Text,
 };
 use serde::{Deserialize, Serialize};
@@ -135,6 +135,15 @@ pub enum Event {
         prompt: PromptId,
         error: ChatError,
     },
+    /// A message that another view gave to the connection, for the
+    /// conversation or a task. The agent has not accepted it yet, or refused
+    /// it. Only [`crate::Conversation::replay`] tells it.
+    Given {
+        task: Option<TaskId>,
+        id: PromptId,
+        prompt: Prompt,
+        refused: Option<ChatError>,
+    },
     Options(Vec<AgentOption>),
     /// The earlier value stays.
     OptionRefused {
@@ -203,6 +212,7 @@ impl Event {
                 message: Some(message),
                 ..
             })) => message.images.iter_mut().collect(),
+            Self::Given { prompt, .. } => prompt.images.iter_mut().collect(),
             _ => Vec::new(),
         }
     }

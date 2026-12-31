@@ -359,13 +359,15 @@ impl Session {
     }
 
     /// Lets the program end by itself. An answer in progress would go on after
-    /// its input ended, so it is stopped.
+    /// its input ended, so it is stopped, unless the owner leaves it.
     fn close(&mut self) {
         if matches!(self.phase, Phase::Over) {
             return;
         }
+        let opened = matches!(self.phase, Phase::Open);
         self.phase = Phase::Over;
-        if self.working {
+        let goes_on = opened && self.process.let_go();
+        if self.working && !goes_on {
             self.ask(
                 json!({ "subtype": "interrupt", "cancel_queued": true }),
                 Ours::Other,
@@ -754,6 +756,7 @@ impl Session {
         let Phase::Opening(early) = std::mem::replace(&mut self.phase, Phase::Open) else {
             return;
         };
+        self.process.finishes_alone();
         let is_again = self.rewinding.is_some();
         if is_again {
             self.forget();

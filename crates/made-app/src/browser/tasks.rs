@@ -18,6 +18,10 @@ pub(super) enum Task {
     Reload,
     Viewport(u32, u32),
     Scheme(SystemTheme),
+    /// Give the page on screen the browser's ordinary name, or take it back.
+    Name(bool),
+    /// Send these with each request of the page.
+    Headers(String),
     CopySelection,
     /// Copy, then delete what was copied.
     CutSelection,
@@ -57,6 +61,8 @@ impl Task {
                 ]
             }
             Self::Scheme(scheme) => &["set", "media", scheme::word(*scheme)],
+            Self::Name(_) => &[],
+            Self::Headers(headers) => return vec!["set".into(), "headers".into(), headers.clone()],
             Self::Elements(_) => &["eval", feedback::ELEMENTS_SCRIPT, "--json"],
             Self::NewTab => &["tab", "new"],
             Self::Locate | Self::CheckStart => &["get", "url"],
@@ -145,6 +151,9 @@ impl TaskRunner {
                     if let Task::Scheme(look) = task {
                         self.settle_scheme(look, false);
                     }
+                    if let Task::Name(ordinary) = task {
+                        self.settle_name(ordinary, false);
+                    }
                     continue;
                 }
                 if task == Task::EndFailed {
@@ -167,11 +176,33 @@ impl TaskRunner {
                         continue;
                     }
                 }
+                if let Task::Name(ordinary) = task {
+                    let headers = name::headers(ordinary, self.launcher.connect(Door::Chrome));
+                    let given = headers.and_then(|it| self.run_task(&Task::Headers(it)));
+                    if given.as_ref().is_err_and(|error| hangs(error)) {
+                        lock(&self.shared.name).tabs().hang();
+                    }
+                    let settled = self.settle_name(ordinary, given.is_ok());
+                    if let (name::Settled::Refused, Err(error)) = (&settled, &given) {
+                        let error = format!("The browser's name was not changed. {error}");
+                        lock(&self.shared.page).error = Some(error);
+                    }
+                    self.finish(&task, given);
+                    if settled == name::Settled::Reload {
+                        lock(&self.shared.page).busy = true;
+                        self.wake.wake();
+                        self.finish(&Task::Reload, self.run_task(&Task::Reload));
+                    }
+                    continue;
+                }
                 let result = self.run_task(&task);
                 if let (Task::Viewport(width, height), Ok(_)) = (&task, &result) {
                     lock(&self.shared.sizing).settle((*width, *height));
                 }
                 if let Task::Scheme(look) = task {
+                    if result.as_ref().is_err_and(|error| hangs(error)) {
+                        lock(&self.shared.scheme).tabs().hang();
+                    }
                     self.settle_scheme(look, result.is_ok());
                 }
                 self.finish(&task, result);
@@ -179,12 +210,21 @@ impl TaskRunner {
         }
     }
 
+    /// The tab on screen.
+    fn shown(&self) -> Option<String> {
+        let page = lock(&self.shared.page);
+        let shown = page.tabs.iter().find(|tab| tab.active);
+        shown.map(|tab| tab.id.clone())
+    }
+
+    fn settle_name(&self, ordinary: bool, done: bool) -> name::Settled {
+        let shown = self.shown();
+        let mut name = lock(&self.shared.name);
+        name.settle(ordinary, done, shown.as_deref(), Instant::now())
+    }
+
     fn settle_scheme(&self, look: SystemTheme, done: bool) {
-        let shown = {
-            let page = lock(&self.shared.page);
-            let shown = page.tabs.iter().find(|tab| tab.active);
-            shown.map(|tab| tab.id.clone())
-        };
+        let shown = self.shown();
         let mut scheme = lock(&self.shared.scheme);
         scheme.settle(look, done, shown.as_deref(), Instant::now());
     }
@@ -308,7 +348,9 @@ impl TaskRunner {
                 }
             }
             // A question that nobody reported may be what kept it.
-            Task::Scheme(_) if result.is_err() => self.look_for_dialog(),
+            Task::Scheme(_) | Task::Name(_) if result.as_ref().is_err_and(|it| !hangs(it)) => {
+                self.look_for_dialog()
+            }
             Task::AnswerDialog(_) | Task::DismissDialog => {
                 lock(&self.shared.page).dialog = None;
                 // One dialog may follow another.
@@ -355,6 +397,12 @@ impl TaskRunner {
         let _ = self.signals.send(Signal::Look);
         self.wake.wake();
     }
+}
+
+/// Whether a command failed because the page does not answer. The next one
+/// that gets no answer puts a blank tab in its place.
+fn hangs(error: &str) -> bool {
+    error.contains("page_wedged")
 }
 
 /// Whether a command that a new process of the CLI answered started the

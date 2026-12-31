@@ -28,7 +28,11 @@ const KNOWN: &[(&str, &[(&str, PageSize)])] = &[
     ),
     (
         "Screens",
-        &[("Laptop", (1280, 720)), ("Desktop", (1920, 1080))],
+        &[
+            ("Laptop", (1280, 720)),
+            ("Small desktop", (1440, 900)),
+            ("Desktop", (1920, 1080)),
+        ],
     ),
 ];
 /// What a side of the user's own size may be.
@@ -168,6 +172,32 @@ fn agents_notice(ui: &mut Ui) {
 }
 
 impl Workbench {
+    /// Whether sites are told that this is an ordinary Chrome.
+    pub(super) fn browser_name_button(&mut self, ui: &mut Ui, page: &PageState) {
+        let Some(ordinary) = self.browser().has_ordinary_name().filter(|_| page.running) else {
+            return;
+        };
+        let about = if ordinary {
+            "Sites are told this is an ordinary Chrome. Click to go back (reloads the page)"
+        } else {
+            "A site blocks this browser? Tell it this is an ordinary Chrome (reloads the page)"
+        };
+        let id = self.browser_id("name");
+        let button = theme::icon_action(
+            ui,
+            id,
+            IconGlyph::Person,
+            about,
+            ordinary,
+            24.0,
+            theme::BG_HEADER,
+        );
+        if button.activated {
+            self.browser().choose_name(!ordinary, page);
+            ui.ctx().request_repaint();
+        }
+    }
+
     /// Whether the page is dark or light, which opens the menu.
     pub(super) fn page_scheme_button(&mut self, ui: &mut Ui, page: &PageState) {
         let Some(choice) = self.browser().scheme().filter(|_| page.running) else {
@@ -191,7 +221,6 @@ impl Workbench {
         let id = self.browser_id("scheme");
         let menu = self.browser_id("scheme-menu");
         let was_open = egui::Popup::is_id_open(ui.ctx(), menu);
-        ui.add_space(4.0);
         let fixed = choice != SchemeChoice::System;
         let button = theme::icon_action(
             ui,
@@ -257,7 +286,7 @@ impl Workbench {
         };
         let needed = WORDS_ROOM + if in_use { WORDS_ROOM_IN_USE } else { 0.0 };
         let shown = match (agents, follows) {
-            (true, _) => format!("{} · agent", text(size)),
+            (true, _) => format!("Agent · {}", text(size)),
             (_, true) => format!("Auto · {}", text(size)),
             _ => text(size),
         };
@@ -270,7 +299,6 @@ impl Workbench {
         let id = self.browser_id("size");
         let menu = self.browser_id("size-menu");
         let was_open = egui::Popup::is_id_open(ui.ctx(), menu);
-        ui.add_space(4.0);
         let button = size_button(ui, id, words, agents, was_open).on_hover_ui(|ui| {
             tooltip::begin(ui);
             tooltip::title(ui, &format!("Page size {}", text(size)), |ui, icon| {

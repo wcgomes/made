@@ -23,6 +23,9 @@ use crate::{Action, ChatError, Connection, Reason};
 /// How long a server may take to answer before a process of its own is used.
 const ANSWER: Duration = Duration::from_secs(5);
 
+/// How long Codex may take to start the server.
+const BEGIN: Duration = Duration::from_secs(10);
+
 /// The most bytes of one message that the socket takes. The server cannot be
 /// asked to send less, and a longer message would end the connection, so this
 /// leaves room above [`MAX_MESSAGE`], from which on only the ends are used.
@@ -83,10 +86,11 @@ fn framed(mut frame: Frame) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-/// Uses the server at `socket` when it answers `greeting`, else `command`.
-/// `engine` also gets the server's answer.
+/// Uses the server at `socket` when it answers `greeting`, also after
+/// `begin` started it, else `command`. `engine` also gets the server's answer.
 pub(super) fn connect(
     socket: PathBuf,
+    begin: Option<Command>,
     greeting: (&'static str, Value),
     mut command: Command,
     engine: impl FnOnce(Link, Option<Value>, Receiver<Input>) + Send + 'static,
@@ -102,7 +106,11 @@ pub(super) fn connect(
     };
     start("made-chat", move || {
         let _finished: Sender<()> = finished;
-        let server = greet(&socket, greeting);
+        let server = greet(&socket, &greeting).or_else(|| {
+            super::server::begin(begin?, BEGIN)
+                .then(|| greet(&socket, &greeting))
+                .flatten()
+        });
         let mut now = lock(&stage);
         if matches!(*now, Stage::Closed) {
             return;
@@ -129,9 +137,9 @@ pub(super) fn connect(
     Ok(Box::new(connection))
 }
 
-fn greet(socket: &std::path::Path, greeting: (&str, Value)) -> Option<(Server, Value)> {
+fn greet(socket: &std::path::Path, greeting: &(&str, Value)) -> Option<(Server, Value)> {
     let mut server = Server::connect(socket, Instant::now() + ANSWER, LARGEST).ok()??;
-    let answer = server.ask(greeting.0, greeting.1).ok()??;
+    let answer = server.ask(greeting.0, greeting.1.clone()).ok()??;
     Some((server, answer))
 }
 

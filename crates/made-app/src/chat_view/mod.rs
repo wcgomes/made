@@ -13,6 +13,7 @@ mod images;
 mod item;
 mod kit;
 mod list;
+mod meters;
 mod models;
 mod numbered;
 mod options;

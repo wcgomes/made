@@ -3586,6 +3586,13 @@ impl RemoteWorkspace {
         Ok(())
     }
 
+    /// The workspace is that of a session which another Made opened under
+    /// `tab`, and attaches to it with `epoch`.
+    pub fn adopt_session(&mut self, tab: made_remote::protocol::TabCapability, epoch: u64) {
+        self.identity.tab = tab;
+        self.identity.epoch = epoch;
+    }
+
     /// The session of the workspace is gone, and its next attachment opens
     /// another one under `tab`.
     pub fn renew_session(&mut self, tab: made_remote::protocol::TabCapability) {
@@ -6829,6 +6836,7 @@ use crate::remote_session::SshFailureClass;
 use crate::tui::TerminalTarget;
 use crate::workspace_picker::AddressError;
 use made_platform::ssh_askpass::{PromptAnswer, PromptRequest};
+use made_remote::kept::KeptList;
 use made_remote::protocol::{
     AuthorityId, BrowseEnvelope, BrowseFrameDecoder, BrowseGrant, BrowseIdentity, BrowseOperation,
     BrowseReplyProgress, DirectoryCheck, EntryKind, ResumeCheck, MAX_SESSIONS_WIRE_BYTES,
@@ -6997,6 +7005,14 @@ pub enum BrowseEvent {
         program: SessionProgram,
         list: Option<ActiveList>,
     },
+    /// The sessions that go on on the server without the Made that opened
+    /// them; `None` when no usable answer came.
+    KeptSessions { list: Option<KeptList> },
+    /// The user ended the kept session of row `key`, or it did not end.
+    KeptEnded {
+        key: crate::recent_sessions::SessionKey,
+        ended: bool,
+    },
     /// The check right before session `id` of `program` is resumed; `None`
     /// when the server did not answer it.
     ResumeChecked {
@@ -7040,6 +7056,8 @@ enum BrowsePurpose {
     AddWorktree(String),
     Sessions,
     ActiveSessions(SessionProgram),
+    KeptSessions,
+    EndKept(crate::recent_sessions::SessionKey),
     Resume(SessionProgram, String, RemotePath),
     DeleteSession(SessionProgram, String),
 }
@@ -7049,7 +7067,7 @@ impl BrowsePurpose {
     fn timeout(&self) -> std::time::Duration {
         match self {
             Self::RemoveWorktree(_) | Self::AddWorktree(_) => WORKTREE_REMOVE_TIMEOUT,
-            Self::DeleteSession(..) => SESSION_DELETE_TIMEOUT,
+            Self::DeleteSession(..) | Self::EndKept(_) => SESSION_DELETE_TIMEOUT,
             _ => BROWSE_TIMEOUT,
         }
     }
@@ -7264,8 +7282,9 @@ impl RemoteBrowse {
         .map(|_| ())
     }
 
-    /// Ask which sessions of `programs` are active, each program on its own so
-    /// that none waits for another, unless a question waits for its answer.
+    /// Ask which sessions go on without a Made, and which of `programs` are
+    /// active, each program on its own so that none waits for another, unless
+    /// a question waits for its answer.
     pub fn read_active(&mut self, programs: &[SessionProgram]) -> Result<(), ProtocolError> {
         if self.is_reading_active() {
             return Ok(());
@@ -7276,15 +7295,23 @@ impl RemoteBrowse {
                 BrowsePurpose::ActiveSessions(*program),
             )?;
         }
+        if !self.awaits(|purpose| matches!(purpose, BrowsePurpose::KeptSessions)) {
+            self.send(
+                BrowseOperation::BrowseKeptSessions,
+                BrowsePurpose::KeptSessions,
+            )?;
+        }
         Ok(())
     }
 
     /// Whether an answer about active sessions is still to come.
     pub fn is_reading_active(&self) -> bool {
-        self.pending
-            .iter()
-            .chain(&self.queued)
-            .any(|pending| matches!(pending.purpose, BrowsePurpose::ActiveSessions(_)))
+        self.awaits(|purpose| matches!(purpose, BrowsePurpose::ActiveSessions(_)))
+    }
+
+    fn awaits(&self, wanted: impl Fn(&BrowsePurpose) -> bool) -> bool {
+        let mut all = self.pending.iter().chain(&self.queued);
+        all.any(|pending| wanted(&pending.purpose))
     }
 
     /// Check on the server that session `id` of `program` can be resumed in
@@ -7304,12 +7331,30 @@ impl RemoteBrowse {
         )
     }
 
-    /// Whether the answer to a session deletion is still to come.
+    /// End the terminal `kept` of row `key`, which goes on without a Made.
+    pub(crate) fn end_kept(
+        &mut self,
+        kept: &made_remote::kept::KeptSession,
+        key: crate::recent_sessions::SessionKey,
+    ) -> Result<u64, ProtocolError> {
+        self.send(
+            BrowseOperation::BrowseKeptEnd {
+                tab: kept.tab.clone(),
+                epoch: kept.epoch,
+            },
+            BrowsePurpose::EndKept(key),
+        )
+    }
+
+    /// Whether the answer to a session deletion is still to come, or to the
+    /// end of a terminal.
     pub fn is_deleting_session(&self) -> bool {
-        self.pending
-            .iter()
-            .chain(&self.queued)
-            .any(|pending| matches!(pending.purpose, BrowsePurpose::DeleteSession(..)))
+        self.awaits(|purpose| {
+            matches!(
+                purpose,
+                BrowsePurpose::DeleteSession(..) | BrowsePurpose::EndKept(_)
+            )
+        })
     }
 
     /// Delete session `id` of `program`, which the user confirmed, after
@@ -7632,6 +7677,22 @@ impl RemoteBrowse {
                 .filter(ActiveList::is_valid);
                 events.push(BrowseEvent::ActiveSessions { program, list });
             }
+            BrowsePurpose::KeptSessions => {
+                let list = made_remote::protocol::decode_structured::<KeptList>(
+                    &pending.data,
+                    MAX_SESSIONS_WIRE_BYTES,
+                )
+                .ok()
+                .filter(KeptList::is_valid);
+                events.push(BrowseEvent::KeptSessions { list });
+            }
+            BrowsePurpose::EndKept(key) => {
+                let ended = matches!(
+                    operation,
+                    BrowseOperation::BrowseKeptEnded { ended: true, .. }
+                );
+                events.push(BrowseEvent::KeptEnded { key, ended });
+            }
             BrowsePurpose::Resume(program, id, path) => {
                 let result = match operation {
                     BrowseOperation::BrowseResumeChecked { result, .. } => Some(*result),
@@ -7864,11 +7925,17 @@ impl RemoteBrowse {
                 },
             }),
             BrowsePurpose::Sessions => events.push(BrowseEvent::Sessions { list: None }),
+            BrowsePurpose::KeptSessions => {
+                events.push(BrowseEvent::KeptSessions { list: None });
+            }
             BrowsePurpose::ActiveSessions(program) => {
                 events.push(BrowseEvent::ActiveSessions {
                     program,
                     list: None,
                 });
+            }
+            BrowsePurpose::EndKept(key) => {
+                events.push(BrowseEvent::KeptEnded { key, ended: false });
             }
             BrowsePurpose::Resume(program, id, path) => events.push(BrowseEvent::ResumeChecked {
                 program,

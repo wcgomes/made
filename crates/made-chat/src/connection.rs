@@ -40,6 +40,18 @@ pub trait Connection: Send {
         false
     }
 
+    /// Whether [`Connection::leave_at_work`] lets the agent finish what it does.
+    fn can_leave(&self) -> bool {
+        false
+    }
+
+    /// Leaves an agent that works, for when the owner's program ends: what was
+    /// handed over still reaches it, and it finishes on its own, asking nobody.
+    /// An agent that cannot is closed as by [`Connection::close`].
+    fn leave_at_work(self: Box<Self>, limit: Duration) {
+        self.close(limit);
+    }
+
     /// The owner took this many events. Only a connection to another computer
     /// has to know how many wait.
     fn took(&self, events: usize) {

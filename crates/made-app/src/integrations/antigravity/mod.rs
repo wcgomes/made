@@ -1,5 +1,6 @@
 //! Antigravity (`agy`) integration.
 
+mod background;
 pub(crate) mod diagnostics;
 pub(crate) mod follow;
 pub(crate) mod plugin;
@@ -9,7 +10,7 @@ use made_chat::OptionKind;
 use made_remote::sessions::SessionProgram;
 
 use super::{
-    AppInit, AppState, ChatDecl, ChatProcess, Descriptor, DiagnosticsDecl, FollowKind,
+    AppInit, AppState, Background, ChatDecl, ChatProcess, Descriptor, DiagnosticsDecl, FollowKind,
     FollowPolicy, Integration, IntegrationList, Mark, OnUnusable, PermissionScope, Rank, RowDecl,
     RowReport, Slots, TabInit, TabState, WhileOutranked, ANTIGRAVITY,
 };
@@ -59,6 +60,10 @@ impl Integration for Antigravity {
                 (OptionKind::Effort, "--effort"),
             ],
             permission: PermissionScope::Process,
+            background: Some(Background {
+                go_on: background::go_on,
+                recorded: Some(background::RECORDED),
+            }),
             recorded: None,
         })
     }

@@ -30,6 +30,20 @@ pub(super) fn columns() -> String {
     )
 }
 
+/// The program stores with each answer how it began.
+pub(super) fn answers(context: &ReadContext, id: &str) -> Result<(u64, bool), SourceFailure> {
+    let query = "SELECT (SELECT count(*) FROM executor_metadata),
+           instr(data, CAST('jetski_mode_auto' AS BLOB)) > 0
+           AND instr(data, CAST('jetski_mode_default' AS BLOB)) = 0
+         FROM executor_metadata
+         WHERE idx = (SELECT max(idx) FROM executor_metadata)";
+    let conversations = directory(context).join("conversations");
+    let name = format!("{id}.db");
+    let last = |row: &Row| Ok((row.get::<_, u32>(0)?.into(), row.get(1)?));
+    let rows = read_database(context, &conversations, &name, &[query], last)?;
+    Ok(rows.rows.first().copied().unwrap_or((0, false)))
+}
+
 pub(super) fn read(context: &ReadContext) -> Result<FoundSessions, SourceFailure> {
     let directory = directory(context);
     let query = format!(

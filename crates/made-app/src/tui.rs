@@ -116,6 +116,11 @@ impl TerminalTarget {
         Some(self.pty_options(cwd, path)?.with_args(arguments))
     }
 
+    /// Whether this target is a plain shell, here or on a server.
+    pub fn is_shell(self) -> bool {
+        matches!(self, Self::Shell | Self::RemoteShell { .. })
+    }
+
     /// Whether this target belongs to a saved SSH authority.
     pub fn is_remote(self) -> bool {
         // BEGIN remote-path (AIA-02)

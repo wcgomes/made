@@ -17,9 +17,9 @@ use crate::recent_sessions::{
     age_text, full_time, now_ms, RecentSessions, SessionRow, HEADING_ROWS,
 };
 use crate::session_map::SessionActivity;
-use crate::theme::{self, IconGlyph, Layout, MenuLeading};
+use crate::theme::{self, IconGlyph, Layout};
 use crate::tooltip;
-use crate::ui::{mark_leading, middle_ellipsized, paint_status_dot, picker_control_id};
+use crate::ui::{middle_ellipsized, paint_status_dot, picker_control_id};
 
 /// Widest the filter field grows.
 const FILTER_WIDTH: f32 = 200.0;
@@ -383,17 +383,29 @@ fn row_activity(row: &SessionRow) -> Option<SessionActivity> {
     })
 }
 
+/// The mark of what runs the session of `row`.
+fn paint_row_mark(ui: &Ui, rect: egui::Rect, row: &SessionRow) {
+    match row.tui {
+        Some(tui) => tooltip::paint_mark(ui, rect, tui.descriptor().mark),
+        None => theme::paint_icon(
+            ui.painter(),
+            rect,
+            IconGlyph::Terminal,
+            theme::TEXT_SECONDARY,
+        ),
+    }
+}
+
 /// The tooltip of a row: everything it stands for.
 fn row_tooltip_ui(ui: &mut Ui, row: &SessionRow) {
-    let program = row.tui.descriptor();
+    let program = row.label();
     tooltip::begin(ui);
-    tooltip::title(ui, &row.title, |ui, icon| {
-        tooltip::paint_mark(ui, icon, program.mark);
-    });
+    tooltip::title(ui, &row.title, |ui, icon| paint_row_mark(ui, icon, row));
     let status = row_activity(row).zip(row.status_word());
     let note = match row.status_word() {
-        Some(word) if status.is_none() => format!("{word} · {}", program.label),
-        _ => program.label.to_owned(),
+        Some(word) if status.is_none() => format!("{word} · {program}"),
+        _ if row.in_background() => format!("{program} · in background"),
+        _ => program.to_owned(),
     };
     tooltip::status(ui, status, Some(&note));
     tooltip::path(ui, &row.directory_text());
@@ -411,27 +423,35 @@ fn row_tooltip_ui(ui: &mut Ui, row: &SessionRow) {
     }
 }
 
+/// What the row asks before it deletes its session or ends its terminal.
+fn delete_question(row: &SessionRow, stops: bool) -> String {
+    let what = match (row.is_terminal(), stops) {
+        (true, _) => "Stop",
+        (false, true) => "Stop and delete",
+        (false, false) => "Delete",
+    };
+    format!("{what} “{}”?", row.title)
+}
+
 /// The tooltip of a row that asks whether to delete its session.
 fn delete_tooltip_ui(ui: &mut Ui, row: &SessionRow, stops: bool) {
-    let program = row.tui.descriptor();
+    let program = row.label();
     tooltip::begin(ui);
-    let title = if stops {
-        format!("Stop and delete “{}”?", row.title)
-    } else {
-        format!("Delete “{}”?", row.title)
-    };
+    let title = delete_question(row, stops);
     tooltip::title(ui, &title, |ui, icon| {
         theme::paint_icon(ui.painter(), icon, IconGlyph::Trash, theme::ERROR);
     });
-    let what = if stops {
-        format!("Stopped and permanently deleted from {}", program.label)
+    let what = if row.is_terminal() {
+        "The terminal ends, with the command that it runs".to_owned()
+    } else if stops {
+        format!("Stopped and permanently deleted from {program}")
     } else {
-        format!("Permanently deleted from {}", program.label)
+        format!("Permanently deleted from {program}")
     };
     tooltip::text(ui, &what, theme::TEXT_SECONDARY, |ui, icon| {
-        tooltip::paint_mark(ui, icon, program.mark);
+        paint_row_mark(ui, icon, row);
     });
-    if stops && row.active.as_ref().is_some_and(|active| active.in_tab) {
+    if stops && !row.is_terminal() && row.active.as_ref().is_some_and(|active| active.in_tab) {
         tooltip::note(ui, "Its tab closes");
     }
     tooltip::warning(ui, "This cannot be undone");
@@ -557,8 +577,8 @@ fn list_ui(
             let opening = states.opening == Some(index);
             let age = if opening {
                 "Opening…".to_owned()
-            } else if let Some(status) = row.status_word() {
-                status.to_owned()
+            } else if let Some(status) = row.status_text() {
+                status
             } else {
                 age_text(row.updated_ms, now, &zone)
             };
@@ -720,19 +740,13 @@ fn row_ui(
         egui::pos2(fill.left() + 18.0, fill.center().y),
         egui::Vec2::splat(16.0),
     );
-    if let MenuLeading::Image { uri, bytes } = mark_leading(row.tui.descriptor().mark) {
-        egui::Image::from_bytes(uri, bytes).paint_at(&content, mark);
-    }
+    paint_row_mark(&content, mark, row);
     let left = mark.right() + 10.0;
     if confirming {
         // The question sits right beside its check and x.
         let right = check.left() - 8.0;
         let question = content.painter().layout_job(theme::ellipsized_job(
-            if stops {
-                format!("Stop and delete “{}”?", row.title)
-            } else {
-                format!("Delete “{}”?", row.title)
-            },
+            delete_question(row, stops),
             FontId::proportional(theme::BODY_SIZE),
             theme::TEXT_PRIMARY,
             (right - left).max(1.0),
@@ -795,19 +809,24 @@ fn row_ui(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let clicked = response.clicked() && !confirming;
-    let description = if confirming && stops {
+    let description = if confirming && row.is_terminal() {
+        format!(
+            "Stop the terminal “{}” and the command that it runs. This cannot be undone.",
+            row.title
+        )
+    } else if confirming && stops {
         let tab = row.active.as_ref().is_some_and(|active| active.in_tab);
         format!(
             "Stop “{}” and permanently delete it from {}.{} This cannot be undone.",
             row.title,
-            row.tui.descriptor().label,
+            row.label(),
             if tab { " Its tab closes." } else { "" }
         )
     } else if confirming {
         format!(
             "Permanently delete “{}” from {}. This cannot be undone.",
             row.title,
-            row.tui.descriptor().label
+            row.label()
         )
     } else {
         row.description()
@@ -828,6 +847,11 @@ fn row_ui(
         }
     });
 
+    let trash = if row.is_terminal() {
+        "Stop terminal"
+    } else {
+        "Delete session"
+    };
     if !show_trash {
         fade_row_glyph(ui, slot, IconGlyph::Trash, trash_reveal);
     }
@@ -848,7 +872,11 @@ fn row_ui(
                 id: session_confirm_id("confirm"),
                 rect: check,
                 glyph: IconGlyph::Check,
-                name: "Confirm delete",
+                name: if row.is_terminal() {
+                    "Confirm stop"
+                } else {
+                    "Confirm delete"
+                },
                 tooltip: None,
                 tone: theme::ACCENT,
                 enabled: true,
@@ -883,8 +911,8 @@ fn row_ui(
                 id: session_trash_id(index),
                 rect: slot,
                 glyph: IconGlyph::Trash,
-                name: &format!("Delete session {}", row.title),
-                tooltip: Some("Delete session"),
+                name: &format!("{trash} {}", row.title),
+                tooltip: Some(trash),
                 tone: theme::ERROR,
                 enabled: true,
                 reveal: trash_reveal,

@@ -15,6 +15,8 @@
 //! ([`Modes::behind`]); or the other side is told to go on
 //! ([`Modes::unfinished`]).
 
+mod quit;
+
 use std::ffi::{OsStr, OsString};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -35,6 +37,7 @@ use made_remote::sessions::{directory_state, valid_session_id, DirectoryState, S
 
 use super::files::Finder;
 use super::{IntegrationState, RootSwitchOrigin, SessionFocusController, SessionMap, Workbench};
+use crate::browser::FittedImage;
 use crate::chat_view::{ChatIntent, ChatView, FarFiles};
 use crate::diagnostics::{DiagnosticLog, LogLevel};
 use crate::explorer_view::ExplorerPane;
@@ -46,7 +49,7 @@ use crate::integrations::{
 use crate::rendered_images::ImageService;
 use crate::sanitize::sanitize_display;
 use crate::session_map::SessionActivity;
-use crate::tab_mode::{Claim, Ended, Key, NewBranch, TabMode, TabModes};
+use crate::tab_mode::{Claim, Ended, Key, NewBranch, TabMode, TabModes, CLOSE_LIMIT};
 use crate::terminal_view::TerminalPane;
 use crate::tui::{ResumeSession, TerminalTarget};
 use crate::wake::AppWake;
@@ -66,10 +69,6 @@ const AT_REST: Duration = Duration::from_millis(1_200);
 const LONGEST_TOLD: usize = made_platform::LONGEST_ARGUMENT;
 /// How long a new side may take to report the work that goes on in it.
 const REPORTS: Duration = Duration::from_secs(5);
-/// How long closing waits for a service to stop the answer.
-const STOPPING: Duration = Duration::from_secs(3);
-/// How often the agent's own key for that is pressed.
-const STOP_AGAIN: Duration = Duration::from_millis(400);
 
 /// A mode, and what a switch between both keeps.
 pub(crate) struct Modes {
@@ -95,6 +94,8 @@ pub(crate) struct Modes {
     switch_arguments: usize,
     /// When the program in the terminal started.
     launched_at: Option<Instant>,
+    /// The same on the clock of the files, which also counts sleep.
+    launched_on: Option<SystemTime>,
     /// It started after a switch and may still fail to open the conversation.
     opening: bool,
     /// How the tab was called before a switch, until the new side tells.
@@ -107,7 +108,6 @@ pub(crate) struct Modes {
     replies: Vec<Reply>,
     /// Counts the switches, for the motion of each.
     pub(super) serial: u64,
-    close_ready: bool,
     /// The interface still works in the terminal, unseen, while the chat reads
     /// along. The chat takes the conversation over when it is at rest.
     behind: bool,
@@ -119,17 +119,8 @@ pub(crate) struct Modes {
     /// Work went through a switch, and the new side does not report it yet.
     /// The time is the last one at which the switch was under way.
     carries: Option<Instant>,
-    /// The tab closes and its agent works on.
-    keeps_running: bool,
-    /// The tab closes as soon as the agent has stopped.
-    stopping: Option<Stopping>,
     /// A branch that waits for a tab, with the folder that it works in.
     branched: Option<(ResumeSession, PathBuf)>,
-}
-
-struct Stopping {
-    since: Instant,
-    pressed: Option<Instant>,
 }
 
 struct KeptName {
@@ -236,7 +227,7 @@ pub(super) struct Chat {
     /// The conversation to open; `None` begins one.
     pub(super) wanted: Option<String>,
     /// The agent has the conversation, so that it can be opened again.
-    begun: bool,
+    pub(super) begun: bool,
     /// It is a branch that its agent makes with the first message.
     pub(super) unmade: bool,
     /// Where the program runs.
@@ -462,6 +453,7 @@ impl Modes {
             carried: Vec::new(),
             switch_arguments: 0,
             launched_at: None,
+            launched_on: None,
             opening: false,
             kept_name: None,
             intents: Vec::new(),
@@ -469,13 +461,10 @@ impl Modes {
             artifacts: super::artifacts::OpenArtifacts::default(),
             replies: Vec::new(),
             serial: 0,
-            close_ready: false,
             behind: false,
             rests_since: None,
             unfinished: None,
             carries: None,
-            keeps_running: false,
-            stopping: None,
             branched: None,
         }
     }
@@ -533,6 +522,7 @@ impl Modes {
     /// The program in the terminal has started, and nothing was sent to it.
     pub(crate) fn note_launch(&mut self) {
         self.launched_at = Some(Instant::now());
+        self.launched_on = Some(SystemTime::now());
     }
 
     pub(super) fn note_switch_arguments(&mut self, count: usize) {
@@ -1101,11 +1091,17 @@ impl Workbench {
     fn close_connection(&mut self) -> Option<Ended> {
         let (_, program, _) = self.chat_entry()?;
         let chat = self.modes.chat.as_mut()?;
-        let Link::Open { connection, .. } = std::mem::take(&mut chat.link) else {
+        let Link::Open { connection, events } = std::mem::take(&mut chat.link) else {
             return None;
         };
         let key = chat.id().map(|id| (program, id));
-        Some(self.modes.shared.close(key, self.wake.clone(), connection))
+        let end = move || {
+            connection.close(CLOSE_LIMIT);
+            // Without its reader the connection would end by itself before it
+            // passed on what the agent was just told.
+            drop(events);
+        };
+        Some(self.modes.shared.end(key, self.wake.clone(), end))
     }
 
     fn publish_conversations(&self) {
@@ -1411,7 +1407,9 @@ impl Workbench {
                 chat.conversation.activity(),
                 Activity::Connecting | Activity::Loading
             );
-            (connects || self.modes.behind) && !chat.waiting_messages().is_empty()
+            // Nothing runs before the user trusts the folder.
+            let held = self.modes.ask.is_some();
+            (connects && !held || self.modes.behind) && !chat.waiting_messages().is_empty()
         });
         // A terminal that failed and stays on screen does nothing.
         let ended = self.modes.mode == TabMode::Terminal
@@ -1491,7 +1489,6 @@ impl Workbench {
     /// What the other side has to be told to go on with, when the end of this
     /// one interrupts the agent.
     fn work_to_go_on_with(&mut self) -> Option<String> {
-        let tasks = self.running_tasks();
         let interrupted = match self.modes.mode {
             TabMode::Chat => {
                 !self.outlives_chat()
@@ -1502,19 +1499,28 @@ impl Workbench {
             }
             TabMode::Terminal => self.agent_works(),
         };
+        self.told_to_go_on(interrupted, "Changing the interface")
+    }
+
+    /// What an agent is told that has to go on after `cause` ended its process,
+    /// in the middle of an answer when it was `interrupted`.
+    fn told_to_go_on(&mut self, interrupted: bool, cause: &str) -> Option<String> {
+        let tasks = self.running_tasks();
         if !interrupted && tasks.is_empty() {
             return None;
         }
         let mut text = String::new();
         if interrupted {
-            text += "Continue where you left off. Changing the interface interrupted you, not \
-                     the user. Check what is already done before you repeat a command.";
+            text += &format!(
+                "Continue where you left off. {cause} interrupted you, not the user. Check what \
+                 is already done before you repeat a command."
+            );
         }
         if !tasks.is_empty() {
             let ended = if interrupted {
-                " This ended too"
+                " This ended too".to_owned()
             } else {
-                "Changing the interface ended this"
+                format!("{cause} ended this")
             };
             text += &format!(
                 "{ended}; start it again if it is still needed: {}.",
@@ -1924,7 +1930,6 @@ impl Workbench {
             self.go_on_in_chat();
         }
         self.watch_carried(ctx, now);
-        self.step_stopping(ctx, now);
         if self.modes.opening {
             self.watch_opening(now);
         } else if self.modes.mode == TabMode::Terminal
@@ -2406,95 +2411,81 @@ impl Workbench {
         self.last_activity = Instant::now();
     }
 
-    /// What closing the tab would end, so that the user is asked.
+    /// Whether the agent, or the shell of this computer, has something to go on
+    /// with when the tab closes. Of a shell on a server only that knows.
     pub fn works(&self) -> bool {
-        self.agent_works() || self.background_tasks().next().is_some() || self.hands_over()
+        self.agent_works()
+            || self.background_tasks().next().is_some()
+            || self.hands_over()
+            || self.shell_works()
+    }
+
+    /// Whether the shell of this computer runs a command in the foreground. An
+    /// agent in it that tells what it does counts only while it works.
+    fn shell_works(&self) -> bool {
+        if self.terminal_target != TerminalTarget::Shell || !self.runs_command() {
+            return false;
+        }
+        let works = |program| {
+            matches!(
+                crate::ui::tab_session_state(self, program).0,
+                Some(SessionActivity::Busy | SessionActivity::Attention)
+            )
+        };
+        self.is_plain_shell() || self.shell_agents().any(works)
+    }
+
+    /// The agents that have a session open in this tab.
+    fn shell_agents(&self) -> impl Iterator<Item = SessionProgram> + '_ {
+        let programs = self.integrations.iter();
+        programs
+            .filter_map(|entry| entry.session_program())
+            .filter(|program| self.open_session(*program).is_some())
+    }
+
+    /// Whether the shell of this computer runs a command in the foreground.
+    pub(crate) fn runs_command(&self) -> bool {
+        self.terminal
+            .as_ref()
+            .is_some_and(TerminalPane::runs_command)
+    }
+
+    /// Whether this is a terminal of this computer that shows no session of an
+    /// agent.
+    pub(crate) fn is_plain_shell(&self) -> bool {
+        self.modes.mode == TabMode::Terminal
+            && self.terminal_target == TerminalTarget::Shell
+            && self.shell_agents().next().is_none()
+    }
+
+    /// Whether the terminal was opened for a shell, whatever runs in it now.
+    fn opened_a_shell(&self) -> bool {
+        self.modes.mode == TabMode::Terminal
+            && matches!(
+                self.terminal_target,
+                TerminalTarget::Shell | TerminalTarget::RemoteShell { .. }
+            )
+    }
+
+    /// Close the session of a tab on a server. Only that knows whether its
+    /// shell runs a command, which then goes on there.
+    pub(crate) fn close_remote_session(
+        &mut self,
+    ) -> Option<Receiver<crate::remote_session::CloseReport>> {
+        if self.opened_a_shell() {
+            self.leave_remote_session()
+        } else {
+            self.take_remote_close()
+        }
+    }
+
+    /// The program of the agent that this tab was opened for.
+    pub(crate) fn agent_program(&self) -> Option<SessionProgram> {
+        self.chat_entry().map(|(_, program, _)| program)
     }
 
     pub(crate) fn agent_name(&self) -> &'static str {
         self.agent_label()
-    }
-
-    /// Whether the agent works on when Made quits.
-    pub(crate) fn outlives_made(&self) -> bool {
-        // Codex in a terminal may run in a process of its own.
-        self.outlives_chat()
-    }
-
-    /// Whether the end of this side can leave the agent at work.
-    fn in_service(&self) -> bool {
-        match self.modes.mode {
-            TabMode::Chat if self.modes.step.is_none() => self.outlives_chat(),
-            // A connection that is not open does not tell.
-            _ => self
-                .chat_entry()
-                .is_some_and(|(_, program, _)| made_remote::sessions::joins_run(program)),
-        }
-    }
-
-    /// Close the tab. With `keeps`, its agent works on without it.
-    pub(crate) fn leave_tab(&mut self, keeps: bool) {
-        self.modes.keeps_running = keeps;
-        if keeps {
-            return self.let_close();
-        }
-        // Nothing goes on in the other side of a switch that is under way.
-        self.modes.unfinished = None;
-        if let Some(chat) = self.modes.chat.as_mut() {
-            for id in chat.waiting_messages() {
-                chat.conversation.remove_queued(id);
-            }
-        }
-        if !self.in_service() || !self.works() {
-            return self.let_close();
-        }
-        // The end of the tab does not reach a service: it has to be told.
-        self.modes.stopping = Some(Stopping {
-            since: Instant::now(),
-            pressed: None,
-        });
-        self.wake.wake();
-    }
-
-    fn step_stopping(&mut self, ctx: &egui::Context, now: Instant) {
-        let Some(stopping) = self.modes.stopping.as_mut() else {
-            return;
-        };
-        // The side that a switch opens has to report the work first.
-        if self.modes.step.is_some() || self.modes.carries.is_some() {
-            stopping.since = now;
-        }
-        let waited = now.saturating_duration_since(stopping.since);
-        let pressed = stopping.pressed;
-        if waited >= STOPPING || !self.works() {
-            self.modes.stopping = None;
-            return self.let_close();
-        }
-        let again = pressed.is_none_or(|at| now.saturating_duration_since(at) >= STOP_AGAIN);
-        if again && self.modes.step.is_none() {
-            let tasks: Vec<_> = self
-                .background_tasks()
-                .map(|task| task.id.clone())
-                .collect();
-            match self.modes.mode {
-                TabMode::Terminal if self.agent_works() => self.press_escape(),
-                TabMode::Terminal => {}
-                TabMode::Chat => {
-                    if let Some(chat) = self.modes.chat.as_mut() {
-                        let conversation = &mut chat.conversation;
-                        let mut stops: Vec<_> = conversation.stop().into_iter().collect();
-                        stops.extend(tasks.iter().filter_map(|id| conversation.stop_task(id)));
-                        for stop in stops {
-                            chat.dispatch(stop);
-                        }
-                    }
-                }
-            }
-            if let Some(stopping) = self.modes.stopping.as_mut() {
-                stopping.pressed = Some(now);
-            }
-        }
-        ctx.request_repaint_after(STOP_AGAIN);
     }
 
     fn press_escape(&mut self) {
@@ -2505,29 +2496,6 @@ impl Workbench {
                 self.diag.log_mut(),
             );
         }
-    }
-
-    fn let_close(&mut self) {
-        if self.has_unsaved_edits() {
-            self.request_close_tab();
-        } else {
-            self.modes.close_ready = true;
-            self.wake.wake();
-        }
-    }
-
-    /// Whether the agent of the tab that closes now works on.
-    pub(crate) fn keeps_running(&self) -> bool {
-        self.modes.keeps_running
-    }
-
-    pub(crate) fn forget_leaving(&mut self) {
-        self.modes.keeps_running = false;
-        self.modes.stopping = None;
-    }
-
-    pub(super) fn take_chat_close(&mut self) -> bool {
-        std::mem::take(&mut self.modes.close_ready)
     }
 
     // ── What the user does ──────────────────────────────────────────────────
@@ -2970,17 +2938,24 @@ impl Workbench {
             })
     }
 
+    /// The most bytes that the agent takes in one image.
+    pub(crate) fn chat_image_bytes(&self) -> Option<usize> {
+        let chat = self.modes.chat.as_ref()?;
+        let limits = chat.conversation.capabilities().images.as_ref()?;
+        Some(limits.bytes)
+    }
+
     /// Put the picture of a page and what the user wrote on it into the
     /// message, or neither.
-    pub(crate) fn put_comments(&mut self, png: Vec<u8>, text: &str) -> Result<(), String> {
+    pub(crate) fn put_comments(&mut self, image: FittedImage, text: &str) -> Result<(), String> {
         let label = self.agent_label();
         let chat = self.modes.chat.as_mut().ok_or("There is no chat.")?;
         let limits = chat.conversation.capabilities().images.as_ref();
         let limits = limits.ok_or_else(|| format!("{label} takes no images here."))?;
-        if !limits.media_types.contains(&"image/png") {
+        if !limits.media_types.contains(&image.media_type) {
             return Err(format!("{label} does not take this kind of image."));
         }
-        if png.len() > limits.bytes {
+        if image.bytes.len() > limits.bytes {
             return Err(format!("The image is too large for {label}."));
         }
         if chat.view.image_count() >= limits.per_prompt {
@@ -2989,8 +2964,8 @@ impl Workbench {
         }
         chat.view.attach_image(Image {
             source: ImageSource::Data {
-                media_type: "image/png".into(),
-                bytes: png.into(),
+                media_type: image.media_type.into(),
+                bytes: image.bytes.into(),
             },
             name: None,
         });

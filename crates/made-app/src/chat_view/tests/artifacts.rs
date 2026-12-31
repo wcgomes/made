@@ -571,14 +571,73 @@ fn the_context_in_use_shows_only_when_it_is_known() {
     bench.frame(vec![egui::Event::PointerMoved(ring.center())]);
     bench.wait(1.0);
     bench.frames(3);
-    assert!(bench.has("Context usage") && !bench.has("148K"));
-    bench.press("74% of the context");
-    bench.settle();
     assert!(bench.has("74%") && bench.has("148K of 200K tokens"));
     // No more than the agent told.
     for word in ["cost", "cache", "Messages"] {
         assert!(!bench.has(word), "{word}");
     }
+}
+
+#[test]
+fn the_details_of_the_meters_follow_the_pointer_until_a_press_keeps_them() {
+    let mut bench = Bench::new();
+    bench.say(super::pictures::context(true));
+    bench.say(super::pictures::quota(false));
+    bench.settle();
+    let (context, usage) = ("301K of 1M tokens", "Weekly");
+    let ring = bench.place("30% of the context");
+    let bars = bench.place("Provider usage");
+    let rest = |bench: &mut Bench, at: egui::Pos2| {
+        bench.frame(vec![egui::Event::PointerMoved(at)]);
+        bench.wait(1.0);
+        bench.frames(3);
+    };
+    // Passing over it opens nothing.
+    bench.frame(vec![egui::Event::PointerMoved(ring)]);
+    bench.frames(2);
+    assert!(!bench.has(context));
+    rest(&mut bench, ring);
+    assert!(bench.has(context) && !bench.has(usage));
+    // Into the details and back they stay.
+    let inside = bench.at(context).center();
+    rest(&mut bench, inside);
+    assert!(bench.has(context));
+    // The other control takes over.
+    rest(&mut bench, bars);
+    assert!(!bench.has(context), "gives way");
+    assert!(bench.has(usage), "opens");
+    let away = egui::pos2(5.0, 5.0);
+    rest(&mut bench, away);
+    assert!(!bench.has(usage));
+
+    // A press keeps what is open, and another one closes it.
+    rest(&mut bench, ring);
+    bench.press("30% of the context");
+    rest(&mut bench, away);
+    assert!(bench.has(context));
+    bench.press("30% of the context");
+    bench.wait(1.0);
+    bench.frames(3);
+    assert!(!bench.has(context), "not again under the same pointer");
+    rest(&mut bench, away);
+    rest(&mut bench, ring);
+    assert!(bench.has(context));
+    // Escape stops the answer all the same, as nothing holds the keyboard.
+    bench.say(Event::Activity(Activity::Working));
+    bench.frames(2);
+    assert!(bench.has(context));
+    bench.view.writer().focus();
+    bench.frames(2);
+    bench.intents.clear();
+    bench.key(Key::Escape);
+    assert_eq!(bench.intents, [ChatIntent::Stop]);
+    // What a press keeps takes the first one.
+    rest(&mut bench, away);
+    bench.press("30% of the context");
+    bench.intents.clear();
+    bench.key(Key::Escape);
+    bench.frames(2);
+    assert!(bench.intents.is_empty() && !bench.has(context));
 }
 
 #[test]

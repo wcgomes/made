@@ -3761,6 +3761,7 @@ mod rendered_documents {
             tui_roots: Vec::new(),
             sync: false,
             chat: 0,
+            leave: false,
         };
         assert_eq!(built, literal);
         assert_eq!(

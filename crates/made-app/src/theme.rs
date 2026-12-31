@@ -110,6 +110,8 @@ pub const ERROR: Color32 = Color32::from_rgb(229, 138, 138);
 pub const ERROR_TINT: Color32 = Color32::from_rgb(48, 39, 45);
 pub const INFO: Color32 = Color32::from_rgb(143, 184, 232);
 pub const INFO_TINT: Color32 = Color32::from_rgb(37, 45, 56);
+/// Information that is to be noticed while it holds.
+pub const INFO_BAND: Color32 = Color32::from_rgb(43, 65, 94);
 pub const VIOLET: Color32 = Color32::from_rgb(0xBB, 0xA2, 0xEA);
 pub const PINK: Color32 = Color32::from_rgb(0xE3, 0x9B, 0xC1);
 pub const FOCUS: Color32 = Color32::from_rgb(0xB8, 0xF0, 0xC9);
@@ -1340,6 +1342,8 @@ pub enum IconGlyph {
     PageSize,
     /// A disc, half of it filled: a dark or light page.
     Contrast,
+    /// Head and shoulders: the browser as one that a person uses.
+    Person,
     /// Simple app-drawn plus: open another workspace.
     Plus,
     /// Outlined panel with a right column: show/hide the explorer.
@@ -1427,9 +1431,11 @@ pub(crate) enum LineIcon {
     Slash,
     /// The head of a robot: a subagent.
     Agent,
-    /// The same as it blinks, with its eyes half open and closed.
-    AgentBlinks,
-    AgentBlinked,
+    /// The same without its eyes, and those alone: open, half open and closed.
+    AgentHead,
+    EyesOpen,
+    EyesHalf,
+    EyesClosed,
     /// A speech bubble with a question mark.
     Ask,
     Clock,
@@ -1565,17 +1571,21 @@ impl LineIcon {
                 Line(&[(9.5, 12.6), (9.5, 14.6)]),
                 Line(&[(14.5, 12.6), (14.5, 14.6)]),
             ],
-            Self::AgentBlinks => &[
+            Self::AgentHead => &[
                 Panel([5.0, 8.0, 19.0, 19.0], 3.5),
                 Line(&[(12.0, 8.0), (12.0, 4.5)]),
-                Line(&[(9.5, 13.4), (9.5, 14.4)]),
-                Line(&[(14.5, 13.4), (14.5, 14.4)]),
             ],
-            Self::AgentBlinked => &[
-                Panel([5.0, 8.0, 19.0, 19.0], 3.5),
-                Line(&[(12.0, 8.0), (12.0, 4.5)]),
-                Line(&[(8.4, 14.2), (10.6, 14.2)]),
-                Line(&[(13.4, 14.2), (15.6, 14.2)]),
+            Self::EyesOpen => &[
+                Line(&[(9.5, 11.8), (9.5, 15.2)]),
+                Line(&[(14.5, 11.8), (14.5, 15.2)]),
+            ],
+            Self::EyesHalf => &[
+                Line(&[(9.5, 13.2), (9.5, 14.6)]),
+                Line(&[(14.5, 13.2), (14.5, 14.6)]),
+            ],
+            Self::EyesClosed => &[
+                Line(&[(8.0, 14.0), (11.0, 14.0)]),
+                Line(&[(13.0, 14.0), (16.0, 14.0)]),
             ],
             Self::Ask => &[
                 Closed(&[
@@ -2587,6 +2597,14 @@ fn paint_icon_with(
                 Stroke::NONE,
             ));
         }
+        IconGlyph::Person => {
+            painter.circle_stroke(point(0.0, -3.0), 2.8, stroke);
+            let shoulders = (0..=12).map(|step| {
+                let angle = std::f32::consts::PI * (1.0 + step as f32 / 12.0);
+                point(5.5 * angle.cos(), 6.0 + 4.5 * angle.sin())
+            });
+            line(shoulders.collect());
+        }
         IconGlyph::Up => {
             line(vec![point(0.0, 5.5), point(0.0, -5.0)]);
             line(vec![point(-4.0, -1.0), point(0.0, -5.0), point(4.0, -1.0)]);
@@ -2648,6 +2666,8 @@ fn paint_icon_with(
             }
         }
         IconGlyph::Annotate => {
+            // The pencil stands out at the top: lower, both are in the middle.
+            let point = |x: f32, y: f32| point(x - 0.25, y + 0.5);
             // The pencil enters at the corner that the bubble leaves open.
             line(vec![
                 point(0.75, -5.0),
@@ -4526,6 +4546,20 @@ mod tests {
                 4.5,
             ),
             ("info / tint", srgb_of(INFO), srgb_of(INFO_TINT), 6.74, 4.5),
+            (
+                "primary / info band",
+                srgb_of(TEXT_PRIMARY),
+                srgb_of(INFO_BAND),
+                8.47,
+                4.5,
+            ),
+            (
+                "info / info band",
+                srgb_of(INFO),
+                srgb_of(INFO_BAND),
+                5.04,
+                4.5,
+            ),
             ("focus / card", srgb_of(FOCUS), srgb_of(BG_CARD), 13.56, 3.0),
             (
                 "selected tab primary",

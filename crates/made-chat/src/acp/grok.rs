@@ -5,7 +5,10 @@
 //! when one of those ends, and takes the permission mode as an argument or a
 //! notification. It does not say which permission mode the user configured.
 
+mod mode;
 mod usage;
+
+pub use mode::permission_in_use;
 
 use std::path::Path;
 use std::process::Command;

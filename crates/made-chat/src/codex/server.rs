@@ -1,9 +1,11 @@
 //! Codex's shared local server: WebSocket over a socket in Codex's folder.
-//! Without a server nothing listens there, and none is started from here.
+//! Without a server nothing listens there.
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use made_platform::{LocalSocket, LocalStream};
 use serde_json::{json, Value};
@@ -25,6 +27,35 @@ pub enum Failure {
 pub fn socket(home: &Path) -> PathBuf {
     home.join("app-server-control")
         .join("app-server-control.sock")
+}
+
+/// Runs the command with which Codex starts its server, which outlives it.
+/// Whether it said that the server runs.
+pub(super) fn begin(mut command: Command, limit: Duration) -> bool {
+    let started = {
+        let Some(_starting) = made_platform::spawning() else {
+            return false;
+        };
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        made_platform::own_process_group(&mut command).spawn()
+    };
+    let Ok(mut child) = started else {
+        return false;
+    };
+    let deadline = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            _ => {
+                made_platform::kill_child_and_group(&mut child);
+                return false;
+            }
+        }
+    }
 }
 
 /// A connection to the server that asks one question after the other.

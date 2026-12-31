@@ -5,6 +5,7 @@
 //! the agent says waits on the server and what the user did waits here.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
@@ -58,8 +59,12 @@ struct State {
 
 /// The connection that the chat shows.
 struct Current {
+    /// 0 for one that another Made opened, until the server told its number.
     generation: u64,
-    spec: Arc<Packed>,
+    /// The same, for [`RemoteConnection`].
+    shared: Arc<AtomicU64>,
+    /// `None` for one that another Made opened.
+    spec: Option<Arc<Packed>>,
     /// The server was told to open it, on this link or an earlier one.
     asked: bool,
     opened: bool,
@@ -128,10 +133,36 @@ impl ChatPanel {
         let mut state = self.inner.state();
         state.generation += 1;
         let generation = state.generation;
+        let spec = Some(Arc::new(Packed::new(spec)));
+        self.begin(state, generation, spec, events, waker)
+    }
+
+    /// Go on with the conversation that another Made opened in this session.
+    /// All of it arrives as events; its end does, where there is none.
+    pub fn take_over(&self, events: Sender<Event>, waker: Waker) -> Box<dyn Connection> {
+        self.begin(self.inner.state(), 0, None, events, waker)
+    }
+
+    fn begin(
+        &self,
+        mut state: MutexGuard<'_, State>,
+        generation: u64,
+        spec: Option<Arc<Packed>>,
+        events: Sender<Event>,
+        waker: Waker,
+    ) -> Box<dyn Connection> {
+        let shared = Arc::new(AtomicU64::new(generation));
+        let takes_over = spec.is_none();
+        if let Some(link) = state.link.take_if(|_| takes_over) {
+            // It said that there is nothing to go on with; the next one asks.
+            state.greeted = false;
+            link.close();
+        }
         state.current = Some(Current {
             generation,
-            spec: Arc::new(Packed::new(spec)),
-            asked: false,
+            shared: Arc::clone(&shared),
+            spec,
+            asked: takes_over,
             opened: false,
             outlives: false,
             outlet: Outlet::new(events, Arc::clone(&waker)),
@@ -149,7 +180,7 @@ impl ChatPanel {
         self.inner.changed.notify_all();
         Box::new(RemoteConnection {
             inner: Arc::clone(&self.inner),
-            generation,
+            generation: shared,
             closed: false,
         })
     }
@@ -267,6 +298,20 @@ impl State {
         }
     }
 
+    /// The server said what it knows: tell it what it may not have heard.
+    fn begin(&mut self) {
+        for (generation, limit) in &self.closing {
+            self.say(&close_message(*generation, *limit));
+        }
+        for (id, (question, _)) in &self.asked {
+            self.say(&ToHost::Ask {
+                id: *id,
+                question: question.clone(),
+            });
+        }
+        self.greeted = true;
+    }
+
     fn current(&mut self, generation: u64) -> Option<&mut Current> {
         self.current
             .as_mut()
@@ -286,7 +331,8 @@ impl State {
                 return None;
             }
             current.asked = true;
-            return Some((Arc::clone(&current.spec), current.generation, None));
+            let spec = current.spec.clone()?;
+            return Some((spec, current.generation, None));
         }
         let mut actions = current.actions.iter();
         let (number, action) = actions.find(|(number, _)| *number > current.sent)?;
@@ -347,10 +393,12 @@ impl Inner {
     fn receive(&self, link: &PanelLink) {
         {
             let state = self.state();
-            let current = state.current.as_ref();
-            link.send(&ToHost::Hello {
-                generation: current.map_or(0, |current| current.generation),
-                seen: current.map_or(0, |current| current.seen),
+            link.send(&match &state.current {
+                Some(current) if current.generation == 0 => ToHost::TakeOver,
+                current => ToHost::Hello {
+                    generation: current.as_ref().map_or(0, |current| current.generation),
+                    seen: current.as_ref().map_or(0, |current| current.seen),
+                },
             });
         }
         let mut arriving = Arriving::default();
@@ -417,9 +465,10 @@ impl Inner {
         match message {
             ToPanel::Part => return arriving.add(data),
             ToPanel::Hello { generation, taken } => {
+                // One to go on with that is not there ends too.
                 let lost = state
                     .current
-                    .take_if(|it| it.opened && it.generation != generation);
+                    .take_if(|it| it.generation == 0 || it.opened && it.generation != generation);
                 if let Some(current) = state.current.as_mut() {
                     current.asked = current.generation == generation;
                     current.sent = if current.asked { taken } else { 0 };
@@ -427,21 +476,32 @@ impl Inner {
                         current.actions.retain(|(number, _)| *number > taken);
                     }
                 }
-                for (generation, limit) in &state.closing {
-                    state.say(&close_message(*generation, *limit));
-                }
-                for (id, (question, _)) in &state.asked {
-                    state.say(&ToHost::Ask {
-                        id: *id,
-                        question: question.clone(),
-                    });
-                }
-                state.greeted = true;
+                state.begin();
                 drop(state);
                 if let Some(lost) = lost {
                     // The server knows nothing of it any more.
                     lost.end();
                 }
+                self.changed.notify_all();
+                (self.wake)();
+            }
+            ToPanel::TakenOver {
+                generation,
+                taken,
+                seen,
+            } => {
+                let Some(current) = state.current(0) else {
+                    // It was closed meanwhile, and goes on there.
+                    return true;
+                };
+                current.generation = generation;
+                current.shared.store(generation, Ordering::Release);
+                current.seen = seen;
+                current.numbered = taken;
+                current.sent = taken;
+                state.generation = state.generation.max(generation);
+                state.begin();
+                drop(state);
                 self.changed.notify_all();
                 (self.wake)();
             }
@@ -515,7 +575,7 @@ impl Inner {
             .current
             .take_if(|current| current.generation == generation);
         // The server never heard of one that it was not asked for.
-        if current.is_some_and(|current| current.asked) {
+        if current.is_some_and(|current| current.asked && generation != 0) {
             state.closing.push((generation, limit));
             if state.greeted {
                 state.say(&close_message(generation, limit));
@@ -534,15 +594,24 @@ fn close_message(generation: u64, limit: Duration) -> ToHost {
 /// The tab's connection to the agent on its server.
 struct RemoteConnection {
     inner: Arc<Inner>,
-    generation: u64,
+    generation: Arc<AtomicU64>,
     closed: bool,
+}
+
+impl RemoteConnection {
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
 }
 
 impl Connection for RemoteConnection {
     /// It is sent when the server is reached, once.
     fn send(&self, action: Action) -> Result<(), ChatError> {
         let mut state = self.inner.state();
-        let current = state.current(self.generation).ok_or(Reason::Ended)?;
+        let generation = self.generation();
+        // Before it is taken over nothing can be numbered.
+        let current = state.current(generation).filter(|_| generation != 0);
+        let current = current.ok_or(Reason::Ended)?;
         current.numbered += 1;
         let number = current.numbered;
         current
@@ -556,13 +625,13 @@ impl Connection for RemoteConnection {
     fn outlives_tab(&self) -> bool {
         let mut state = self.inner.state();
         state
-            .current(self.generation)
+            .current(self.generation())
             .is_some_and(|current| current.outlives)
     }
 
     fn took(&self, events: usize) {
         let mut state = self.inner.state();
-        if let Some(current) = state.current(self.generation) {
+        if let Some(current) = state.current(self.generation()) {
             let count = events.min(current.waiting.len());
             let taken: usize = current.waiting.drain(..count).sum();
             current.waiting_bytes -= taken;
@@ -573,8 +642,8 @@ impl Connection for RemoteConnection {
     /// the tab.
     fn close(mut self: Box<Self>, limit: Duration) {
         self.closed = true;
-        self.inner.begin_close(self.generation, limit);
-        let generation = self.generation;
+        let generation = self.generation();
+        self.inner.begin_close(generation, limit);
         let mut state = self.inner.state();
         let mut deadline: Option<Instant> = None;
         while !state.ended && state.closing.iter().any(|(it, _)| *it == generation) {
@@ -610,7 +679,7 @@ impl Connection for RemoteConnection {
 impl Drop for RemoteConnection {
     fn drop(&mut self) {
         if !self.closed {
-            self.inner.begin_close(self.generation, Duration::ZERO);
+            self.inner.begin_close(self.generation(), Duration::ZERO);
         }
     }
 }

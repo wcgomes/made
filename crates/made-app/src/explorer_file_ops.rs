@@ -1710,6 +1710,11 @@ impl ExplorerFileOps {
         self.terminal_folder_offered = offered;
     }
 
+    /// `Set as terminal folder` was chosen for `folder` outside of the menu.
+    pub(crate) fn choose_terminal_folder(&mut self, folder: Option<PathBuf>) {
+        self.terminal_folder = folder;
+    }
+
     /// The folder `Set as terminal folder` chose: a local path, or a remote
     /// row's display path.
     pub fn take_terminal_folder(&mut self) -> Option<PathBuf> {

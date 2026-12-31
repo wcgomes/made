@@ -34,7 +34,9 @@ mod address;
 mod commands;
 mod feedback;
 mod feedback_view;
+mod name;
 mod pages;
+mod pointer_shape;
 mod pool;
 mod scheme;
 mod server;
@@ -42,6 +44,7 @@ mod session;
 mod size_view;
 mod stream;
 mod tasks;
+mod told_tabs;
 mod view;
 mod viewport;
 
@@ -50,6 +53,7 @@ use address::{opened_again, page_address, server_page_address};
 pub(crate) use address::{page_kind, PageKind};
 #[cfg(test)]
 pub(crate) use feedback::tests::two_elements;
+pub(crate) use feedback::FittedImage;
 use feedback::{Elements, Feedback};
 use made_platform::browser_chrome::{self as chrome, Chrome, Repair, Step};
 use pages::*;
@@ -69,8 +73,10 @@ pub(crate) use viewport::VIEWPORT_SETTLE;
 use viewport::*;
 
 use made_platform::system_theme::SystemTheme;
+use name::Name;
 use scheme::Scheme;
 pub(crate) use scheme::{follow_system, SchemeChoice};
+use told_tabs::ToldTabs;
 
 /// Folder of the browsers' files, and of the CLI in a development build.
 const TOOLS_DIR: &str = "browser";
@@ -263,6 +269,8 @@ struct Shared {
     page: Mutex<PageState>,
     frame: Mutex<Frame>,
     copied: Mutex<Option<String>>,
+    /// The shape of the pointer over the page.
+    pointer: Mutex<egui::CursorIcon>,
     /// The elements of the page, for the question of that number.
     elements: Mutex<Option<Answer>>,
     /// How many tabs have it on screen.
@@ -271,6 +279,8 @@ struct Shared {
     sizing: Mutex<Sizing>,
     /// Whether the page is dark or light.
     scheme: Mutex<Scheme>,
+    /// What it tells sites that it is.
+    name: Mutex<Name>,
     /// When the agent's last command came.
     used: Mutex<Option<Instant>>,
     /// An agent's command waits until the browser may start.
@@ -397,10 +407,12 @@ pub(crate) struct Pretend {
     pub(crate) in_use: bool,
     pub(crate) sizing: Mutex<Sizing>,
     pub(crate) scheme: Mutex<Scheme>,
+    pub(crate) name: Mutex<Name>,
     /// The look of the user's system.
     pub(crate) system: Option<SystemTheme>,
     /// The looks that the page was given.
     pub(crate) looks: Mutex<Vec<SystemTheme>>,
+    pub(crate) pointer: egui::CursorIcon,
     /// What the page was sent.
     pub(crate) input: Mutex<Vec<Value>>,
     pub(crate) question: Option<ServerQuestion>,
@@ -875,6 +887,41 @@ impl PaneBrowser {
         }
     }
 
+    fn name<T>(&self, use_it: impl FnOnce(&mut Name) -> T) -> Option<T> {
+        #[cfg(test)]
+        if let Some(pretend) = &self.pretend {
+            return Some(use_it(&mut lock(&pretend.name)));
+        }
+        Some(use_it(&mut lock(&self.browser()?.shared.name)))
+    }
+
+    /// Whether sites are told the ordinary name of Chrome, while there is a
+    /// browser.
+    pub(crate) fn has_ordinary_name(&self) -> Option<bool> {
+        self.name(|name| name.is_ordinary())
+    }
+
+    /// Tell sites the ordinary name or not, and load the page again with it.
+    pub(crate) fn choose_name(&self, ordinary: bool, page: &PageState) {
+        let tab = page.tabs.iter().find(|tab| tab.active);
+        self.name(|name| name.choose(ordinary, tab.map(|tab| tab.id.as_str())));
+    }
+
+    /// Give the tab on screen the name that was chosen, unless it has it.
+    /// Returns when to try again.
+    pub(crate) fn update_name(&self, page: &PageState) -> Option<Duration> {
+        let tab = page.tabs.iter().find(|tab| tab.active)?;
+        let browser = self.browser()?;
+        if !page.running || page.dialog.is_some() || !browser.launcher.is_reachable() {
+            return None;
+        }
+        let name = lock(&browser.shared.name).update(&tab.id, Instant::now());
+        if let Ok(Some(ordinary)) = name {
+            browser.task(Task::Name(ordinary));
+        }
+        name.err()
+    }
+
     /// The look of the user's system, as far as it is known.
     pub(crate) fn system_scheme(&self) -> Option<SystemTheme> {
         #[cfg(test)]
@@ -915,6 +962,16 @@ impl PaneBrowser {
             browser.task(Task::Scheme(look));
         }
         look.err()
+    }
+
+    /// The shape that the page gives the pointer over it.
+    pub(crate) fn pointer(&self) -> egui::CursorIcon {
+        #[cfg(test)]
+        if let Some(pretend) = &self.pretend {
+            return pretend.pointer;
+        }
+        let browser = self.browser();
+        browser.map_or_else(Default::default, |browser| *lock(&browser.shared.pointer))
     }
 
     /// Send a pointer or keyboard event to the page.
@@ -1718,6 +1775,7 @@ mod tests {
         // Which finds the question that nobody reported.
         until("the question again", || pane.page().dialog.map(|_| ()));
         pane.dismiss_dialog();
+        until("the answer", || pane.page().dialog.is_none().then_some(()));
         shows(other);
         assert_eq!(browser.launcher.process(), process);
         pane.set_watching(false);
@@ -1772,6 +1830,9 @@ mod tests {
                 (frame.size[0].abs_diff(size[0] * 2) < 8).then_some(())
             });
         };
+        let bar = "document.body.style.height = '9000px'; \
+                   innerWidth - document.documentElement.clientWidth > 0";
+        assert!(command(&browser, &["eval", bar]).contains("true"), "hidden");
         let phone = || command(&browser, &["eval", "[innerWidth, devicePixelRatio].join()"]);
         pane.set_watching(true);
         settles(&pane, (760.0, 560.0), (760, 560), false);
@@ -1872,6 +1933,231 @@ mod tests {
             choose(&pane, SizeChoice::Fixed((820, 600)));
             settles(&pane, (640.0, 480.0), (820, 600), false);
         }
+        drop(browser);
+        pool.end_all();
+    }
+
+    /// A site hears the ordinary name once the user chose it, without a new
+    /// start of the browser.
+    #[test]
+    #[ignore = "needs the staged agent-browser and an installed Chrome"]
+    fn live_browser_takes_its_ordinary_name_when_the_user_chooses() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let site = format!("http://{}/", listener.local_addr().unwrap());
+        let (heard, names) = mpsc::channel();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut request = [0; 4096];
+                let length = stream.read(&mut request).unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..length]).into_owned();
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n1",
+                );
+                if request.starts_with("GET / ") {
+                    let name = request.lines().find_map(|line| {
+                        let (key, value) = line.split_once(": ")?;
+                        key.eq_ignore_ascii_case("user-agent").then_some(value)
+                    });
+                    let _ = heard.send(name.unwrap_or_default().to_owned());
+                }
+            }
+        });
+        let name = |what: &str| until(what, || names.try_recv().ok());
+        let temp = short_temp();
+        std::fs::create_dir(temp.path().join("notes")).unwrap();
+        std::fs::write(temp.path().join("notes/choice"), "installed").unwrap();
+        let pool = live_pool(temp.path(), temp.path());
+        let mut pane = pane(&pool);
+        pane.show(talk("name"));
+        let (_, tab) = *pane.joined.as_ref().unwrap();
+        let browser = pool.obtain(tab).unwrap();
+        assert!(browser.start().wait_ready(&|| true));
+        command(&browser, &["open", &site]);
+        let own = name("the first name");
+        assert!(own.contains(" HeadlessChrome/"), "{own}");
+        let process = browser.launcher.process();
+        command(&browser, &["eval", "sessionStorage.kept = 1"]);
+        until("presence", || pane.page().running.then_some(()));
+        pane.show(talk("name"));
+        pane.set_watching(true);
+        until("the tabs", || (!pane.page().tabs.is_empty()).then_some(()));
+        // As the panel does in each frame.
+        let hears = |wanted: &str, what: &str| {
+            let heard = until(what, || {
+                pane.update_name(&pane.page());
+                names.try_recv().ok()
+            });
+            assert_eq!(heard, wanted, "{what}");
+        };
+        let ordinary = own.replace("HeadlessChrome", "Chrome");
+        pane.choose_name(true, &pane.page());
+        hears(&ordinary, "the page loaded again");
+        assert_eq!(command(&browser, &["eval", "sessionStorage.kept"]), "\"1\"");
+        assert_eq!(pane.has_ordinary_name(), Some(true));
+        // One that the browser command opens, and one that the page opens.
+        command(&browser, &["tab", "new", &site]);
+        hears(&ordinary, "another tab");
+        command(&browser, &["eval", &format!("window.open('{site}'); 1")]);
+        let _ = name("the page's own tab");
+        until("the third tab", || {
+            let tabs = pane.page().tabs;
+            (tabs.len() == 3 && tabs[2].active).then_some(())
+        });
+        assert!(pane.update_name(&pane.page()).is_none());
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(names.try_recv().is_err(), "it was not loaded again");
+        command(&browser, &["reload"]);
+        hears(&ordinary, "the next page of that tab");
+        pane.choose_name(false, &pane.page());
+        hears(&own, "the first name again");
+        assert_eq!(browser.launcher.process(), process, "it started once");
+        drop(browser);
+        pool.end_all();
+    }
+
+    /// The browser command answers after half a minute.
+    #[test]
+    #[ignore = "needs the staged agent-browser and an installed Chrome"]
+    fn live_browser_name_is_not_asked_twice_of_a_page_that_hangs() {
+        let temp = short_temp();
+        std::fs::create_dir(temp.path().join("notes")).unwrap();
+        std::fs::write(temp.path().join("notes/choice"), "installed").unwrap();
+        let pool = live_pool(temp.path(), temp.path());
+        let mut pane = pane(&pool);
+        pane.show(talk("hang"));
+        let (_, tab) = *pane.joined.as_ref().unwrap();
+        let browser = pool.obtain(tab).unwrap();
+        assert!(browser.start().wait_ready(&|| true));
+        command(&browser, &["open", "data:text/html,<p>x"]);
+        until("presence", || pane.page().running.then_some(()));
+        pane.show(talk("hang"));
+        pane.set_watching(true);
+        until("the tabs", || (!pane.page().tabs.is_empty()).then_some(()));
+        command(
+            &browser,
+            &["eval", "setTimeout(() => { for (;;); }, 50); 1"],
+        );
+        std::thread::sleep(Duration::from_millis(500));
+        pane.choose_name(true, &pane.page());
+        assert_eq!(pane.update_name(&pane.page()), None);
+        let start = Instant::now();
+        while pane.page().error.is_none() {
+            assert!(start.elapsed() < Duration::from_secs(60), "no answer");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let error = pane.page().error.unwrap();
+        assert!(error.contains("name was not changed"), "{error}");
+        assert_eq!(pane.has_ordinary_name(), Some(false));
+        std::thread::sleep(told_tabs::RETRY);
+        let mut name = lock(&browser.shared.name);
+        let shown = pane.page().tabs[0].id.clone();
+        assert_eq!(name.update(&shown, Instant::now()), Ok(None));
+        drop(name);
+        assert!(pane.page().url.starts_with("data:"), "{}", pane.page().url);
+        drop(browser);
+        pool.end_all();
+    }
+
+    #[test]
+    #[ignore = "needs the staged agent-browser and an installed Chrome"]
+    fn live_pointer_takes_the_shape_that_the_page_gives_it() {
+        use egui::CursorIcon as Icon;
+        const PAGE: &str = r#"data:text/html,<body style="margin:0">
+            <style>body > * {position:absolute;left:0;width:200px;height:30px;margin:0}</style>
+            <a href="about:blank" style="top:0">A link to follow</a>
+            <p style="top:40px">Some text to select here</p>
+            <input style="top:80px">
+            <div style="top:120px;cursor:url(x.png) 2 2, col-resize"></div>
+            <div id="host" style="top:160px"></div>
+            <iframe style="top:200px;border:5px solid;padding:5px"
+                srcdoc="<body style='margin:0'><div style='height:30px;cursor:grab'>"></iframe>
+            <div style="top:260px" onmousemove="setTimeout(() => this.style.cursor='wait', 100)"></div>
+            <button style="top:300px" onclick="const end = Date.now() + 6000;
+                while (Date.now() < end);">Hang</button>
+            <script>host.attachShadow({mode:'open'}).innerHTML =
+                '<div style="height:30px;cursor:help">Words in here</div>'</script>
+            <textarea style="top:340px;height:60px;overflow-y:scroll;resize:none"></textarea>
+            <div style="top:420px;height:60px;cursor:pointer;overflow-y:scroll"></div>
+            <pre style="top:500px;height:60px;overflow:hidden" id="long"></pre>
+            <script>long.textContent = 'a line of a log\n'.repeat(200000)</script>"#;
+        let temp = short_temp();
+        std::fs::create_dir(temp.path().join("notes")).unwrap();
+        std::fs::write(temp.path().join("notes/choice"), "installed").unwrap();
+        let pool = live_pool(temp.path(), temp.path());
+        let mut pane = pane(&pool);
+        pane.show(talk("pointer"));
+        let (_, tab) = pane.joined.as_ref().unwrap();
+        let browser = pool.obtain(*tab).unwrap();
+        assert!(browser.start().wait_ready(&|| true));
+        command(&browser, &["open", &PAGE.replace('\n', " ")]);
+        until("presence", || pane.page().running.then_some(()));
+        pane.show(talk("pointer"));
+        pane.set_watching(true);
+        until("a frame", || pane.take_frame());
+        let mouse = |kind: &str, x: i32, y: i32, button: &str| {
+            pane.input(json!({"type": "input_mouse", "eventType": kind,
+                "x": x, "y": y, "button": button, "clickCount": 1}));
+        };
+        for (x, y, shape) in [
+            (20, 10, Icon::PointingHand),
+            (20, 50, Icon::Text),
+            (190, 65, Icon::Default),
+            (20, 90, Icon::Text),
+            (20, 130, Icon::ResizeColumn),
+            (20, 170, Icon::Help),
+            (20, 215, Icon::Grab),
+            (20, 310, Icon::Default),
+            (20, 360, Icon::Text),
+            (192, 360, Icon::Default),
+            (20, 440, Icon::PointingHand),
+            (192, 440, Icon::Default),
+            (20, 510, Icon::Text),
+            (180, 510, Icon::Default),
+            // It changes after the last move.
+            (20, 270, Icon::Wait),
+        ] {
+            mouse("mouseMoved", x, y, "none");
+            until(&format!("{shape:?} at {x},{y}"), || {
+                (pane.pointer() == shape).then_some(())
+            });
+        }
+        // Another tab has shapes of its own.
+        let first = pane.page().tabs[0].id.clone();
+        command(
+            &browser,
+            &[
+                "tab",
+                "new",
+                "data:text/html,<body style='cursor:move;height:90vh'>",
+            ],
+        );
+        until("the new tab", || {
+            let tabs = pane.page().tabs;
+            (tabs.len() == 2 && tabs[1].active).then_some(())
+        });
+        // The pointer rests: the page under it changed.
+        until("the new tab's", || {
+            (pane.pointer() == Icon::Move).then_some(())
+        });
+        pane.select_tab(&first);
+        until("the first tab", || pane.page().tabs[0].active.then_some(()));
+        until("the first tab's", || {
+            (pane.pointer() == Icon::Wait).then_some(())
+        });
+        // A page that hangs tells nothing, and is asked again once it answers.
+        mouse("mousePressed", 20, 310, "left");
+        mouse("mouseReleased", 20, 310, "left");
+        std::thread::sleep(Duration::from_millis(500));
+        mouse("mouseMoved", 22, 10, "none");
+        until("no shape", || {
+            (pane.pointer() == Icon::Default).then_some(())
+        });
+        std::thread::sleep(Duration::from_secs(6));
+        mouse("mouseMoved", 23, 10, "none");
+        until("the link's again", || {
+            (pane.pointer() == Icon::PointingHand).then_some(())
+        });
+        assert_eq!(pane.page().tabs.len(), 2);
         drop(browser);
         pool.end_all();
     }
