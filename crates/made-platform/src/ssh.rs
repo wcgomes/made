@@ -658,7 +658,7 @@ impl SshFailure {
     fn session_unavailable() -> Self {
         Self::new(
             SshFailureKind::SessionUnavailable,
-            "The remote session is gone or has expired on the server. Made did not start a replacement.",
+            "The remote session ended or expired on the server, or another Made has it now. Made did not start a replacement.",
         )
     }
 

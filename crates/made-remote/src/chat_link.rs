@@ -20,7 +20,7 @@ use crate::protocol::{Chunk, Operation, RemotePath};
 /// The form of these messages, in [`crate::protocol::Capabilities::chat`]. It
 /// changes with every change to what they hold, `made-chat`'s events and
 /// actions included: the chat opens only where both sides have the same.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 /// Most files of one [`Question::Looks`].
 pub const MAX_LOOKS: usize = 128;
 /// Bytes of one [`Question::Piece`].
@@ -92,6 +92,9 @@ pub enum ToHost {
         generation: u64,
         seen: u64,
     },
+    /// The first message of a Made that goes on with what another one opened:
+    /// tell it all of the connection there is.
+    TakeOver,
     /// Open a conversation. A later generation takes the place of an earlier
     /// one. The content is a [`Spec`].
     Open {
@@ -132,6 +135,14 @@ pub enum ToPanel {
     Hello {
         generation: u64,
         taken: u64,
+    },
+    /// The answer to a `TakeOver`: as `Hello`, for a connection that goes on.
+    /// The events after `seen` bring the whole conversation. Where there is
+    /// none, the answer is a `Hello` without one.
+    TakenOver {
+        generation: u64,
+        taken: u64,
+        seen: u64,
     },
     /// The agent was started, or reached. Whether it goes on working after the
     /// connection is closed, which some agents know only later: it is told

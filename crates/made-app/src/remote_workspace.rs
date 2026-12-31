@@ -3586,6 +3586,13 @@ impl RemoteWorkspace {
         Ok(())
     }
 
+    /// The workspace is that of a session which another Made opened under
+    /// `tab`, and attaches to it with `epoch`.
+    pub fn adopt_session(&mut self, tab: made_remote::protocol::TabCapability, epoch: u64) {
+        self.identity.tab = tab;
+        self.identity.epoch = epoch;
+    }
+
     /// The session of the workspace is gone, and its next attachment opens
     /// another one under `tab`.
     pub fn renew_session(&mut self, tab: made_remote::protocol::TabCapability) {
@@ -6829,6 +6836,7 @@ use crate::remote_session::SshFailureClass;
 use crate::tui::TerminalTarget;
 use crate::workspace_picker::AddressError;
 use made_platform::ssh_askpass::{PromptAnswer, PromptRequest};
+use made_remote::kept::KeptList;
 use made_remote::protocol::{
     AuthorityId, BrowseEnvelope, BrowseFrameDecoder, BrowseGrant, BrowseIdentity, BrowseOperation,
     BrowseReplyProgress, DirectoryCheck, EntryKind, ResumeCheck, MAX_SESSIONS_WIRE_BYTES,
@@ -6997,6 +7005,9 @@ pub enum BrowseEvent {
         program: SessionProgram,
         list: Option<ActiveList>,
     },
+    /// The sessions that go on on the server without the Made that opened
+    /// them; `None` when no usable answer came.
+    KeptSessions { list: Option<KeptList> },
     /// The check right before session `id` of `program` is resumed; `None`
     /// when the server did not answer it.
     ResumeChecked {
@@ -7040,6 +7051,7 @@ enum BrowsePurpose {
     AddWorktree(String),
     Sessions,
     ActiveSessions(SessionProgram),
+    KeptSessions,
     Resume(SessionProgram, String, RemotePath),
     DeleteSession(SessionProgram, String),
 }
@@ -7264,8 +7276,9 @@ impl RemoteBrowse {
         .map(|_| ())
     }
 
-    /// Ask which sessions of `programs` are active, each program on its own so
-    /// that none waits for another, unless a question waits for its answer.
+    /// Ask which sessions go on without a Made, and which of `programs` are
+    /// active, each program on its own so that none waits for another, unless
+    /// a question waits for its answer.
     pub fn read_active(&mut self, programs: &[SessionProgram]) -> Result<(), ProtocolError> {
         if self.is_reading_active() {
             return Ok(());
@@ -7276,15 +7289,23 @@ impl RemoteBrowse {
                 BrowsePurpose::ActiveSessions(*program),
             )?;
         }
+        if !self.awaits(|purpose| matches!(purpose, BrowsePurpose::KeptSessions)) {
+            self.send(
+                BrowseOperation::BrowseKeptSessions,
+                BrowsePurpose::KeptSessions,
+            )?;
+        }
         Ok(())
     }
 
     /// Whether an answer about active sessions is still to come.
     pub fn is_reading_active(&self) -> bool {
-        self.pending
-            .iter()
-            .chain(&self.queued)
-            .any(|pending| matches!(pending.purpose, BrowsePurpose::ActiveSessions(_)))
+        self.awaits(|purpose| matches!(purpose, BrowsePurpose::ActiveSessions(_)))
+    }
+
+    fn awaits(&self, wanted: impl Fn(&BrowsePurpose) -> bool) -> bool {
+        let mut all = self.pending.iter().chain(&self.queued);
+        all.any(|pending| wanted(&pending.purpose))
     }
 
     /// Check on the server that session `id` of `program` can be resumed in
@@ -7632,6 +7653,15 @@ impl RemoteBrowse {
                 .filter(ActiveList::is_valid);
                 events.push(BrowseEvent::ActiveSessions { program, list });
             }
+            BrowsePurpose::KeptSessions => {
+                let list = made_remote::protocol::decode_structured::<KeptList>(
+                    &pending.data,
+                    MAX_SESSIONS_WIRE_BYTES,
+                )
+                .ok()
+                .filter(KeptList::is_valid);
+                events.push(BrowseEvent::KeptSessions { list });
+            }
             BrowsePurpose::Resume(program, id, path) => {
                 let result = match operation {
                     BrowseOperation::BrowseResumeChecked { result, .. } => Some(*result),
@@ -7864,6 +7894,9 @@ impl RemoteBrowse {
                 },
             }),
             BrowsePurpose::Sessions => events.push(BrowseEvent::Sessions { list: None }),
+            BrowsePurpose::KeptSessions => {
+                events.push(BrowseEvent::KeptSessions { list: None });
+            }
             BrowsePurpose::ActiveSessions(program) => {
                 events.push(BrowseEvent::ActiveSessions {
                     program,

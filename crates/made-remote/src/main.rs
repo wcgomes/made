@@ -1,7 +1,11 @@
 //! UI-free companion executable. stdout is exclusively framed protocol, with
 //! one exception: the explicit `--install-grok-plugin` mode writes a single
 //! bounded JSON report line to stdout.
-use made_bridge::{config, config_guard::ConfigSnapshot, remote_rpc::RpcConnection};
+use made_bridge::{
+    config,
+    config_guard::ConfigSnapshot,
+    remote_rpc::{connect_proven, RpcConnection, AUTH_DEADLINE},
+};
 use made_platform::{Environment, PathsInputs, Platform, PlatformFamily, PtyRequest};
 use made_remote::{
     antigravity,
@@ -13,6 +17,7 @@ use made_remote::{
     git_branch::WriteControl,
     grok::{self, GrokFiles},
     integration::{resolve_config, Integration},
+    kept::{self, Record},
     launch,
     protocol::*,
     sessions::{self, SessionProgram},
@@ -153,6 +158,7 @@ fn capabilities() -> io::Result<Capabilities> {
         document_image: true,
         link_resolve: true,
         outside_read: true,
+        leave: true,
         tui_roots,
         ..Capabilities::new(target, env!("CARGO_PKG_VERSION"))
     })
@@ -216,6 +222,11 @@ fn frontend() -> io::Result<()> {
         &first.identity,
     ))?;
     let mut supervisor = None;
+    let returns = matches!(
+        first.operation,
+        Operation::Attach { .. } | Operation::TakeOver { .. }
+    );
+    let record = returns.then(|| Record::read(&runtime)).flatten();
     match &first.operation {
         Operation::Open {
             directory,
@@ -226,7 +237,7 @@ fn frontend() -> io::Result<()> {
             // Refused here, before anything exists: the desktop then gets an
             // immediate failure instead of waiting for an endpoint.
             if resume.is_some()
-                && session_program(*target).is_none_or(|program| {
+                && SessionProgram::of(*target).is_none_or(|program| {
                     !matches!(
                         check_resume(program, directory),
                         ResumeCheck::Ready | ResumeCheck::FolderMissing
@@ -255,7 +266,15 @@ fn frontend() -> io::Result<()> {
                 &paths.data_dir.join("remote/detach"),
             ))?);
         }
-        Operation::Attach { .. } => {}
+        // Another Made took the session: this one does not take it back by itself.
+        Operation::Attach { .. }
+            if record
+                .as_ref()
+                .is_some_and(|it| it.owner != first.identity.authority) =>
+        {
+            return Err(io::Error::other(SESSION_UNAVAILABLE))
+        }
+        Operation::Attach { .. } | Operation::TakeOver { .. } => {}
         _ => return Err(fail()),
     }
     let deadline = Instant::now() + Duration::from_secs(120);
@@ -273,9 +292,7 @@ fn frontend() -> io::Result<()> {
             // An attach to a session whose runtime directory holds no endpoint:
             // the session is gone. Anything else (a failed Open, an I/O or a
             // symlink error) stays the generic failure.
-            Ok(None) if matches!(first.operation, Operation::Attach { .. }) => {
-                return Err(io::Error::other(SESSION_UNAVAILABLE))
-            }
+            Ok(None) if returns => return Err(io::Error::other(SESSION_UNAVAILABLE)),
             Ok(None) | Err(_) => {
                 return Err(io::Error::other(
                     "session unavailable or expired; explicit replacement required",
@@ -283,20 +300,34 @@ fn frontend() -> io::Result<()> {
             }
         }
     };
-    let connection = RpcConnection::connect(
-        endpoint.addr,
-        &convert(supervisor::capability_bytes(&first.identity))?,
-        &first.identity.authority.0,
-        first.identity.epoch,
-    )
+    let capability = convert(supervisor::capability_bytes(&first.identity))?;
+    let epoch = first.identity.epoch;
+    let connection = match &record {
+        // A session that wrote one can show that it is the one that listens
+        // there. The listener asks for the authority it was opened with.
+        Some(record) => {
+            connect_proven(endpoint.addr, &capability, AUTH_DEADLINE).and_then(|stream| {
+                RpcConnection::greet(stream, &capability, &record.listener.0, epoch)
+            })
+        }
+        None => RpcConnection::connect(
+            endpoint.addr,
+            &capability,
+            &first.identity.authority.0,
+            epoch,
+        ),
+    }
     .map_err(|error| {
         // The supervisor listens for as long as it lives. A refused connection
         // means that it died without removing its endpoint, as when the server or
         // its container restarts: the session is gone with it. (A home folder
         // shared between machines is the exception: the endpoint names none.)
-        if error.kind() == io::ErrorKind::ConnectionRefused
-            && matches!(first.operation, Operation::Attach { .. })
-        {
+        // Another program may have its address by now.
+        let gone = matches!(
+            error.kind(),
+            io::ErrorKind::ConnectionRefused | io::ErrorKind::PermissionDenied
+        );
+        if gone && returns {
             io::Error::other(SESSION_UNAVAILABLE)
         } else {
             error
@@ -652,6 +683,7 @@ fn serve_browse(
 ) -> io::Result<()> {
     let output = &BrowseOutput::new(output);
     let reading_sessions = Arc::new(AtomicBool::new(false));
+    let reading_kept = Arc::new(AtomicBool::new(false));
     let mut asking_active: HashMap<SessionProgram, Arc<AtomicBool>> = HashMap::new();
     open.validate_request().map_err(|_| fail())?;
     if open.operation != BrowseOperation::BrowseOpen {
@@ -705,6 +737,12 @@ fn serve_browse(
                 match answer_beside(output, &request, asking, move || {
                     browse_active_sessions(program)
                 }) {
+                    Ok(()) => continue,
+                    Err(code) => browse_error(code),
+                }
+            }
+            BrowseOperation::BrowseKeptSessions => {
+                match answer_beside(output, &request, &reading_kept, browse_kept_sessions) {
                     Ok(()) => continue,
                     Err(code) => browse_error(code),
                 }
@@ -1026,6 +1064,14 @@ fn browse_active_sessions(program: SessionProgram) -> Vec<BrowseOperation> {
     browse_session_list(&sessions::read_active(&found, &environment))
 }
 
+/// The sessions of this server's user that go on without a Made.
+fn browse_kept_sessions() -> Vec<BrowseOperation> {
+    match paths() {
+        Ok(paths) => browse_session_list(&kept::read_kept(&paths.data_dir.join("remote/runtime"))),
+        Err(_) => browse_error(ErrorCode::Unavailable),
+    }
+}
+
 fn browse_session_list(list: &impl serde::Serialize) -> Vec<BrowseOperation> {
     let Ok(bytes) = encode_structured(list, MAX_SESSIONS_WIRE_BYTES) else {
         return browse_error(ErrorCode::Limit);
@@ -1086,18 +1132,6 @@ fn browse_session_delete(
         program,
         id,
         outcome,
-    }
-}
-
-/// The program whose session a launch target resumes; a shell has none.
-fn session_program(target: LaunchTarget) -> Option<SessionProgram> {
-    match target {
-        LaunchTarget::Shell => None,
-        LaunchTarget::OpenCode => Some(SessionProgram::OpenCode),
-        LaunchTarget::Grok => Some(SessionProgram::Grok),
-        LaunchTarget::Antigravity => Some(SessionProgram::Antigravity),
-        LaunchTarget::Codex => Some(SessionProgram::Codex),
-        LaunchTarget::Claude => Some(SessionProgram::Claude),
     }
 }
 
@@ -1174,7 +1208,7 @@ fn daemon() -> io::Result<()> {
     // to a new session. `frontend` checked its folder and program.
     let args = match resume {
         None => args,
-        Some(resume) => session_program(*target)
+        Some(resume) => SessionProgram::of(*target)
             .and_then(|program| match &resume.attach {
                 Some(attach) => sessions::attach_arguments(program, attach),
                 None => sessions::resume_arguments(program, &resume.id),

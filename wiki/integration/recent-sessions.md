@@ -27,6 +27,7 @@ The Open workspace screen lists the sessions of the detected agent CLIs of the s
 - **Asking can start a service.** `opencode api` starts OpenCode's, so `opencode service status` is asked first; Codex's socket is only connected to.
 - **Resuming a running session can start a second process on it.** Only Claude Code background sessions, OpenCode and Codex join; a session of Grok Build, Antigravity or an interactive `claude` in another terminal opens nothing.
 - **Closing a tab does not stop a background session** it is attached to: the program's own stop does, so what runs a session decides how it is stopped, not where it shows.
+- **A session that goes on on a server without Made** comes from the supervisors' own files, not from an agent's listing: [`kept.rs`](../../crates/made-remote/src/kept.rs), contract SSH-20 in [`ssh-remote-workspaces.md`](../../specs/ssh-remote-workspaces.md). It is asked for apart from the active sessions, so that a slow program does not hold it back.
 - **No capability flag.** Staging compares the helper byte for byte, so an older helper already appears as update required.
 - **The newest 200 are chosen by file time** for Claude Code and Grok Build, so a restore that resets file times can leave out active sessions beyond 200.
-- **A remote Codex tab is known only by the session it was opened for:** the server's snapshot carries no session id.
+- **A remote Codex tab is known by the session its server names:** `reported_session` takes it from the snapshot, else the one it was opened for.

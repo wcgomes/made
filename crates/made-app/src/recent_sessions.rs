@@ -5,6 +5,7 @@
 //! screen that owns it. It never reads anything itself: the app asks it for a
 //! read ([`RecentSessions::take_read`]) and hands the answer back.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
@@ -13,6 +14,8 @@ use std::time::Duration;
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ZonedDateTime};
 use made_platform::Platform;
+use made_remote::chat_link;
+use made_remote::kept::{KeptList, KeptSession, Standing};
 use made_remote::sessions::{
     delete_session, read_active, read_sessions_with_chats, ActiveList, ActiveStatus, DeletionStart,
     DirectoryState, SessionDeletion, SessionList, SessionProgram, SourceFailure, MAX_ACTIVE,
@@ -83,8 +86,8 @@ pub enum ListState {
 /// A session's identity on its host.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SessionKey {
-    /// The program that owns it.
-    pub program: SessionProgram,
+    /// The program that owns it; none owns a plain terminal on a server.
+    pub program: Option<SessionProgram>,
     /// Its identifier there.
     pub id: String,
 }
@@ -92,13 +95,41 @@ pub struct SessionKey {
 /// Begins the key of a tab whose session has no identifier yet. No program
 /// makes one like it.
 const TAB_KEY: &str = "made-tab:";
+/// The same for one that goes on on a server without a tab.
+const KEPT_KEY: &str = "made-kept:";
 
 impl SessionKey {
     /// Stands for the session of `tab` until its program tells which it is.
     pub(crate) fn of_tab(program: SessionProgram, tab: WorkspaceId) -> Self {
         Self {
-            program,
+            program: Some(program),
             id: format!("{TAB_KEY}{}", tab.get()),
+        }
+    }
+
+    /// The conversation of `kept`, or what stands for it.
+    fn of_kept(kept: &KeptSession) -> Self {
+        if let (Some(program), Some(id)) = (kept.program, &kept.conversation) {
+            return Self::of(program, id.clone());
+        }
+        let mut hasher = DefaultHasher::new();
+        kept.tab.hash(&mut hasher);
+        Self {
+            program: kept.program,
+            id: format!("{KEPT_KEY}{:x}", hasher.finish()),
+        }
+    }
+
+    /// Whether it is session `id` of `program`.
+    pub(crate) fn is(&self, program: SessionProgram, id: &str) -> bool {
+        self.program == Some(program) && self.id == id
+    }
+
+    /// Session `id` of `program`.
+    pub fn of(program: SessionProgram, id: String) -> Self {
+        Self {
+            program: Some(program),
+            id,
         }
     }
 
@@ -116,10 +147,14 @@ pub struct ActiveState {
     pub status: ActiveStatus,
     /// A Made tab of the host has it.
     pub in_tab: bool,
+    /// The tab that has it is closed and works on in the background.
+    pub hidden: bool,
     /// It runs in its program's background, where Made can stop it.
     pub background: bool,
     /// What its program needs to attach to it, when it can.
     pub attach: Option<String>,
+    /// It goes on on its server without a Made, which can take it over.
+    pub kept: Option<Box<KeptSession>>,
 }
 
 impl From<SessionActivity> for ActiveStatus {
@@ -140,6 +175,8 @@ pub(crate) struct TabSession {
     pub status: Option<ActiveStatus>,
     /// The tab is attached to a session that runs elsewhere.
     pub attached: bool,
+    /// The tab is closed and works on in the background.
+    pub hidden: bool,
     pub title: Option<String>,
     pub directory: String,
 }
@@ -149,8 +186,9 @@ pub(crate) struct TabSession {
 pub struct SessionRow {
     /// Identity on the host.
     pub key: SessionKey,
-    /// The integration it opens with: its mark and label.
-    pub tui: IntegrationRef,
+    /// The integration it opens with: its mark and label. A plain terminal
+    /// has none.
+    pub tui: Option<IntegrationRef>,
     /// The full title.
     pub title: String,
     /// The full folder path on the host.
@@ -183,7 +221,7 @@ impl std::fmt::Debug for SessionRow {
 impl SessionRow {
     fn new(
         key: SessionKey,
-        tui: IntegrationRef,
+        tui: Option<IntegrationRef>,
         title: Option<String>,
         directory: String,
         home: Option<&str>,
@@ -205,6 +243,11 @@ impl SessionRow {
         }
     }
 
+    /// What runs the session.
+    pub fn label(&self) -> &'static str {
+        self.tui.map_or("Terminal", |tui| tui.descriptor().label)
+    }
+
     /// Gather the text the filter matches.
     fn index(&mut self) {
         self.haystack = [
@@ -212,7 +255,7 @@ impl SessionRow {
             self.folder.as_str(),
             self.directory.as_str(),
             self.branch.as_deref().unwrap_or_default(),
-            self.tui.descriptor().label,
+            self.label(),
         ]
         .join("\n")
         .to_lowercase();
@@ -239,6 +282,11 @@ impl SessionRow {
         let readable = self.directory_state != DirectoryState::Unreadable;
         match &self.active {
             Some(active) if active.in_tab => true,
+            Some(ActiveState {
+                kept: Some(kept), ..
+            }) => kept
+                .chat
+                .is_none_or(|version| version == chat_link::VERSION),
             Some(active) => active.attach.is_some() && readable,
             None => readable,
         }
@@ -247,7 +295,8 @@ impl SessionRow {
     /// Whether Made can delete the session, stopping it first if it runs.
     pub fn can_delete(&self) -> bool {
         // A session without an identifier cannot be named to its program.
-        self.key.tab().is_none()
+        self.key.program.is_some()
+            && self.key.tab().is_none()
             && self
                 .active
                 .as_ref()
@@ -267,6 +316,25 @@ impl SessionRow {
         }
     }
 
+    /// Whether it runs where no tab shows it, and Made can bring it back or
+    /// stop it.
+    pub fn in_background(&self) -> bool {
+        self.active.as_ref().is_some_and(|active| {
+            let without_tab = active.background || active.kept.is_some();
+            active.hidden || without_tab && !active.in_tab
+        })
+    }
+
+    /// [`Self::status_word`] with where the session runs, when no tab shows it.
+    pub(crate) fn status_text(&self) -> Option<String> {
+        let word = self.status_word()?;
+        Some(if self.in_background() {
+            format!("In background · {word}")
+        } else {
+            word.to_owned()
+        })
+    }
+
     /// The full folder path, safe to show.
     pub(crate) fn directory_text(&self) -> String {
         sanitize_display(&self.directory, usize::MAX)
@@ -274,22 +342,26 @@ impl SessionRow {
 
     /// Why the row of a session that runs outside Made does nothing.
     pub(crate) fn outside_made(&self) -> Option<&'static str> {
-        (!self.can_open() && self.directory_state != DirectoryState::Unreadable)
+        if self.can_open() {
+            return None;
+        }
+        if self.active.as_ref().is_some_and(|it| it.kept.is_some()) {
+            return Some("Its chat is from another version of Made; open it with that one");
+        }
+        (self.directory_state != DirectoryState::Unreadable)
             .then_some("Running outside Made; open it where it runs")
     }
 
     /// Everything the row stands for, for its accessible name.
     pub fn description(&self) -> String {
         let mut lines = vec![
-            format!("{}: {}", self.tui.descriptor().label, self.title),
+            format!("{}: {}", self.label(), self.title),
             self.directory_text(),
         ];
         if let Some(branch) = &self.branch {
             lines.push(format!("Branch {branch}"));
         }
-        if let Some(status) = self.status_word() {
-            lines.push(status.to_owned());
-        }
+        lines.extend(self.status_text());
         if let Some(problem) = self.problem() {
             lines.push(problem.to_owned());
         }
@@ -312,6 +384,8 @@ pub struct RecentSessions {
     tabs: Vec<TabSession>,
     /// What the programs reported as active, and that clock's lag behind ours.
     reported: Option<(ActiveList, i64)>,
+    /// Those that go on on the server without a Made, and the same lag.
+    kept: (Vec<KeptSession>, i64),
     /// The active sessions as last told, to notice when one comes or goes.
     known: Option<Vec<SessionKey>>,
     /// The host user's home.
@@ -371,6 +445,7 @@ impl RecentSessions {
             stored: Vec::new(),
             tabs: Vec::new(),
             reported: None,
+            kept: (Vec::new(), 0),
             known: None,
             home: None,
             held: (false, false),
@@ -407,10 +482,15 @@ impl RecentSessions {
             return;
         }
         match availability {
+            // Without a program there is nothing stored to read.
+            Availability::Ready(ref programs) if programs.is_empty() => self.loaded = true,
             Availability::Ready(_) => self.due = true,
             _ => self.forget(),
         }
         self.availability = availability;
+        if self.has_kept() {
+            self.arrange(true);
+        }
     }
 
     /// What is known about `host`, when it is the one followed.
@@ -422,6 +502,7 @@ impl RecentSessions {
         self.stored.clear();
         self.tabs.clear();
         self.reported = None;
+        self.kept = (Vec::new(), 0);
         self.known = None;
         self.home = None;
         self.fresh = (true, true);
@@ -471,7 +552,7 @@ impl RecentSessions {
         self.tabs.retain(|tab| tab.key != *key);
         if let Some((list, _)) = &mut self.reported {
             list.sessions
-                .retain(|session| session.program != key.program || session.id != key.id);
+                .retain(|session| !key.is(session.program, &session.id));
         }
         if let Some(known) = &mut self.known {
             known.retain(|known| known != key);
@@ -506,7 +587,7 @@ impl RecentSessions {
         let Availability::Ready(programs) = &self.availability else {
             return None;
         };
-        if !self.due || self.reading {
+        if !self.due || self.reading || programs.is_empty() {
             return None;
         }
         self.due = false;
@@ -549,16 +630,13 @@ impl RecentSessions {
                 !self
                     .deleted
                     .iter()
-                    .any(|key| key.program == record.program && key.id == record.id)
+                    .any(|key| key.is(record.program, &record.id))
             })
             .filter_map(|record| {
                 let tui = self.integration(record.program)?;
                 let mut row = SessionRow::new(
-                    SessionKey {
-                        program: record.program,
-                        id: record.id,
-                    },
-                    tui,
+                    SessionKey::of(record.program, record.id),
+                    Some(tui),
                     record.title,
                     record.directory,
                     list.home.as_deref(),
@@ -589,11 +667,25 @@ impl RecentSessions {
         // The question may be older than the deletion.
         for key in &self.deleted_active {
             list.sessions
-                .retain(|session| session.program != key.program || session.id != key.id);
+                .retain(|session| !key.is(session.program, &session.id));
         }
         let skew = now_ms.saturating_sub(list.now_ms);
         self.reported = Some((list, skew));
         self.arrange(self.fresh.1);
+    }
+
+    /// Take the sessions that go on on the server without a Made.
+    pub(crate) fn apply_kept(&mut self, list: KeptList, now_ms: i64) {
+        // The two clocks alone change nothing.
+        if self.kept.0 != list.sessions {
+            self.kept = (list.sessions, now_ms.saturating_sub(list.now_ms));
+            self.arrange(self.fresh.1);
+        }
+    }
+
+    /// Whether some session goes on on the server without a Made.
+    pub(crate) fn has_kept(&self) -> bool {
+        !self.kept.0.is_empty()
     }
 
     /// Every program answered the questions the user asked for.
@@ -647,16 +739,14 @@ impl RecentSessions {
             .flat_map(|(list, skew)| list.sessions.iter().map(move |session| (session, *skew)));
         let mut rows: Vec<SessionRow> = Vec::new();
         for (session, skew) in reported {
-            let key = SessionKey {
-                program: session.program,
-                id: session.id.clone(),
-            };
+            let key = SessionKey::of(session.program, session.id.clone());
             let stored = self.stored.iter().find(|row| row.key == key).cloned();
             let row = stored.or_else(|| {
                 let tui = self.integration(session.program)?;
                 let directory = session.directory.clone()?;
                 let title = session.title.clone();
-                let mut row = SessionRow::new(key, tui, title, directory, self.home.as_deref());
+                let home = self.home.as_deref();
+                let mut row = SessionRow::new(key, Some(tui), title, directory, home);
                 row.directory_state = session.directory_state.unwrap_or(DirectoryState::Ready);
                 row.updated_ms = session.since_ms.map_or(0, |at| at.saturating_add(skew));
                 Some(row)
@@ -665,11 +755,35 @@ impl RecentSessions {
                 row.active = Some(ActiveState {
                     status: session.status,
                     in_tab: false,
+                    hidden: false,
                     background: session.background,
                     attach: session.attach.clone(),
+                    kept: None,
                 });
                 rows.push(row);
             }
+        }
+        for kept in &self.kept.0 {
+            let key = SessionKey::of_kept(kept);
+            // Its program reports it too, as one that runs elsewhere.
+            let known = rows.iter().position(|row| row.key == key);
+            let mut row = match known {
+                Some(at) => rows.swap_remove(at),
+                None => self.kept_row(key, kept),
+            };
+            row.active = Some(ActiveState {
+                status: match kept.standing {
+                    Standing::Works => ActiveStatus::Running,
+                    Standing::Waits => ActiveStatus::Attention,
+                    Standing::Rests => ActiveStatus::Idle,
+                },
+                in_tab: false,
+                hidden: false,
+                background: false,
+                attach: None,
+                kept: Some(Box::new(kept.clone())),
+            });
+            rows.push(row);
         }
         for tab in &self.tabs {
             if let Some(active) = rows
@@ -678,6 +792,7 @@ impl RecentSessions {
                 .and_then(|row| row.active.as_mut())
             {
                 active.in_tab = true;
+                active.hidden = tab.hidden;
                 if let Some(status) = tab.status.filter(|_| !tab.attached) {
                     active.status = status;
                 }
@@ -685,7 +800,7 @@ impl RecentSessions {
             }
             let stored = self.stored.iter().find(|row| row.key == tab.key).cloned();
             let row = stored.or_else(|| {
-                let tui = self.integration(tab.key.program)?;
+                let tui = self.integration(tab.key.program?);
                 let (key, title) = (tab.key.clone(), tab.title.clone());
                 let directory = tab.directory.clone();
                 Some(SessionRow::new(
@@ -700,13 +815,18 @@ impl RecentSessions {
                 row.active = Some(ActiveState {
                     status: tab.status.unwrap_or(ActiveStatus::Open),
                     in_tab: true,
+                    hidden: tab.hidden,
                     background: false,
                     attach: None,
+                    kept: None,
                 });
                 rows.push(row);
             }
         }
-        rows.retain(|row| programs.contains(&row.key.program));
+        rows.retain(|row| {
+            let kept = row.active.as_ref().is_some_and(|it| it.kept.is_some());
+            kept || row.key.program.is_some_and(|it| programs.contains(&it))
+        });
         for row in &mut rows {
             row.index();
         }
@@ -724,10 +844,28 @@ impl RecentSessions {
         rows
     }
 
+    /// The row of a session that goes on on the server.
+    fn kept_row(&self, key: SessionKey, kept: &KeptSession) -> SessionRow {
+        let stored = self.stored.iter().find(|row| row.key == key).cloned();
+        stored.unwrap_or_else(|| {
+            let title = match kept.program {
+                None => Some("Terminal".to_owned()),
+                // It has none before its first message.
+                Some(_) if kept.conversation.is_none() => Some("New session".to_owned()),
+                Some(_) => None,
+            };
+            let tui = kept.program.and_then(|program| self.integration(program));
+            let directory = String::from_utf8_lossy(kept.folder.as_bytes()).into_owned();
+            let mut row = SessionRow::new(key, tui, title, directory, self.home.as_deref());
+            row.updated_ms = kept.since_ms.saturating_add(self.kept.1);
+            row
+        })
+    }
+
     /// Whether an active row can show before the stored list is there. Of a
     /// program that makes up names, only a tab knows the title until then.
     fn has_title(&self, row: &mut SessionRow) -> bool {
-        if !row.key.program.makes_up_names() {
+        if !row.key.program.is_some_and(SessionProgram::makes_up_names) {
             return true;
         }
         let tab = self.tabs.iter().find(|tab| tab.key == row.key);
@@ -1267,6 +1405,7 @@ pub(crate) fn spawn_local_delete(
     start: DeletionStart,
     wake: AppWake,
 ) -> Option<Receiver<SessionDeletion>> {
+    let owner = key.program?;
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("made-session-delete".to_owned())
@@ -1276,7 +1415,7 @@ pub(crate) fn spawn_local_delete(
             });
             let environment = made_platform::host_platform().environment(&[], &[]);
             let program = program.as_deref();
-            let outcome = delete_session(key.program, &key.id, start, program, &environment);
+            let outcome = delete_session(owner, &key.id, start, program, &environment);
             let _ = sender.send(outcome);
             wake.wake();
         })
@@ -1425,6 +1564,7 @@ mod tests {
             key: key(id),
             status,
             attached,
+            hidden: false,
             title: Some("From the tab".to_owned()),
             directory: "/work".to_owned(),
         }
@@ -1432,7 +1572,7 @@ mod tests {
 
     fn key(id: &str) -> SessionKey {
         SessionKey {
-            program: SessionProgram::Codex,
+            program: Some(SessionProgram::Codex),
             id: id.to_owned(),
         }
     }
@@ -1518,7 +1658,7 @@ mod tests {
             ..claude("codex")
         };
         let mut open = tab("tab", None, false);
-        open.key.program = SessionProgram::Claude;
+        open.key.program = Some(SessionProgram::Claude);
         let told = report(vec![claude("a"), claude("tab"), codex]);
         sessions.apply_active(told, NOW);
         assert_eq!(titles(&sessions), ["Codex"]);
@@ -1656,6 +1796,10 @@ mod tests {
         assert_eq!(can(0), ("away", false, false));
         assert_eq!(can(1), ("service", true, true));
         assert_eq!(can(2), ("tab", true, true));
+        let text = |index: usize| sessions.row(index).unwrap().status_text().unwrap();
+        assert_eq!(text(0), "Needs attention", "it runs in another terminal");
+        assert_eq!(text(1), "In background · Running");
+        assert_eq!(text(2), "Idle");
         let description = sessions.row(0).unwrap().description();
         assert!(description.contains("Needs attention"), "{description}");
         assert!(

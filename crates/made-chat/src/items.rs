@@ -80,6 +80,11 @@ impl Items {
         }
     }
 
+    /// The subagents that have a list.
+    pub(crate) fn tasks(&self) -> impl Iterator<Item = &TaskId> {
+        self.tasks.keys()
+    }
+
     pub(crate) fn get(&self, id: &ItemId) -> Option<&Item> {
         let place = self.index.get(id)?;
         let list = self.list(place.parent.as_ref())?;

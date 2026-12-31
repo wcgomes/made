@@ -65,7 +65,7 @@ fn programs_merge_newest_first_with_the_home_shortened() {
     assert_eq!(ids(&sessions), ["new", "mid", "old"]);
     let row = sessions.row(0).unwrap();
     assert_eq!(row.folder, "~/repos/made");
-    assert_eq!(row.tui.descriptor().label, "Codex");
+    assert_eq!(row.label(), "Codex");
     let description = row.description();
     for part in ["Codex", "New", "/home/me/repos/made", "main"] {
         assert!(description.contains(part), "{description}");
@@ -270,7 +270,7 @@ fn the_selection_stays_on_its_session() {
     assert_eq!(
         sessions.row(selected).unwrap().key,
         SessionKey {
-            program: SessionProgram::Codex,
+            program: Some(SessionProgram::Codex),
             id: "b".to_owned()
         }
     );

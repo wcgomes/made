@@ -662,6 +662,11 @@ impl PtyProcess {
         self.exit.wait(timeout)
     }
 
+    /// See [`made_platform::PtySession::runs_command`].
+    pub fn runs_command(&self) -> bool {
+        self.session.runs_command()
+    }
+
     /// Kill the child immediately.
     ///
     /// Also closes the input queue, so later writes return

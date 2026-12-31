@@ -49,7 +49,7 @@ impl SshFailureClass {
                 "The installed companion under this version differs from the packaged files. Approve updating it before the session can open."
             }
             Self::SessionUnavailable => {
-                "The remote session is gone or has expired on the server. Made did not start a replacement."
+                "The remote session ended or expired on the server, or another Made has it now. Made did not start a replacement."
             }
             Self::Other => "The SSH attempt failed. No local shell was started.",
         }
@@ -188,6 +188,8 @@ pub fn classify_error(code: made_remote::protocol::ErrorCode) -> SshFailureClass
 pub enum SessionOpen {
     New,
     Reattach,
+    /// Going on with a session that another Made left on the server.
+    TakeOver,
 }
 
 /// Resnapshot gate. An empty poll is not a delimiter and never completes the gate.
@@ -253,12 +255,16 @@ pub fn first_operation(
             chat,
         },
         SessionOpen::Reattach => Operation::Attach { rows, cols },
+        SessionOpen::TakeOver => Operation::TakeOver { rows, cols },
     }
 }
 
 /// RootValidate and every other control verb wait until Attached.
 pub fn allow_before_attached(operation: &Operation) -> bool {
-    matches!(operation, Operation::Open { .. } | Operation::Attach { .. })
+    matches!(
+        operation,
+        Operation::Open { .. } | Operation::Attach { .. } | Operation::TakeOver { .. }
+    )
 }
 
 pub const STAGE_FILES: &[&str] = &[
@@ -374,17 +380,18 @@ pub fn close_report(confirmed: bool) -> CloseReport {
     }
 }
 
-/// Send `Operation::Close` and wait until `deadline`. Never disconnects first.
-/// Call this on a worker, not the UI thread.
-pub fn await_close(client: made_remote::client::RemoteClient) -> CloseReport {
-    await_close_until(client, std::time::Instant::now() + CLOSE_TIMEOUT)
+/// Send `end`, a `Close` or a `Leave`, and wait for the answer. Never
+/// disconnects first. Call this on a worker, not the UI thread.
+pub fn await_close(client: made_remote::client::RemoteClient, end: Operation) -> CloseReport {
+    await_close_until(client, end, std::time::Instant::now() + CLOSE_TIMEOUT)
 }
 
 pub fn await_close_until(
     client: made_remote::client::RemoteClient,
+    end: Operation,
     deadline: std::time::Instant,
 ) -> CloseReport {
-    let id = match client.request(Operation::Close, None) {
+    let id = match client.request(end, None) {
         Ok(id) => id,
         Err(_) => {
             client.disconnect();
@@ -400,6 +407,11 @@ pub fn await_close_until(
                 Operation::Closed { confirmed, .. } => {
                     client.disconnect();
                     return close_report(confirmed);
+                }
+                // The session goes on there, as Made wanted.
+                Operation::Left => {
+                    client.disconnect();
+                    return CloseReport::Confirmed;
                 }
                 Operation::Error { .. } => {
                     client.disconnect();
@@ -692,6 +704,7 @@ mod tests {
         .unwrap();
         let report = await_close_until(
             client,
+            Operation::Close,
             std::time::Instant::now() + std::time::Duration::from_secs(2),
         );
         assert_eq!(report, CloseReport::Confirmed);

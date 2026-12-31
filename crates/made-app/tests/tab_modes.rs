@@ -2174,6 +2174,7 @@ fn a_tab_in_the_background_comes_back_before_its_conversation_has_a_name() {
     assert_eq!(sessions.len(), 1);
     let row = sessions.row(0).unwrap();
     assert_eq!(row.status_word(), Some("Needs attention"));
+    assert!(row.in_background());
     assert!(!row.can_delete(), "it has no name to delete it by");
     it.app.model.screen_open_session(0);
     it.app.render();

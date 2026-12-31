@@ -28,6 +28,7 @@ pub mod git_worktree;
 pub mod grok;
 pub mod grok_subagents;
 pub mod integration;
+pub mod kept;
 pub mod launch;
 pub mod protocol;
 pub mod sanitize;

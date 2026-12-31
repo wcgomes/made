@@ -13,6 +13,59 @@ use std::{
 
 pub const MAX_FRAME: usize = 256 * 1024;
 pub const AUTH_DEADLINE: Duration = Duration::from_secs(5);
+/// Begins the question whether the listener is the one of a session: these
+/// bytes and 32 random ones. Nothing in it is secret, and as a first message
+/// it would name epoch zero, which no listener takes.
+const CHALLENGE: [u8; 16] = *b"made-rpc-proof-1";
+const HELLO: usize = 56;
+
+/// What only who knows `capability` can answer on `port`. A port is part of it,
+/// so that nobody passes on the answer of another listener.
+fn proof(capability: &[u8; 32], nonce: &[u8], port: u16) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    // Every part has a fixed length.
+    Sha256::new()
+        .chain_update(CHALLENGE)
+        .chain_update(capability)
+        .chain_update(nonce)
+        .chain_update(port.to_be_bytes())
+        .finalize()
+        .into()
+}
+
+/// Connect to the listener of a session that knows `capability`, within
+/// `limit`. It has to show that before it is told anything: the address of one
+/// that is gone may be another program's by now, which gives
+/// `PermissionDenied`.
+pub fn connect_proven(
+    addr: SocketAddr,
+    capability: &[u8; 32],
+    limit: Duration,
+) -> io::Result<TcpStream> {
+    if !addr.ip().is_loopback() {
+        return Err(invalid());
+    }
+    let deadline = Instant::now() + limit;
+    let mut stream = TcpStream::connect_timeout(&addr, limit)?;
+    stream.set_nodelay(true)?;
+    stream.set_write_timeout(Some(limit))?;
+    let mut question = [0; HELLO];
+    question[..16].copy_from_slice(&CHALLENGE);
+    getrandom::fill(&mut question[16..48]).map_err(|_| io::Error::other("no randomness"))?;
+    stream.write_all(&question)?;
+    let mut answer = [0; 32];
+    let expected = proof(capability, &question[16..48], addr.port());
+    // One that is too busy closes the connection without a word.
+    read_deadline(&mut stream, &mut answer, deadline)?;
+    if answer != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "another program listens there",
+        ));
+    }
+    Ok(stream)
+}
+
 /// One listener per live tab. Authentication happens before disclosing any byte.
 pub struct RpcListener {
     listener: TcpListener,
@@ -118,8 +171,13 @@ impl RpcListener {
     }
     pub fn authenticate(&self, mut stream: TcpStream) -> io::Result<RpcConnection> {
         let deadline = Instant::now() + AUTH_DEADLINE;
-        let mut hello = [0; 56];
+        let mut hello = [0; HELLO];
         read_deadline(&mut stream, &mut hello, deadline)?;
+        if hello[..16] == CHALLENGE && hello[48..] == [0; 8] {
+            let port = self.listener.local_addr()?.port();
+            stream.write_all(&proof(&self.capability, &hello[16..48], port))?;
+            read_deadline(&mut stream, &mut hello, deadline)?;
+        }
         let diff = hello[..32]
             .iter()
             .zip(self.capability)
@@ -167,10 +225,22 @@ impl RpcConnection {
         authority: &[u8; 16],
         epoch: u64,
     ) -> io::Result<Self> {
-        if !addr.ip().is_loopback() || epoch == 0 {
+        if !addr.ip().is_loopback() {
             return Err(invalid());
         }
-        let mut stream = TcpStream::connect_timeout(&addr, AUTH_DEADLINE)?;
+        let stream = TcpStream::connect_timeout(&addr, AUTH_DEADLINE)?;
+        Self::greet(stream, capability, authority, epoch)
+    }
+    /// Tell the listener at the other end of `stream` who connects.
+    pub fn greet(
+        mut stream: TcpStream,
+        capability: &[u8; 32],
+        authority: &[u8; 16],
+        epoch: u64,
+    ) -> io::Result<Self> {
+        if epoch == 0 {
+            return Err(invalid());
+        }
         stream.set_nodelay(true)?;
         stream.set_write_timeout(Some(AUTH_DEADLINE))?;
         stream.write_all(capability)?;

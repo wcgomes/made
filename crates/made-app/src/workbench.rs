@@ -30,6 +30,7 @@ use made_explorer::root_switch::RootGeneration;
 use made_platform::{
     host_platform, AppPaths, LogIssue, LogIssueSeverity, Platform, PlatformFamily, PtySize,
 };
+use made_remote::kept::KeptSession;
 use made_remote::sessions::SessionProgram;
 
 use crate::app::WorkspaceId;
@@ -419,6 +420,8 @@ pub struct RemoteStart {
     pub resume: Option<ResumeSession>,
     pub modes: TabModes,
     pub mode: TabMode,
+    /// The session on the server that it goes on with, in place of a new one.
+    pub kept: Option<KeptSession>,
 }
 
 struct RemoteTab {
@@ -525,6 +528,10 @@ struct RemoteTab {
     /// Only then can the automatic Grok plugin installer find its helper.
     companion_provisioned: bool,
     session_open: crate::remote_session::SessionOpen,
+    /// It took the session over and has not shown yet what runs there.
+    unseen: bool,
+    /// The session goes on on the server when Made says that it leaves.
+    leaves: bool,
     /// Epoch stamped on the next client. The workspace epoch stays put until Attached.
     client_epoch: u64,
     attach_request: Option<u64>,
@@ -809,6 +816,18 @@ impl RemoteTab {
                     .is_some_and(|reconnect| reconnect.state == ReconnectState::Attempting))
     }
 
+    /// Go on with `kept` in place of a session of its own.
+    fn take_over(&mut self, kept: KeptSession) -> Result<(), String> {
+        let epoch = kept.epoch.checked_add(1).ok_or("the session is unusable")?;
+        self.workspace.adopt_session(kept.tab, epoch);
+        self.client_epoch = epoch;
+        self.session_open = crate::remote_session::SessionOpen::TakeOver;
+        self.leaves = true;
+        self.unseen = true;
+        self.chat.take_over(kept.chat.is_some());
+        Ok(())
+    }
+
     fn connecting(
         snapshot: crate::ssh_servers::ServerSnapshot,
         directory: made_remote::protocol::RemotePath,
@@ -883,6 +902,8 @@ impl RemoteTab {
             consent_persist: false,
             companion_provisioned: false,
             session_open: crate::remote_session::SessionOpen::New,
+            unseen: false,
+            leaves: false,
             client_epoch: 1,
             attach_request: None,
             attached_once: false,
@@ -1591,6 +1612,7 @@ impl Workbench {
             resume: None,
             modes: TabModes::default(),
             mode: TabMode::Terminal,
+            kept: None,
         };
         Self::start_remote_in(PRODUCT, snapshot, directory, target, start, started_at)
     }
@@ -1610,9 +1632,13 @@ impl Workbench {
             resume,
             modes,
             mode,
+            kept,
         } = start;
         let wake = AppWake::new();
         let mut remote = RemoteTab::connecting(snapshot.clone(), directory)?;
+        if let Some(kept) = kept {
+            remote.take_over(kept)?;
+        }
         // BEGIN remote-path (AIA-02)
         remote.opencode = matches!(target, TerminalTarget::RemoteOpenCode { .. });
         remote.grok = matches!(target, TerminalTarget::RemoteGrok { .. });
@@ -1716,6 +1742,8 @@ impl Workbench {
             consent_persist: false,
             companion_provisioned: false,
             session_open: crate::remote_session::SessionOpen::New,
+            unseen: false,
+            leaves: false,
             client_epoch: 1,
             attach_request: None,
             attached_once: false,
@@ -4302,6 +4330,12 @@ impl Workbench {
             .map(|remote| remote.snapshot.server().id())
     }
 
+    /// What names the tab's session to its server.
+    pub(crate) fn remote_session(&self) -> Option<&made_remote::protocol::TabCapability> {
+        let remote = self.remote.as_ref()?;
+        Some(&remote.workspace.identity().tab)
+    }
+
     pub fn remote_needs_consent(&self) -> bool {
         self.remote
             .as_ref()
@@ -4685,6 +4719,33 @@ impl Workbench {
     /// Hand the live client to a worker that sends Close and waits at most 2s.
     /// The UI thread does not wait. Call this before [`Self::shutdown`].
     pub fn take_remote_close(&mut self) -> Option<Receiver<crate::remote_session::CloseReport>> {
+        self.end_remote_session(false)
+    }
+
+    /// The same when Made ends: what works on the server goes on there, and
+    /// the server closes what rests.
+    pub(crate) fn leave_remote_session(
+        &mut self,
+    ) -> Option<Receiver<crate::remote_session::CloseReport>> {
+        self.end_remote_session(true)
+    }
+
+    /// Whether the tab shows by now what runs in the session it took over.
+    fn note_taken_session(&mut self) {
+        let chat = self.modes.chat.as_ref();
+        let connects = chat
+            .is_some_and(|chat| *chat.conversation.activity() == made_chat::Activity::Connecting);
+        if let Some(remote) = self.remote.as_mut() {
+            let shown = remote.attached_once && !remote.holding_input;
+            remote.unseen &= !shown || connects || remote.chat.is_taking_over();
+        }
+    }
+
+    fn end_remote_session(
+        &mut self,
+        leaves: bool,
+    ) -> Option<Receiver<crate::remote_session::CloseReport>> {
+        self.note_taken_session();
         let remote = self.remote.as_mut()?;
         remote.cancel.store(true, Ordering::Release);
         remote.closing = true;
@@ -4696,6 +4757,17 @@ impl Workbench {
         }
         let (tx, rx) = crate::wake::WakingSender::channel(self.wake.clone());
         if let Some(client) = remote.client.take() {
+            // Until the tab has shown what it took over, nobody knows here
+            // whether that works: it stays as it is.
+            if remote.unseen {
+                client.disconnect();
+                return None;
+            }
+            let end = if remote.leaves && leaves {
+                made_remote::protocol::Operation::Leave
+            } else {
+                made_remote::protocol::Operation::Close
+            };
             // Only what the user confirmed goes before the close, and requests
             // that a busy server has not answered leave it room. An attachment
             // goes out first: a close means nothing without it.
@@ -4710,7 +4782,7 @@ impl Workbench {
             let _ = thread::Builder::new()
                 .name("made-ssh-close".to_owned())
                 .spawn(move || {
-                    let report = crate::remote_session::await_close(client);
+                    let report = crate::remote_session::await_close(client, end);
                     let _ = tx.send(report);
                 });
             return Some(rx);
@@ -7012,6 +7084,7 @@ impl Workbench {
             }
         }
         self.pump_remote_client();
+        self.note_taken_session();
         self.process_remote_file();
         self.sync_remote_discards(Instant::now());
         self.sync_remote_branches();
@@ -7729,6 +7802,7 @@ impl Workbench {
                                     .set_tui_roots(capabilities.tui_roots.clone());
                             }
                             remote.start_shell = Some(capabilities.start_shell);
+                            remote.leaves = capabilities.leave;
                             if self.terminal_target.agent().is_some() {
                                 Self::note_server_abilities(
                                     remote,
@@ -8442,9 +8516,15 @@ impl Workbench {
                     .log_mut()
                     .record(LogLevel::Error, format!("remote attach error: {code:?}"));
                 remote.phase = RemotePhase::Failed;
-                remote.detail = crate::remote_session::classify_error(code)
-                    .detail()
-                    .to_owned();
+                let class = match (remote.session_open, code) {
+                    // Another Made was faster.
+                    (
+                        crate::remote_session::SessionOpen::TakeOver,
+                        made_remote::protocol::ErrorCode::Stale,
+                    ) => crate::remote_session::SshFailureClass::SessionUnavailable,
+                    _ => crate::remote_session::classify_error(code),
+                };
+                remote.detail = class.detail().to_owned();
                 remote.companion_provisioned = false;
                 remote
                     .workspace
@@ -8452,7 +8532,7 @@ impl Workbench {
                 if let Some(client) = remote.client.take() {
                     client.disconnect();
                 }
-                self.note_session_end(crate::remote_session::classify_error(code));
+                self.note_session_end(class);
                 return;
             }
             _ => {
@@ -8472,10 +8552,15 @@ impl Workbench {
         remote.secret.authenticated();
         remote.session_gone = false;
         let attached = match open {
-            crate::remote_session::SessionOpen::New if !remote.attached_once => remote
-                .workspace
-                .mark_attached()
-                .and_then(|()| remote.workspace.begin_resnapshot()),
+            crate::remote_session::SessionOpen::New
+            | crate::remote_session::SessionOpen::TakeOver
+                if !remote.attached_once =>
+            {
+                remote
+                    .workspace
+                    .mark_attached()
+                    .and_then(|()| remote.workspace.begin_resnapshot())
+            }
             // Also another session in the place of one that is gone.
             _ => remote.workspace.reattach(epoch.unwrap_or(0)),
         };

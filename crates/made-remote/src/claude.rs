@@ -31,6 +31,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use made_platform::{ChildPipe, Environment};
 use serde::{Deserialize, Serialize};
 
+use crate::kept::Standing;
 use crate::protocol::{
     ClaudeActivity, ClaudeBackgroundEntry, ClaudeListingResult, ClaudeSessionInfo,
     ClaudeSessionSnapshot, LaunchTarget, Operation, RemotePath, MAX_CLAUDE_BACKGROUND,
@@ -1359,6 +1360,24 @@ impl ClaudeTracker {
             });
         }
         out
+    }
+
+    /// The session that the user sees last in this tab, and what any does.
+    pub fn standing(&self) -> Option<(Standing, String)> {
+        let sessions = &self.sessions.sessions;
+        let stands = |activity| sessions.iter().any(|session| session.hook == activity);
+        let shown = sessions
+            .iter()
+            .filter(|session| !self.sessions.is_nested(session))
+            .max_by_key(|session| session.recency)?;
+        let standing = if stands(ClaudeActivity::Attention) {
+            Standing::Waits
+        } else if stands(ClaudeActivity::Busy) {
+            Standing::Works
+        } else {
+            Standing::Rests
+        };
+        Some((standing, shown.id.clone()))
     }
 
     /// The current snapshot as a `ClaudeSnapshot` reply. A reply is always a

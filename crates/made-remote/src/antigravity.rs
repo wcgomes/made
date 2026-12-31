@@ -15,6 +15,7 @@ use made_platform::Environment;
 use serde::Deserialize;
 
 use crate::grok::{self, has_browser_skill, InstallOutcome, InstallReport};
+use crate::kept::Standing;
 use crate::protocol::{
     AntigravityActivity, AntigravitySessionInfo, AntigravitySessionSnapshot, Operation, RemotePath,
 };
@@ -303,6 +304,21 @@ impl AntigravityTracker {
             hooks_available: self.hooks_available,
             sessions,
         }
+    }
+
+    /// The session that was heard last in this tab, and what any does.
+    pub fn standing(&self) -> Option<(Standing, String)> {
+        let stands = |activity| self.sessions.values().any(|it| it.activity == activity);
+        let sessions = self.sessions.values().filter(|session| !session.nested);
+        let shown = sessions.max_by_key(|session| session.recency)?;
+        let standing = if stands(AntigravityActivity::Attention) {
+            Standing::Waits
+        } else if stands(AntigravityActivity::Busy) {
+            Standing::Works
+        } else {
+            Standing::Rests
+        };
+        Some((standing, shown.conversation_id.clone()))
     }
 
     pub fn tick(&mut self, now: Instant, deliver: bool) -> Vec<Operation> {

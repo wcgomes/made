@@ -1,4 +1,4 @@
-use made_bridge::remote_rpc::{RpcConnection, RpcListener};
+use made_bridge::remote_rpc::{connect_proven, RpcConnection, RpcListener};
 use std::{
     io::Write,
     net::{Ipv4Addr, SocketAddr, TcpStream},
@@ -75,4 +75,42 @@ fn a_listener_with_a_wake_callback_wakes_its_owner_for_each_client() {
         wakes.recv_timeout(Duration::from_secs(5)),
         Err(mpsc::RecvTimeoutError::Disconnected)
     ));
+}
+
+/// The address of a session that is gone may be another program's: it is told
+/// nothing, and what it says is not believed.
+#[test]
+fn only_the_listener_of_the_session_is_told_who_connects() {
+    use std::io::{ErrorKind, Read, Write};
+    let limit = std::time::Duration::from_secs(5);
+    let listener = RpcListener::bind([7; 32], [3; 16]).unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::scope(|scope| {
+        let server = scope.spawn(|| loop {
+            if let Some(stream) = listener.accept().unwrap() {
+                break listener.authenticate(stream).unwrap().epoch();
+            }
+        });
+        let stream = connect_proven(addr, &[7; 32], limit).unwrap();
+        RpcConnection::greet(stream, &[7; 32], &[3; 16], 4).unwrap();
+        assert_eq!(server.join().unwrap(), 4);
+    });
+
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = other.local_addr().unwrap();
+    std::thread::scope(|scope| {
+        let heard = scope.spawn(|| {
+            let (mut stream, _) = other.accept().unwrap();
+            let mut hello = [0; 56];
+            stream.read_exact(&mut hello).unwrap();
+            stream.write_all(&[7; 32]).unwrap();
+            let mut more = Vec::new();
+            let _ = stream.read_to_end(&mut more);
+            (hello, more)
+        });
+        let error = connect_proven(addr, &[7; 32], limit).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        let (hello, more) = heard.join().unwrap();
+        assert!(!hello.windows(8).any(|part| part == [7; 8]) && more.is_empty());
+    });
 }

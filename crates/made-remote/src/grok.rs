@@ -21,6 +21,7 @@
 //! version under a private lock and a hard time bound. It never edits
 //! `config.toml` and never redirects `GROK_HOME`.
 use crate::filesystem::FileWatch;
+use crate::kept::Standing;
 use crate::protocol::{
     GrokActivity, GrokEventKind, GrokSessionEvent, GrokSessionInfo, GrokSessionSnapshot, Operation,
     RemotePath, MAX_PATH_BYTES,
@@ -373,6 +374,21 @@ impl GrokTracker {
                 sessions,
             },
         }
+    }
+
+    /// The session that was attached last in this tab, and what any does.
+    pub fn standing(&self) -> Option<(Standing, String)> {
+        let (_, _, _, sessions) = self.pushed.as_ref()?;
+        let stands = |activity| sessions.iter().any(|session| session.activity == activity);
+        let shown = sessions.iter().max_by_key(|session| session.opened_at)?;
+        let standing = if stands(GrokActivity::Attention) {
+            Standing::Waits
+        } else if stands(GrokActivity::Working) {
+            Standing::Works
+        } else {
+            Standing::Rests
+        };
+        Some((standing, shown.session_id.clone()))
     }
 
     fn refresh_tier(&mut self) {

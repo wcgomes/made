@@ -4,6 +4,7 @@
 #![cfg(unix)]
 
 use made_remote::{
+    kept::{KeptList, KeptSession, Standing},
     protocol::*,
     sessions::{ActiveList, ActiveStatus, DeletionStart, SessionDeletion, SessionProgram},
     supervisor::{read_envelope, write_envelope},
@@ -68,6 +69,20 @@ impl Host {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         command
+    }
+
+    /// The folder of the only supervisor.
+    fn runtime(&self) -> PathBuf {
+        fn find(folder: &Path) -> Option<PathBuf> {
+            fs::read_dir(folder).ok()?.flatten().find_map(|entry| {
+                let path = entry.path();
+                if entry.file_name() == "session.json" {
+                    return Some(folder.to_path_buf());
+                }
+                entry.file_type().ok()?.is_dir().then(|| find(&path))?
+            })
+        }
+        find(&self.home).expect("a supervisor's folder")
     }
 
     fn starts(&self) -> Vec<String> {
@@ -247,6 +262,226 @@ fn a_reattach_keeps_the_resumed_program_and_never_starts_it_again() {
     second.until(|operation| matches!(operation, Operation::TerminalOutput { done: true, .. }));
     assert_eq!(host.starts().len(), 1);
     second.close(&identity);
+}
+
+fn shell(host: &Host) -> Operation {
+    let mut first = open(host, LaunchTarget::Shell);
+    if let Operation::Open { resume, .. } = &mut first {
+        *resume = None;
+    }
+    first
+}
+
+fn kept(host: &Host) -> Vec<KeptSession> {
+    let mut grant = Grant::open(host);
+    grant.send(BrowseOperation::BrowseKeptSessions);
+    let mut bytes = Vec::new();
+    loop {
+        let BrowseOperation::BrowseSessionsResult { data, done, .. } = grant.reply().operation
+        else {
+            panic!("another reply");
+        };
+        bytes.extend_from_slice(data.as_bytes());
+        if done {
+            break;
+        }
+    }
+    let Grant {
+        mut child, stdin, ..
+    } = grant;
+    drop(stdin);
+    let _ = child.wait();
+    serde_json::from_slice::<KeptList>(&bytes).unwrap().sessions
+}
+
+/// SSH-20: a command goes on after Made quit, and a Made on another computer,
+/// which has another name for the server, goes on with it.
+#[test]
+fn a_shell_that_runs_a_command_goes_on_and_another_made_takes_it_over() {
+    let host = Host::new(&[]);
+    let first_identity = identity();
+    let mut first = Tab::start(&host, &first_identity, shell(&host));
+    first.until(|operation| matches!(operation, Operation::TerminalOutput { done: true, .. }));
+    let mut request = 1;
+    let mut say = |tab: &mut Tab, identity: &Identity, operation| {
+        request += 1;
+        let frame = WireEnvelope::new(identity.clone(), request, operation);
+        write_envelope(&mut tab.stdin, &frame).unwrap();
+    };
+    let command = b"echo $$ > shell; echo here-$((40+2)); sleep 50\n".to_vec();
+    let input = Operation::TerminalInput {
+        data: Chunk::new(command).unwrap(),
+    };
+    say(&mut first, &first_identity, input);
+    let mut output = Vec::new();
+    first.until(|operation| {
+        if let Operation::TerminalOutput { data, .. } = operation {
+            output.extend_from_slice(data.as_bytes());
+        }
+        output.windows(7).any(|window| window == b"here-42")
+    });
+    assert!(kept(&host).is_empty(), "a Made has it");
+    // The shell gives the terminal to the command right after that.
+    thread::sleep(Duration::from_millis(300));
+    say(&mut first, &first_identity, Operation::Leave);
+    first.until(|operation| *operation == Operation::Left);
+    drop(first.stdin);
+    let _ = first.child.wait();
+
+    let sessions = kept(&host);
+    let [session] = sessions.as_slice() else {
+        panic!("{} sessions", sessions.len());
+    };
+    assert_eq!(session.standing, Standing::Works);
+    assert_eq!(
+        (session.target, session.program),
+        (LaunchTarget::Shell, None)
+    );
+    assert_eq!(session.folder, remote(&host.work));
+    let runtime = host.runtime();
+    let file = runtime.join("session.json");
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let second_identity = Identity {
+        authority: AuthorityId::random().unwrap(),
+        tab: session.tab.clone(),
+        epoch: session.epoch + 1,
+        generation: 1,
+    };
+    let take = Operation::TakeOver { rows: 24, cols: 80 };
+    let mut second = Tab::start(&host, &second_identity, take);
+    let mut output = Vec::new();
+    second.until(|operation| {
+        if let Operation::TerminalOutput { data, .. } = operation {
+            output.extend_from_slice(data.as_bytes());
+        }
+        output.windows(7).any(|window| window == b"here-42")
+    });
+    assert!(kept(&host).is_empty(), "another Made has it");
+
+    // The first one cannot take it back by itself.
+    let mut late = first_identity.clone();
+    late.epoch = 9;
+    let mut third = Tab::start(&host, &late, Operation::Attach { rows: 24, cols: 80 });
+    assert_eq!(third.child.wait().unwrap().code(), Some(76));
+
+    // Its own connection comes back as any other.
+    second.child.kill().unwrap();
+    second.child.wait().unwrap();
+    let mut again = second_identity.clone();
+    again.epoch += 1;
+    let mut fourth = Tab::start(&host, &again, Operation::Attach { rows: 24, cols: 80 });
+    fourth.until(|operation| matches!(operation, Operation::TerminalOutput { done: true, .. }));
+
+    // With the command gone there is nothing to go on with.
+    let interrupt = Operation::TerminalInput {
+        data: Chunk::new(vec![3]).unwrap(),
+    };
+    say(&mut fourth, &again, interrupt);
+    thread::sleep(Duration::from_millis(500));
+    say(&mut fourth, &again, Operation::Leave);
+    fourth.until(|operation| matches!(operation, Operation::Closed { .. }));
+    let _ = fourth.child.wait();
+    let limit = Instant::now() + Duration::from_secs(10);
+    while runtime.exists() {
+        assert!(Instant::now() < limit, "the session did not end");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// SSH-20: a session whose supervisor was killed is not offered.
+#[test]
+fn a_session_that_died_with_its_server_is_not_listed() {
+    let host = Host::new(&["claude"]);
+    let owner = identity();
+    let mut tab = Tab::start(&host, &owner, open(&host, LaunchTarget::Claude));
+    tab.until(|_| !host.starts().is_empty());
+    let supervisor = supervisor_of(tab.child.id()).expect("a supervisor");
+    tab.child.kill().unwrap();
+    tab.child.wait().unwrap();
+    let limit = Instant::now() + Duration::from_secs(20);
+    // It is not held any more, though Made did not say that it leaves.
+    let session = loop {
+        if let Some(session) = kept(&host).pop() {
+            break session;
+        }
+        assert!(Instant::now() < limit, "it is not listed");
+        thread::sleep(Duration::from_millis(50));
+    };
+    let killed = Command::new("kill")
+        .args(["-9", &supervisor.to_string()])
+        .status();
+    assert!(killed.unwrap().success());
+    while !kept(&host).is_empty() {
+        assert!(Instant::now() < limit, "it is still listed");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let runtime = host.runtime();
+    assert!(runtime.join("session.json").exists());
+
+    // Its address is another program's by now, which learns no secret of it.
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = serde_json::json!({ "addr": other.local_addr().unwrap() });
+    fs::write(runtime.join("endpoint.json"), endpoint.to_string()).unwrap();
+    let secret: Vec<u8> =
+        serde_json::from_value(serde_json::to_value(&session.tab).unwrap()).unwrap();
+    let answers = thread::spawn(move || {
+        for _ in 0..3 {
+            let (mut stream, _) = other.accept().unwrap();
+            let mut hello = [0; 56];
+            stream.read_exact(&mut hello).unwrap();
+            stream.write_all(&[1; 64]).unwrap();
+            let mut heard = hello.to_vec();
+            let _ = stream.read_to_end(&mut heard);
+            assert!(!heard.windows(8).any(|part| part == &secret[..8]));
+        }
+    });
+    assert!(kept(&host).is_empty(), "another program is not the session");
+    for (authority, first) in [
+        (
+            AuthorityId::random().unwrap(),
+            Operation::TakeOver { rows: 24, cols: 80 },
+        ),
+        (owner.authority, Operation::Attach { rows: 24, cols: 80 }),
+    ] {
+        let next = Identity {
+            authority,
+            tab: session.tab.clone(),
+            epoch: session.epoch + 1,
+            generation: 1,
+        };
+        let mut late = Tab::start(&host, &next, first);
+        assert_eq!(late.child.wait().unwrap().code(), Some(76));
+    }
+    answers.join().unwrap();
+}
+
+/// SSH-20: a session whose file could not be written is offered once it can.
+#[test]
+fn a_session_is_listed_once_its_file_can_be_written() {
+    let host = Host::new(&["claude"]);
+    let mut owner = identity();
+    let mut tab = Tab::start(&host, &owner, open(&host, LaunchTarget::Claude));
+    tab.until(|_| !host.starts().is_empty());
+    let limit = Instant::now() + Duration::from_secs(30);
+    let runtime = host.runtime();
+    let mode = |mode| fs::set_permissions(&runtime, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o500);
+    tab.child.kill().unwrap();
+    tab.child.wait().unwrap();
+    thread::sleep(Duration::from_secs(2));
+    assert!(kept(&host).is_empty(), "its file says that a Made has it");
+    mode(0o700);
+    while kept(&host).is_empty() {
+        assert!(Instant::now() < limit, "it is not listed");
+        thread::sleep(Duration::from_millis(50));
+    }
+    owner.epoch += 1;
+    let attach = Operation::Attach { rows: 24, cols: 80 };
+    Tab::start(&host, &owner, attach).close(&owner);
 }
 
 /// The supervisor that `frontend` started: the child it has.

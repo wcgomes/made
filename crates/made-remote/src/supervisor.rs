@@ -34,7 +34,9 @@ use crate::{
     git_branch::{BranchOutcome, BranchWrite, WriteControl},
     grok::{self, GrokTracker},
     integration::Integration,
+    kept::{KeptSession, Record, Standing},
     protocol::*,
+    sessions::SessionProgram,
     sync_server::Syncs,
 };
 use made_bridge::remote_rpc::{RpcConnection, RpcListener};
@@ -288,6 +290,12 @@ impl NativeSession {
     pub fn is_running(&self) -> bool {
         let process = self.process.as_ref();
         process.is_some_and(|process| process.try_is_running().unwrap_or(false))
+    }
+
+    /// Whether the shell runs a command that has the terminal.
+    pub fn runs_command(&self) -> bool {
+        let process = self.process.as_ref();
+        process.is_some_and(PtyProcess::runs_command)
     }
 
     /// Whether the child is known to have ended. A monitor failure leaves
@@ -1172,6 +1180,7 @@ pub fn generation_exempt(operation: &Operation) -> bool {
         operation,
         Operation::Heartbeat
             | Operation::Capabilities
+            | Operation::Leave
             | Operation::Close
             | Operation::Cancel { .. }
             | Operation::TerminalInput { .. }
@@ -1262,9 +1271,12 @@ pub struct Supervisor {
     chat_end: Option<thread::JoinHandle<()>>,
     /// The agent of the tab, which the terminal's program is.
     target: LaunchTarget,
+    /// Where the tab was opened.
+    folder: RemotePath,
     /// What the end of the terminal's program told, while that is awaited.
     ending: Option<Receiver<Option<ValueId>>>,
     lease: Lease,
+    keep: Keep,
     attachment: Option<Attachment>,
     attached_once: bool,
     cwd_sink: CwdReportSink,
@@ -1309,6 +1321,73 @@ pub struct Supervisor {
     bell: Arc<Bell>,
     /// Counts loop passes and attachment writer passes, for tests.
     counters: Option<(Arc<AtomicU64>, Arc<AtomicU64>)>,
+}
+
+/// What decides how long the session goes on without a Made, and what another
+/// one is told of it.
+struct Keep {
+    /// The authority that the listener asks for.
+    listener: AuthorityId,
+    /// Made said that it leaves, and none came back.
+    left: bool,
+    /// When the attached Made was heard last.
+    heard: Instant,
+    /// Whether the agent or a command worked at the last look.
+    worked: bool,
+    /// Since when an agent is there that rests.
+    rests: Option<Instant>,
+    /// How long it may do that after Made left.
+    rest_limit: Duration,
+    standing: Standing,
+    since_ms: i64,
+    /// What the file has, and since when that is not so any more.
+    written: Option<Record>,
+    outdated: Option<Instant>,
+    /// When it could not be written.
+    failed_at: Option<Instant>,
+}
+
+impl Keep {
+    /// An agent has finished, and the Made that would show it left.
+    fn rests_too_long(&self, now: Instant) -> bool {
+        self.left
+            && self
+                .rests
+                .is_some_and(|since| now.saturating_duration_since(since) >= self.rest_limit)
+    }
+
+    fn next_look(&self, now: Instant, attached: bool) -> Option<Instant> {
+        let rests = self.rests.filter(|_| self.left);
+        let held = self.written.as_ref().is_some_and(|written| written.held);
+        [
+            // One that is due waits for a write, whose end nothing announces.
+            rests.map(|since| (since + self.rest_limit).max(now + DRAIN_POLL)),
+            self.outdated.map(|since| {
+                let again = self.failed_at.map(|at| at + WRITE_AGAIN);
+                again.unwrap_or(since + RECORD_AFTER)
+            }),
+            (attached && held).then(|| self.heard + SILENT),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    fn new(listener: AuthorityId) -> Self {
+        Self {
+            listener,
+            left: false,
+            heard: Instant::now(),
+            worked: false,
+            rests: None,
+            rest_limit: LEFT_REST,
+            standing: Standing::Rests,
+            since_ms: crate::kept::now_ms(),
+            written: None,
+            outdated: None,
+            failed_at: None,
+        }
+    }
 }
 
 /// One Git read waiting for the Git thread.
@@ -1436,6 +1515,17 @@ const DISCARD_REFRESH: Duration = Duration::from_secs(1);
 /// How often a child's exit is looked at while it settles (its last output
 /// still on the way).
 const EXIT_SETTLE_POLL: Duration = Duration::from_millis(10);
+
+/// How long an agent that finished stays after Made left: it may begin again by
+/// itself, as when a background command ends.
+const LEFT_REST: Duration = Duration::from_secs(60);
+/// A Made that says nothing for this long, many heartbeats, is gone:
+/// its computer may have lost power.
+const SILENT: Duration = Duration::from_secs(5 * 60);
+/// What changes and changes back within this is not written.
+const RECORD_AFTER: Duration = Duration::from_secs(1);
+/// How long after a failed write of it the next one comes.
+const WRITE_AGAIN: Duration = Duration::from_secs(5);
 
 /// After a reattach the client holds only the supervisor's bounded text
 /// snapshot, while the application believes its previous screen is intact and
@@ -1711,8 +1801,10 @@ impl Supervisor {
             chat: None,
             chat_end: None,
             target: *target,
+            folder: start.clone(),
             ending: None,
             lease: Lease::new(Instant::now()),
+            keep: Keep::new(first.identity.authority),
             attachment: None,
             attached_once: false,
             cwd_sink,
@@ -1796,6 +1888,14 @@ impl Supervisor {
         self
     }
 
+    /// End an agent that rests this long after Made left, for tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_left_rest(mut self, limit: Duration) -> Self {
+        self.keep.rest_limit = limit;
+        self
+    }
+
     /// Override the wall-clock budget and serialized payload cap for
     /// `WorktreeCountsRead`, for tests.
     #[doc(hidden)]
@@ -1846,14 +1946,17 @@ impl Supervisor {
         if epoch < self.identity.epoch || (self.attached_once && epoch <= self.identity.epoch) {
             return Err(reject(&mut stream, ErrorCode::Stale));
         }
-        if !transport_matches(
-            &first.identity,
-            &Identity {
-                epoch,
-                ..self.identity.clone()
-            },
-        ) || first.identity.epoch != epoch
-        {
+        let takes_over = matches!(first.operation, Operation::TakeOver { .. });
+        let mut expected = Identity {
+            epoch,
+            ..self.identity.clone()
+        };
+        if takes_over {
+            // Another Made has another name for this server. The capability is
+            // what lets it in.
+            expected.authority = first.identity.authority;
+        }
+        if !transport_matches(&first.identity, &expected) || first.identity.epoch != epoch {
             return Err(reject(&mut stream, ErrorCode::Unauthorized));
         }
         let (rows, cols) = match &first.operation {
@@ -1862,7 +1965,7 @@ impl Supervisor {
             {
                 (*rows, *cols)
             }
-            Operation::Attach { rows, cols } => (*rows, *cols),
+            Operation::Attach { rows, cols } | Operation::TakeOver { rows, cols } => (*rows, *cols),
             _ => return Err(reject(&mut stream, ErrorCode::InvalidRequest)),
         };
         if let Err(code) = self.session.resize(rows, cols) {
@@ -1899,6 +2002,12 @@ impl Supervisor {
         // previous frontend and confirm the epoch.
         self.detach_frontend();
         self.identity.epoch = epoch;
+        self.identity.authority = expected.authority;
+        self.keep.left = false;
+        self.keep.heard = Instant::now();
+        if let Some(chat) = self.chat.as_ref().filter(|_| takes_over) {
+            chat.pass_on();
+        }
         let reattach = self.attached_once;
         self.attached_once = true;
         self.identity.generation = self.filesystem.generation();
@@ -2170,6 +2279,12 @@ impl Supervisor {
             // between two files, or the lease ends, and only then removes the
             // runtime directory.
             let draining = self.closed && self.write_running();
+            if self.keep.worked {
+                self.lease.renew(Instant::now());
+            }
+            if self.keep.rests_too_long(Instant::now()) && !self.write_running() {
+                break Ok(());
+            }
             if self.lease.expired(Instant::now()) || (self.closed && !draining) {
                 break Ok(());
             }
@@ -2223,7 +2338,9 @@ impl Supervisor {
                 } else if is_heavy(&request.operation) {
                     self.submit_heavy(&request);
                 } else {
-                    let close = matches!(request.operation, Operation::Close);
+                    // One that goes on is not closed by it.
+                    let close = matches!(request.operation, Operation::Close)
+                        || (request.operation == Operation::Leave && !self.leave());
                     match self.dispatch(&request) {
                         Ok(replies) => self.reply_all(&request, replies),
                         Err(code) => {
@@ -2244,6 +2361,7 @@ impl Supervisor {
             }
             self.poll_heavy();
             more |= self.poll_events();
+            self.step_keep(Instant::now());
             if !more {
                 self.bell.wait(self.next_deadline(Instant::now()));
             }
@@ -2459,6 +2577,7 @@ impl Supervisor {
                     start_shell: true,
                     browser: self.browser.is_some(),
                     chat: self.chat.as_ref().map_or(0, |_| chat_link::VERSION),
+                    leave: true,
                     watch_dirs: true,
                     editing: true,
                     media: true,
@@ -2492,9 +2611,11 @@ impl Supervisor {
             },
             Heartbeat => {
                 self.lease.renew(Instant::now());
+                self.keep.heard = Instant::now();
                 Ack
             }
-            Close => {
+            Leave if self.keep.left => Left,
+            Leave | Close => {
                 self.closed = true;
                 self.discards.stop_deletion();
                 Closed {
@@ -3549,6 +3670,127 @@ impl Supervisor {
         }
     }
 
+    /// What the tab's agent does, or its shell, with the agent and its
+    /// conversation. No agent is there in a shell that runs none.
+    fn standing(&self) -> (Standing, Option<SessionProgram>, Option<String>) {
+        let own = SessionProgram::of(self.target).filter(|_| !self.shell_target);
+        if self.session.is_empty() {
+            let chat = self.chat.as_ref();
+            let standing = chat.and_then(|chat| chat.standing());
+            let id = chat.and_then(|chat| chat.conversation());
+            return (standing.unwrap_or(Standing::Rests), own, id);
+        }
+        if !self.session.is_running() {
+            return (Standing::Rests, own, None);
+        }
+        let known = |found: Option<(Standing, String)>, program| {
+            found.map(|(standing, id)| (standing, Some(program), Some(id)))
+        };
+        let codex = || {
+            let tracker = self.codex.as_ref()?;
+            let id = tracker.displayed_session_id()?;
+            let works = tracker.session().is_some_and(|session| session.working);
+            let standing = [Standing::Rests, Standing::Works][usize::from(works)];
+            Some((standing, id.to_owned()))
+        };
+        let opencode = || {
+            let (standing, id) = self.integration.as_ref()?.standing()?;
+            Some((standing, Some(SessionProgram::OpenCode), id))
+        };
+        known(self.claude.standing(), SessionProgram::Claude)
+            .or_else(|| known(self.grok.standing(), SessionProgram::Grok))
+            .or_else(|| known(self.antigravity.standing(), SessionProgram::Antigravity))
+            .or_else(|| known(codex(), SessionProgram::Codex))
+            .or_else(opencode)
+            .unwrap_or_else(|| {
+                let works = self.shell_target && self.session.runs_command();
+                let standing = [Standing::Rests, Standing::Works][usize::from(works)];
+                (standing, own, None)
+            })
+    }
+
+    /// Follow what the session does: while it works it needs no Made, and the
+    /// time without one counts from the end of the work.
+    fn step_keep(&mut self, now: Instant) {
+        let (standing, program, conversation) = self.standing();
+        let works = standing == Standing::Works;
+        if works || self.keep.worked {
+            self.lease.renew(now);
+        }
+        self.keep.worked = works;
+        self.keep.rests = (standing == Standing::Rests && program.is_some())
+            .then(|| self.keep.rests.unwrap_or(now));
+        if standing != self.keep.standing {
+            self.keep.standing = standing;
+            let written = self.keep.written.as_ref().map(|it| &it.session);
+            self.keep.since_ms = match written {
+                // It changed back before that was written.
+                Some(written) if written.standing == standing => written.since_ms,
+                _ => crate::kept::now_ms(),
+            };
+        }
+        let silent = now.saturating_duration_since(self.keep.heard) >= SILENT;
+        let folder = self.shell_cwd.clone().filter(|_| self.shell_target);
+        let record = Record {
+            session: KeptSession {
+                tab: self.identity.tab.clone(),
+                epoch: self.identity.epoch,
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+                target: if self.shell_target {
+                    LaunchTarget::Shell
+                } else {
+                    self.target
+                },
+                program,
+                conversation,
+                chat: (self.session.is_empty() && self.chat.is_some())
+                    .then_some(chat_link::VERSION),
+                folder: folder.unwrap_or_else(|| self.folder.clone()),
+                standing,
+                since_ms: self.keep.since_ms,
+            },
+            listener: self.keep.listener,
+            owner: self.identity.authority,
+            held: self.attachment.is_some() && !silent,
+            left: self.keep.left,
+        };
+        if self.keep.written.as_ref() == Some(&record) {
+            self.keep.outdated = None;
+            self.keep.failed_at = None;
+            return;
+        }
+        let since = *self.keep.outdated.get_or_insert(now);
+        // No Made may find a session that another one has.
+        let urgent = self.keep.written.as_ref().is_none_or(|written| {
+            (written.held, written.left, written.session.epoch)
+                != (record.held, record.left, record.session.epoch)
+        });
+        let waited = |since, limit| now.saturating_duration_since(since) >= limit;
+        let due = match self.keep.failed_at {
+            Some(failed) => waited(failed, WRITE_AGAIN),
+            None => urgent || waited(since, RECORD_AFTER),
+        };
+        if due {
+            self.keep.failed_at = record.write(&self.runtime).is_err().then_some(now);
+            if self.keep.failed_at.is_none() {
+                self.keep.written = Some(record);
+                self.keep.outdated = None;
+            }
+        }
+    }
+
+    /// Made leaves. Whether the session goes on without it.
+    fn leave(&mut self) -> bool {
+        self.keep.left = self.standing().0 != Standing::Rests;
+        if self.keep.left {
+            self.discards.stop_deletion();
+            self.lease.renew(Instant::now());
+            // Another Made may look for it as soon as this one has its answer.
+            self.step_keep(Instant::now());
+        }
+        self.keep.left
+    }
+
     /// When the loop has to look again although nothing rang: the end of the
     /// lease, the redraw nudge's next step, discards and replaced watched
     /// directories that come due, a shell folder that settles, the trackers' file reads while their
@@ -3589,6 +3831,7 @@ impl Supervisor {
         let draining = self.closed.then(|| now + DRAIN_POLL);
         [
             self.lease.deadline(),
+            self.keep.next_look(now, self.attachment.is_some()),
             self.redraw.as_ref().map(|nudge| nudge.due),
             self.discards.next_expiry(now, DISCARD_REFRESH),
             self.filesystem.next_rearm(),

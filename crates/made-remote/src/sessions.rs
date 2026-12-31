@@ -18,6 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use made_platform::{Environment, PlatformFamily};
 use serde::{Deserialize, Serialize};
 
+use crate::protocol::LaunchTarget;
 use crate::sanitize::sanitize_display;
 
 mod active;
@@ -61,6 +62,19 @@ pub enum SessionProgram {
 }
 
 impl SessionProgram {
+    /// The one that a launch target starts; a shell has none.
+    #[must_use]
+    pub fn of(target: LaunchTarget) -> Option<Self> {
+        match target {
+            LaunchTarget::Shell => None,
+            LaunchTarget::OpenCode => Some(Self::OpenCode),
+            LaunchTarget::Grok => Some(Self::Grok),
+            LaunchTarget::Antigravity => Some(Self::Antigravity),
+            LaunchTarget::Codex => Some(Self::Codex),
+            LaunchTarget::Claude => Some(Self::Claude),
+        }
+    }
+
     /// Whether it reports a name of its own making, such as `made-43`, for a
     /// running session that nobody named.
     #[must_use]

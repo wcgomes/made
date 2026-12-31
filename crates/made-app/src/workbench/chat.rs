@@ -222,7 +222,7 @@ pub(super) struct Chat {
     /// The conversation to open; `None` begins one.
     pub(super) wanted: Option<String>,
     /// The agent has the conversation, so that it can be opened again.
-    begun: bool,
+    pub(super) begun: bool,
     /// It is a branch that its agent makes with the first message.
     pub(super) unmade: bool,
     /// Where the program runs.

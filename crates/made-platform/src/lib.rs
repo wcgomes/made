@@ -680,6 +680,12 @@ pub trait PtySession: Send + Sync {
     /// Poll for child exit without blocking. Also reaps the child.
     fn try_wait(&self) -> Result<Option<ExitStatus>, PlatformError>;
 
+    /// Whether the child is a shell whose terminal another program has now: a
+    /// command that it runs in the foreground. False where that is not known.
+    fn runs_command(&self) -> bool {
+        false
+    }
+
     /// Whether the output stream from [`PtySession::take_reader`] ends by
     /// itself once the child and everything attached to the PTY are gone.
     ///
@@ -3256,6 +3262,16 @@ impl PtySession for PortablePtySession {
             *self.exited.lock().unwrap_or_else(|err| err.into_inner()) = Some(status.clone());
         }
         Ok(status)
+    }
+
+    #[cfg(unix)]
+    fn runs_command(&self) -> bool {
+        // An interactive shell gives each job a group of its own.
+        !self.has_exited()
+            && self.process_group.is_some()
+            && self
+                .foreground_process_group()
+                .is_some_and(|group| Some(group) != self.process_group)
     }
 
     fn kill(&self) -> Result<(), PlatformError> {

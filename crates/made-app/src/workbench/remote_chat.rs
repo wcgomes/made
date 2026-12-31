@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use made_chat::{
-    Activity, ChatError, ConversationId, Image, OptionKind, Queued, QueuedState, Reason, ValueId,
+    Activity, ChatError, Conversation, ConversationId, Image, OptionKind, Queued, QueuedState,
+    Reason, ValueId,
 };
 use made_explorer::media::MEDIA_SIZE_LIMIT;
 use made_remote::chat_link::{
@@ -56,6 +57,8 @@ pub(super) struct RemoteChat {
     connected: Option<Instant>,
     /// The session on the server ended, and the agent with it.
     gone: bool,
+    /// The agent works in the chat of a session that another Made opened.
+    takes_over: bool,
     place: Option<PlaceAsked>,
     /// What trusting a folder covers, for those the agent works in.
     coverages: HashMap<PathBuf, Option<Coverage>>,
@@ -247,12 +250,25 @@ impl RemoteChat {
         self.panel.as_ref().is_some_and(ChatPanel::is_connected)
     }
 
+    /// The chat has not asked for the running agent yet.
+    pub(super) fn is_taking_over(&self) -> bool {
+        self.takes_over
+    }
+
+    /// Whether the chat begins with what the agent does in the session.
+    pub(super) fn take_over(&mut self, takes_over: bool) {
+        self.takes_over = takes_over;
+    }
+
+    fn some_panel(&mut self, wake: &AppWake) -> &ChatPanel {
+        let wake = wake.callback();
+        self.panel
+            .get_or_insert_with(|| ChatPanel::new(move || wake()))
+    }
+
     fn begin_channel(&mut self, client: &RemoteClient, wake: &AppWake) {
         if let Some(link) = client.chat_link() {
-            let wake = wake.callback();
-            self.panel
-                .get_or_insert_with(|| ChatPanel::new(move || wake()))
-                .attach(link);
+            self.some_panel(wake).attach(link);
             self.channels += 1;
         }
     }
@@ -540,6 +556,20 @@ impl Workbench {
         ) else {
             return;
         };
+        if std::mem::take(&mut remote.chat.takes_over) {
+            // The user trusted its folder where the agent began.
+            chat.conversation = Conversation::taking_over();
+            chat.begun = true;
+            chat.folder = shown_path(remote.workspace.launch_directory());
+            let (sender, events) = mpsc::channel();
+            let waker = super::chat::waker(&self.wake, &self.terminal_shown);
+            let panel = remote.chat.some_panel(&self.wake);
+            chat.link = Link::Open {
+                connection: panel.take_over(sender, waker),
+                events,
+            };
+            return;
+        }
         chat.link = Link::Waiting;
         let wanted = chat.wanted.clone();
         if let Some(id) = &wanted {
@@ -1082,7 +1112,7 @@ impl Workbench {
         }
         remote.chat.gone = true;
         let detail = format!(
-            "The session on {} is gone, and the agent with it.",
+            "The session on {} ended, or another Made has it now.",
             self.server_name()
         );
         self.fail_chat(ChatError::with_detail(Reason::Ended, detail));

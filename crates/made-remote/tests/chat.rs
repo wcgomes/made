@@ -142,6 +142,7 @@ impl Tab {
     }
 
     fn open(&self) -> Chat {
+        let before = self.agent.opened().len();
         let (sender, events) = mpsc::channel();
         let connection = self.panel.open(self.spec(), sender, Arc::new(|_| {}));
         let mut chat = Chat {
@@ -149,7 +150,7 @@ impl Tab {
             events,
             conversation: Conversation::new(),
         };
-        wait("the agent", || !self.agent.opened().is_empty());
+        wait("the agent", || self.agent.opened().len() > before);
         self.agent.say(Event::Opened(Opened {
             conversation: Some("c".into()),
             version: Some("1".into()),
@@ -306,6 +307,100 @@ fn a_permission_that_was_asked_for_meanwhile_is_answered_once() {
         *chat.activity() == Activity::Idle(Outcome::Completed)
     });
     assert_eq!(tab.agent.taken(), [action]);
+}
+
+/// SSH-20: another Made, or this one started again, knows nothing of the
+/// conversation that goes on.
+#[test]
+fn another_made_goes_on_with_the_answer_and_its_question() {
+    let mut tab = Tab::new(FakeAgent::silent());
+    tab.connect();
+    let mut chat = tab.open();
+    let first = chat.conversation.enqueue(Prompt {
+        text: "go".into(),
+        ..Prompt::default()
+    });
+    let action = chat.conversation.next_prompt().unwrap();
+    chat.dispatch(action);
+    wait("the message", || tab.agent.taken().len() == 1);
+    tab.agent.say(Event::PromptAccepted(first));
+    tab.agent.say(answer("a"));
+    for piece in ["Hel", "lo"] {
+        tab.agent.say(Event::Append {
+            id: "a".into(),
+            text: piece.into(),
+        });
+    }
+    tab.agent.say(permission());
+    chat.until("the request", |chat| chat.requests().len() == 1);
+    tab.lose_connection();
+    tab.host.pass_on();
+
+    tab.panel = ChatPanel::new(|| {});
+    let (sender, events) = mpsc::channel();
+    let mut other = Chat {
+        connection: tab.panel.take_over(sender, Arc::new(|_| {})),
+        events,
+        conversation: Conversation::taking_over(),
+    };
+    assert!(
+        other.connection.send(Action::Stop).is_err(),
+        "not there yet"
+    );
+    tab.connect();
+    other.until("all of it", |chat| chat.requests().len() == 1);
+    assert_eq!(other.text(), "Hello");
+    other.until("the work", |chat| *chat.activity() == Activity::Working);
+    assert_eq!(tab.agent.opened().len(), 1, "it was not interrupted");
+
+    // It goes on over a connection that was lost, and each action arrives once.
+    tab.lose_connection();
+    tab.agent.say(Event::Append {
+        id: "a".into(),
+        text: ", world".into(),
+    });
+    tab.connect();
+    other.until("the rest", |chat| chat.items(None).len() == 1);
+    wait("the text", || {
+        other.take();
+        other.text() == "Hello, world"
+    });
+    let ticket = other.conversation.requests()[0].ticket();
+    let yes = Answer::Choice {
+        choice: "yes".into(),
+        reason: None,
+    };
+    let answer = other.conversation.answer(ticket, yes).unwrap();
+    other.dispatch(answer.clone());
+    wait("the answer", || tab.agent.taken().len() == 2);
+    assert_eq!(tab.agent.taken()[1], answer);
+    drop(other);
+    wait("its end", || tab.host.standing().is_none());
+
+    // What it opens after that is no earlier connection of the first Made.
+    let _next = tab.open();
+    assert_eq!(tab.agent.opened().len(), 2);
+    drop(chat);
+}
+
+/// SSH-20: nothing is there to go on with, and what another Made asks first is
+/// not taken for a question of the earlier one.
+#[test]
+fn another_made_without_a_conversation_begins_anew() {
+    let mut tab = Tab::new(FakeAgent::silent());
+    tab.connect();
+    drop(tab.open());
+    wait("its end", || tab.host.standing().is_none());
+    tab.lose_connection();
+    tab.host.pass_on();
+    tab.panel = ChatPanel::new(|| {});
+    let (sender, events) = mpsc::channel();
+    let _connection = tab.panel.take_over(sender, Arc::new(|_| {}));
+    tab.connect();
+    let end = events.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(matches!(end, Event::Activity(Activity::Ended(_))));
+    let _chat = tab.open();
+    assert_eq!(tab.agent.opened().len(), 2);
 }
 
 /// The server took each action, and the connection broke before Made heard so.
