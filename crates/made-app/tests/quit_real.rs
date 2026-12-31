@@ -21,12 +21,14 @@ use std::time::{Duration, Instant};
 use app_harness::{isolated, AppHarness};
 use made_app::app::{AppModel, AppOptions, WorkspaceId};
 use made_app::chat_view::ChatIntent;
-use made_app::integrations::{CLAUDE_CODE, CODEX};
+use made_app::integrations::{ANTIGRAVITY, CLAUDE_CODE, CODEX, GROK};
 use made_app::tab_mode::{TabMode, TabModes};
 use made_app::workbench::Reply;
 use made_app::workspace::WorkspaceLaunch;
 use made_chat::{Activity, OptionKind, Prompt};
-use made_platform::{install_root_from_current_executable, PlatformFamily};
+use made_platform::{
+    host_platform, install_root_from_current_executable, Platform, PlatformFamily,
+};
 use serde_json::Value;
 
 const LIMIT: Duration = Duration::from_secs(45);
@@ -59,7 +61,14 @@ fn goes_on(case: &str) -> tempfile::TempDir {
     std::env::set_var(CASE, case);
     std::env::set_var(FOLDER, &root);
     std::env::set_var(HOME, std::env::var_os("HOME").unwrap());
-    let foreign = ["CLAUDE", "ANTHROPIC", "AI_AGENT", "CODEX_", "MADE_BROWSER"];
+    let foreign = [
+        "CLAUDE",
+        "ANTHROPIC",
+        "AI_AGENT",
+        "CODEX_",
+        "GROK_",
+        "MADE_BROWSER",
+    ];
     for (name, _) in std::env::vars() {
         if foreign.iter().any(|prefix| name.starts_with(prefix)) {
             std::env::remove_var(name);
@@ -77,7 +86,9 @@ fn goes_on(case: &str) -> tempfile::TempDir {
     let began = fs::read_to_string(root.join("began")).unwrap();
     println!("{began}");
     if case.ends_with(" chat") {
-        assert_eq!(began.lines().count(), 1, "the command was not interrupted");
+        // The others are told to go on, and may do it again.
+        let left = case.starts_with("claude") || case.starts_with("codex");
+        assert!(!left || began.lines().count() == 1, "it was interrupted");
         poll("the message that waited was answered", || {
             root.join("queued").exists()
         });
@@ -99,8 +110,10 @@ fn put_on_path(program: &str) {
     let bin = PathBuf::from(std::env::var_os(FOLDER).unwrap()).join(".bin");
     fs::create_dir_all(&bin).unwrap();
     let script = format!(
-        "#!/bin/sh\nunset XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR\n\
-         export HOME='{home}' TMPDIR=/tmp DISABLE_AUTOUPDATER=1\nexec '{}' \"$@\"\n",
+        // Made would install its plugin of this build for the user.
+        "#!/bin/sh\n[ \"$1\" = plugin ] && exit 1\nunset XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR\n\
+         export HOME='{home}' TMPDIR=/tmp DISABLE_AUTOUPDATER=1 \
+         GROK_DISABLE_AUTOUPDATER=1 AGY_CLI_DISABLE_AUTO_UPDATE=true\nexec '{}' \"$@\"\n",
         real.display()
     );
     fs::write(bin.join(program), script).unwrap();
@@ -198,7 +211,9 @@ fn made_quits_from_a_private_home() {
     let (agent, mode) = case.split_once(' ').unwrap();
     let (entry, program) = match agent {
         "claude" => (CLAUDE_CODE, "claude"),
-        _ => (CODEX, "codex"),
+        "codex" => (CODEX, "codex"),
+        "grok" => (GROK, "grok"),
+        _ => (ANTIGRAVITY, "agy"),
     };
     put_on_path(program);
     if agent == "claude" {
@@ -206,7 +221,14 @@ fn made_quits_from_a_private_home() {
     }
     // Made reads there what the agents store.
     std::os::unix::fs::symlink(real.join(".claude"), home.join(".claude")).unwrap();
+    std::os::unix::fs::symlink(real.join(".gemini"), home.join(".gemini")).unwrap();
+    // The plugin that the user has tells there which conversation is open.
+    let data = host_platform().app_paths().unwrap().data_dir;
+    let told = real.join(data.strip_prefix(&home).unwrap());
+    fs::create_dir_all(&data).unwrap();
+    std::os::unix::fs::symlink(told.join("antigravity"), data.join("antigravity")).unwrap();
     std::env::set_var("CODEX_HOME", real.join(".codex"));
+    std::env::set_var("GROK_HOME", real.join(".grok"));
 
     let launch = WorkspaceLaunch::waiting_for_picker();
     let model = AppModel::from_launch(launch, AppOptions::new());
@@ -278,10 +300,11 @@ fn chat(made: &mut Made, agent: &str, mode: &str, task: &str, folder: &Path) {
             ),
         ],
         // Another agent allows what this one asks after Made.
-        _ => vec![(
+        "codex" => vec![(
             OptionKind::Permission,
             "on-request/workspace-write/auto_review",
         )],
+        _ => vec![(OptionKind::Permission, "auto")],
     } {
         let value = value.into();
         made.act(ChatIntent::SetOption { option, value });
@@ -350,6 +373,30 @@ fn a_chat_with_claude_code() {
 #[ignore = "uses the installed Codex, its shared server and its sign-in"]
 fn a_chat_with_codex() {
     let _folder = goes_on("codex chat");
+}
+
+#[test]
+#[ignore = "uses the installed Grok Build and its sign-in"]
+fn a_chat_with_grok() {
+    let _folder = goes_on("grok chat");
+}
+
+#[test]
+#[ignore = "uses the installed Grok Build and its sign-in"]
+fn a_terminal_with_grok() {
+    let _folder = goes_on("grok terminal");
+}
+
+#[test]
+#[ignore = "uses the installed Antigravity and its sign-in"]
+fn a_chat_with_antigravity() {
+    let _folder = goes_on("antigravity chat");
+}
+
+#[test]
+#[ignore = "uses the installed Antigravity and its sign-in"]
+fn a_terminal_with_antigravity() {
+    let _folder = goes_on("antigravity terminal");
 }
 
 #[test]

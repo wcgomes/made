@@ -220,6 +220,7 @@ const TRANSCRIPT_READER: &str = "made-chat/claude/transcript.rs";
 /// Reads the configuration files that Grok itself names, only to tell whether
 /// the account's plan pays for the model. It touches nothing of Claude Code.
 const GROK_CONFIG_READER: &str = "made-chat/acp/grok/usage.rs";
+const GROK_MODE_READER: &str = "made-chat/acp/grok/mode.rs";
 
 #[test]
 fn made_claude_code_sources_open_no_listener_connection_or_claude_path() {
@@ -265,13 +266,19 @@ fn made_claude_code_sources_open_no_listener_connection_or_claude_path() {
         !name.starts_with("made-chat/opencode") && !name.starts_with("made-chat/codex")
     });
     // One file reads the transcript that Claude Code wrote, for the history
-    // of a conversation that the user opened. Beside it, only the usage of
-    // Grok reads files: the configuration that Grok reports.
+    // of a conversation that the user opened. Beside it, only two files of
+    // Grok read files: the usage reads the configuration that Grok reports,
+    // and the mode reads what Grok stored about its permission mode.
     let reader = chat
         .iter()
         .position(|(name, _)| name == TRANSCRIPT_READER)
         .expect("the transcript reader");
     let (_, reader) = chat.remove(reader);
+    let (_, mode) = chat
+        .iter()
+        .find(|(name, _)| name == GROK_MODE_READER)
+        .expect("the reader of Grok's permission mode");
+    let mode = mode.split("#[cfg(test)]").next().unwrap();
     for writes in [
         "fs::write",
         "File::create",
@@ -282,8 +289,8 @@ fn made_claude_code_sources_open_no_listener_connection_or_claude_path() {
         "set_permissions",
     ] {
         assert!(
-            !reader.contains(writes),
-            "the reader changes files: {writes}"
+            !reader.contains(writes) && !mode.contains(writes),
+            "a reader changes files: {writes}"
         );
     }
     assert!(chat
@@ -297,7 +304,7 @@ fn made_claude_code_sources_open_no_listener_connection_or_claude_path() {
     assert_eq!(grok.matches("File::").count(), 1);
     assert!(grok.contains("File::open(path)") && !grok.contains("fs::write"));
     for (name, source) in &chat {
-        if name == GROK_CONFIG_READER {
+        if name == GROK_CONFIG_READER || name == GROK_MODE_READER {
             continue;
         }
         for reads in ["std::fs", "fs::", "File::", "read_dir"] {

@@ -4,11 +4,10 @@
 //! - A conversation in a service of the agent needs nothing.
 //! - A chat whose agent finishes on its own is only left. That agent has nobody
 //!   to ask any more, so one that already waits for the user is not left.
-//! - Any other conversation goes to the background of its agent, which waits
-//!   there for the user. That interrupts a running command, so the agent is told
+//! - Any other conversation goes to the background of its agent. Claude Code
+//!   waits there for the user; Grok Build and Antigravity refuse what they would
+//!   have to ask about. That interrupts a running command, so the agent is told
 //!   to look at what is done.
-//!
-//! The rest ends with Made.
 
 use std::path::Path;
 use std::time::Duration;
@@ -18,7 +17,7 @@ use made_remote::sessions::SessionProgram;
 use made_terminal::PtyProcess;
 
 use super::{Link, Step};
-use crate::integrations::{ChatDecl, GoOn, RecordedPermission};
+use crate::integrations::{Began, ChatDecl, GoOn, RecordedPermission};
 use crate::session_map::SessionActivity;
 use crate::tab_mode::{TabMode, CLOSE_LIMIT};
 use crate::terminal_view::TerminalPane;
@@ -28,9 +27,9 @@ use crate::workbench::Workbench;
 /// What the agent is told of.
 const CAUSE: &str = "Closing Made";
 
-/// How long an interface has to end by itself. Claude Code takes about a second
-/// in the middle of a command.
-const HANGS_UP: Duration = Duration::from_secs(2);
+/// How long an interface has to end by itself. In the middle of a command
+/// Claude Code takes about a second, and Antigravity up to two.
+const HANGS_UP: Duration = Duration::from_millis(2500);
 
 /// Ends the program in a terminal, and says which permission mode it was in.
 /// It writes one down at its end only where that changed since the last one.
@@ -117,11 +116,12 @@ impl Workbench {
             };
             Box::new(move |connection| {
                 connection.close(CLOSE_LIMIT);
-                background(GoOn {
+                (background.go_on)(GoOn {
                     folder,
                     conversation: id,
                     options,
                     message,
+                    began: None,
                 });
             })
         };
@@ -177,15 +177,23 @@ impl Workbench {
         let Some(child) = child else {
             return;
         };
-        let recorded = decl.recorded.map(|it| (it, conversation.clone()));
+        // What the user started in a shell may have got arguments of its own.
+        let launched = self.modes.launched_on;
+        let launched = launched.filter(|_| self.chat_entry().is_some());
+        let began = launched.map(|at| Began {
+            at,
+            options: self.modes.carried().cloned().collect(),
+        });
+        let recorded = background.recorded.map(|it| (it, conversation.clone()));
         let key = Some((program, conversation.clone()));
         let end = move || {
             let mode = end_interface(child, &folder, recorded);
-            background(GoOn {
+            (background.go_on)(GoOn {
                 folder,
                 conversation,
                 options: Vec::from_iter(mode.map(|mode| (OptionKind::Permission, mode))),
                 message,
+                began,
             });
         };
         self.modes.shared.end(key, self.wake.clone(), end);

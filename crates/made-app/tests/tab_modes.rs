@@ -23,9 +23,9 @@ use eframe::egui;
 use made_app::app::{AppModel, AppOptions, WorkspaceId};
 use made_app::chat_view::ChatIntent;
 use made_app::integrations::{
-    ChatDecl, ChatProcess, Descriptor, EnvContribution, EnvPolicy, FollowKind, FollowPolicy, GoOn,
-    Integration, IntegrationList, LaunchCtx, Mark, OnUnusable, PermissionScope, Presentation,
-    PresentationCtx, Rank, RecordedPermission, TabInit, TabState, WhileOutranked,
+    Background, ChatDecl, ChatProcess, Descriptor, EnvContribution, EnvPolicy, FollowKind,
+    FollowPolicy, GoOn, Integration, IntegrationList, LaunchCtx, Mark, OnUnusable, PermissionScope,
+    Presentation, PresentationCtx, Rank, RecordedPermission, TabInit, TabState, WhileOutranked,
 };
 use made_app::preferences::{PreferenceStore, CONVERSATIONS_FILE, PREFERENCES_FILE};
 use made_app::session_map::SessionActivity;
@@ -276,7 +276,10 @@ impl Integration for Scripted {
                 &[]
             },
             permission: self.permission,
-            background: self.background,
+            background: self.background.map(|go_on| Background {
+                go_on,
+                recorded: self.recorded,
+            }),
             recorded: self.recorded,
         })
     }
@@ -2301,6 +2304,8 @@ fn quitting_takes_a_working_interface_to_the_background_in_its_permission_mode()
     };
     assert_eq!(work.conversation, "conversation-1");
     assert_eq!(work.options, [(OptionKind::Permission, "edits".into())]);
+    let began = work.began.as_ref().unwrap();
+    assert!(began.at <= std::time::SystemTime::now());
     assert!(work.message.starts_with("Continue where you left off."));
 }
 

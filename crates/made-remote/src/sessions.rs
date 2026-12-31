@@ -364,6 +364,23 @@ pub fn opencode_root_session(
     opencode::root_of(&context, id)
 }
 
+/// How many answers of the Antigravity conversation `id` its store tells the
+/// mode of, for the user of `environment`, and whether the last one began in
+/// the mode that runs safe commands without asking. `None` where that cannot be
+/// read. Blocks up to `limit`.
+pub fn antigravity_answers(
+    environment: &Environment,
+    id: &str,
+    limit: Duration,
+) -> Option<(u64, bool)> {
+    let context = ReadContext {
+        environment: environment.clone(),
+        home: home_directory(environment).filter(|_| valid_session_id(id))?,
+        deadline: Instant::now() + limit,
+    };
+    antigravity::answers(&context, id).ok()
+}
+
 /// When the latest turn of the Codex thread `id` began, for the user of
 /// `environment`. `None` when the store does not hold it, when it was not begun
 /// in a terminal of Made, and when another thread began a turn within `apart`

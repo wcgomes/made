@@ -94,6 +94,8 @@ pub(crate) struct Modes {
     switch_arguments: usize,
     /// When the program in the terminal started.
     launched_at: Option<Instant>,
+    /// The same on the clock of the files, which also counts sleep.
+    launched_on: Option<SystemTime>,
     /// It started after a switch and may still fail to open the conversation.
     opening: bool,
     /// How the tab was called before a switch, until the new side tells.
@@ -451,6 +453,7 @@ impl Modes {
             carried: Vec::new(),
             switch_arguments: 0,
             launched_at: None,
+            launched_on: None,
             opening: false,
             kept_name: None,
             intents: Vec::new(),
@@ -519,6 +522,7 @@ impl Modes {
     /// The program in the terminal has started, and nothing was sent to it.
     pub(crate) fn note_launch(&mut self) {
         self.launched_at = Some(Instant::now());
+        self.launched_on = Some(SystemTime::now());
     }
 
     pub(super) fn note_switch_arguments(&mut self, count: usize) {

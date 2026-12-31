@@ -3291,7 +3291,9 @@ impl PtySession for PortablePtySession {
         if self.has_exited() {
             return true;
         }
-        let Some(group) = self.foreground_process_group() else {
+        // A terminal that controls no session names no group.
+        let group = self.foreground_process_group().or(self.process_group);
+        let Some(group) = group else {
             return false;
         };
         PortablePtySession::signal_process_groups(&[group], libc::SIGHUP);

@@ -11,9 +11,9 @@ use made_chat::OptionKind;
 use made_remote::sessions::SessionProgram;
 
 use super::{
-    AppInit, AppState, ChatDecl, ChatProcess, Descriptor, DiagnosticsDecl, EnvPolicy, FollowKind,
-    FollowPolicy, Integration, IntegrationList, Mark, OnUnusable, PermissionScope, Rank,
-    RecordedPermission, RowDecl, RowReport, SessionFolders, Slots, TabInit, TabState,
+    AppInit, AppState, Background, ChatDecl, ChatProcess, Descriptor, DiagnosticsDecl, EnvPolicy,
+    FollowKind, FollowPolicy, Integration, IntegrationList, Mark, OnUnusable, PermissionScope,
+    Rank, RecordedPermission, RowDecl, RowReport, SessionFolders, Slots, TabInit, TabState,
     WhileOutranked, CLAUDE_CODE,
 };
 use crate::diagnostics::DiagnosticsPill;
@@ -41,6 +41,13 @@ static DESCRIPTOR: Descriptor = Descriptor {
     rank: Rank(200),
 };
 
+const RECORDED: RecordedPermission = RecordedPermission {
+    length: made_chat::claude::stored_length,
+    nothing: made_chat::claude::is_not_stored,
+    since: made_chat::claude::permission_since,
+    strictest: "default",
+};
+
 impl Integration for ClaudeCode {
     fn descriptor(&self) -> &'static Descriptor {
         &DESCRIPTOR
@@ -65,13 +72,11 @@ impl Integration for ClaudeCode {
                 (OptionKind::Permission, "--permission-mode"),
             ],
             permission: PermissionScope::Process,
-            background: Some(background::go_on),
-            recorded: Some(RecordedPermission {
-                length: made_chat::claude::stored_length,
-                nothing: made_chat::claude::is_not_stored,
-                since: made_chat::claude::permission_since,
-                strictest: "default",
+            background: Some(Background {
+                go_on: background::go_on,
+                recorded: Some(RECORDED),
             }),
+            recorded: Some(RECORDED),
         })
     }
 
