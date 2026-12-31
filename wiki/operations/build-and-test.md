@@ -132,6 +132,8 @@ A local release build has no `remote/` stage, so SSH browsing and launches fail 
 
 The chat over SSH has a test against a real server with OpenCode, [`remote_chat_real.rs`](../../crates/made-app/tests/remote_chat_real.rs); its head says how to run it. A Linux container with `sshd` serves as that server: OpenCode has models that need no sign-in, so no credential goes into it. Build the companion inside with `stage-companion.sh` ([scripts](../../.github/scripts/stage-companion.sh)), which skips the glibc 2.31 rule of releases. Terminals that go on after their tab have one too, [`remote_terminal_real.rs`](../../crates/made-app/tests/remote_terminal_real.rs), which needs no agent on the server. In a debug build each connection there took about 12 s (seen 2026-12-31).
 
+What the installed Claude Code and Codex do after Made quit has a test with the real programs, [`quit_real.rs`](../../crates/made-app/tests/quit_real.rs), which uses the signed-in accounts. A program that gets the user's home in such a test must not keep the test's `XDG_*` variables: Claude Code then installs its update in the test's folder and points the user's own `claude` there (seen 2026-12-31).
+
 ## Offscreen visual checks
 
 On macOS an agent session usually lacks screen-capture permission. Render a frame offscreen instead: run the egui frame, apply the output `textures_delta` to a CPU texture store, call `ctx.tessellate`, and rasterize the meshes on the CPU to a PNG. Without a native backdrop the fallback glass renders opaque, so such captures prove layout and tokens, not vibrancy; native-backdrop visuals still need a real window.

@@ -58,6 +58,7 @@ impl Integration for OpenCode {
             process: ChatProcess::Shared,
             options: &[],
             permission: PermissionScope::Conversation,
+            background: None,
             recorded: None,
         })
     }

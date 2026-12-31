@@ -3511,6 +3511,7 @@ impl AppModel {
             // Quitting is the only place a running branch write is stopped.
             workbench.abandon_branch_writes();
             workbench.abandon_discard_writes();
+            workbench.leave_work();
             workbench.shutdown();
         }
         if let Some(screen) = &mut self.screen {

@@ -329,6 +329,14 @@ fn run_agents(reader: &mut Option<ChildPipe>, stop: &dyn Fn() -> bool) -> Option
     parse_agents(&bytes)
 }
 
+/// Whether a process of `program` has the session `id` open, or the program
+/// does not say.
+pub(super) fn has_open(program: &Path, id: &str) -> bool {
+    let args = ["agents", "--json"];
+    run_with_timeout(program, &args, RUN_TIMEOUT, &mut None, &|| false)
+        .is_none_or(|listed| String::from_utf8_lossy(&listed).contains(id))
+}
+
 /// Standard output of a successful run of `program`, or `None` when it fails
 /// to start, exits unsuccessfully, outlives `timeout` or `stop` answers yes.
 /// The run leads its own process group: on timeout or stop the group is killed
@@ -695,6 +703,25 @@ mod tests {
         let mut reader = None;
         let output = run_with_timeout(&program, &[], RUN_TIMEOUT, &mut reader, &|| false);
         assert_eq!(output.as_deref(), Some(&b"[]"[..]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_session_is_open_when_it_is_listed_or_nothing_is_said() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let program = temp.path().join("claude");
+        for (tail, id, open) in [
+            ("printf '[{\"sessionId\":\"s1\"}]'", "s1", true),
+            ("printf '[{\"sessionId\":\"s1\"}]'", "s2", false),
+            ("printf '[]'", "s1", false),
+            ("exit 1", "s1", true),
+        ] {
+            std::fs::write(&program, format!("#!/bin/sh\n{tail}\n")).unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(has_open(&program, id), open, "{tail}, {id}");
+        }
+        assert!(has_open(&temp.path().join("none"), "s1"));
     }
 
     #[test]

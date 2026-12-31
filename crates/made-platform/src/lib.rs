@@ -277,6 +277,10 @@ pub fn hide_console_window(command: &mut std::process::Command) -> &mut std::pro
 /// watch it adds or drops, losing events in the gap (macOS FSEvents).
 pub const WATCH_BACKEND_RESTARTS_STREAM: bool = cfg!(target_os = "macos");
 
+/// Whether an agent can go on after this process on its own: by
+/// [`AgentChild::let_go`], or in a server behind a socket in the file system.
+pub const AGENTS_OUTLIVE_OWNER: bool = cfg!(unix);
+
 /// Most bytes to give a program in one argument. Linux takes 128 KiB in one,
 /// and Windows 32 767 characters in the whole command line.
 pub const LONGEST_ARGUMENT: usize = if cfg!(windows) { 16 } else { 96 } * 1024;
@@ -683,6 +687,14 @@ pub trait PtySession: Send + Sync {
     /// Whether the child is a shell whose terminal another program has now: a
     /// command that it runs in the foreground. False where that is not known.
     fn runs_command(&self) -> bool {
+        false
+    }
+
+    /// Ask the program that has the terminal to end, as closing a terminal
+    /// does, and wait at most `limit` for that. Whether it has ended; the shell
+    /// it runs in is left alone. False where that is not possible.
+    fn hang_up(&self, limit: std::time::Duration) -> bool {
+        let _ = limit;
         false
     }
 
@@ -3272,6 +3284,32 @@ impl PtySession for PortablePtySession {
             && self
                 .foreground_process_group()
                 .is_some_and(|group| Some(group) != self.process_group)
+    }
+
+    #[cfg(unix)]
+    fn hang_up(&self, limit: Duration) -> bool {
+        if self.has_exited() {
+            return true;
+        }
+        let Some(group) = self.foreground_process_group() else {
+            return false;
+        };
+        PortablePtySession::signal_process_groups(&[group], libc::SIGHUP);
+        let deadline = Instant::now() + limit;
+        loop {
+            // The group of the child itself is gone once it was reaped.
+            let _ = self.try_wait();
+            // SAFETY: signal 0 only asks whether the group has a process.
+            let asked = unsafe { libc::kill(-group, 0) };
+            let gone = asked != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+            if gone || self.has_exited() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn kill(&self) -> Result<(), PlatformError> {

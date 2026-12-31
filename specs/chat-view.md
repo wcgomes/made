@@ -447,7 +447,7 @@ An idle chat MUST run no frames, under the terms of RE-01, and MUST NOT poll. A 
 
 On the reference machine, with a conversation of 2,000 messages: drawing an arriving answer SHOULD use no more CPU than 1.2 times what Made's terminal uses for the same text at the same frame limit; 95% of the frames while scrolling, and while an answer arrives, SHOULD take less than 8 ms of work and none more than 16 ms; and the conversation SHOULD add less than 40 MB of memory without images. Memory for images and for tool output MUST be bounded.
 
-In chat mode Made MUST start no more than one lasting process of its own choice per tab for the agent, besides those that the agent starts and short commands of the agent about its MCP servers (CV-18). That process and those it started MUST have ended 5 seconds after the tab closes, also when they do not react, unless the agent works on in the background (CV-15); then this counts from the end of that work.
+In chat mode Made MUST start no more than one lasting process of its own choice per tab for the agent, besides those that the agent starts, Codex's shared server (CV-15) and short commands of the agent about its MCP servers (CV-18). That process and those it started MUST have ended 5 seconds after the tab closes, also when they do not react, unless the agent works on in the background (CV-15); then this counts from the end of that work.
 
 #### Scenario: Idle chat
 - Given a chat with 2,000 messages, visible and idle for one second
@@ -489,7 +489,38 @@ Conversation content, message text not yet sent, and credentials of an agent's c
 
 In chat mode the tab's name, mark and status, the explorer's root and following, the Git view, the browser and its panel, page feedback, the session list, groups, closing and restart MUST work for the conversation as they do in terminal mode, from what the connection reports. `Add to message` of AB-14 MUST put the image and text into the chat's message field without sending. Links opened by an agent process that Made started MUST reach the question of `URL Open Confirmation Card`; those of a shared service, which outlives the tab and serves other windows, open as that service opens them. The agent MUST be able to use the conversation's browser as AB-10 and AB-11 define, and MUST be told of it also where that is done today by a plugin inside the agent's own interface. Closing an agent tab is defined below. Every control of the chat MUST follow `Keyboard Focus and Accessibility`, and the chat MUST remain usable at 720×480 and with the browser beside it.
 
-Closing a tab whose agent works, in either mode, or whose chat has background work, MUST NOT ask: the tab MUST leave the strip at once and the agent MUST go on in the background. An agent at rest ends with its tab, also after an error. Work that a switch is taking to the other mode, and messages that wait for the agent there, count as work. Until then the session list of its host MUST show it among the active sessions, also while the agent has not named the conversation, and opening it there MUST bring the same tab back; otherwise it MUST end soon after the work has finished. The same holds for a terminal without an agent whose shell runs a command in the foreground: it MUST go on and be listed with a terminal's mark and the name of its tab. When its command has finished it MUST stay for 24 hours, so that what it shows can be read; a terminal whose shell runs nothing ends with its tab. An agent that the user started in such a terminal counts as in its own tab as soon as it tells what it does: it goes on while it works, and at rest it ends with the terminal. Where the system does not tell whether a shell runs a command, as on Windows, a terminal ends with its tab. Quitting Made ends what works on this computer, except in a service of the agent, which outlives Made; on a server it goes on (SSH-20). Unsaved edits of the tab's file view are asked about first, as everywhere.
+Closing a tab whose agent works, in either mode, or whose chat has background work, MUST NOT ask: the tab MUST leave the strip at once and the agent MUST go on in the background. An agent at rest ends with its tab, also after an error. Work that a switch is taking to the other mode, and messages that wait for the agent there, count as work. Until then the session list of its host MUST show it among the active sessions, also while the agent has not named the conversation, and opening it there MUST bring the same tab back; otherwise it MUST end soon after the work has finished. The same holds for a terminal without an agent whose shell runs a command in the foreground: it MUST go on and be listed with a terminal's mark and the name of its tab. When its command has finished it MUST stay for 24 hours, so that what it shows can be read; a terminal whose shell runs nothing ends with its tab. An agent that the user started in such a terminal counts as in its own tab as soon as it tells what it does: it goes on while it works, and at rest it ends with the terminal. Where the system does not tell whether a shell runs a command, as on Windows, a terminal ends with its tab. What happens when Made quits is defined below. Unsaved edits of the tab's file view are asked about first, as everywhere.
+
+When Made quits, also to update, its terminals on this computer end, and an agent that works there, or whose chat has background work, MUST go on without Made as follows, without a question and without holding the window for more than 5 seconds:
+
+| | In the chat | In the terminal |
+|---|---|---|
+| OpenCode | in its service | in its service |
+| Codex, except on Windows | in its shared server | in its shared server, where its interface uses that |
+| Claude Code | Made only leaves it, and it finishes on its own; on Windows as in the terminal | in Claude Code's own background service |
+| Grok Build, Antigravity | ends | ends |
+
+Made MUST have Codex start its shared server for a chat where none runs, and MUST use a process of its own where that fails; it never stops the server. What Made only leaves MUST NOT be interrupted: a running command goes on, and messages that waited for the end of the answer reach the agent first. It has nobody to ask, so a permission that it needs later is refused. A chat of Claude Code that already waits for the user therefore goes to the background service, where the question waits. Going there interrupts a running command, so the agent MUST be told that closing Made interrupted it and to check what is done before it repeats a command; it MUST keep the conversation's identifier, the model and effort of its last answer, and the permission mode, which MUST NOT become less strict than the one in use. Waiting messages of plain text go there with it; one with an image, a mention or a command may be lost. The same holds for an agent at work that the user started in a terminal, where Made knows its conversation. For a chat in a folder that the user has not trusted (CV-11) Made MUST send nothing and MUST NOT start the background service: only an answer that finishes on its own goes on there. Work that a switch has brought to the other mode goes on as well; while the switch still ends the first mode or connects the chat, it or a message written meanwhile may be lost. An agent at rest ends with Made. What goes on MUST be found among the active sessions as its agent lists it, and Made MUST NOT open a second process on it, also where the agent does not say whether another one has it. On a server the session goes on as it is (SSH-20). When Made crashes, what runs on this computer may end.
+
+#### Scenario: Made quits during an answer in the chat
+- Given a chat with Claude Code or Codex whose agent runs a command and has more to do after it, and a message that waits
+- When the user quits Made
+- Then the command is not started again, the agent does the rest and answers the message, and the conversation has it all when it is opened later
+
+#### Scenario: Made quits while the agent waits for the user
+- Given a chat with Claude Code that asks for a permission
+- When the user quits Made and starts it again
+- Then the conversation is among the active sessions with `Needs attention`, and opening it shows the question
+
+#### Scenario: Made quits with a message for a folder that is not trusted
+- Given a chat with Claude Code whose agent moved to a folder that is not trusted, still works, and has a message that waits
+- When the user quits Made
+- Then the answer goes on and the message is not sent
+
+#### Scenario: Made quits during an answer in the terminal
+- Given Claude Code at work in a terminal in the permission mode `auto`
+- When the user quits Made
+- Then the same conversation goes on in Claude Code's background service in the mode `auto`, and it was told to check what is done
 
 #### Scenario: Explorer follows
 - Given a chat whose agent changes to another worktree in a way Made follows in terminal mode

@@ -43,6 +43,72 @@ pub fn joined(conversation: Option<&str>) -> (Chat, UnixListener) {
     (chat, listener)
 }
 
+/// Codex as a script: `starts` is what its server's start does, and all else
+/// is the scripted program.
+fn program(home: &Path, starts: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let program = home.join("codex-program");
+    let agent = env!("CARGO_BIN_EXE_made-chat-scripted-agent");
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1 $2 $3\" = \"app-server daemon start\" ]; then\n{starts}\nfi\n\
+         exec '{agent}' \"$@\"\n"
+    );
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    program
+}
+
+#[test]
+fn a_lasting_conversation_has_codex_start_its_server() {
+    let home = tempfile::tempdir().unwrap();
+    let mut open = open_in(home.path(), 1);
+    // It gets Codex's folder and nothing of the conversation.
+    let told = home.path().join("told");
+    open.program = program(
+        home.path(),
+        &format!(
+            "echo \"$CODEX_HOME $MADE_TEST_PORT.\" > '{0}.new'; mv '{0}.new' '{0}'\n\
+             while [ ! -e \"$CODEX_HOME/app-server-control/app-server-control.sock\" ]; \
+             do sleep 0.01; done; exit 0",
+            told.display()
+        ),
+    );
+    let (sender, events) = channel();
+    let connection = codex::open_lasting(open, sender, Arc::new(|_| {})).unwrap();
+    let deadline = std::time::Instant::now() + LIMIT;
+    while !told.exists() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let listener = listen(home.path());
+    let peer = accept(&listener);
+    let codex = home.path().join("codex");
+    assert_eq!(
+        std::fs::read_to_string(told).unwrap(),
+        format!("{} .\n", codex.display())
+    );
+    let mut chat = Chat::with(home, connection, events, peer);
+    chat.greet();
+    chat.expect("thread/start");
+    assert!(chat.connection.as_ref().unwrap().outlives_tab());
+}
+
+#[test]
+fn a_lasting_conversation_runs_in_its_own_process_where_no_server_starts() {
+    let home = tempfile::tempdir().unwrap();
+    let agent = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let mut open = open_in(home.path(), agent.local_addr().unwrap().port());
+    open.program = program(home.path(), "exit 1");
+    let (sender, _events) = channel();
+    let connection = codex::open_lasting(open, sender, Arc::new(|_| {})).unwrap();
+    let (program, _) = agent.accept().unwrap();
+    let mut start = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(program), &mut start).unwrap();
+    let start: Value = serde_json::from_str(&start).unwrap();
+    assert_eq!(start["arguments"], json!(["-c", "made=1", "app-server"]));
+    assert!(!connection.outlives_tab());
+}
+
 fn others(chat: &mut Chat) {
     for (method, params) in [
         ("turn/started", json!({ "turn": { "id": "other" } })),

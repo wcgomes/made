@@ -59,6 +59,7 @@ impl Integration for Antigravity {
                 (OptionKind::Effort, "--effort"),
             ],
             permission: PermissionScope::Process,
+            background: None,
             recorded: None,
         })
     }

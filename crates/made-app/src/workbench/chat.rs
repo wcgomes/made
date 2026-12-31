@@ -15,6 +15,8 @@
 //! ([`Modes::behind`]); or the other side is told to go on
 //! ([`Modes::unfinished`]).
 
+mod quit;
+
 use std::ffi::{OsStr, OsString};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -47,7 +49,7 @@ use crate::integrations::{
 use crate::rendered_images::ImageService;
 use crate::sanitize::sanitize_display;
 use crate::session_map::SessionActivity;
-use crate::tab_mode::{Claim, Ended, Key, NewBranch, TabMode, TabModes};
+use crate::tab_mode::{Claim, Ended, Key, NewBranch, TabMode, TabModes, CLOSE_LIMIT};
 use crate::terminal_view::TerminalPane;
 use crate::tui::{ResumeSession, TerminalTarget};
 use crate::wake::AppWake;
@@ -1085,11 +1087,17 @@ impl Workbench {
     fn close_connection(&mut self) -> Option<Ended> {
         let (_, program, _) = self.chat_entry()?;
         let chat = self.modes.chat.as_mut()?;
-        let Link::Open { connection, .. } = std::mem::take(&mut chat.link) else {
+        let Link::Open { connection, events } = std::mem::take(&mut chat.link) else {
             return None;
         };
         let key = chat.id().map(|id| (program, id));
-        Some(self.modes.shared.close(key, self.wake.clone(), connection))
+        let end = move || {
+            connection.close(CLOSE_LIMIT);
+            // Without its reader the connection would end by itself before it
+            // passed on what the agent was just told.
+            drop(events);
+        };
+        Some(self.modes.shared.end(key, self.wake.clone(), end))
     }
 
     fn publish_conversations(&self) {
@@ -1477,7 +1485,6 @@ impl Workbench {
     /// What the other side has to be told to go on with, when the end of this
     /// one interrupts the agent.
     fn work_to_go_on_with(&mut self) -> Option<String> {
-        let tasks = self.running_tasks();
         let interrupted = match self.modes.mode {
             TabMode::Chat => {
                 !self.outlives_chat()
@@ -1488,19 +1495,28 @@ impl Workbench {
             }
             TabMode::Terminal => self.agent_works(),
         };
+        self.told_to_go_on(interrupted, "Changing the interface")
+    }
+
+    /// What an agent is told that has to go on after `cause` ended its process,
+    /// in the middle of an answer when it was `interrupted`.
+    fn told_to_go_on(&mut self, interrupted: bool, cause: &str) -> Option<String> {
+        let tasks = self.running_tasks();
         if !interrupted && tasks.is_empty() {
             return None;
         }
         let mut text = String::new();
         if interrupted {
-            text += "Continue where you left off. Changing the interface interrupted you, not \
-                     the user. Check what is already done before you repeat a command.";
+            text += &format!(
+                "Continue where you left off. {cause} interrupted you, not the user. Check what \
+                 is already done before you repeat a command."
+            );
         }
         if !tasks.is_empty() {
             let ended = if interrupted {
-                " This ended too"
+                " This ended too".to_owned()
             } else {
-                "Changing the interface ended this"
+                format!("{cause} ended this")
             };
             text += &format!(
                 "{ended}; start it again if it is still needed: {}.",

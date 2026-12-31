@@ -61,6 +61,7 @@ impl Integration for Grok {
                 (OptionKind::Permission, "--permission-mode"),
             ],
             permission: PermissionScope::Process,
+            background: None,
             recorded: None,
         })
     }

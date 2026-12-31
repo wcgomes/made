@@ -2252,6 +2252,39 @@ fn closing_stops_an_answer_and_ends_what_runs_in_the_background() {
 
 #[cfg(unix)]
 #[test]
+fn a_program_that_is_left_at_work_goes_on_with_what_it_was_given() {
+    let mut chat = Chat::new();
+    assert!(chat.connection.as_ref().unwrap().can_leave());
+    chat.ask("Work");
+    chat.begin();
+    chat.order("child");
+    let child = chat.hear().as_u64().unwrap() as u32;
+    let id = chat.conversation.enqueue(text_prompt("And then this"));
+    let action = chat.conversation.prompt_now(id).unwrap();
+    chat.act(action);
+    let connection = chat.connection.take().unwrap();
+    let began = Instant::now();
+    connection.leave_at_work(LIMIT);
+    assert!(began.elapsed() < LIMIT / 4);
+    let next = chat.hear();
+    assert_eq!(next["message"]["content"][0]["text"], "And then this");
+    assert_eq!(chat.hear(), "end of input", "nothing interrupts it");
+    assert!(is_running(child));
+    // It is still read, and ends when it is done.
+    chat.order("child");
+    let other = chat.hear().as_u64().unwrap() as u32;
+    chat.order("exit 0");
+    for child in [child, other] {
+        assert!(is_running(child));
+        std::process::Command::new("kill")
+            .arg(child.to_string())
+            .status()
+            .unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn a_program_that_ignores_everything_is_ended_by_force() {
     let home = tempfile::tempdir().unwrap();
     let script = home.path().join("deaf");

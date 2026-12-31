@@ -667,6 +667,12 @@ impl PtyProcess {
         self.session.runs_command()
     }
 
+    /// See [`made_platform::PtySession::hang_up`].
+    pub fn hang_up(&self, limit: Duration) -> bool {
+        self.monitor.expect_exit();
+        self.session.hang_up(limit)
+    }
+
     /// Kill the child immediately.
     ///
     /// Also closes the input queue, so later writes return

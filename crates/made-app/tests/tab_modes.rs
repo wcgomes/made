@@ -23,7 +23,7 @@ use eframe::egui;
 use made_app::app::{AppModel, AppOptions, WorkspaceId};
 use made_app::chat_view::ChatIntent;
 use made_app::integrations::{
-    ChatDecl, ChatProcess, Descriptor, EnvContribution, EnvPolicy, FollowKind, FollowPolicy,
+    ChatDecl, ChatProcess, Descriptor, EnvContribution, EnvPolicy, FollowKind, FollowPolicy, GoOn,
     Integration, IntegrationList, LaunchCtx, Mark, OnUnusable, PermissionScope, Presentation,
     PresentationCtx, Rank, RecordedPermission, TabInit, TabState, WhileOutranked,
 };
@@ -71,7 +71,17 @@ static DOT: Mutex<Option<SessionActivity>> = Mutex::new(None);
 /// The dot stands for an error, not a question.
 static BY_ERROR: AtomicBool = AtomicBool::new(false);
 
-struct Counted(Option<Box<dyn Connection>>);
+/// What went to the background of the agent.
+static GONE_ON: Mutex<Vec<GoOn>> = Mutex::new(Vec::new());
+/// The agent finishes its work without the connection.
+static FINISHES_ALONE: AtomicBool = AtomicBool::new(false);
+/// How many connections were left at work.
+static LEFT: AtomicUsize = AtomicUsize::new(0);
+
+/// Connections that ended while nobody read them.
+static UNREAD: AtomicUsize = AtomicUsize::new(0);
+
+struct Counted(Option<Box<dyn Connection>>, Sender<Event>);
 
 impl Connection for Counted {
     fn send(&self, action: Action) -> Result<(), ChatError> {
@@ -82,9 +92,21 @@ impl Connection for Counted {
         JOINS.load(Ordering::SeqCst)
     }
 
+    fn can_leave(&self) -> bool {
+        FINISHES_ALONE.load(Ordering::SeqCst)
+    }
+
+    fn leave_at_work(self: Box<Self>, limit: Duration) {
+        LEFT.fetch_add(1, Ordering::SeqCst);
+        self.close(limit);
+    }
+
     fn close(mut self: Box<Self>, limit: Duration) {
         let takes = Duration::from_millis(CLOSE_TAKES.load(Ordering::SeqCst));
         std::thread::sleep(takes.min(limit));
+        if self.1.send(Event::Title("Late".into())).is_err() {
+            UNREAD.fetch_add(1, Ordering::SeqCst);
+        }
         self.0.take().unwrap().close(limit);
     }
 }
@@ -97,9 +119,9 @@ impl Drop for Counted {
 
 fn open(open: Open, events: Sender<Event>, waker: Waker) -> Result<Box<dyn Connection>, ChatError> {
     let agent = AGENT.lock().unwrap().clone().unwrap();
-    let inner = agent.open(open, events, waker)?;
+    let inner = agent.open(open, events.clone(), waker)?;
     LIVE.fetch_add(1, Ordering::SeqCst);
-    Ok(Box::new(Counted(Some(inner))))
+    Ok(Box::new(Counted(Some(inner), events)))
 }
 
 fn look(open: &Open) -> Option<made_chat::Found> {
@@ -153,6 +175,7 @@ struct Scripted {
     process: ChatProcess,
     permission: PermissionScope,
     recorded: Option<RecordedPermission>,
+    background: Option<fn(GoOn)>,
 }
 
 static OWN: Scripted = Scripted {
@@ -161,6 +184,7 @@ static OWN: Scripted = Scripted {
     process: ChatProcess::OfTab,
     permission: PermissionScope::Process,
     recorded: None,
+    background: None,
 };
 
 static SERVICE: Scripted = Scripted {
@@ -169,6 +193,7 @@ static SERVICE: Scripted = Scripted {
     process: ChatProcess::Shared,
     permission: PermissionScope::Conversation,
     recorded: None,
+    background: None,
 };
 
 /// Like the first, but its interface writes its permission mode at its end.
@@ -181,11 +206,16 @@ static RECORDS: Scripted = Scripted {
         length: |_, _| Some(7),
         nothing: |_| false,
         since: |_, id, from| {
-            assert_eq!((id, from), ("conversation-1", 7));
-            RECORDED.lock().unwrap().clone()
+            assert_eq!(id, "conversation-1");
+            match from {
+                0 => Some("as before".to_owned()),
+                7 => RECORDED.lock().unwrap().clone(),
+                _ => panic!("from {from}"),
+            }
         },
         strictest: "ask",
     }),
+    background: Some(|work| GONE_ON.lock().unwrap().push(work)),
 };
 
 /// Like the first, but it stores nothing of a branch before its first message.
@@ -200,6 +230,7 @@ static LATE: Scripted = Scripted {
         since: |_, _, _| None,
         strictest: "ask",
     }),
+    background: None,
 };
 
 const LIST: IntegrationList = &[&OWN, &SERVICE];
@@ -245,6 +276,7 @@ impl Integration for Scripted {
                 &[]
             },
             permission: self.permission,
+            background: self.background,
             recorded: self.recorded,
         })
     }
@@ -2084,7 +2116,229 @@ fn quitting_ends_what_works_in_the_background_and_does_not_wait_long() {
     let began = Instant::now();
     it.app.model.shutdown();
     assert_eq!(LIVE.load(Ordering::SeqCst), 0);
+    assert_eq!(UNREAD.load(Ordering::SeqCst), 0);
     assert!(began.elapsed() < Duration::from_secs(5));
+}
+
+/// An agent asks for permission.
+fn asks(it: &Fixture) {
+    it.agent.say(Event::Request(Request::new(
+        "request-1",
+        RequestKind::Unknown {
+            name: "something".into(),
+            choices: Vec::new(),
+        },
+    )));
+}
+
+#[test]
+fn quitting_leaves_an_answer_to_an_agent_that_finishes_alone() {
+    if isolated("quitting_leaves_an_answer_to_an_agent_that_finishes_alone") {
+        return;
+    }
+    let mut it = Fixture::new(TabModes::always(TabMode::Chat));
+    let folder = it.folder("project");
+    let id = it.chat(&RECORDS, &folder);
+    it.agent.say(Event::Opened(Opened {
+        conversation: None,
+        version: Some("9.9.9".into()),
+        capabilities: Capabilities {
+            prompt_during_answer: true,
+            ..Capabilities::default()
+        },
+    }));
+    it.begin_answer(id, "hello", "conversation-1");
+    it.agent.say(Event::Activity(Activity::Working));
+    it.app.render();
+    it.send(id, "and then this");
+    assert_eq!(it.prompts().len(), 1, "it waits for the end of the answer");
+    FINISHES_ALONE.store(true, Ordering::SeqCst);
+    CLOSE_TAKES.store(200, Ordering::SeqCst);
+    it.app.model.shutdown();
+    assert_eq!(LEFT.load(Ordering::SeqCst), 1);
+    assert_eq!(UNREAD.load(Ordering::SeqCst), 0, "it was left, not lost");
+    assert_eq!(LIVE.load(Ordering::SeqCst), 0);
+    assert_eq!(it.prompts().len(), 2, "what waited went to the agent");
+    assert!(!it.agent.taken().contains(&Action::Stop));
+    assert!(GONE_ON.lock().unwrap().is_empty());
+}
+
+/// A chat at work in a folder that the user has not trusted, with a message
+/// that waits.
+fn works_elsewhere(it: &mut Fixture) -> WorkspaceId {
+    let folder = it.folder("project");
+    let other = it.folder("other");
+    let id = it.chat(&RECORDS, &folder);
+    it.begin_answer(id, "hello", "conversation-1");
+    it.agent.say(Event::Activity(Activity::Working));
+    it.app.render();
+    it.send(id, "and then this");
+    it.agent.say(Event::Directory(other.into()));
+    it.app.settle();
+    assert_eq!(it.prompts().len(), 1);
+    FINISHES_ALONE.store(true, Ordering::SeqCst);
+    id
+}
+
+#[test]
+fn quitting_sends_no_message_to_a_folder_that_is_not_trusted() {
+    if isolated("quitting_sends_no_message_to_a_folder_that_is_not_trusted") {
+        return;
+    }
+    let mut it = Fixture::new(TabModes::always(TabMode::Chat));
+    works_elsewhere(&mut it);
+    it.app.model.shutdown();
+    assert_eq!(LEFT.load(Ordering::SeqCst), 1, "the answer goes on");
+    assert_eq!(it.prompts().len(), 1);
+}
+
+#[test]
+fn quitting_starts_nothing_in_a_folder_that_is_not_trusted() {
+    if isolated("quitting_starts_nothing_in_a_folder_that_is_not_trusted") {
+        return;
+    }
+    let mut it = Fixture::new(TabModes::always(TabMode::Chat));
+    works_elsewhere(&mut it);
+    asks(&it);
+    it.app.render();
+    it.app.model.shutdown();
+    assert_eq!(LEFT.load(Ordering::SeqCst), 0);
+    assert_eq!(it.prompts().len(), 1);
+    assert!(GONE_ON.lock().unwrap().is_empty());
+}
+
+#[test]
+fn quitting_takes_what_a_switch_brings_to_the_background() {
+    if isolated("quitting_takes_what_a_switch_brings_to_the_background") {
+        return;
+    }
+    let mut it = Fixture::new(TabModes::always(TabMode::Chat));
+    let folder = it.folder("project");
+    let id = it.chat(&RECORDS, &folder);
+    it.begin_answer(id, "hello", "conversation-1");
+    it.agent.say(Event::Activity(Activity::Working));
+    it.app.render();
+    it.toggle(id);
+    it.wait(|it| it.shows_terminal(id));
+    // The terminal has not said yet that it works.
+    it.app.model.shutdown();
+    let gone_on = GONE_ON.lock().unwrap();
+    let [work] = gone_on.as_slice() else {
+        panic!("{} went on", gone_on.len());
+    };
+    assert_eq!(work.conversation, "conversation-1");
+    assert!(work.message.starts_with("Continue where you left off."));
+}
+
+#[test]
+fn quitting_ends_a_chat_at_rest() {
+    if isolated("quitting_ends_a_chat_at_rest") {
+        return;
+    }
+    let mut it = Fixture::new(TabModes::always(TabMode::Chat));
+    let folder = it.folder("project");
+    let id = it.chat(&RECORDS, &folder);
+    it.talk(id, "hello", "conversation-1");
+    FINISHES_ALONE.store(true, Ordering::SeqCst);
+    it.app.model.shutdown();
+    assert_eq!(LEFT.load(Ordering::SeqCst), 0);
+    assert_eq!(LIVE.load(Ordering::SeqCst), 0);
+    assert!(GONE_ON.lock().unwrap().is_empty());
+}
+
+#[test]
+fn quitting_takes_a_chat_that_waits_for_the_user_to_the_background() {
+    if isolated("quitting_takes_a_chat_that_waits_for_the_user_to_the_background") {
+        return;
+    }
+    let mut it = Fixture::new(TabModes::always(TabMode::Chat));
+    let folder = it.folder("project");
+    let id = it.chat(&RECORDS, &folder);
+    it.mode_is("ask");
+    it.begin_answer(id, "hello", "conversation-1");
+    it.send(id, "and then this");
+    asks(&it);
+    it.app.render();
+    FINISHES_ALONE.store(true, Ordering::SeqCst);
+    it.app.model.shutdown();
+    assert_eq!(
+        LEFT.load(Ordering::SeqCst),
+        0,
+        "it would have nobody to ask"
+    );
+    assert_eq!(LIVE.load(Ordering::SeqCst), 0);
+    let gone_on = GONE_ON.lock().unwrap();
+    let [work] = gone_on.as_slice() else {
+        panic!("{} went on", gone_on.len());
+    };
+    assert_eq!(work.conversation, "conversation-1");
+    assert_eq!(work.folder, folder);
+    assert!(work
+        .options
+        .contains(&(OptionKind::Permission, "ask".into())));
+    let told = &work.message;
+    assert!(told.contains("Closing Made interrupted you"), "{told}");
+    assert!(told.ends_with("and then this"), "{told}");
+}
+
+#[test]
+fn quitting_takes_a_working_interface_to_the_background_in_its_permission_mode() {
+    if isolated("quitting_takes_a_working_interface_to_the_background_in_its_permission_mode") {
+        return;
+    }
+    let mut it = Fixture::new(TabModes::always(TabMode::Terminal));
+    let folder = it.folder("project");
+    let id = it.terminal(&RECORDS, &folder);
+    it.submit(id);
+    report(Some("conversation-1"));
+    dot(SessionActivity::Busy);
+    *RECORDED.lock().unwrap() = Some("edits".into());
+    it.app.render();
+    it.app.model.shutdown();
+    let gone_on = GONE_ON.lock().unwrap();
+    let [work] = gone_on.as_slice() else {
+        panic!("{} went on", gone_on.len());
+    };
+    assert_eq!(work.conversation, "conversation-1");
+    assert_eq!(work.options, [(OptionKind::Permission, "edits".into())]);
+    assert!(work.message.starts_with("Continue where you left off."));
+}
+
+#[test]
+fn quitting_takes_the_interface_behind_a_chat_to_the_background() {
+    if isolated("quitting_takes_the_interface_behind_a_chat_to_the_background") {
+        return;
+    }
+    let mut it = Fixture::new(TabModes::always(TabMode::Terminal));
+    let id = behind(&mut it);
+    it.send(id, "next");
+    it.app.model.shutdown();
+    let gone_on = GONE_ON.lock().unwrap();
+    let [work] = gone_on.as_slice() else {
+        panic!("{} went on", gone_on.len());
+    };
+    assert_eq!(work.conversation, "conversation-1");
+    // It ended by itself and wrote down no change.
+    assert_eq!(work.options, [(OptionKind::Permission, "as before".into())]);
+    let told = &work.message;
+    assert!(told.contains("interrupted you"), "{told}");
+    assert!(told.ends_with("next"), "{told}");
+}
+
+#[test]
+fn quitting_ends_an_interface_at_rest() {
+    if isolated("quitting_ends_an_interface_at_rest") {
+        return;
+    }
+    let mut it = Fixture::new(TabModes::always(TabMode::Terminal));
+    let folder = it.folder("project");
+    let id = it.terminal(&RECORDS, &folder);
+    it.submit(id);
+    report(Some("conversation-1"));
+    dot(SessionActivity::Idle);
+    it.app.render();
+    it.app.model.shutdown();
+    assert!(GONE_ON.lock().unwrap().is_empty());
 }
 
 #[test]

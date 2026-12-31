@@ -175,6 +175,12 @@ impl Files {
             })
     }
 
+    /// The model and the effort of the last answer, if that is not too long.
+    pub(super) fn in_use(&self) -> Option<(String, Option<String>)> {
+        let file = self.open(&self.transcript)?;
+        answered_with(&Lines::new(file).ok()?.last_chunk().ok()?)
+    }
+
     /// Up to the entry `until`, or whole.
     pub(super) fn conversation(&self, until: Option<&str>) -> Option<Pages> {
         let mut pages = Pages::new(self.open(&self.transcript)?, false)?;
@@ -343,18 +349,9 @@ impl Files {
         let last = self
             .open(&folder.join(format!("agent-{agent}.jsonl")))
             .and_then(|file| Lines::new(file).ok()?.last_chunk().ok());
-        let answer = last.iter().flat_map(|part| {
-            part.split(|byte| *byte == b'\n')
-                .rev()
-                .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-                .filter(|line| string(line, "type") == Some("assistant"))
-        });
-        for line in answer {
-            if let Some(model) = model_of(&line) {
-                about.model = Some(model.into());
-                about.effort = string(&line, "effort").map(Text::from);
-                break;
-            }
+        if let Some((model, effort)) = last.as_deref().and_then(answered_with) {
+            about.model = Some(model.into());
+            about.effort = effort.map(Text::from);
         }
         about
     }
@@ -1197,6 +1194,18 @@ const WRITTEN_BY_PROGRAM: [&str; 6] = [
     "<ide_selection>",
     "[Request interrupted by user",
 ];
+
+/// The model and the effort of the last answer in a part of a file.
+fn answered_with(part: &[u8]) -> Option<(String, Option<String>)> {
+    part.split(|byte| *byte == b'\n')
+        .rev()
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .filter(|line| string(line, "type") == Some("assistant"))
+        .find_map(|line| {
+            let effort = string(&line, "effort").map(str::to_owned);
+            Some((model_of(&line)?.to_owned(), effort))
+        })
+}
 
 /// The complete name of the model that wrote an answer. The program names
 /// itself where it wrote one.

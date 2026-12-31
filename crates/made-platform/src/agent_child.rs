@@ -25,9 +25,14 @@ const MARK: &str = "MADE_CHAT_PROCESS";
 /// macOS hides the environment, as it does for its own programs. On Windows a
 /// job holds all of them.
 ///
-/// Dropping it ends all of them at once.
+/// Dropping it ends all of them at once, unless it was let go.
 pub struct AgentChild {
     child: Child,
+    /// Set by [`AgentChild::let_go`].
+    free: bool,
+    /// What the child writes to, for who reads it after this process.
+    #[cfg(unix)]
+    written: Vec<std::os::fd::OwnedFd>,
     /// The descendants seen so far, each with its start.
     #[cfg(unix)]
     seen: Vec<(u32, u64)>,
@@ -73,6 +78,9 @@ impl AgentChild {
         let mut child = command.spawn()?;
         let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
         let this = Self {
+            free: false,
+            #[cfg(unix)]
+            written: Vec::new(),
             #[cfg(windows)]
             job: crate::windows::ProcessJob::assign(child.id()),
             #[cfg(unix)]
@@ -83,6 +91,16 @@ impl AgentChild {
         };
         let (Some(input), Some(output), Some(errors)) = pipes else {
             return Err(io::Error::other("a pipe of the child is missing"));
+        };
+        #[cfg(unix)]
+        let this = {
+            use std::os::fd::AsFd as _;
+            let mut this = this;
+            let written = [output.as_fd(), errors.as_fd()];
+            for pipe in written {
+                this.written.push(pipe.try_clone_to_owned()?);
+            }
+            this
         };
         let pipes = AgentPipes {
             input,
@@ -131,6 +149,53 @@ impl AgentChild {
         }
     }
 
+    /// Lets the child and what it started go on after this process, and says
+    /// whether it does. An agent whose output nobody takes gives up its work,
+    /// so a program of the system reads it until it ends. Windows has none
+    /// that is known to do that, and its job ends the child with this process.
+    pub fn let_go(&mut self) -> bool {
+        #[cfg(unix)]
+        if !self.free && self.runs() {
+            let Some(_starting) = crate::spawning() else {
+                return false;
+            };
+            let mut readers = Vec::new();
+            for pipe in self.written.drain(..) {
+                let mut reader = Command::new("/bin/cat");
+                reader
+                    .stdin(pipe)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .current_dir("/");
+                match crate::own_process_group(&mut reader).spawn() {
+                    Ok(reader) => readers.push(reader),
+                    Err(_) => {
+                        for reader in &mut readers {
+                            crate::kill_child_and_group(reader);
+                        }
+                        return false;
+                    }
+                }
+            }
+            self.free = true;
+            // They end with the child, and have to be collected while this
+            // process still runs.
+            let _ = thread::Builder::new()
+                .name("made-let-go".to_owned())
+                .spawn(move || {
+                    for mut reader in readers {
+                        let _ = reader.wait();
+                    }
+                });
+        }
+        self.free
+    }
+
+    /// Whether it was let go.
+    pub fn is_free(&self) -> bool {
+        self.free
+    }
+
     /// Asks the child to end, as closing a terminal would. Windows has no such
     /// request for a program without a window.
     pub fn terminate(&mut self) {
@@ -147,7 +212,11 @@ impl AgentChild {
 
     /// Ends the child and everything it started by force, stopped processes
     /// included. False when one of them is still ending after half a second.
+    /// One that was let go is left alone.
     pub fn end(&mut self) -> bool {
+        if self.free {
+            return true;
+        }
         let deadline = Instant::now() + END_WAIT;
         let mut ended = Vec::new();
         loop {
@@ -208,6 +277,10 @@ impl AgentChild {
 
 impl Drop for AgentChild {
     fn drop(&mut self) {
+        if self.free {
+            let _ = self.child.try_wait();
+            return;
+        }
         self.end_now();
         let _ = self.child.wait();
     }
@@ -312,6 +385,48 @@ mod tests {
         };
         assert_eq!(status.code(), Some(3));
         assert!(child.end());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_that_was_let_go_finishes_although_nobody_here_reads_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let done = folder.path().join("done");
+        let mut command = Command::new("sh");
+        // More than a pipe holds, so that it also has to be read.
+        command
+            .args([
+                "-c",
+                "echo 1; read line; i=0; while [ $i -lt 3000 ]; do \
+                 echo 0123456789012345678901234567890123456789 || exit 1; \
+                 echo 0123456789012345678901234567890123456789 >&2 || exit 1; \
+                 i=$((i+1)); done; echo well > \"$0\"",
+            ])
+            .arg(&done);
+        let (mut child, pipes) = AgentChild::spawn(&mut command).unwrap();
+        let mut output = BufReader::new(pipes.output);
+        assert_eq!(pid(&mut output), 1);
+        let number = child.id();
+        assert!(child.let_go());
+        assert!(child.end(), "ending it is no longer ours");
+        drop((child, output, pipes.errors));
+        assert!(is_running(number));
+        drop(pipes.input);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !std::fs::read_to_string(&done).is_ok_and(|text| text == "well\n") {
+            assert!(Instant::now() < deadline, "it gave up");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_that_has_ended_cannot_be_let_go() {
+        let (mut child, _input, _output) = shell("exit 0");
+        while child.try_wait().unwrap().is_none() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!child.let_go());
     }
 
     #[cfg(unix)]

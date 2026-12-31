@@ -29,7 +29,9 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc::Sender;
 
-use crate::{ChatError, Connection, Event, Found, Open, OptionKind, Outlet, Reason, Text, Waker};
+use crate::{
+    ChatError, Connection, Event, Found, Open, OptionKind, Outlet, Reason, Text, ValueId, Waker,
+};
 
 pub use watch::watch;
 
@@ -54,6 +56,18 @@ pub fn is_not_stored(id: &str) -> bool {
 /// ends, so an earlier record can name a mode that is no longer in use.
 pub fn permission_since(folder: &Path, id: &str, from: u64) -> Option<String> {
     files(folder, id)?.permission_since(from)
+}
+
+/// The model and the effort that the last answer of a stored conversation was
+/// made with, for another process that takes it over.
+pub fn in_use(folder: &Path, id: &str) -> Vec<(OptionKind, ValueId)> {
+    let found = files(folder, id).and_then(|files| files.in_use());
+    let Some((model, effort)) = found else {
+        return Vec::new();
+    };
+    let model = (OptionKind::Model, model.as_str().into());
+    let effort = effort.map(|effort| (OptionKind::Effort, effort.as_str().into()));
+    std::iter::once(model).chain(effort).collect()
 }
 
 fn files(folder: &Path, id: &str) -> Option<transcript::Files> {

@@ -1,6 +1,7 @@
 //! Claude Code integration.
 
 pub mod agents;
+mod background;
 pub mod diagnostics;
 pub mod follow;
 pub mod launch;
@@ -64,6 +65,7 @@ impl Integration for ClaudeCode {
                 (OptionKind::Permission, "--permission-mode"),
             ],
             permission: PermissionScope::Process,
+            background: Some(background::go_on),
             recorded: Some(RecordedPermission {
                 length: made_chat::claude::stored_length,
                 nothing: made_chat::claude::is_not_stored,

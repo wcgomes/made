@@ -9,7 +9,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use made_chat::{BranchOf, Connection, OptionKind, UserMessage, ValueId};
+use made_chat::{BranchOf, OptionKind, UserMessage, ValueId};
 use made_remote::protocol::AuthorityId;
 use made_remote::sessions::{records_chat_as_run, Conversation};
 
@@ -457,16 +457,6 @@ impl TabModes {
                 end();
             });
         ended
-    }
-
-    /// [`Self::end`] for a connection of a chat.
-    pub(crate) fn close(
-        &self,
-        key: Option<Key>,
-        wake: AppWake,
-        connection: Box<dyn Connection>,
-    ) -> Ended {
-        self.end(key, wake, move || connection.close(CLOSE_LIMIT))
     }
 
     /// Waits until everything that was given to [`Self::end`] has ended, and

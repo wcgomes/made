@@ -13,8 +13,9 @@
 //!
 //! While the shared server runs, only it can open a conversation that it has
 //! loaded, so each opening looks for it first. It belongs to the user: it is
-//! never started or stopped from here, and what it says about conversations of
-//! others is ignored.
+//! never stopped from here, and what it says about conversations of others is
+//! ignored. [`open_lasting`] has Codex start it, as its own interface does,
+//! because an answer in it goes on without this process.
 //!
 //! Codex runs with the user's own configuration, hooks, skills and sign-in. A
 //! model, effort or mode is named only when [`Open::options`] has one.
@@ -57,6 +58,46 @@ pub fn open(
     events: Sender<Event>,
     waker: Waker,
 ) -> Result<Box<dyn Connection>, ChatError> {
+    open_in(open, events, waker, false)
+}
+
+/// [`open`], and has Codex start its shared server where none runs. A process
+/// of its own is used where that is not possible.
+///
+/// # Errors
+///
+/// As [`open`].
+pub fn open_lasting(
+    open: Open,
+    events: Sender<Event>,
+    waker: Waker,
+) -> Result<Box<dyn Connection>, ChatError> {
+    open_in(open, events, waker, made_platform::AGENTS_OUTLIVE_OWNER)
+}
+
+/// The command that starts the shared server. It serves other windows too, so
+/// it gets nothing of this conversation or of the program that asks.
+fn begin(open: &Open) -> Command {
+    let mut command = Command::new(&open.program);
+    command.args(["app-server", "daemon", "start"]);
+    let own = |name: &OsString| name.to_string_lossy().starts_with("MADE_");
+    for (name, _) in std::env::vars_os().filter(|(name, _)| own(name)) {
+        command.env_remove(name);
+    }
+    let other_home = open.environment.iter().filter(|(name, _)| name == HOME);
+    command.envs(other_home.map(|(name, value)| (name, value)));
+    if let Ok(home) = made_platform::host_platform().home_dir() {
+        command.current_dir(home);
+    }
+    command
+}
+
+fn open_in(
+    open: Open,
+    events: Sender<Event>,
+    waker: Waker,
+    lasting: bool,
+) -> Result<Box<dyn Connection>, ChatError> {
     let is_plain =
         |id: &str| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
     if let Some(id) = &open.conversation {
@@ -73,7 +114,8 @@ pub fn open(
 
     let socket = home(&open.environment)
         .map(|home| server::socket(&home))
-        .filter(|socket| socket.symlink_metadata().is_ok());
+        .filter(|socket| lasting || socket.symlink_metadata().is_ok());
+    let begin = lasting.then(|| begin(&open));
     let start = session::Start {
         conversation: open.conversation.map(|id| id.as_str().to_owned()),
         folder: open.folder,
@@ -88,6 +130,7 @@ pub fn open(
     let failed = outlet.clone();
     link::connect(
         socket,
+        begin,
         ("initialize", greeting()),
         command,
         move |link, answer, inbox| session::run(start, outlet, link, answer, inbox),
@@ -123,15 +166,16 @@ fn greeting() -> Value {
     })
 }
 
+const HOME: &str = "CODEX_HOME";
+
 /// Codex's folder, as the program finds it.
 fn home(environment: &[(OsString, OsString)]) -> Option<PathBuf> {
-    const NAME: &str = "CODEX_HOME";
     environment
         .iter()
         .rev()
-        .find(|(name, _)| name == NAME)
+        .find(|(name, _)| name == HOME)
         .map(|(_, value)| value.clone())
-        .or_else(|| std::env::var_os(NAME))
+        .or_else(|| std::env::var_os(HOME))
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| {
