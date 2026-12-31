@@ -16,7 +16,7 @@ use made_chat::{
 
 use super::item::{paint_state, row_button, Cx};
 use super::kit;
-use super::request::paint_counts;
+use super::request::fade_counts;
 use crate::browser::{page_kind, PageKind};
 use crate::theme::{self, paint_line_icon, LineIcon};
 
@@ -128,11 +128,155 @@ pub(super) fn pages(
     there.filter_map(|change| Some((change.path.to_path_buf(), page_kind(&change.path)?)))
 }
 
+/// Time in which a call goes up into the line of its block, and in which that
+/// line counts it.
+const TURN: f64 = 0.18;
+/// How far a number rolls, and how far from the left a new one comes.
+const ROLL: f32 = 8.0;
+const COME: f32 = 12.0;
+
+/// How far something is that began at `since`, slower towards its end. `None`
+/// when it is over.
+pub(super) fn turned(since: f64, now: f64) -> Option<f32> {
+    let time = ((now - since) / TURN).max(0.0) as f32;
+    (time < 1.0).then(|| 1.0 - (1.0 - time).powi(3))
+}
+
+/// Whether what was drawn last at `drawn` is still on screen for the user. A
+/// chat at work draws all the time, one in a hidden tab does not.
+pub(super) fn in_sight(drawn: f64, now: f64) -> bool {
+    now - drawn < 1.0
+}
+
+/// The numbers that the line of a block showed last, and those that change.
+pub(super) struct Tally {
+    known: Vec<(Kind, usize)>,
+    turns: Vec<Turn>,
+    /// When it was drawn last.
+    drawn: f64,
+}
+
+struct Turn {
+    kind: Kind,
+    /// The number before, 0 for a new one.
+    before: usize,
+    /// How much of it showed when this began.
+    shown: f32,
+    since: f64,
+}
+
+/// A number on its way.
+#[derive(Clone, Copy)]
+struct Way {
+    before: usize,
+    share: f32,
+    /// How much of it shows.
+    shown: f32,
+}
+
+impl Default for Tally {
+    fn default() -> Self {
+        Self::new(f64::NEG_INFINITY)
+    }
+}
+
+impl Tally {
+    /// One without numbers. With a call that was `drawn` just now in the place
+    /// of the line, all of its numbers are new.
+    pub(super) fn new(drawn: f64) -> Self {
+        Self {
+            known: Vec::new(),
+            turns: Vec::new(),
+            drawn,
+        }
+    }
+
+    pub(super) fn in_sight(&self, now: f64) -> bool {
+        in_sight(self.drawn, now)
+    }
+
+    /// Takes the numbers of `line`, which is drawn now. Those of a line that
+    /// comes into view do not move.
+    pub(super) fn take(&mut self, line: &Summary, now: f64, moves: bool) {
+        let moves = moves && self.in_sight(now);
+        self.drawn = now;
+        let is_known = self.known.len() == line.counts.len()
+            && self
+                .known
+                .iter()
+                .zip(&line.counts)
+                .all(|(known, count)| *known == (count.kind, count.count));
+        if !is_known && moves {
+            for count in &line.counts {
+                let known = self.known.iter().find(|(kind, _)| *kind == count.kind);
+                let before = known.map_or(0, |(_, before)| *before);
+                if before == count.count {
+                    continue;
+                }
+                let whole = if before == 0 { 0.0 } else { 1.0 };
+                let shown = self.of(count.kind, now).map_or(whole, |way| way.shown);
+                self.turns.retain(|turn| turn.kind != count.kind);
+                self.turns.push(Turn {
+                    kind: count.kind,
+                    before,
+                    shown,
+                    since: now,
+                });
+            }
+        }
+        if !is_known {
+            self.known.clear();
+            let counts = line.counts.iter();
+            self.known
+                .extend(counts.map(|count| (count.kind, count.count)));
+        }
+        self.turns
+            .retain(|turn| moves && turned(turn.since, now).is_some());
+    }
+
+    /// Whether a number still moves.
+    pub(super) fn turns(&self) -> bool {
+        !self.turns.is_empty()
+    }
+
+    fn of(&self, kind: Kind, now: f64) -> Option<Way> {
+        let turn = self.turns.iter().find(|turn| turn.kind == kind)?;
+        let share = turned(turn.since, now)?;
+        Some(Way {
+            before: turn.before,
+            share,
+            shown: turn.shown + (1.0 - turn.shown) * share,
+        })
+    }
+}
+
+/// What the line of a block counts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Command,
+    Edited,
+    Read,
+    Listed,
+    Search,
+    WebSearch,
+    Page,
+    Skill,
+    Tool,
+    Thought,
+}
+
+struct Count {
+    kind: Kind,
+    icon: LineIcon,
+    count: usize,
+    word: &'static str,
+}
+
 /// The line of a block.
 #[derive(Default)]
 pub(super) struct Summary {
     /// What was done, how often, and the word for that.
-    counts: Vec<(LineIcon, usize, &'static str)>,
+    counts: Vec<Count>,
     /// Lines added and removed.
     changed: Option<(usize, usize)>,
     /// What did not go well.
@@ -192,42 +336,56 @@ impl Summary {
                 }
             }
         }
-        let word = |count: usize, one: &'static str, many: &'static str| {
-            if count == 1 {
-                one
-            } else {
-                many
-            }
+        let count = |kind, icon, count, one, many| Count {
+            kind,
+            icon,
+            count,
+            word: if count == 1 { one } else { many },
         };
+        let files = edited.len() + unnamed;
         summary.counts = vec![
-            (
+            count(
+                Kind::Command,
                 LineIcon::Prompt,
                 commands,
-                word(commands, "command", "commands"),
+                "command",
+                "commands",
             ),
-            (LineIcon::Pen, edited.len() + unnamed, "edited"),
-            (LineIcon::File, read.len(), "read"),
-            (LineIcon::Folder, listed.len(), "listed"),
-            (
+            count(Kind::Edited, LineIcon::Pen, files, "edited", "edited"),
+            count(Kind::Read, LineIcon::File, read.len(), "read", "read"),
+            count(
+                Kind::Listed,
+                LineIcon::Folder,
+                listed.len(),
+                "listed",
+                "listed",
+            ),
+            count(
+                Kind::Search,
                 LineIcon::Search,
                 searches,
-                word(searches, "search", "searches"),
+                "search",
+                "searches",
             ),
-            (
+            count(
+                Kind::WebSearch,
                 LineIcon::Globe,
                 web,
-                word(web, "web search", "web searches"),
+                "web search",
+                "web searches",
             ),
-            (LineIcon::Globe, opened, word(opened, "page", "pages")),
-            (LineIcon::Spark, skills, word(skills, "skill", "skills")),
-            (LineIcon::Bolt, tools, word(tools, "tool", "tools")),
-            (
+            count(Kind::Page, LineIcon::Globe, opened, "page", "pages"),
+            count(Kind::Skill, LineIcon::Spark, skills, "skill", "skills"),
+            count(Kind::Tool, LineIcon::Bolt, tools, "tool", "tools"),
+            count(
+                Kind::Thought,
                 LineIcon::Brain,
                 thoughts,
-                word(thoughts, "thought", "thoughts"),
+                "thought",
+                "thoughts",
             ),
         ];
-        summary.counts.retain(|(_, count, _)| *count > 0);
+        summary.counts.retain(|count| count.count > 0);
         summary.ended = vec![
             (ItemState::Failed, failed, "failed", theme::ERROR),
             (ItemState::Refused, refused, "refused", theme::WARNING),
@@ -244,7 +402,7 @@ impl Summary {
 
     /// The line in words, with the lines changed at the end.
     pub(super) fn words(&self) -> String {
-        let counts = self.counts.iter().map(|(_, count, word)| (count, word));
+        let counts = self.counts.iter().map(|it| (&it.count, &it.word));
         let ended = self.ended.iter().map(|(_, count, word, _)| (count, word));
         let parts: Vec<String> = counts
             .chain(ended)
@@ -258,7 +416,15 @@ impl Summary {
     }
 
     /// Returns whether it was activated.
-    pub(super) fn paint(&self, ui: &Ui, rect: Rect, id: Id, open: bool, cx: &mut Cx<'_>) -> bool {
+    pub(super) fn paint(
+        &self,
+        ui: &Ui,
+        rect: Rect,
+        id: Id,
+        open: bool,
+        tally: &Tally,
+        cx: &mut Cx<'_>,
+    ) -> bool {
         let words = self.words();
         let name = format!("{words}. {}", if open { "Close" } else { "Open" });
         let reach = rect.expand2(egui::vec2(8.0, 0.0));
@@ -273,7 +439,10 @@ impl Summary {
             .into_iter()
             .find(|(named, changed)| self.width(ui, *named, *changed) <= room);
         let (named, changed) = shown.unwrap_or((false, false));
-        let end = self.paint_counts(ui, rect.with_max_x(rect.left() + room), named, changed, lit);
+        let room = rect.with_max_x(rect.left() + room);
+        let end = self.paint_counts(ui, room, (named, changed), lit, |kind| {
+            tally.of(kind, cx.now)
+        });
         let icon = if open {
             LineIcon::ChevronDown
         } else {
@@ -292,11 +461,11 @@ impl Summary {
 
     /// How wide the line is, with or without the words and the lines changed.
     fn width(&self, ui: &Ui, named: bool, changed: bool) -> f32 {
-        let count = |(_, count, word): &(LineIcon, usize, &'static str)| {
+        let count = |it: &Count| {
             let words = if named {
-                format!("{count} {word}")
+                format!("{} {}", it.count, it.word)
             } else {
-                count.to_string()
+                it.count.to_string()
             };
             count_width(ui, words)
         };
@@ -315,8 +484,16 @@ impl Summary {
             .sum()
     }
 
-    /// Returns where it ends.
-    fn paint_counts(&self, ui: &Ui, rect: Rect, named: bool, changed: bool, lit: bool) -> f32 {
+    /// `way` tells of a number that moves.
+    /// Returns where the line ends.
+    fn paint_counts(
+        &self,
+        ui: &Ui,
+        rect: Rect,
+        (named, changed): (bool, bool),
+        lit: bool,
+        way: impl Fn(Kind) -> Option<Way>,
+    ) -> f32 {
         let quiet = if lit {
             theme::TEXT_PRIMARY
         } else {
@@ -332,9 +509,9 @@ impl Summary {
         let ended_named = named || self.ended_width(ui, true) + dots <= rect.width();
         let end = rect.right() - self.ended_width(ui, ended_named) + 0.5;
         let widths = self.counts.iter();
-        let widths = widths.map(|(_, count, _)| count_width(ui, count.to_string()));
+        let widths = widths.map(|it| count_width(ui, it.count.to_string()));
         let mut left: f32 = widths.clone().sum();
-        for ((mark, count, word), width) in self.counts.iter().zip(widths) {
+        for (it, width) in self.counts.iter().zip(widths) {
             let fits = at.x + left <= end || at.x + width + dots <= end;
             left -= width;
             if !named && !fits {
@@ -342,26 +519,41 @@ impl Summary {
                 at.x = kit::text(ui, at, "…", kit::font(14.0), color, 20.0) + BETWEEN;
                 break;
             }
-            icon(at, *mark, theme::TEXT_TERTIARY);
+            let way = way(it.kind);
+            // A new one comes from the left, and what follows makes room.
+            let come = way.map_or(1.0, |way| way.shown);
+            let start = at.x;
+            let away = COME * (1.0 - come);
+            at.x -= away;
+            icon(at, it.icon, theme::TEXT_TERTIARY.gamma_multiply(come));
             at.x += ICON;
             let font = kit::font(14.0);
-            let count = count.to_string();
-            at.x = kit::text(ui, at, &count, font.clone(), theme::TEXT_PRIMARY, 80.0);
+            let color = theme::TEXT_PRIMARY.gamma_multiply(come);
+            let number = |count: usize, down: f32, shown: f32| {
+                let at = at + egui::vec2(0.0, down);
+                let color = color.gamma_multiply(shown);
+                kit::text(ui, at, &count.to_string(), font.clone(), color, 80.0)
+            };
+            at.x = match way.filter(|way| way.before > 0) {
+                Some(Way { before, share, .. }) => {
+                    // It rolls the way the number goes.
+                    let way = if it.count > before { ROLL } else { -ROLL };
+                    number(before, -way * share, 1.0 - share);
+                    number(it.count, way * (1.0 - share), share)
+                }
+                None => number(it.count, 0.0, 1.0),
+            };
             if named {
-                at.x = kit::text(
-                    ui,
-                    at,
-                    &format!(" {word}"),
-                    font,
-                    quiet,
-                    rect.right() - at.x,
-                );
+                let words = format!(" {}", it.word);
+                let quiet = quiet.gamma_multiply(come);
+                at.x = kit::text(ui, at, &words, font, quiet, rect.right() - at.x);
             }
-            if let (LineIcon::Pen, true, Some((added, removed))) = (mark, changed, self.changed) {
+            if let (Kind::Edited, true, Some((added, removed))) = (it.kind, changed, self.changed) {
                 // It ends with room for what follows.
-                at.x = paint_counts(ui, at + egui::vec2(7.0, 0.0), added, removed) - 7.0;
+                let left = at + egui::vec2(7.0, 0.0);
+                at.x = fade_counts(ui, left, added, removed, come) - 7.0;
             }
-            at.x += BETWEEN;
+            at.x = start + (at.x + away + BETWEEN - start) * come;
         }
         for (state, count, word, color) in &self.ended {
             paint_state(ui, at + egui::vec2(8.0, 0.0), *state);

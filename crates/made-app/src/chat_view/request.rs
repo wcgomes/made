@@ -632,6 +632,17 @@ impl Apart {
 
 /// Lines added and removed, from `left` on. Returns where they end.
 pub(super) fn paint_counts(ui: &Ui, left: egui::Pos2, added: usize, removed: usize) -> f32 {
+    fade_counts(ui, left, added, removed, 1.0)
+}
+
+/// The same, of which only `shown` shows.
+pub(super) fn fade_counts(
+    ui: &Ui,
+    left: egui::Pos2,
+    added: usize,
+    removed: usize,
+    shown: f32,
+) -> f32 {
     let mut at = left;
     for (sign, count, color) in [
         ('+', added, theme::SUCCESS),
@@ -639,6 +650,7 @@ pub(super) fn paint_counts(ui: &Ui, left: egui::Pos2, added: usize, removed: usi
     ] {
         if count > 0 || added + removed == 0 {
             let words = format!("{sign}{count}");
+            let color = color.gamma_multiply(shown);
             at.x = kit::text(ui, at, &words, kit::bold(12.5), color, 80.0) + 7.0;
         }
     }
