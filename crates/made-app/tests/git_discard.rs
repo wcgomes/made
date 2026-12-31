@@ -3262,6 +3262,7 @@ impl Undo {
 
     /// Wait until a row is gone, which takes another read of the state: slow on
     /// a full machine.
+    #[track_caller]
     fn row_gone(&mut self, section: Section, name: &str) {
         let id = self.id;
         self.app.pump_until(|app| {

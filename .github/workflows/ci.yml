@@ -182,7 +182,7 @@ jobs:
       # and Linux more tests run at a time than there are processors (3 or 4):
       # most of them wait for most of their time, for a process, a file or a
       # timer. Windows starts processes too slowly for that: with eight, another
-      # test ran out of time in every run.
+      # test failed in every run.
       - name: Test the workspace
         timeout-minutes: 45
         shell: bash
