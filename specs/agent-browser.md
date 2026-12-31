@@ -365,7 +365,7 @@ The controls of the mode, the marks and their comments MUST be reachable by keyb
 ### Requirement: Feedback in the message field (AB-14)
 
 <!-- specs/agent-browser.md -->
-In a tab in chat mode (`specs/chat-view.md`), `Add to message` MUST put the same image, attached, and the same text into the message field of the chat at its cursor, with everything below that does not concern a terminal's paste holding too, except that CV-05 decides whether the image is kept in memory or saved. In every other tab, `Add to message` MUST put the feedback into the terminal of that tab as a paste: first one image of the whole frozen page with the outlines and numbers, then a text. The image MUST reach the agent as an image pasted by the user does, attached and not as a path to read about, for each agent that turns a pasted image path into an attachment; all five integrated agents MUST do so in their versions tested for the release. Made MUST NOT read or change the system clipboard for it, MUST NOT press Enter or otherwise send the message, and MUST NOT paste a line break into a program that did not enable bracketed paste. What the user had typed in the message field MUST stay.
+In a tab in chat mode (`specs/chat-view.md`), `Add to message` MUST put the same image, attached, and the same text into the message field of the chat at its cursor, with everything below that does not concern a terminal's paste holding too, except that CV-05 decides whether the image is kept in memory or saved. An image with more bytes than the agent takes MUST be made to fit, with as many of its pixels as possible, and MUST NOT be refused for its size. In every other tab, `Add to message` MUST put the feedback into the terminal of that tab as a paste: first one image of the whole frozen page with the outlines and numbers, then a text. The image MUST reach the agent as an image pasted by the user does, attached and not as a path to read about, for each agent that turns a pasted image path into an attachment; all five integrated agents MUST do so in their versions tested for the release. Made MUST NOT read or change the system clipboard for it, MUST NOT press Enter or otherwise send the message, and MUST NOT paste a line break into a program that did not enable bracketed paste. What the user had typed in the message field MUST stay.
 
 The text MUST name the address of the frozen page and list, by number, each mark with its comment. For an element with a label, which is its accessible name or its text, it MUST give that label and its kind, unless the kind is a plain box, which tells nothing. An element without a label, and an area, are listed with their number and comment alone, and a mark that has neither label nor comment refers to the image. It MUST NOT hold HTML or a selector. An address MUST be given without user name and password and cut to 2000 characters; of a `data:` address only the part before its content is given. Control, line-break and direction characters MUST be removed from everything in the text, comments included. What is taken from the page MUST be treated as untrusted: a label is cut to 80 characters and stands inside quotes that it cannot close.
 
@@ -387,6 +387,11 @@ The image MUST be saved as `Clipboard image paste` of `specs/opencode-session-fo
 - Given a button whose label holds a line break, an escape sequence, a closing quote and 500 more characters
 - When the user marks it and adds the feedback
 - Then the text has one line for that mark, with at most 80 characters of the label inside its quotes, and nothing was sent
+
+#### Scenario: Image too large for the agent
+- Given a detailed page on a dense screen, whose image has more bytes than the chat's agent takes
+- When the user adds the comments to the message
+- Then the message has the whole page with its marks as a JPEG, with fewer pixels only if that is still too large
 
 #### Scenario: Image cannot be saved
 - Given a temporary folder that cannot be written

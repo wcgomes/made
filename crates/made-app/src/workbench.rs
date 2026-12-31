@@ -14104,7 +14104,7 @@ mod tests {
         made_chat::ImageLimits {
             bytes: 1 << 20,
             per_prompt: 1,
-            media_types: &["image/png"],
+            media_types: &["image/png", "image/jpeg"],
         }
     }
 
@@ -14186,6 +14186,35 @@ mod tests {
             assert_eq!(images.len(), before);
             assert!(!text.contains("Comments"), "{text}");
         }
+
+        // One that is only too large as it is gets smaller.
+        let mut panel = Commenting::new(BrowserLayout::Split);
+        let feedback = panel.bench.browser_mut().feedback.as_mut().unwrap();
+        let size = feedback.image.size;
+        let mut state = 1_u32;
+        let noise = std::iter::repeat_with(|| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let [_, r, g, b] = state.to_le_bytes();
+            egui::Color32::from_rgb(r, g, b)
+        });
+        let noise = noise.take(size[0] * size[1]).collect();
+        feedback.image = Arc::new(egui::ColorImage::new(size, noise));
+        let limits = made_chat::ImageLimits {
+            bytes: size[0] * size[1] * 2,
+            ..chat_images()
+        };
+        let _agent = panel
+            .bench
+            .pretend_chat(&folder, Some("one"), Some(limits.clone()));
+        panel.click_page(10.0, 10.0);
+        panel.write("here");
+        assert_eq!(panel.add(), "");
+        let (_, images) = panel.bench.chat_view().draft();
+        let made_chat::ImageSource::Data { media_type, bytes } = &images[0].source else {
+            panic!("{images:?}");
+        };
+        assert_eq!(media_type.as_str(), "image/jpeg");
+        assert!(bytes.len() <= limits.bytes);
 
         // The agent ended.
         let mut panel = Commenting::new(BrowserLayout::Split);

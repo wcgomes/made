@@ -35,6 +35,7 @@ use made_remote::sessions::{directory_state, valid_session_id, DirectoryState, S
 
 use super::files::Finder;
 use super::{IntegrationState, RootSwitchOrigin, SessionFocusController, SessionMap, Workbench};
+use crate::browser::FittedImage;
 use crate::chat_view::{ChatIntent, ChatView, FarFiles};
 use crate::diagnostics::{DiagnosticLog, LogLevel};
 use crate::explorer_view::ExplorerPane;
@@ -2854,17 +2855,24 @@ impl Workbench {
             })
     }
 
+    /// The most bytes that the agent takes in one image.
+    pub(crate) fn chat_image_bytes(&self) -> Option<usize> {
+        let chat = self.modes.chat.as_ref()?;
+        let limits = chat.conversation.capabilities().images.as_ref()?;
+        Some(limits.bytes)
+    }
+
     /// Put the picture of a page and what the user wrote on it into the
     /// message, or neither.
-    pub(crate) fn put_comments(&mut self, png: Vec<u8>, text: &str) -> Result<(), String> {
+    pub(crate) fn put_comments(&mut self, image: FittedImage, text: &str) -> Result<(), String> {
         let label = self.agent_label();
         let chat = self.modes.chat.as_mut().ok_or("There is no chat.")?;
         let limits = chat.conversation.capabilities().images.as_ref();
         let limits = limits.ok_or_else(|| format!("{label} takes no images here."))?;
-        if !limits.media_types.contains(&"image/png") {
+        if !limits.media_types.contains(&image.media_type) {
             return Err(format!("{label} does not take this kind of image."));
         }
-        if png.len() > limits.bytes {
+        if image.bytes.len() > limits.bytes {
             return Err(format!("The image is too large for {label}."));
         }
         if chat.view.image_count() >= limits.per_prompt {
@@ -2873,8 +2881,8 @@ impl Workbench {
         }
         chat.view.attach_image(Image {
             source: ImageSource::Data {
-                media_type: "image/png".into(),
-                bytes: png.into(),
+                media_type: image.media_type.into(),
+                bytes: image.bytes.into(),
             },
             name: None,
         });

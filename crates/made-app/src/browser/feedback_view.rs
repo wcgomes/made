@@ -8,7 +8,8 @@ use eframe::egui::{
 };
 
 use super::feedback::{
-    badge_center, Feedback, Saving, BADGE, CASING, MARK, MARK_CASING, MARK_EDGE, OUTLINE,
+    badge_center, Feedback, FittedImage, Saving, BADGE, CASING, MARK, MARK_CASING, MARK_EDGE,
+    OUTLINE,
 };
 use super::view::{band, button, cut_to, image_rect, paint_page, BUTTON_INSET};
 use super::{BrowserLayout, PageState};
@@ -38,7 +39,7 @@ const REFUSED: &str = "The agent's message did not take the comments.";
 /// The picture, where it went.
 enum Drawn {
     File(PathBuf),
-    Png(Vec<u8>),
+    Image(FittedImage),
 }
 
 /// What the user chose in this frame.
@@ -181,6 +182,7 @@ impl Workbench {
         let wake = self.wake.clone();
         let on_server = self.terminal_target.is_remote();
         let in_chat = self.is_outside_terminal();
+        let limit = self.chat_image_bytes().unwrap_or(usize::MAX);
         let Some(feedback) = &mut self.browser_mut().feedback else {
             return;
         };
@@ -192,8 +194,7 @@ impl Workbench {
             let (sender, receiver) = std::sync::mpsc::channel();
             feedback.saving = Some(Saving::Memory(receiver));
             std::thread::spawn(move || {
-                let png = picture.draw().and_then(|image| image.to_png());
-                let _ = sender.send(png.map_err(|error| error.to_string()));
+                let _ = sender.send(picture.fitted(limit));
                 wake.wake();
             });
             return;
@@ -236,7 +237,7 @@ impl Workbench {
         let saved = match &feedback.saving {
             None => return,
             Some(Saving::File(path)) => path.try_recv().map(|path| path.map(Drawn::File)),
-            Some(Saving::Memory(png)) => png.try_recv().map(|png| png.map(Drawn::Png)),
+            Some(Saving::Memory(image)) => image.try_recv().map(|image| image.map(Drawn::Image)),
         };
         let saved = match saved {
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
@@ -248,7 +249,7 @@ impl Workbench {
             .map_err(|error| format!("The image could not be saved: {error}"))
             .and_then(|drawn| match drawn {
                 Drawn::File(path) => self.paste_feedback(&path),
-                Drawn::Png(png) => self.attach_feedback(png),
+                Drawn::Image(image) => self.attach_feedback(image),
             });
         match added {
             Ok(()) => {
@@ -272,7 +273,7 @@ impl Workbench {
     }
 
     /// Into the chat's field, at its cursor.
-    fn attach_feedback(&mut self, png: Vec<u8>) -> Result<(), String> {
+    fn attach_feedback(&mut self, image: FittedImage) -> Result<(), String> {
         if !self.takes_feedback() {
             return Err(REFUSED.to_owned());
         }
@@ -280,7 +281,7 @@ impl Workbench {
         let text = feedback
             .map(|feedback| feedback.text(true))
             .ok_or(REFUSED)?;
-        self.put_comments(png, &text)
+        self.put_comments(image, &text)
     }
 
     fn paste_feedback(&mut self, path: &Path) -> Result<(), String> {

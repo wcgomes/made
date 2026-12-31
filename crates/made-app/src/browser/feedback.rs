@@ -227,8 +227,8 @@ pub(crate) struct Feedback {
 pub(crate) enum Saving {
     /// To a file, whose path the terminal gets.
     File(Receiver<Result<PathBuf, String>>),
-    /// To memory, for the chat: a PNG.
-    Memory(Receiver<Result<Vec<u8>, String>>),
+    /// To memory, for the chat.
+    Memory(Receiver<Result<FittedImage, String>>),
 }
 
 impl Feedback {
@@ -405,6 +405,52 @@ impl Picture {
         let side = |side: usize| u32::try_from(side).unwrap_or(u32::MAX);
         ClipboardImage::new(side(width), side(height), canvas.pixels)
     }
+
+    /// For a message, whose images have at most `limit` bytes: every pixel as
+    /// it is or, when that is too large, a JPEG with as many as fit.
+    pub(crate) fn fitted(&self, limit: usize) -> Result<FittedImage, String> {
+        let image = self.draw().map_err(|error| error.to_string())?;
+        let png = image.to_png().map_err(|error| error.to_string())?;
+        if png.len() <= limit {
+            return Ok(FittedImage {
+                media_type: "image/png",
+                bytes: png,
+            });
+        }
+        drop(png);
+        let from = [image.width(), image.height()];
+        let mut size = from;
+        loop {
+            let pixels = crate::rendered_images::shrink(image.rgba8(), from, size);
+            let pixels: Vec<u8> = pixels
+                .iter()
+                .flat_map(|pixel| [pixel.r(), pixel.g(), pixel.b()])
+                .collect();
+            let mut bytes = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, JPEG_QUALITY)
+                .encode(&pixels, size[0], size[1], image::ExtendedColorType::Rgb8)
+                .map_err(|error| error.to_string())?;
+            if bytes.len() <= limit || size == [1, 1] {
+                return Ok(FittedImage {
+                    media_type: "image/jpeg",
+                    bytes,
+                });
+            }
+            // A little less than the bytes per pixel allow: a smaller picture
+            // needs more of them.
+            let scale = (limit as f64 / bytes.len() as f64).sqrt() * 0.95;
+            size = size.map(|side| ((f64::from(side) * scale) as u32).max(1));
+        }
+    }
+}
+
+/// High enough for small text.
+const JPEG_QUALITY: u8 = 90;
+
+/// The picture of a page as a message takes it.
+pub(crate) struct FittedImage {
+    pub(crate) media_type: &'static str,
+    pub(crate) bytes: Vec<u8>,
 }
 
 /// Where the number of a mark on `rect` goes: its corner, inside the page.
@@ -664,6 +710,39 @@ pub(crate) mod tests {
             assert_eq!(Elements::parse(broken), None);
         }
         assert_eq!(Elements::parse(&" ".repeat(MAX_REPLY + 1)), None);
+    }
+
+    #[test]
+    fn a_picture_that_is_too_large_for_the_agent_is_made_smaller() {
+        let mut feedback = feedback(2);
+        let mut state = 1_u32;
+        let noise = std::iter::repeat_with(|| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let [r, g, b, _] = state.to_le_bytes();
+            Color32::from_rgb(r, g, b)
+        });
+        let image = egui::ColorImage::new([200, 200], noise.take(200 * 200).collect());
+        feedback.image = Arc::new(image);
+        feedback.mark_area(egui::pos2(30.0, 30.0), egui::pos2(80.0, 80.0));
+        let picture = feedback.picture();
+        let whole = picture.fitted(usize::MAX).unwrap();
+        assert_eq!(whole.media_type, "image/png");
+        assert!(picture.fitted(whole.bytes.len()).unwrap().bytes == whole.bytes);
+
+        let size = |fitted: &FittedImage| {
+            assert_eq!(fitted.media_type, "image/jpeg");
+            let image = image::load_from_memory(&fitted.bytes).unwrap();
+            (image.width(), image.height())
+        };
+        let packed = picture.fitted(whole.bytes.len() - 1).unwrap();
+        assert_eq!(size(&packed), (200, 200), "every pixel is still there");
+        let smaller = picture.fitted(packed.bytes.len() - 1).unwrap();
+        assert!(smaller.bytes.len() < packed.bytes.len());
+        assert_eq!(size(&smaller), (189, 189), "most pixels are still there");
+        let half = picture.fitted(packed.bytes.len() / 2).unwrap();
+        assert!(size(&half).0 > 120, "{:?}", size(&half));
     }
 
     #[test]

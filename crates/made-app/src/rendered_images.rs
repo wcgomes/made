@@ -1388,7 +1388,7 @@ pub(crate) fn data_address_bytes(address: &str) -> Option<Vec<u8>> {
 /// Scales straight RGBA8 pixels down to `size`, at most `from` per side: each
 /// pixel is the average of the area it covers, alpha counted in, so nothing of
 /// what is transparent bleeds into an edge.
-fn shrink(rgba: &[u8], from: [u32; 2], size: [u32; 2]) -> Vec<Color32> {
+pub(crate) fn shrink(rgba: &[u8], from: [u32; 2], size: [u32; 2]) -> Vec<Color32> {
     let [from_w, from_h] = from.map(|side| side as usize);
     let [to_w, to_h] = size.map(|side| side as usize);
     if from == size {

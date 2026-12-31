@@ -50,6 +50,7 @@ use address::{opened_again, page_address, server_page_address};
 pub(crate) use address::{page_kind, PageKind};
 #[cfg(test)]
 pub(crate) use feedback::tests::two_elements;
+pub(crate) use feedback::FittedImage;
 use feedback::{Elements, Feedback};
 use made_platform::browser_chrome::{self as chrome, Chrome, Repair, Step};
 use pages::*;
