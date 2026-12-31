@@ -271,7 +271,7 @@ mod neutrality {
     /// count and shows in the diff of this list.
     const EXEMPT_LINE_COUNTS: &[(&str, usize)] = &[
         ("app.rs", 909),
-        ("diagnostics.rs", 228),
+        ("diagnostics.rs", 240),
         ("tui.rs", 63),
         ("ui.rs", 61),
         ("workbench.rs", 794),
