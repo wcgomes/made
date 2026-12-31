@@ -3023,6 +3023,16 @@ pub enum BrowseOperation {
     /// Ask which sessions of this server's user go on without the Made that
     /// opened them. The answer has what is needed to attach to them.
     BrowseKeptSessions,
+    /// End the terminal without an agent that goes on as `tab`, last attached
+    /// to with `epoch`.
+    BrowseKeptEnd {
+        tab: TabCapability,
+        epoch: u64,
+    },
+    BrowseKeptEnded {
+        tab: TabCapability,
+        ended: bool,
+    },
     /// The serialized [`crate::sessions::SessionList`],
     /// [`crate::sessions::ActiveList`] for active sessions or
     /// [`crate::kept::KeptList`] for kept ones, chunked.
@@ -3117,6 +3127,12 @@ impl BrowseOperation {
             {
                 return Err(ProtocolError::Identity);
             }
+            Self::BrowseKeptEnd {
+                epoch: 0 | u64::MAX,
+                ..
+            } => {
+                return Err(ProtocolError::Identity);
+            }
             Self::BrowseWorktreeAdd { name, base, .. }
                 if name.len() > crate::git_branch::MAX_MESSAGE_CHARS || !base.is_bounded() =>
             {
@@ -3145,6 +3161,7 @@ impl BrowseOperation {
                 | Self::BrowseSessions { .. }
                 | Self::BrowseActiveSessions { .. }
                 | Self::BrowseKeptSessions
+                | Self::BrowseKeptEnd { .. }
                 | Self::BrowseResumeCheck { .. }
                 | Self::BrowseSessionDelete { .. }
         )
@@ -3231,6 +3248,7 @@ impl BrowseEnvelope {
                     program: b, id: d, ..
                 },
             ) => a == b && c == d,
+            (BrowseKeptEnd { tab: a, .. }, BrowseKeptEnded { tab: b, .. }) => a == b,
             (BrowseList { path: a }, BrowseListed { path: b, .. })
             | (BrowseCheck { path: a }, BrowseChecked { requested: b, .. }) => a == b,
             (

@@ -392,6 +392,63 @@ fn a_shell_that_runs_a_command_goes_on_and_another_made_takes_it_over() {
     }
 }
 
+/// SSH-20, `Stop a terminal`: it ends with its command, but not while a Made
+/// has it or when another one had it since the list was read.
+#[test]
+fn a_terminal_that_goes_on_ends_when_the_user_says_so() {
+    let host = Host::new(&[]);
+    let owner = identity();
+    let mut tab = Tab::start(&host, &owner, shell(&host));
+    tab.until(|operation| matches!(operation, Operation::TerminalOutput { done: true, .. }));
+    let note = host.home.join("command");
+    let command = format!("sh -c 'echo $$ > {}; exec sleep 100'\n", note.display());
+    let mut say = |request, operation| {
+        let frame = WireEnvelope::new(owner.clone(), request, operation);
+        write_envelope(&mut tab.stdin, &frame).unwrap();
+    };
+    let data = Chunk::new(command.into_bytes()).unwrap();
+    say(2, Operation::TerminalInput { data });
+    let limit = Instant::now() + Duration::from_secs(20);
+    let pid = loop {
+        let noted = fs::read_to_string(&note).unwrap_or_default();
+        if noted.ends_with('\n') {
+            break noted.trim().to_owned();
+        }
+        assert!(Instant::now() < limit, "the command did not start");
+        thread::sleep(Duration::from_millis(20));
+    };
+    let lives = || {
+        let status = Command::new("/bin/kill").args(["-0", &pid]).status();
+        status.unwrap().success()
+    };
+    let mut grant = Grant::open(&host);
+    let mut end = |tab: &TabCapability, epoch| {
+        let tab = tab.clone();
+        grant.send(BrowseOperation::BrowseKeptEnd { tab, epoch });
+        match grant.reply().operation {
+            BrowseOperation::BrowseKeptEnded { ended, .. } => ended,
+            _ => panic!("another reply"),
+        }
+    };
+    assert!(!end(&owner.tab, owner.epoch), "a Made has it");
+    say(3, Operation::Leave);
+    tab.until(|operation| *operation == Operation::Left);
+    drop(tab.stdin);
+    let _ = tab.child.wait();
+    let session = kept(&host).pop().expect("it goes on");
+    assert!(!end(&session.tab, session.epoch + 1), "not the listed one");
+    assert!(lives());
+
+    let runtime = host.runtime();
+    assert!(end(&session.tab, session.epoch));
+    while lives() || runtime.exists() {
+        assert!(Instant::now() < limit, "it did not end");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(kept(&host).is_empty());
+    assert!(end(&session.tab, session.epoch), "it is gone already");
+}
+
 /// SSH-20: a session whose supervisor was killed is not offered.
 #[test]
 fn a_session_that_died_with_its_server_is_not_listed() {

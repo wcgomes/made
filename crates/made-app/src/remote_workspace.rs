@@ -7008,6 +7008,11 @@ pub enum BrowseEvent {
     /// The sessions that go on on the server without the Made that opened
     /// them; `None` when no usable answer came.
     KeptSessions { list: Option<KeptList> },
+    /// The user ended the kept session of row `key`, or it did not end.
+    KeptEnded {
+        key: crate::recent_sessions::SessionKey,
+        ended: bool,
+    },
     /// The check right before session `id` of `program` is resumed; `None`
     /// when the server did not answer it.
     ResumeChecked {
@@ -7052,6 +7057,7 @@ enum BrowsePurpose {
     Sessions,
     ActiveSessions(SessionProgram),
     KeptSessions,
+    EndKept(crate::recent_sessions::SessionKey),
     Resume(SessionProgram, String, RemotePath),
     DeleteSession(SessionProgram, String),
 }
@@ -7061,7 +7067,7 @@ impl BrowsePurpose {
     fn timeout(&self) -> std::time::Duration {
         match self {
             Self::RemoveWorktree(_) | Self::AddWorktree(_) => WORKTREE_REMOVE_TIMEOUT,
-            Self::DeleteSession(..) => SESSION_DELETE_TIMEOUT,
+            Self::DeleteSession(..) | Self::EndKept(_) => SESSION_DELETE_TIMEOUT,
             _ => BROWSE_TIMEOUT,
         }
     }
@@ -7325,12 +7331,30 @@ impl RemoteBrowse {
         )
     }
 
-    /// Whether the answer to a session deletion is still to come.
+    /// End the terminal `kept` of row `key`, which goes on without a Made.
+    pub(crate) fn end_kept(
+        &mut self,
+        kept: &made_remote::kept::KeptSession,
+        key: crate::recent_sessions::SessionKey,
+    ) -> Result<u64, ProtocolError> {
+        self.send(
+            BrowseOperation::BrowseKeptEnd {
+                tab: kept.tab.clone(),
+                epoch: kept.epoch,
+            },
+            BrowsePurpose::EndKept(key),
+        )
+    }
+
+    /// Whether the answer to a session deletion is still to come, or to the
+    /// end of a terminal.
     pub fn is_deleting_session(&self) -> bool {
-        self.pending
-            .iter()
-            .chain(&self.queued)
-            .any(|pending| matches!(pending.purpose, BrowsePurpose::DeleteSession(..)))
+        self.awaits(|purpose| {
+            matches!(
+                purpose,
+                BrowsePurpose::DeleteSession(..) | BrowsePurpose::EndKept(_)
+            )
+        })
     }
 
     /// Delete session `id` of `program`, which the user confirmed, after
@@ -7662,6 +7686,13 @@ impl RemoteBrowse {
                 .filter(KeptList::is_valid);
                 events.push(BrowseEvent::KeptSessions { list });
             }
+            BrowsePurpose::EndKept(key) => {
+                let ended = matches!(
+                    operation,
+                    BrowseOperation::BrowseKeptEnded { ended: true, .. }
+                );
+                events.push(BrowseEvent::KeptEnded { key, ended });
+            }
             BrowsePurpose::Resume(program, id, path) => {
                 let result = match operation {
                     BrowseOperation::BrowseResumeChecked { result, .. } => Some(*result),
@@ -7902,6 +7933,9 @@ impl RemoteBrowse {
                     program,
                     list: None,
                 });
+            }
+            BrowsePurpose::EndKept(key) => {
+                events.push(BrowseEvent::KeptEnded { key, ended: false });
             }
             BrowsePurpose::Resume(program, id, path) => events.push(BrowseEvent::ResumeChecked {
                 program,

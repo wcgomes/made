@@ -5723,3 +5723,192 @@ fn a_shell_tab_label_follows_cd() {
     wait(&mut model, "/");
     assert_eq!(label(&model).0, "/");
 }
+
+/// CV-15, `Closing a terminal that runs a command`.
+#[cfg(unix)]
+#[test]
+fn a_closed_terminal_goes_on_while_it_runs_a_command_and_comes_back() {
+    if isolated("a_closed_terminal_goes_on_while_it_runs_a_command_and_comes_back") {
+        return;
+    }
+    let ctx = egui::Context::default();
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let folder = home.join("project");
+    std::fs::create_dir(&folder).unwrap();
+    let mut model = AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), AppOptions::new());
+    let open = |model: &mut AppModel| {
+        model.open_plan(LaunchPlan::open(&folder, WorkspaceSource::Picker).unwrap());
+        model.ensure_workbench();
+        model.active_workspace_id().unwrap()
+    };
+    let until = |model: &mut AppModel, done: &dyn Fn(&AppModel) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done(model) {
+            assert!(Instant::now() < deadline, "it did not happen");
+            model.logic(&ctx);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    // Whether the process that the command noted is there.
+    let lives = |name: &str| {
+        let pid = std::fs::read_to_string(home.join(name)).unwrap();
+        std::process::Command::new("/bin/kill")
+            .args(["-0", pid.trim()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+    let run = |model: &mut AppModel, id, name: &str| {
+        let note = home.join(name);
+        let command = format!("sh -c 'echo $$ > {}; exec sleep 100'", note.display());
+        type_command(model.workspace_mut(id).unwrap(), &command);
+        until(model, &|model| {
+            let noted = std::fs::read_to_string(&note).is_ok_and(|text| text.ends_with('\n'));
+            noted && model.workspace(id).unwrap().works()
+        });
+    };
+    let list = |model: &mut AppModel| {
+        model.hold_local_sessions(made_remote::sessions::SessionList {
+            now_ms: 1,
+            home: None,
+            records: Vec::new(),
+            truncated: false,
+            failures: Vec::new(),
+        });
+        model.hold_active_sessions(made_remote::sessions::ActiveList {
+            now_ms: 1,
+            sessions: Vec::new(),
+            failures: Vec::new(),
+        });
+        model.begin_new_workspace();
+        until(model, &|model| {
+            model
+                .screen_sessions()
+                .is_some_and(|sessions| sessions.len() == 1)
+        });
+    };
+
+    let id = open(&mut model);
+    run(&mut model, id, "first");
+    assert!(model.close_workspace(id));
+    model.logic(&ctx);
+    assert!(model.tab_slots().is_empty());
+    assert!(lives("first"), "the command goes on");
+
+    list(&mut model);
+    let row = model.screen_sessions().unwrap().row(0).unwrap().clone();
+    assert_eq!((row.title.as_str(), row.label()), ("project", "Terminal"));
+    assert_eq!(
+        row.status_text().as_deref(),
+        Some("In background · Running")
+    );
+    model.screen_open_session(0);
+    assert_eq!(model.active_workspace_id(), Some(id));
+    assert_eq!(model.tab_slots().len(), 1);
+    assert!(lives("first"), "the same command");
+
+    // What it shows stays there after the command.
+    assert!(model.close_workspace(id));
+    let killed = std::process::Command::new("/bin/kill")
+        .arg(std::fs::read_to_string(home.join("first")).unwrap().trim())
+        .status();
+    assert!(killed.unwrap().success());
+    until(&mut model, &|model| !model.workspace(id).unwrap().works());
+    let rests = Instant::now();
+    while rests.elapsed() < Duration::from_secs(6) {
+        model.logic(&ctx);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(model.workspace_count(), 1, "it can still be read");
+    list(&mut model);
+    let row = model.screen_sessions().unwrap().row(0).unwrap();
+    assert_eq!(row.status_text().as_deref(), Some("In background · Idle"));
+    model.screen_open_session(0);
+
+    // One at rest ends with its tab, and the trash ends one that works.
+    assert!(model.close_workspace(id));
+    assert_eq!(model.workspace_count(), 0);
+    let id = open(&mut model);
+    run(&mut model, id, "second");
+    assert!(model.close_workspace(id));
+    list(&mut model);
+    assert!(model.screen_ask_delete_session(0));
+    model.screen_answer_delete_session(true);
+    assert_eq!(model.workspace_count(), 0);
+    assert_eq!(model.screen_sessions().unwrap().len(), 0, "at once");
+    until(&mut model, &|_| !lives("second"));
+
+    // Quitting ends it too.
+    let id = open(&mut model);
+    run(&mut model, id, "third");
+    assert!(model.close_workspace(id));
+    model.shutdown();
+    until(&mut model, &|_| !lives("third"));
+}
+
+/// CV-15: an agent that the user started in a plain terminal goes on while it
+/// works, and ends with the terminal at rest.
+#[cfg(unix)]
+#[test]
+fn an_agent_in_a_closed_terminal_goes_on_while_it_works() {
+    if isolated("an_agent_in_a_closed_terminal_goes_on_while_it_works") {
+        return;
+    }
+    support::stage_shipped_claude_plugin();
+    let ctx = egui::Context::default();
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let mut model = AppModel::from_launch(WorkspaceLaunch::waiting_for_picker(), AppOptions::new());
+    for works in [true, false] {
+        model.open_plan(LaunchPlan::open(&home, WorkspaceSource::Picker).unwrap());
+        model.ensure_workbench();
+        let id = model.active_workspace_id().unwrap();
+        let until = |model: &mut AppModel, done: &dyn Fn(&AppModel) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done(model) {
+                assert!(Instant::now() < deadline, "it did not happen");
+                model.logic(&ctx);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        // Stands for the agent, which its records name.
+        let note = home.join(format!("agent-{works}"));
+        let command = format!("sh -c 'echo $$ > {}; exec sleep 100'", note.display());
+        type_command(model.workspace_mut(id).unwrap(), &command);
+        let noted = || std::fs::read_to_string(&note).unwrap_or_default();
+        until(&mut model, &|model| {
+            noted().ends_with('\n') && model.workspace(id).unwrap().works()
+        });
+        let agent: u32 = noted().trim().parse().unwrap();
+        let terminal = model.workspace(id).unwrap().terminal().unwrap();
+        let pid = terminal.pid().unwrap();
+        let env = &terminal.options().env;
+        let spool = env.iter().find(|(key, _)| key == "MADE_CLAUDE_SPOOL");
+        let spool = PathBuf::from(spool.expect("spool binding").1.clone());
+        let report = |event: &str, status: &str| {
+            use std::io::Write;
+            let mut spool = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&spool)
+                .unwrap();
+            let record = json!({
+                "sessionId": "s1", "cwd": home, "event": event, "status": status,
+                "title": "", "pids": [4000000, agent, pid],
+            });
+            writeln!(spool, "{record}").unwrap();
+        };
+        report("SessionStart", "idle");
+        until(&mut model, &|model| !model.workspace(id).unwrap().works());
+        if works {
+            report("UserPromptSubmit", "working");
+            until(&mut model, &|model| model.workspace(id).unwrap().works());
+        }
+        assert!(model.close_workspace(id));
+        assert!(model.tab_slots().is_empty());
+        assert_eq!(model.workspace_count(), usize::from(works));
+        if works {
+            report("Stop", "idle");
+            until(&mut model, &|model| model.workspace_count() == 0);
+        }
+    }
+}

@@ -2391,9 +2391,72 @@ impl Workbench {
         self.last_activity = Instant::now();
     }
 
-    /// Whether the agent has something to go on with when the tab closes.
+    /// Whether the agent, or the shell of this computer, has something to go on
+    /// with when the tab closes. Of a shell on a server only that knows.
     pub fn works(&self) -> bool {
-        self.agent_works() || self.background_tasks().next().is_some() || self.hands_over()
+        self.agent_works()
+            || self.background_tasks().next().is_some()
+            || self.hands_over()
+            || self.shell_works()
+    }
+
+    /// Whether the shell of this computer runs a command in the foreground. An
+    /// agent in it that tells what it does counts only while it works.
+    fn shell_works(&self) -> bool {
+        if self.terminal_target != TerminalTarget::Shell || !self.runs_command() {
+            return false;
+        }
+        let works = |program| {
+            matches!(
+                crate::ui::tab_session_state(self, program).0,
+                Some(SessionActivity::Busy | SessionActivity::Attention)
+            )
+        };
+        self.is_plain_shell() || self.shell_agents().any(works)
+    }
+
+    /// The agents that have a session open in this tab.
+    fn shell_agents(&self) -> impl Iterator<Item = SessionProgram> + '_ {
+        let programs = self.integrations.iter();
+        programs
+            .filter_map(|entry| entry.session_program())
+            .filter(|program| self.open_session(*program).is_some())
+    }
+
+    /// Whether the shell of this computer runs a command in the foreground.
+    pub(crate) fn runs_command(&self) -> bool {
+        self.terminal
+            .as_ref()
+            .is_some_and(TerminalPane::runs_command)
+    }
+
+    /// Whether this is a terminal of this computer that shows no session of an
+    /// agent.
+    pub(crate) fn is_plain_shell(&self) -> bool {
+        self.modes.mode == TabMode::Terminal
+            && self.terminal_target == TerminalTarget::Shell
+            && self.shell_agents().next().is_none()
+    }
+
+    /// Whether the terminal was opened for a shell, whatever runs in it now.
+    fn opened_a_shell(&self) -> bool {
+        self.modes.mode == TabMode::Terminal
+            && matches!(
+                self.terminal_target,
+                TerminalTarget::Shell | TerminalTarget::RemoteShell { .. }
+            )
+    }
+
+    /// Close the session of a tab on a server. Only that knows whether its
+    /// shell runs a command, which then goes on there.
+    pub(crate) fn close_remote_session(
+        &mut self,
+    ) -> Option<Receiver<crate::remote_session::CloseReport>> {
+        if self.opened_a_shell() {
+            self.leave_remote_session()
+        } else {
+            self.take_remote_close()
+        }
     }
 
     /// The program of the agent that this tab was opened for.

@@ -6,15 +6,20 @@
 //! that the agent or the user wrote.
 
 use std::collections::HashSet;
+use std::io;
+use std::net::TcpStream;
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use made_bridge::remote_rpc::connect_proven;
+use made_bridge::remote_rpc::{connect_proven, RpcConnection};
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::{AuthorityId, ErrorCode, LaunchTarget, RemotePath, TabCapability};
+use crate::protocol::{
+    AuthorityId, ErrorCode, Identity, LaunchTarget, Operation, RemotePath, TabCapability,
+    WireEnvelope,
+};
 use crate::sessions::{valid_session_id, SessionProgram};
-use crate::supervisor::Endpoint;
+use crate::supervisor::{read_envelope, write_envelope, Endpoint};
 
 /// Its name in the folder of the supervisor.
 pub const FILE: &str = "session.json";
@@ -23,6 +28,8 @@ const MAX_FILE: usize = 64 * 1024;
 pub const MAX_KEPT_SESSIONS: usize = 64;
 /// How long a supervisor that lives may take to show that it does.
 const PROOF_LIMIT: Duration = Duration::from_secs(1);
+/// How long one may take to end when asked to.
+const END_LIMIT: Duration = Duration::from_secs(10);
 const MAX_VERSION: usize = 64;
 
 /// What the agent of a session does, or the shell of one without an agent.
@@ -138,12 +145,78 @@ pub fn read_kept(root: &Path) -> KeptList {
 /// A supervisor listens for as long as it lives; one that was killed, as when
 /// the server restarted, leaves its folder, and its address to any program.
 fn lives(runtime: &Path, tab: &TabCapability) -> bool {
+    connect(runtime, tab).is_ok()
+}
+
+/// A connection to the supervisor of `runtime`, which proved that it has `tab`.
+fn connect(runtime: &Path, tab: &TabCapability) -> io::Result<TcpStream> {
     let endpoint = made_platform::read_private_metadata(runtime, "endpoint.json", 4096);
-    let endpoint: Option<Endpoint> = endpoint
-        .ok()
+    let endpoint = endpoint.ok().flatten().ok_or(io::ErrorKind::NotFound)?;
+    let endpoint: Endpoint = serde_json::from_slice(&endpoint)?;
+    connect_proven(endpoint.addr, tab.bytes(), PROOF_LIMIT)
+}
+
+/// End the terminal without an agent that goes on below `root` as `tab`, and
+/// say whether it ended. One that a Made has again, for which `epoch` is no
+/// longer the last, or in which an agent runs by now, is left alone.
+pub fn end_terminal(root: &Path, tab: &TabCapability, epoch: u64) -> bool {
+    let found = std::fs::read_dir(root)
+        .into_iter()
         .flatten()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-    endpoint.is_some_and(|endpoint| connect_proven(endpoint.addr, tab.bytes(), PROOF_LIMIT).is_ok())
+        .flatten()
+        .find_map(|entry| {
+            let record = Record::read(&entry.path())?;
+            (record.session.tab == *tab).then(|| (entry.path(), record))
+        });
+    let Some((runtime, record)) = found else {
+        // It ended by itself meanwhile.
+        return true;
+    };
+    let free = record.left || !record.held;
+    if !free || record.session.epoch != epoch || record.session.program.is_some() {
+        return false;
+    }
+    match connect(&runtime, tab) {
+        Ok(stream) => close(stream, &record).is_some(),
+        // Nothing of ours listens there any more.
+        Err(error) => matches!(
+            error.kind(),
+            io::ErrorKind::ConnectionRefused | io::ErrorKind::PermissionDenied
+        ),
+    }
+}
+
+/// Take the session over and close it. `None` without its confirmation.
+fn close(stream: TcpStream, record: &Record) -> Option<()> {
+    let tab = &record.session.tab;
+    let identity = Identity {
+        authority: AuthorityId::random().ok()?,
+        tab: tab.clone(),
+        epoch: record.session.epoch + 1,
+        generation: 1,
+    };
+    let connection =
+        RpcConnection::greet(stream, tab.bytes(), &record.listener.0, identity.epoch).ok()?;
+    let mut stream = connection.into_stream();
+    let take = Operation::TakeOver { rows: 24, cols: 80 };
+    write_envelope(&mut stream, &WireEnvelope::new(identity.clone(), 1, take)).ok()?;
+    write_envelope(
+        &mut stream,
+        &WireEnvelope::new(identity, 2, Operation::Close),
+    )
+    .ok()?;
+    let deadline = Instant::now() + END_LIMIT;
+    loop {
+        let left = deadline.checked_duration_since(Instant::now())?;
+        stream
+            .set_read_timeout(Some(left.max(Duration::from_millis(1))))
+            .ok()?;
+        match read_envelope(&mut stream).ok()?.operation {
+            Operation::Closed { confirmed, .. } => return confirmed.then_some(()),
+            Operation::Error { .. } => return None,
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]

@@ -747,6 +747,18 @@ fn serve_browse(
                     Err(code) => browse_error(code),
                 }
             }
+            BrowseOperation::BrowseKeptEnd { tab, epoch } => {
+                let (tab, epoch) = (tab.clone(), *epoch);
+                match answer_beside(output, &request, deleting_session, move || {
+                    let ended = paths().is_ok_and(|paths| {
+                        kept::end_terminal(&paths.data_dir.join("remote/runtime"), &tab, epoch)
+                    });
+                    vec![BrowseOperation::BrowseKeptEnded { tab, ended }]
+                }) {
+                    Ok(()) => continue,
+                    Err(code) => browse_error(code),
+                }
+            }
             BrowseOperation::BrowseSessionDelete { program, id, start } => {
                 let (program, id, start) = (*program, id.clone(), *start);
                 match answer_beside(output, &request, deleting_session, move || {

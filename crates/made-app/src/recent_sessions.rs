@@ -86,7 +86,7 @@ pub enum ListState {
 /// A session's identity on its host.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SessionKey {
-    /// The program that owns it; none owns a plain terminal on a server.
+    /// The program that owns it; none owns a plain terminal.
     pub program: Option<SessionProgram>,
     /// Its identifier there.
     pub id: String,
@@ -99,10 +99,11 @@ const TAB_KEY: &str = "made-tab:";
 const KEPT_KEY: &str = "made-kept:";
 
 impl SessionKey {
-    /// Stands for the session of `tab` until its program tells which it is.
-    pub(crate) fn of_tab(program: SessionProgram, tab: WorkspaceId) -> Self {
+    /// Stands for the session of `tab` until its program tells which it is, or
+    /// for its terminal, which no program owns.
+    pub(crate) fn of_tab(program: Option<SessionProgram>, tab: WorkspaceId) -> Self {
         Self {
-            program: Some(program),
+            program,
             id: format!("{TAB_KEY}{}", tab.get()),
         }
     }
@@ -292,8 +293,18 @@ impl SessionRow {
         }
     }
 
-    /// Whether Made can delete the session, stopping it first if it runs.
+    /// Whether it is a terminal without an agent, which can be ended and has
+    /// nothing to delete.
+    pub(crate) fn is_terminal(&self) -> bool {
+        self.key.program.is_none()
+    }
+
+    /// Whether Made can delete the session, stopping it first if it runs, or
+    /// end the terminal.
     pub fn can_delete(&self) -> bool {
+        if self.is_terminal() {
+            return self.active.is_some();
+        }
         // A session without an identifier cannot be named to its program.
         self.key.program.is_some()
             && self.key.tab().is_none()
@@ -326,7 +337,7 @@ impl SessionRow {
     }
 
     /// [`Self::status_word`] with where the session runs, when no tab shows it.
-    pub(crate) fn status_text(&self) -> Option<String> {
+    pub fn status_text(&self) -> Option<String> {
         let word = self.status_word()?;
         Some(if self.in_background() {
             format!("In background · {word}")
@@ -550,6 +561,7 @@ impl RecentSessions {
             .filter(|_| self.selected.as_ref() == Some(key));
         self.stored.retain(|row| row.key != *key);
         self.tabs.retain(|tab| tab.key != *key);
+        self.kept.0.retain(|kept| SessionKey::of_kept(kept) != *key);
         if let Some((list, _)) = &mut self.reported {
             list.sessions
                 .retain(|session| !key.is(session.program, &session.id));
@@ -675,7 +687,10 @@ impl RecentSessions {
     }
 
     /// Take the sessions that go on on the server without a Made.
-    pub(crate) fn apply_kept(&mut self, list: KeptList, now_ms: i64) {
+    pub(crate) fn apply_kept(&mut self, mut list: KeptList, now_ms: i64) {
+        // The question may be older than the end.
+        list.sessions
+            .retain(|kept| !self.deleted_active.contains(&SessionKey::of_kept(kept)));
         // The two clocks alone change nothing.
         if self.kept.0 != list.sessions {
             self.kept = (list.sessions, now_ms.saturating_sub(list.now_ms));
@@ -683,9 +698,10 @@ impl RecentSessions {
         }
     }
 
-    /// Whether some session goes on on the server without a Made.
+    /// Whether some session needs no agent on the host to be listed: one that
+    /// goes on on the server without a Made, or a terminal in the background.
     pub(crate) fn has_kept(&self) -> bool {
-        !self.kept.0.is_empty()
+        !self.kept.0.is_empty() || self.tabs.iter().any(|tab| tab.key.program.is_none())
     }
 
     /// Every program answered the questions the user asked for.
@@ -800,7 +816,7 @@ impl RecentSessions {
             }
             let stored = self.stored.iter().find(|row| row.key == tab.key).cloned();
             let row = stored.or_else(|| {
-                let tui = self.integration(tab.key.program?);
+                let tui = tab.key.program.and_then(|it| self.integration(it));
                 let (key, title) = (tab.key.clone(), tab.title.clone());
                 let directory = tab.directory.clone();
                 Some(SessionRow::new(
@@ -825,7 +841,7 @@ impl RecentSessions {
         }
         rows.retain(|row| {
             let kept = row.active.as_ref().is_some_and(|it| it.kept.is_some());
-            kept || row.key.program.is_some_and(|it| programs.contains(&it))
+            kept || row.key.program.is_none_or(|it| programs.contains(&it))
         });
         for row in &mut rows {
             row.index();
@@ -849,7 +865,10 @@ impl RecentSessions {
         let stored = self.stored.iter().find(|row| row.key == key).cloned();
         stored.unwrap_or_else(|| {
             let title = match kept.program {
-                None => Some("Terminal".to_owned()),
+                // As its tab is named.
+                None => Some(crate::ui::folder_label(&String::from_utf8_lossy(
+                    kept.folder.as_bytes(),
+                ))),
                 // It has none before its first message.
                 Some(_) if kept.conversation.is_none() => Some("New session".to_owned()),
                 Some(_) => None,

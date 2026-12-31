@@ -130,7 +130,7 @@ A local release build has no `remote/` stage, so SSH browsing and launches fail 
 - The client does not version-check the companion beyond `APP_VERSION`, so an artifact from a different commit of the same version is accepted; use one from the commit under test.
 - Avoid `cargo clean`: it deletes the staged companion and helpers.
 
-The chat over SSH has a test against a real server with OpenCode, [`remote_chat_real.rs`](../../crates/made-app/tests/remote_chat_real.rs); its head says how to run it. A Linux container with `sshd` serves as that server: OpenCode has models that need no sign-in, so no credential goes into it. Build the companion inside with `stage-companion.sh` ([scripts](../../.github/scripts/stage-companion.sh)), which skips the glibc 2.31 rule of releases.
+The chat over SSH has a test against a real server with OpenCode, [`remote_chat_real.rs`](../../crates/made-app/tests/remote_chat_real.rs); its head says how to run it. A Linux container with `sshd` serves as that server: OpenCode has models that need no sign-in, so no credential goes into it. Build the companion inside with `stage-companion.sh` ([scripts](../../.github/scripts/stage-companion.sh)), which skips the glibc 2.31 rule of releases. Terminals that go on after their tab have one too, [`remote_terminal_real.rs`](../../crates/made-app/tests/remote_terminal_real.rs), which needs no agent on the server. In a debug build each connection there took about 12 s (seen 2026-12-31).
 
 ## Offscreen visual checks
 

@@ -4730,6 +4730,12 @@ impl Workbench {
         self.end_remote_session(true)
     }
 
+    /// The server lets a session go on. Test-only.
+    #[cfg(test)]
+    pub(crate) fn hold_leaving(&mut self) {
+        self.remote.as_mut().expect("a tab on a server").leaves = true;
+    }
+
     /// Whether the tab shows by now what runs in the session it took over.
     fn note_taken_session(&mut self) {
         let chat = self.modes.chat.as_ref();

@@ -423,19 +423,27 @@ fn row_tooltip_ui(ui: &mut Ui, row: &SessionRow) {
     }
 }
 
+/// What the row asks before it deletes its session or ends its terminal.
+fn delete_question(row: &SessionRow, stops: bool) -> String {
+    let what = match (row.is_terminal(), stops) {
+        (true, _) => "Stop",
+        (false, true) => "Stop and delete",
+        (false, false) => "Delete",
+    };
+    format!("{what} “{}”?", row.title)
+}
+
 /// The tooltip of a row that asks whether to delete its session.
 fn delete_tooltip_ui(ui: &mut Ui, row: &SessionRow, stops: bool) {
     let program = row.label();
     tooltip::begin(ui);
-    let title = if stops {
-        format!("Stop and delete “{}”?", row.title)
-    } else {
-        format!("Delete “{}”?", row.title)
-    };
+    let title = delete_question(row, stops);
     tooltip::title(ui, &title, |ui, icon| {
         theme::paint_icon(ui.painter(), icon, IconGlyph::Trash, theme::ERROR);
     });
-    let what = if stops {
+    let what = if row.is_terminal() {
+        "The terminal ends, with the command that it runs".to_owned()
+    } else if stops {
         format!("Stopped and permanently deleted from {program}")
     } else {
         format!("Permanently deleted from {program}")
@@ -443,7 +451,7 @@ fn delete_tooltip_ui(ui: &mut Ui, row: &SessionRow, stops: bool) {
     tooltip::text(ui, &what, theme::TEXT_SECONDARY, |ui, icon| {
         paint_row_mark(ui, icon, row);
     });
-    if stops && row.active.as_ref().is_some_and(|active| active.in_tab) {
+    if stops && !row.is_terminal() && row.active.as_ref().is_some_and(|active| active.in_tab) {
         tooltip::note(ui, "Its tab closes");
     }
     tooltip::warning(ui, "This cannot be undone");
@@ -738,11 +746,7 @@ fn row_ui(
         // The question sits right beside its check and x.
         let right = check.left() - 8.0;
         let question = content.painter().layout_job(theme::ellipsized_job(
-            if stops {
-                format!("Stop and delete “{}”?", row.title)
-            } else {
-                format!("Delete “{}”?", row.title)
-            },
+            delete_question(row, stops),
             FontId::proportional(theme::BODY_SIZE),
             theme::TEXT_PRIMARY,
             (right - left).max(1.0),
@@ -805,7 +809,12 @@ fn row_ui(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let clicked = response.clicked() && !confirming;
-    let description = if confirming && stops {
+    let description = if confirming && row.is_terminal() {
+        format!(
+            "Stop the terminal “{}” and the command that it runs. This cannot be undone.",
+            row.title
+        )
+    } else if confirming && stops {
         let tab = row.active.as_ref().is_some_and(|active| active.in_tab);
         format!(
             "Stop “{}” and permanently delete it from {}.{} This cannot be undone.",
@@ -838,6 +847,11 @@ fn row_ui(
         }
     });
 
+    let trash = if row.is_terminal() {
+        "Stop terminal"
+    } else {
+        "Delete session"
+    };
     if !show_trash {
         fade_row_glyph(ui, slot, IconGlyph::Trash, trash_reveal);
     }
@@ -858,7 +872,11 @@ fn row_ui(
                 id: session_confirm_id("confirm"),
                 rect: check,
                 glyph: IconGlyph::Check,
-                name: "Confirm delete",
+                name: if row.is_terminal() {
+                    "Confirm stop"
+                } else {
+                    "Confirm delete"
+                },
                 tooltip: None,
                 tone: theme::ACCENT,
                 enabled: true,
@@ -893,8 +911,8 @@ fn row_ui(
                 id: session_trash_id(index),
                 rect: slot,
                 glyph: IconGlyph::Trash,
-                name: &format!("Delete session {}", row.title),
-                tooltip: Some("Delete session"),
+                name: &format!("{trash} {}", row.title),
+                tooltip: Some(trash),
                 tone: theme::ERROR,
                 enabled: true,
                 reveal: trash_reveal,
