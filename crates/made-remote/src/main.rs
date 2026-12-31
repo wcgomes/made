@@ -288,7 +288,20 @@ fn frontend() -> io::Result<()> {
         &convert(supervisor::capability_bytes(&first.identity))?,
         &first.identity.authority.0,
         first.identity.epoch,
-    )?;
+    )
+    .map_err(|error| {
+        // The supervisor listens for as long as it lives. A refused connection
+        // means that it died without removing its endpoint, as when the server or
+        // its container restarts: the session is gone with it. (A home folder
+        // shared between machines is the exception: the endpoint names none.)
+        if error.kind() == io::ErrorKind::ConnectionRefused
+            && matches!(first.operation, Operation::Attach { .. })
+        {
+            io::Error::other(SESSION_UNAVAILABLE)
+        } else {
+            error
+        }
+    })?;
     let mut stream = connection.into_stream();
     stream.set_read_timeout(None)?;
     made_platform::tcp_buffers::limit_tcp_buffers(&stream, supervisor::MAX_QUEUED_OUTPUT);

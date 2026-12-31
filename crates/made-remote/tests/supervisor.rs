@@ -7685,8 +7685,8 @@ mod frontend_exit {
     }
 
     #[test]
-    fn only_a_missing_endpoint_of_an_attach_is_a_gone_session() {
-        if isolated("frontend_exit::only_a_missing_endpoint_of_an_attach_is_a_gone_session") {
+    fn an_endpoint_that_cannot_be_read_is_not_a_gone_session() {
+        if isolated("frontend_exit::an_endpoint_that_cannot_be_read_is_not_a_gone_session") {
             return;
         }
         let home = tempfile::tempdir().unwrap();
@@ -7727,6 +7727,82 @@ mod frontend_exit {
         )
         .unwrap();
         let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("MADE-SESSION-UNAVAILABLE"));
+    }
+
+    /// Attach to a session whose runtime directory names `addr` as its
+    /// endpoint, as a supervisor that was killed leaves it behind.
+    fn attach_to_endpoint(addr: std::net::SocketAddr) -> std::process::Output {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let home_path = std::fs::canonicalize(home.path()).unwrap();
+        let mut inputs =
+            made_platform::PathsInputs::from_env(made_platform::PlatformFamily::current());
+        inputs.home = Some(home_path.clone());
+        inputs.xdg_data_home = None;
+        inputs.xdg_state_home = None;
+        inputs.xdg_config_home = None;
+        inputs.xdg_runtime_dir = None;
+        let paths = made_platform::AppPaths::resolve(&inputs).unwrap();
+        let identity = Identity {
+            authority: AuthorityId::random().unwrap(),
+            tab: TabCapability::random().unwrap(),
+            epoch: 2,
+            generation: 1,
+        };
+        let runtime = runtime_directory(&paths.data_dir, &identity).unwrap();
+        made_platform::ensure_private_directory(&runtime).unwrap();
+        let endpoint = runtime.join("endpoint.json");
+        let bytes = serde_json::to_vec(&Endpoint { addr }).unwrap();
+        std::fs::write(&endpoint, bytes).unwrap();
+        std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_made-remote"))
+            .arg("--stdio")
+            .env_clear()
+            .env("HOME", &home_path)
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        write_envelope(
+            &mut stdin,
+            &WireEnvelope::new(identity, 1, Operation::Attach { rows: 24, cols: 80 }),
+        )
+        .unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    #[test]
+    fn an_endpoint_nobody_listens_on_any_more_is_a_gone_session() {
+        if isolated("frontend_exit::an_endpoint_nobody_listens_on_any_more_is_a_gone_session") {
+            return;
+        }
+        // A server or container restart kills the supervisor and leaves its
+        // endpoint file.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let output = attach_to_endpoint(addr);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(76), "{stderr}");
+        assert_eq!(stderr.trim(), "MADE-SESSION-UNAVAILABLE");
+    }
+
+    #[test]
+    fn an_endpoint_that_answers_and_hangs_up_is_not_a_gone_session() {
+        if isolated("frontend_exit::an_endpoint_that_answers_and_hangs_up_is_not_a_gone_session") {
+            return;
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = std::thread::spawn(move || drop(listener.accept().unwrap()));
+        let output = attach_to_endpoint(addr);
+        peer.join().unwrap();
         assert_eq!(output.status.code(), Some(1));
         assert!(!String::from_utf8_lossy(&output.stderr).contains("MADE-SESSION-UNAVAILABLE"));
     }
