@@ -15788,6 +15788,7 @@ mod tests {
                 "size-iPad",
                 "size-iPad Pro",
                 "size-Laptop",
+                "size-Small desktop",
                 "size-Desktop",
                 "size-width",
                 "size-height",

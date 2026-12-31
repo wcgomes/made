@@ -1773,6 +1773,9 @@ mod tests {
                 (frame.size[0].abs_diff(size[0] * 2) < 8).then_some(())
             });
         };
+        let bar = "document.body.style.height = '9000px'; \
+                   innerWidth - document.documentElement.clientWidth > 0";
+        assert!(command(&browser, &["eval", bar]).contains("true"), "hidden");
         let phone = || command(&browser, &["eval", "[innerWidth, devicePixelRatio].join()"]);
         pane.set_watching(true);
         settles(&pane, (760.0, 560.0), (760, 560), false);

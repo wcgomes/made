@@ -43,6 +43,7 @@ A release can break these without a changelog entry. The code is in [`browser/`]
 | `set media` reaches the tab on screen and those that the CLI opens later, not the other tabs nor those a page opens; nothing reports the look a tab has, and an open question of the page refuses it. Another `AGENT_BROWSER_COLOR_SCHEME` than at the start restarts the browser, so Made keeps the one it started with | A tab in the wrong theme, or open pages vanish when the system's look changes |
 | `alert` and leave questions are accepted by default | A page stops without a visible reason |
 | `CI` in the environment starts Chrome without its sandbox; Made and the helper remove it | An unprotected browser |
+| Without `AGENT_BROWSER_HIDE_SCROLLBARS=false` the CLI hides every scrollbar | Nobody sees that a part of a page scrolls |
 | Any command starts Chrome when none runs; Made checks the pid file first | Browsers start by themselves |
 | Only commands and input reset the idle timer, not streaming; Made sends a command now and then while the page is watched | The browser closes under the user |
 | `install` prints `10/192 MB (5%)` and extracts to `~/.agent-browser/browsers/chrome-<version>`; its output says `Downloading Chrome <version> for` and `installed successfully`, and it extracts in place. The CLI takes the highest name as text (`.40` before `.192`), so Made names the program itself, by the paths of `chrome_binary_in_dir` | No progress, repeated question, an old Chrome, a download that About cannot remove; on servers too |

@@ -157,6 +157,8 @@ impl Folder {
             ("AGENT_BROWSER_ARGS", args.as_ref()),
             ("AGENT_BROWSER_IDLE_TIMEOUT_MS", IDLE_TIMEOUT_MS.as_ref()),
             ("AGENT_BROWSER_NO_VERSION_CHECK", "1".as_ref()),
+            // The user has to see that a part of a page scrolls.
+            ("AGENT_BROWSER_HIDE_SCROLLBARS", "false".as_ref()),
             ("AGENT_BROWSER_STREAM_QUALITY", "85".as_ref()),
             // Above any page Made asks for, so that frames keep every pixel.
             ("AGENT_BROWSER_STREAM_MAX_WIDTH", "7680".as_ref()),

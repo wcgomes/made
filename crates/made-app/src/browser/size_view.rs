@@ -28,7 +28,11 @@ const KNOWN: &[(&str, &[(&str, PageSize)])] = &[
     ),
     (
         "Screens",
-        &[("Laptop", (1280, 720)), ("Desktop", (1920, 1080))],
+        &[
+            ("Laptop", (1280, 720)),
+            ("Small desktop", (1440, 900)),
+            ("Desktop", (1920, 1080)),
+        ],
     ),
 ];
 /// What a side of the user's own size may be.
