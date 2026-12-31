@@ -446,7 +446,7 @@ impl Thread {
     }
 
     /// Whether the call that started the task is in the conversation.
-    pub(super) fn names(&self, task: &TaskId) -> bool {
+    fn names(&self, task: &TaskId) -> bool {
         self.named.contains(task)
     }
 

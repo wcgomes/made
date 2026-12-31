@@ -1,7 +1,6 @@
 //! Subagents and background commands: the strip above the message field, and
 //! the view of one of them.
 
-use std::collections::HashSet;
 use std::time::{Duration, SystemTime};
 
 use eframe::egui::{self, Color32, CornerRadius, Id, Rangef, Rect, Response, Sense, Stroke, Ui};
@@ -53,8 +52,6 @@ const MANY: f32 = 130.0;
 const FEW: f32 = 62.0;
 /// How wide the button is for a kind of which nothing runs.
 const END: f32 = 34.0;
-/// The least room for the pill of what failed.
-const FAILED: f32 = 104.0;
 /// Most tasks of a kind with a pill each, and the least room there for what a
 /// subagent does.
 const MOST: usize = 8;
@@ -368,20 +365,12 @@ pub(super) fn show_card(ui: &Ui, rect: Rect, id: Id, task: &Task, cx: &mut Cx<'_
 
 /// What works for the conversation: the step the agent is at, its subagents and
 /// its commands in the background.
+#[derive(Default)]
 pub(super) struct Strip {
     panel: Option<Panel>,
     /// The kind whose pill the pointer rests on, and since when; without a
     /// time after a press, which was for something else.
     over: Option<(usize, Option<f64>)>,
-    /// The kind whose panel is to open.
-    wanted: Option<usize>,
-    /// Since when the user could see here that a task failed. What failed
-    /// before is no news.
-    since: SystemTime,
-    /// Those that ran in sight: not every agent tells when one ended.
-    ran: HashSet<TaskId>,
-    /// Those that the user has seen since they failed.
-    seen: HashSet<TaskId>,
     /// Whether the list of the steps is open, and was opened with the keyboard,
     /// which goes back to the pill.
     listed: Option<bool>,
@@ -422,65 +411,16 @@ struct Group<'a> {
     at_end: bool,
 }
 
-impl Default for Strip {
-    fn default() -> Self {
-        Self {
-            panel: None,
-            over: None,
-            wanted: None,
-            since: SystemTime::now(),
-            ran: HashSet::new(),
-            seen: HashSet::new(),
-            listed: None,
-            fresh: false,
-            handed: None,
-        }
-    }
-}
-
 impl Strip {
-    /// Draws one line: `now`, what failed, and a pill for each kind of task that
+    /// Draws one line: `now` and a pill for each kind of task that
     /// runs, or a button at the end for one that did, which open a panel.
-    /// `opened` is the task in view.
-    pub(super) fn show(
-        &mut self,
-        ui: &mut Ui,
-        base: Id,
-        now: Option<&Now<'_>>,
-        thread: &Thread,
-        opened: Option<&TaskId>,
-        cx: &mut Cx<'_>,
-    ) {
+    pub(super) fn show(&mut self, ui: &mut Ui, base: Id, now: Option<&Now<'_>>, cx: &mut Cx<'_>) {
         let tasks = cx.conversation.tasks();
-        let beside: Vec<&Task> = tasks
-            .iter()
-            .filter(|task| is_beside(task, thread, cx))
-            .collect();
-        for task in &beside {
-            if task.state == TaskState::Running && !self.ran.contains(&task.id) {
-                self.ran.insert(task.id.clone());
-            }
-        }
         // It is for this frame only: later the keyboard is elsewhere.
         let handed = self.handed.take();
         // The pill of an open panel stays until that is closed.
         let kept = self.panel.as_ref().filter(|panel| !panel.at_end);
         let kept = kept.map(|panel| panel.kind);
-        let pinned = self.panel.as_ref().filter(|panel| panel.pinned);
-        let pinned = pinned.map(|panel| panel.kind);
-        let mut failed: Vec<&Task> = Vec::new();
-        for task in beside.iter().rev().copied() {
-            let news = task.ended.is_some_and(|ended| ended >= self.since);
-            if task.state != TaskState::Failed || !(news || self.ran.contains(&task.id)) {
-                continue;
-            }
-            if opened == Some(&task.id) {
-                self.seen.insert(task.id.clone());
-            }
-            if !self.seen.contains(&task.id) {
-                failed.push(task);
-            }
-        }
         let groups = [0, 1].map(|of| {
             let known = tasks.iter().filter(|task| kind(task) == of);
             let is_running = |task: &&Task| task.state == TaskState::Running;
@@ -500,9 +440,8 @@ impl Strip {
         if now.is_none() {
             self.listed = None;
         }
-        if groups.is_empty() && at_end.is_empty() && failed.is_empty() && now.is_none() {
+        if groups.is_empty() && at_end.is_empty() && now.is_none() {
             self.panel = None;
-            self.wanted = None;
             return;
         }
         let width = ui.available_width();
@@ -513,28 +452,10 @@ impl Strip {
         let mut end = right + CARD_GAP;
         let mut at = egui::pos2(rect.left() + 4.0, center);
         if let Some(now) = now {
-            let news = if failed.is_empty() {
-                0.0
-            } else {
-                FAILED + CARD_GAP
-            };
-            let end = right - news - groups.len() as f32 * (FEW + CARD_GAP);
+            let end = right - groups.len() as f32 * (FEW + CARD_GAP);
             let (pill, pressed) = show_now(ui, at, end, base.with("step"), now, cx);
             at.x = pill.rect.right() + CARD_GAP;
             self.show_steps(ui, base.with("steps"), &pill, now, pressed, cx);
-        }
-        // What failed comes first, until the user has seen it.
-        if let Some((task, more)) = failed.split_first() {
-            let end = right - groups.len() as f32 * (FEW + CARD_GAP);
-            let id = base.with("failed");
-            let (end, pressed) = show_failed(ui, at, end, id, task, more.len(), cx);
-            at.x = end + CARD_GAP;
-            if pressed && more.is_empty() {
-                cx.follow = Some(task.id.clone());
-            } else if pressed {
-                self.wanted = Some(kind(task));
-                ui.ctx().request_repaint();
-            }
         }
         let pills = share_line(ui, &groups, right - at.x);
         for group in &groups {
@@ -589,15 +510,6 @@ impl Strip {
         let is_gone = |panel: &Panel| !kinds.contains(&panel.kind);
         if self.panel.as_ref().is_some_and(is_gone) {
             self.panel = None;
-        }
-        // What failed stays told while a panel is open: a pill that went would
-        // move the others away from the pointer.
-        let now_open = self.panel.as_ref().map(|panel| panel.kind);
-        let left = pinned.filter(|left| now_open != Some(*left));
-        if let Some(left) = left {
-            let known = failed.iter().filter(|task| kind(task) == left);
-            self.seen.extend(known.map(|task| task.id.clone()));
-            ui.ctx().request_repaint();
         }
     }
 
@@ -656,16 +568,15 @@ impl Strip {
             }
             panel = None;
         }
-        let wanted = self.wanted.take_if(|wanted| *wanted == group.kind);
         let mut fresh = false;
-        if pressed || wanted.is_some() {
+        if pressed {
             if panel.as_ref().is_some_and(|panel| panel.pinned) {
                 self.over = Some((group.kind, None));
                 egui::Popup::close_id(ctx, popup);
                 return;
             }
             fresh = true;
-            let new = Panel::new(group, true, pressed && by_key(ctx));
+            let new = Panel::new(group, true, by_key(ctx));
             panel = Some(new);
         } else if panel.is_none() && self.rests(ctx, pill, group.kind, cx.now) {
             fresh = true;
@@ -1029,22 +940,6 @@ fn kind(task: &Task) -> usize {
     usize::from(!is_subagent(task))
 }
 
-/// Whether only the line above the message field tells how a task ended. A
-/// subagent that its agent waits for stands in the conversation too, when the
-/// agent told where.
-fn is_beside(task: &Task, thread: &Thread, cx: &Cx<'_>) -> bool {
-    if task.background || matches!(task.kind, TaskKind::Command(_)) {
-        return true;
-    }
-    let Some(parent) = &task.parent else {
-        return !thread.names(&task.id);
-    };
-    let of_parent = cx.conversation.items(Some(parent));
-    !of_parent.iter().any(
-        |item| matches!(&item.kind, ItemKind::Tool(tool) if tool.task.as_ref() == Some(&task.id)),
-    )
-}
-
 /// The ground of a pill, which acts.
 fn pill(ui: &Ui, rect: Rect, id: Id, name: &str, cx: &mut Cx<'_>) -> (Response, bool) {
     let (response, pressed) = row_button(ui, rect, id, name, cx);
@@ -1112,68 +1007,6 @@ fn show_now(
     let at = egui::pos2(after, left.y - count.size().y / 2.0);
     ui.painter().galley(at, count, theme::TEXT_TERTIARY);
     (response, pressed)
-}
-
-/// Says that a task failed, and how many more did. Returns where it ends and
-/// whether the user wants to see.
-fn show_failed(
-    ui: &Ui,
-    left: egui::Pos2,
-    right: f32,
-    id: Id,
-    task: &Task,
-    more: usize,
-    cx: &mut Cx<'_>,
-) -> (f32, bool) {
-    let end = if more == 0 {
-        "failed".to_owned()
-    } else {
-        format!("and {more} more failed")
-    };
-    let name = format!("{}: {} {end}. Open", words::task_kind(task), title(task));
-    let color = theme::ERROR;
-    let mut end = ui.painter().layout_no_wrap(end, kit::font(13.0), color);
-    let font = match task.kind {
-        TaskKind::Subagent => kit::bold(13.0),
-        TaskKind::Command(_) => kit::mono(12.5),
-    };
-    let mut around = 33.0 + 7.0 + end.size().x + 11.0;
-    let mut room = (right - left.x - around).min(NAME);
-    if room < 24.0 {
-        // With little room it says how many failed.
-        let short = if more == 0 {
-            "failed".to_owned()
-        } else {
-            format!("{} failed", more + 1)
-        };
-        end = ui.painter().layout_no_wrap(short, kit::font(13.0), color);
-        around = 33.0 + end.size().x + 11.0;
-        room = 0.0;
-    }
-    let tone = theme::TEXT_PRIMARY;
-    let name_shown = if room > 0.0 {
-        title(task)
-    } else {
-        String::new()
-    };
-    let job = theme::ellipsized_job(name_shown, font, tone, room);
-    let words = ui.painter().layout_job(job);
-    let size = egui::vec2(around + words.size().x, PILL);
-    let rect = Rect::from_min_size(egui::pos2(left.x, left.y - PILL / 2.0), size);
-    let (_, pressed) = pill(ui, rect, id, &name, cx);
-    let line = Stroke::new(1.0, color.gamma_multiply(0.45));
-    let radius = CornerRadius::same(9);
-    ui.painter()
-        .rect_stroke(rect, radius, line, egui::StrokeKind::Inside);
-    let mark = egui::pos2(rect.left() + 18.0, left.y);
-    paint_line_icon(ui.painter(), mark, 15.0, LineIcon::Warning, color);
-    let at = egui::pos2(rect.left() + 33.0, left.y - words.size().y / 2.0);
-    let gap = if room > 0.0 { 7.0 } else { 0.0 };
-    let after = at.x + words.size().x + gap;
-    ui.painter().galley(at, words, tone);
-    let at = egui::pos2(after, left.y - end.size().y / 2.0);
-    ui.painter().galley(at, end, color);
-    (rect.right(), pressed)
 }
 
 /// Draws a subagent or command that runs in few words. Returns where it ends, or
