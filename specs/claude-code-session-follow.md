@@ -2,7 +2,7 @@
 
 ## Purpose
 
-This specification owns Claude Code session follow for a local Made terminal tab: Claude Code presence, the catalog row and direct launch, the terminal-side Program Status Protocol (OSC 7501) receiver, the session-only shipped plugin and its metadata-only session events, session ownership and liveness, explorer follow and precedence including the `claude agents --json` listing and agent-view session follow, tab presentation and the fixed OS window title, channel fallback, the revealed Claude Code diagnostics row, the privacy and observation boundary, and the guarantee that existing OpenCode and Grok behavior stays unchanged. Claude Code presence, used throughout, is defined by the requirement `Claude Code presence`. Remote Claude Code session follow and tab parity is owned by SSH-11 in `specs/ssh-remote-workspaces.md`. OpenCode and Grok Build behavior that this specification does not change remains in `specs/opencode-session-follow.md` and `specs/grok-session-follow.md`. Presentation that this specification does not change remains in `specs/made-ui-ux.md`; this specification owns the Claude Code diagnostics row, as `specs/grok-session-follow.md` owns the Grok Build row.
+This specification owns Claude Code session follow for a local Made terminal tab: Claude Code presence, the catalog row and direct launch, the terminal-side Program Status Protocol (OSC 7501) receiver, the session-only shipped plugin and its metadata-only session events, session ownership and liveness, explorer follow and precedence including the `claude agents --json` listing and agent-view session follow, tab presentation and the fixed OS window title, channel fallback, the Claude Code diagnostics row, the privacy and observation boundary, and the guarantee that existing OpenCode and Grok behavior stays unchanged. Claude Code presence, used throughout, is defined by the requirement `Claude Code presence`. Remote Claude Code session follow and tab parity is owned by SSH-11 in `specs/ssh-remote-workspaces.md`. OpenCode and Grok Build behavior that this specification does not change remains in `specs/opencode-session-follow.md` and `specs/grok-session-follow.md`. Presentation that this specification does not change remains in `specs/made-ui-ux.md`; this specification owns the Claude Code diagnostics row, as `specs/grok-session-follow.md` owns the Grok Build row.
 
 ## Requirements
 
@@ -508,9 +508,9 @@ The status protocol and the session hooks MUST each work without the other, and 
 
 ### Requirement: Claude Code diagnostics row
 
-When About diagnostics are revealed, Made MUST show exactly one Claude Code row for the workspace whose diagnostics are revealed, directly after the Grok Build row and with the existing OpenCode status pill, using that same pill-plus-sentence treatment, and not in the sectioned connection, session, worktree, version, metrics or log detail. The row MUST stay hidden until the user activates `Show diagnostics`, MUST be absent from the header, workspace tabs, explorer and terminal, and MUST NOT change the Claude Code tab label or menu row. The inactive, degraded and ready pills MUST use the existing inactive, degraded and success treatments. In this requirement, the status protocol is observed for a Claude Code when its tab has received at least one session-level `app=claude-code` emission since that Claude Code started; a capability probe alone MUST NOT count as observed. The copied diagnostics report MUST include the same Claude Code sentence the revealed row shows, and MUST NOT include prompt text, the protocol `msg` field or an unsanitized title.
+The copied diagnostics report MUST have exactly one Claude Code row for the workspace whose diagnostics are copied: its pill label under `claude status` and its sentence under `claude`. The About card MUST show the row, with that same pill and sentence, only as the integration notice of `Diagnostics Presentation` in `specs/made-ui-ux.md`, above the sectioned detail. The row MUST be absent from the header, workspace tabs, explorer and terminal, and MUST NOT change the Claude Code tab label or menu row. When shown, the degraded pill MUST use the existing degraded treatment. In this requirement, the status protocol is observed for a Claude Code when its tab has received at least one session-level `app=claude-code` emission since that Claude Code started; a capability probe alone MUST NOT count as observed. The report and the card MUST NOT include prompt text, the protocol `msg` field or an unsanitized title.
 
-The row MUST show exactly one state, the first of these that applies. While PATH detection is still running, the pill MUST be inactive and the sentence MUST be `Checking for Claude Code.`, and that state MUST NOT be shown as not on PATH. When detection has finished and claude is not on PATH, or an explicit catalog omits Claude Code and detection is not running, the pill MUST be inactive and the sentence MUST be `Claude Code is not on PATH.` When the shipped plugin is missing or unreadable, the pill MUST be degraded and the sentence MUST be `Claude Code session-status hooks are unavailable.` When Claude Code is not present in this workspace, the pill MUST be inactive and the sentence MUST be `Claude Code is not running.`; OpenCode owning the tab label MUST NOT by itself count as Claude Code not present, and Claude Code present only in another workspace MUST NOT change this row. When Claude Code became present in this workspace less than about 10 seconds ago and it has no live owned session or the status protocol is not yet observed, the pill MUST be inactive and the sentence MUST be `Claude Code is starting.` When Claude Code is present and has had no live owned session for at least that grace period, the pill MUST be degraded and the sentence MUST be `Claude Code session-status hooks are unavailable.` For an SSH tab only, when the tab attached or re-attached to a Claude Code session that was already live before the attach, as the attach-time snapshot of the server's owned sessions reports, and no session-level `app=claude-code` emission has been observed since, the pill MUST be inactive and the sentence MUST be `Waiting for Claude Code status; it appears after the next interaction.`, in place of `Claude Code is starting.` and of the status protocol sentence below; that state MUST end as soon as a status emission is observed, and MUST also end once the first hook-derived status change of the tab's owned sessions (a non-nested session that starts, or whose activity changes; a nested `claude -p` session, a directory, title or ordering change alone is not one) that arrives after the attach is at least that grace period old without an emission, after which the status protocol sentence below applies. Made MUST NOT cache or replay a status to end this state, and a local tab, and an SSH tab whose Claude Code started after the attach, MUST NOT show it. When a live owned session exists and the status protocol has not been observed for at least that grace period, the pill MUST be degraded and the sentence MUST be `Claude Code status protocol is unavailable.` Otherwise, with a live owned session and the status protocol observed, the pill MUST be ready in the success tone and the sentence MUST be `Claude Code session follow is ready.` An explicit catalog that includes Claude Code without running detection MUST use the plugin, running, starting, unavailable and ready states, because plugin loading does not depend on detection.
+The row MUST have exactly one state, the first of these that applies. While PATH detection is still running, the pill MUST be inactive and the sentence MUST be `Checking for Claude Code.`, and that state MUST NOT be shown as not on PATH. When detection has finished and claude is not on PATH, or an explicit catalog omits Claude Code and detection is not running, the pill MUST be inactive and the sentence MUST be `Claude Code is not on PATH.` When the shipped plugin is missing or unreadable, the pill MUST be degraded and the sentence MUST be `Claude Code session-status hooks are unavailable.` When Claude Code is not present in this workspace, the pill MUST be inactive and the sentence MUST be `Claude Code is not running.`; OpenCode owning the tab label MUST NOT by itself count as Claude Code not present, and Claude Code present only in another workspace MUST NOT change this row. When Claude Code became present in this workspace less than about 10 seconds ago and it has no live owned session or the status protocol is not yet observed, the pill MUST be inactive and the sentence MUST be `Claude Code is starting.` When Claude Code is present and has had no live owned session for at least that grace period, the pill MUST be degraded and the sentence MUST be `Claude Code session-status hooks are unavailable.` For an SSH tab only, when the tab attached or re-attached to a Claude Code session that was already live before the attach, as the attach-time snapshot of the server's owned sessions reports, and no session-level `app=claude-code` emission has been observed since, the pill MUST be inactive and the sentence MUST be `Waiting for Claude Code status; it appears after the next interaction.`, in place of `Claude Code is starting.` and of the status protocol sentence below; that state MUST end as soon as a status emission is observed, and MUST also end once the first hook-derived status change of the tab's owned sessions (a non-nested session that starts, or whose activity changes; a nested `claude -p` session, a directory, title or ordering change alone is not one) that arrives after the attach is at least that grace period old without an emission, after which the status protocol sentence below applies. Made MUST NOT cache or replay a status to end this state, and a local tab, and an SSH tab whose Claude Code started after the attach, MUST NOT show it. When a live owned session exists and the status protocol has not been observed for at least that grace period, the pill MUST be degraded and the sentence MUST be `Claude Code status protocol is unavailable.` Otherwise, with a live owned session and the status protocol observed, the pill MUST be ready and the sentence MUST be `Claude Code session follow is ready.` An explicit catalog that includes Claude Code without running detection MUST use the plugin, running, starting, unavailable and ready states, because plugin loading does not depend on detection.
 
 #### Scenario: Claude Code diagnostics stay hidden until revealed
 
@@ -521,62 +521,62 @@ The row MUST show exactly one state, the first of these that applies. While PATH
 #### Scenario: Checking and not on PATH
 
 - Given PATH detection is still running, and later has finished without finding claude
-- When the user reveals About diagnostics each time
-- Then the row first shows an inactive pill with `Checking for Claude Code.` and is not shown as not on PATH, and then shows an inactive pill with `Claude Code is not on PATH.`
+- When the user copies the diagnostics report each time
+- Then the row first has an inactive pill with `Checking for Claude Code.` and is not shown as not on PATH, and then has an inactive pill with `Claude Code is not on PATH.`
 
 #### Scenario: Not running and another workspace
 
 - Given claude is on PATH, Claude Code is not present in this workspace and is present in another workspace
-- When the user reveals this workspace's About diagnostics
-- Then the row shows an inactive pill with `Claude Code is not running.`
+- When the user copies this workspace's diagnostics report
+- Then the row has an inactive pill with `Claude Code is not running.`
 
 #### Scenario: Starting
 
 - Given the user chose the Claude Code row less than about 10 seconds ago, and either no hook record has arrived or only the capability probe, with no session-level `app=claude-code` emission, has arrived
-- When the user reveals About diagnostics
-- Then the row shows an inactive pill with `Claude Code is starting.`
+- When the user copies the diagnostics report
+- Then the row has an inactive pill with `Claude Code is starting.`
 
 #### Scenario: Ready
 
 - Given a live owned Claude Code session in this workspace whose tab has received a session-level `app=claude-code` emission since that Claude Code started, including while OpenCode owns the tab label
-- When the user reveals About diagnostics
-- Then the row shows a ready pill in the success tone with `Claude Code session follow is ready.`
+- When the user copies the diagnostics report
+- Then the row has a ready pill with `Claude Code session follow is ready.`
 
 #### Scenario: Hooks unavailable
 
 - Given Claude Code started with `--bare` in this workspace more than about 10 seconds ago, and separately an installation whose shipped plugin is missing
-- When the user reveals About diagnostics
-- Then each row shows a degraded pill with `Claude Code session-status hooks are unavailable.`
+- When the user copies the diagnostics report
+- Then each row has a degraded pill with `Claude Code session-status hooks are unavailable.`
 
 #### Scenario: SSH tab attached to a live session waits for its status
 
 - Given an SSH tab that attached, or re-attached after a lost connection, to a Claude Code session that was already live before the attach, and no session-level `app=claude-code` emission has arrived since
-- When the user reveals About diagnostics, including more than about 10 seconds after the attach
-- Then the row shows an inactive pill with `Waiting for Claude Code status; it appears after the next interaction.`, and once an emission arrives it shows the ready pill with `Claude Code session follow is ready.`
+- When the user copies the diagnostics report, including more than about 10 seconds after the attach
+- Then the row has an inactive pill with `Waiting for Claude Code status; it appears after the next interaction.`, and once an emission arrives it has the ready pill with `Claude Code session follow is ready.`
 
 #### Scenario: Waiting ends without an emission
 
 - Given that SSH tab, and a hook-derived status change of the session arrived after the attach more than about 10 seconds ago with no session-level `app=claude-code` emission since
-- When the user reveals About diagnostics
-- Then the row shows a degraded pill with `Claude Code status protocol is unavailable.`
+- When the user copies the diagnostics report
+- Then the row has a degraded pill with `Claude Code status protocol is unavailable.`
 
 #### Scenario: Probe without emissions is not observed
 
 - Given a live owned Claude Code session whose Claude Code sent the capability probe more than about 10 seconds ago and has sent no session-level `app=claude-code` emission
-- When the user reveals About diagnostics
-- Then the row shows a degraded pill with `Claude Code status protocol is unavailable.`
+- When the user copies the diagnostics report
+- Then the row has a degraded pill with `Claude Code status protocol is unavailable.`
 
 #### Scenario: Status protocol unavailable
 
 - Given a live owned Claude Code session started with `CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1` more than about 10 seconds ago
-- When the user reveals About diagnostics
-- Then the row shows a degraded pill with `Claude Code status protocol is unavailable.`
-
-#### Scenario: Copied diagnostics include the Claude Code sentence
-
-- Given About diagnostics are revealed in any Claude Code row state
 - When the user copies the diagnostics report
-- Then the report includes the same Claude Code sentence shown in the row, the Grok Build and OpenCode sentences shown on their rows, and no prompt text, `msg` content or unsanitized title
+- Then the row has a degraded pill with `Claude Code status protocol is unavailable.`
+
+#### Scenario: Only a Claude Code problem is shown
+
+- Given About diagnostics are revealed in any Claude Code row state of a tab in terminal mode, with no other problem
+- When the user looks at the card and copies the diagnostics report
+- Then the card shows the Claude Code pill and sentence only while the pill is degraded, the report has the Claude Code, Grok Build and OpenCode sentences in every state, and neither has prompt text, `msg` content or an unsanitized title
 
 ### Requirement: Claude Code privacy and observation boundary
 

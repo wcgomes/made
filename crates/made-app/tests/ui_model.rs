@@ -7559,7 +7559,6 @@ fn diagnostics_expose_workspace_shell_and_inactive_integration() {
         "Effective root",
         "Root source",
         "Watcher",
-        "inactive",
         "Copy diagnostics",
     ] {
         assert!(text.contains(expected), "missing {expected:?} in {text}");
@@ -9930,27 +9929,15 @@ fn copied_diagnostics(output: &egui::FullOutput) -> String {
         .expect("copy diagnostics command")
 }
 
-/// OpenCode row that belongs to the catalog currently offered.
+/// OpenCode sentence that belongs to the catalog currently offered.
 ///
 /// An explicit list that includes OpenCode keeps the inactive not-running
-/// sentence. A list that omits it is the not-on-PATH row.
-fn opencode_row_for_catalog(
-    headless: &Headless,
-) -> (&'static str, &'static str, egui::Color32, egui::Color32) {
+/// sentence. A list that omits it is the not-on-PATH one.
+fn opencode_sentence_for_catalog(headless: &Headless) -> &'static str {
     if headless.model.compatible_tuis().contains(&OPENCODE) {
-        (
-            OPENCODE_DIAGNOSTIC_SENTENCE,
-            "○ inactive",
-            made_app::theme::TEXT_TERTIARY,
-            made_app::theme::BG_ELEVATED,
-        )
+        OPENCODE_DIAGNOSTIC_SENTENCE
     } else {
-        (
-            OPENCODE_MISSING_SENTENCE,
-            "× unsupported",
-            made_app::theme::ERROR,
-            made_app::theme::ERROR_TINT,
-        )
+        OPENCODE_MISSING_SENTENCE
     }
 }
 
@@ -9966,26 +9953,26 @@ fn assert_revealed_grok_row(
     tint: egui::Color32,
 ) {
     let text = output_text(output);
-    assert_eq!(
-        text.matches(sentence).count(),
-        1,
-        "expected one {sentence:?} in {text}"
-    );
-    for other in GROK_DIAGNOSTIC_SENTENCES {
-        if other != sentence {
-            assert!(
-                !text.contains(other),
-                "{sentence:?} frame also showed {other:?}: {text}"
-            );
-        }
+    // Only a problem is shown. Every state is in the copied report.
+    let shown = pill_text == "! degraded";
+    for known in GROK_DIAGNOSTIC_SENTENCES {
+        assert_eq!(
+            text.matches(known).count(),
+            usize::from(shown && known == sentence),
+            "{known:?} in the frame of {sentence:?}: {text}"
+        );
     }
-    let (opencode_sentence, opencode_pill, opencode_tone, opencode_tint) =
-        opencode_row_for_catalog(headless);
-    assert_eq!(
-        text.matches(opencode_sentence).count(),
-        1,
-        "OpenCode sentence changed: {text}"
+    let opencode_sentence = opencode_sentence_for_catalog(headless);
+    assert!(
+        !text.contains(opencode_sentence),
+        "an OpenCode that does not run is no problem: {text}"
     );
+    if !shown {
+        for pill in ["○ inactive", "● ready", "! degraded", "× unsupported"] {
+            assert!(!text.contains(pill), "{pill:?} without a problem: {text}");
+        }
+        return;
+    }
 
     let pane_id = headless.model.workspace(id).unwrap().pane_id();
     let window = headless
@@ -10015,7 +10002,7 @@ fn assert_revealed_grok_row(
     let section = sections.first().expect("WORKSPACE section");
     assert!(
         hit.rect.bottom() <= section.rect.top() + 0.5,
-        "Grok row must sit with the OpenCode pill, above the sectioned detail: {:?} vs {:?}",
+        "the Grok problem must sit above the sectioned detail: {:?} vs {:?}",
         hit.rect,
         section.rect
     );
@@ -10060,19 +10047,6 @@ fn assert_revealed_grok_row(
         window.expand(1.0).contains_rect(pill.rect),
         "Grok pill is outside About"
     );
-
-    let opencode = hit_texts(output, opencode_sentence);
-    let opencode = opencode
-        .iter()
-        .find(|hit| hit.text == opencode_sentence)
-        .expect("OpenCode sentence");
-    let opencode_pill = pill_beside(output, opencode.rect, opencode_pill);
-    assert_eq!(opencode_pill.color, opencode_tone);
-    assert_pill_tint(output, opencode_pill.rect.center(), opencode_tint);
-    assert!(
-        opencode.rect.bottom() <= section.rect.top() + 0.5,
-        "OpenCode pill moved into the sectioned detail"
-    );
 }
 
 fn expect_revealed_grok_row(
@@ -10097,7 +10071,7 @@ fn assert_copied_diagnostics(headless: &mut Headless, id: WorkspaceId, sentence:
         1,
         "copy missing or duplicated {sentence:?}: {copied}"
     );
-    let (opencode_sentence, _, _, _) = opencode_row_for_catalog(headless);
+    let opencode_sentence = opencode_sentence_for_catalog(headless);
     assert_eq!(
         copied.matches(opencode_sentence).count(),
         1,
@@ -10585,14 +10559,10 @@ fn assert_catalog_menu_unchanged(headless: &mut Headless) {
     assert!(!headless.model.is_picker());
 }
 
-#[allow(clippy::too_many_arguments)]
 fn assert_opencode_diagnostics_row(
     headless: &mut Headless,
     id: WorkspaceId,
     sentence: &str,
-    pill_text: &str,
-    tone: egui::Color32,
-    tint: egui::Color32,
     status_label: &str,
     reason_code: &str,
     grok_sentence: &str,
@@ -10608,39 +10578,15 @@ fn assert_opencode_diagnostics_row(
     assert_eq!(snapshot.reason, sentence);
     assert_eq!(snapshot.row("grok status").unwrap().sentence, grok_sentence);
 
+    // None of these states is a problem of the tab, so none is shown.
     let output = headless.render();
     let text = output_text(&output);
-    assert!(
-        !text.contains(OPENCODE_WITHDRAWN_SENTENCE),
-        "revealed row still shows the withdrawn sentence: {text}"
-    );
-    let pane_id = headless.model.workspace(id).unwrap().pane_id();
-    let window = headless
-        .ctx
-        .memory(|memory| memory.area_rect(egui::Id::unique(("made-about-window", pane_id))))
-        .expect("about window");
-    let mut sentences = hit_texts(&output, sentence);
-    sentences.retain(|hit| hit.text == sentence);
-    assert_eq!(
-        sentences.len(),
-        1,
-        "expected one painted {sentence:?} in {text}"
-    );
-    let hit = &sentences[0];
-    assert!(
-        window.expand(1.0).contains_rect(hit.rect),
-        "OpenCode sentence is outside About"
-    );
-    let pill = pill_beside(&output, hit.rect, pill_text);
-    assert_eq!(pill.color, tone, "OpenCode pill {pill_text:?} tone");
-    assert_pill_tint(&output, pill.rect.center(), tint);
-    if status_label == "connected" {
-        assert!(
-            hit_texts(&output, "● connected")
-                .iter()
-                .all(|painted| painted.text != "● connected"),
-            "connected OpenCode pill still says connected"
-        );
+    for hidden in [sentence, OPENCODE_WITHDRAWN_SENTENCE]
+        .into_iter()
+        .chain(GROK_DIAGNOSTIC_SENTENCES)
+        .chain(["○ inactive", "● ready", "! degraded", "× unsupported"])
+    {
+        assert!(!text.contains(hidden), "{hidden:?} is shown: {text}");
     }
     let tab = headless.response(workspace_tab_id(id)).rect;
     assert!(
@@ -10650,14 +10596,6 @@ fn assert_opencode_diagnostics_row(
             .all(|label| !tab.intersects(label.rect)),
         "the Grok Build tab label changed"
     );
-    for other in GROK_DIAGNOSTIC_SENTENCES {
-        if other != grok_sentence {
-            assert!(
-                !text.contains(other),
-                "Grok sentence changed to {other:?}: {text}"
-            );
-        }
-    }
 
     let pane_id = headless.model.workspace(id).unwrap().pane_id().to_owned();
     let copied = copied_diagnostics(&headless.click(diagnostics_copy_id(&pane_id)));
@@ -10722,28 +10660,10 @@ fn opencode_diagnostics_row_uses_the_grok_wording() {
     assert_catalog_menu_unchanged(&mut headless);
 
     open_about_diagnostics(&mut headless, id);
-    let inactive = (
-        "○ inactive",
-        made_app::theme::TEXT_TERTIARY,
-        made_app::theme::BG_ELEVATED,
-    );
-    let ready = (
-        "● ready",
-        made_app::theme::SUCCESS,
-        made_app::theme::SUCCESS_TINT,
-    );
-    let unsupported = (
-        "× unsupported",
-        made_app::theme::ERROR,
-        made_app::theme::ERROR_TINT,
-    );
     assert_opencode_diagnostics_row(
         &mut headless,
         id,
         OPENCODE_DIAGNOSTIC_SENTENCE,
-        inactive.0,
-        inactive.1,
-        inactive.2,
         "inactive",
         "inactive",
         GROK_EXPLICIT_CATALOG_SENTENCE,
@@ -10759,9 +10679,6 @@ fn opencode_diagnostics_row_uses_the_grok_wording() {
         &mut headless,
         id,
         OPENCODE_READY_SENTENCE,
-        ready.0,
-        ready.1,
-        ready.2,
         "connected",
         "connected",
         GROK_EXPLICIT_CATALOG_SENTENCE,
@@ -10794,9 +10711,6 @@ fn opencode_diagnostics_row_uses_the_grok_wording() {
         &mut headless,
         id,
         OPENCODE_READY_SENTENCE,
-        ready.0,
-        ready.1,
-        ready.2,
         "connected",
         "reconnected",
         GROK_EXPLICIT_CATALOG_SENTENCE,
@@ -10829,9 +10743,6 @@ fn opencode_diagnostics_row_uses_the_grok_wording() {
         &mut omitted,
         omitted_id,
         OPENCODE_MISSING_SENTENCE,
-        unsupported.0,
-        unsupported.1,
-        unsupported.2,
         "unsupported",
         "opencode_missing",
         GROK_EXPLICIT_CATALOG_SENTENCE,
@@ -10851,9 +10762,6 @@ fn opencode_diagnostics_row_uses_the_grok_wording() {
         &mut omitted,
         omitted_later_id,
         OPENCODE_MISSING_SENTENCE,
-        unsupported.0,
-        unsupported.1,
-        unsupported.2,
         "unsupported",
         "opencode_missing",
         GROK_EXPLICIT_CATALOG_SENTENCE,
@@ -10889,18 +10797,17 @@ fn opencode_diagnostics_row_uses_the_grok_wording() {
     let mut detecting = Headless::new(detect_model, 1280.0, 800.0);
     let pending_output = reveal_diagnostics_without_logic(&mut detecting, detect_id);
     let pending_text = output_text(&pending_output);
-    assert!(
-        pending_text.contains(OPENCODE_DIAGNOSTIC_SENTENCE),
-        "in-flight detection painted the wrong OpenCode sentence: {pending_text}"
-    );
-    assert!(
-        !pending_text.contains(OPENCODE_MISSING_SENTENCE),
-        "in-flight detection already says OpenCode is not on PATH: {pending_text}"
-    );
-    assert!(
-        pending_text.contains("Checking for Grok Build."),
-        "in-flight detection adopted a Grok result early: {pending_text}"
-    );
+    assert!(pending_text.contains("Copy diagnostics"), "{pending_text}");
+    for hidden in [
+        OPENCODE_DIAGNOSTIC_SENTENCE,
+        OPENCODE_MISSING_SENTENCE,
+        "Checking for Grok Build.",
+    ] {
+        assert!(
+            !pending_text.contains(hidden),
+            "in-flight detection is no problem: {pending_text}"
+        );
+    }
     detecting.pump_until(|model| {
         let view = model.workspace(detect_id).unwrap().diagnostics_snapshot();
         view.reason == OPENCODE_MISSING_SENTENCE
@@ -10911,9 +10818,6 @@ fn opencode_diagnostics_row_uses_the_grok_wording() {
         &mut detecting,
         detect_id,
         OPENCODE_MISSING_SENTENCE,
-        unsupported.0,
-        unsupported.1,
-        unsupported.2,
         "unsupported",
         "opencode_missing",
         "Grok Build is not on PATH.",
@@ -10933,9 +10837,6 @@ fn opencode_diagnostics_row_uses_the_grok_wording() {
         &mut detecting,
         detect_later_id,
         OPENCODE_MISSING_SENTENCE,
-        unsupported.0,
-        unsupported.1,
-        unsupported.2,
         "unsupported",
         "opencode_missing",
         "Grok Build is not on PATH.",
@@ -13760,55 +13661,48 @@ fn a_direct_claude_code_tab_is_branded_before_any_status() {
     );
     assert!(!text.contains("No OpenCode sessions"), "{text}");
     assert!(!text.contains("Open OpenCode in the terminal."), "{text}");
-    // The About headline never falls back to OpenCode's inactive sentence:
-    // it is Claude Code's row unless another row is actionable.
-    let headline = made_app::ui::about_headline(headless.model.workspace(direct).unwrap());
-    assert_ne!(headline, "OpenCode is not running.");
+    // An OpenCode that does not run is no problem of a Claude Code tab.
+    let snapshot = headless
+        .model
+        .workspace(direct)
+        .unwrap()
+        .diagnostics_snapshot();
+    let notice = made_app::ui::about_notice(
+        &snapshot,
+        made_app::integrations::PRODUCT,
+        Some(CLAUDE_CODE),
+        false,
+    );
+    assert!(notice.is_none_or(|notice| notice.sentence != "OpenCode is not running."));
 }
 
 #[test]
-fn claude_code_diagnostics_row_stays_hidden_until_revealed() {
-    if isolated("claude_code_diagnostics_row_stays_hidden_until_revealed") {
+fn agents_that_do_not_run_are_only_in_the_copied_report() {
+    if isolated("agents_that_do_not_run_are_only_in_the_copied_report") {
         return;
     }
     stage_claude_plugin();
     let temp = tempfile::tempdir().unwrap();
-    let root = fixture_workspace(temp.path(), "hidden-row", "main.rs");
-    let (mut headless, id) = menu_model(&root, &[CLAUDE_CODE]);
-    headless.click(made_app::theme::wordmark_id());
-    let before = output_text(&headless.render());
-    assert!(
-        !before.contains("Claude Code is not running.")
-            && !before.contains("Claude Code is not on PATH."),
-        "the row is hidden until Show diagnostics is activated: {before}"
-    );
-    let pane_id = headless.model.workspace(id).unwrap().pane_id().to_owned();
-    headless.click(about_diagnostics_toggle_id(&pane_id));
-    settle_about_animation(&mut headless);
-    let after = output_text(&headless.render());
-    assert!(
-        after.contains("Claude Code is not running."),
-        "an explicit catalog without detection uses the running state: {after}"
-    );
-    let grok = after.find("Grok Build is not on PATH.").expect("grok row");
-    let claude = after.find("Claude Code is not running.").unwrap();
-    assert!(
-        claude < grok,
-        "the Claude Code row precedes the Grok Build row in alphabetical order"
-    );
-}
-
-#[test]
-fn claude_code_row_is_not_on_path_without_a_catalog_entry() {
-    if isolated("claude_code_row_is_not_on_path_without_a_catalog_entry") {
-        return;
+    let root = fixture_workspace(temp.path(), "quiet", "main.rs");
+    for (offered, claude) in [
+        (CLAUDE_CODE, "Claude Code is not running."),
+        (OPENCODE, "Claude Code is not on PATH."),
+    ] {
+        let (mut headless, id) = menu_model(&root, &[offered]);
+        open_about_diagnostics(&mut headless, id);
+        let text = output_text(&headless.render());
+        assert!(text.contains("Copy diagnostics"), "{text}");
+        for hidden in ["is not running.", "is not on PATH.", "○ inactive"] {
+            assert!(!text.contains(hidden), "{hidden:?}: {text}");
+        }
+        let pane_id = headless.model.workspace(id).unwrap().pane_id().to_owned();
+        let copied = copied_diagnostics(&headless.click(diagnostics_copy_id(&pane_id)));
+        let place = copied.find(&format!("claude: {claude}")).expect("claude");
+        let grok = copied
+            .find("grok: Grok Build is not on PATH.")
+            .expect("grok");
+        assert!(place < grok, "the order of the catalog: {copied}");
     }
-    let temp = tempfile::tempdir().unwrap();
-    let root = fixture_workspace(temp.path(), "no-claude", "main.rs");
-    let (mut headless, id) = menu_model(&root, &[OPENCODE]);
-    open_about_diagnostics(&mut headless, id);
-    let text = output_text(&headless.render());
-    assert!(text.contains("Claude Code is not on PATH."), "{text}");
 }
 
 #[cfg(target_os = "linux")]
@@ -13820,14 +13714,19 @@ fn claude_code_row_walks_not_running_starting_and_ready() {
     let temp = tempfile::tempdir().unwrap();
     let mut fixture = ClaudeFixture::new(temp.path());
     let id = fixture.id;
-    open_about_diagnostics(&mut fixture.headless, id);
-    let text = output_text(&fixture.headless.render());
+    let row = |fixture: &mut ClaudeFixture| {
+        fixture.headless.render();
+        let workbench = fixture.headless.model.workspace(id).unwrap();
+        let snapshot = workbench.diagnostics_snapshot();
+        snapshot.row("claude status").unwrap().sentence.clone()
+    };
+    let text = row(&mut fixture);
     assert!(text.contains("Claude Code is not running."), "{text}");
 
     // The capability probe alone is not presence.
     fixture.emit(b"\x1b]7501;?\x07");
     std::thread::sleep(Duration::from_millis(200));
-    let text = output_text(&fixture.headless.render());
+    let text = row(&mut fixture);
     assert!(text.contains("Claude Code is not running."), "{text}");
 
     // A status emission with no hook record: present, still starting.
@@ -13836,7 +13735,7 @@ fn claude_code_row_walks_not_running_starting_and_ready() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut text = String::new();
     while !starting(&text) && Instant::now() < deadline {
-        text = output_text(&fixture.headless.render());
+        text = row(&mut fixture);
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(starting(&text), "{text}");
@@ -13847,7 +13746,7 @@ fn claude_code_row_walks_not_running_starting_and_ready() {
     let ready = |text: &str| text.contains("Claude Code session follow is ready.");
     let deadline = Instant::now() + Duration::from_secs(5);
     while !ready(&text) && Instant::now() < deadline {
-        text = output_text(&fixture.headless.render());
+        text = row(&mut fixture);
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(ready(&text), "{text}");
@@ -14471,8 +14370,8 @@ fn about_diagnostics_names_the_opencode_only_sections() {
     for expected in ["OPENCODE CONNECTION", "OPENCODE SESSION", "OpenCode plugin"] {
         assert!(text.contains(expected), "missing {expected:?}: {text}");
     }
-    // OpenCode is an ordinary row: its sentence is listed in the card.
-    assert!(text.contains("OpenCode is"), "{text}");
+    // A plain shell has no problem to show.
+    assert!(!text.contains("OpenCode is"), "{text}");
 }
 
 #[test]

@@ -60,7 +60,7 @@ Claude Code is the third integrated TUI. Made learns about it through two indepe
 
 ## Diagnostics
 
-The revealed About diagnostics show one Claude Code row beside the Grok row. The first applicable state wins:
+The copied diagnostics have one Claude Code row, which About shows only while it is degraded. The first applicable state wins:
 
 - Checking for Claude Code; not on PATH; not running.
 - Waiting for Claude Code status (remote only): the tab attached or reattached to a Claude Code session already live at attach and no session-level emission has arrived since; inactive pill, "Waiting for Claude Code status; it appears after the next interaction." It ends on a protocol emission (ready) or, once the first hook-derived status change after attach (a non-nested session starts or its activity changes; nested `claude -p` sessions, directory, title or ordering-only pushes do not count) is at least the ~10 s grace old without an emission, falls back to status protocol unavailable. It never masks hooks unavailable or not running, and a local tab or a Claude Code started after the attach never shows it.

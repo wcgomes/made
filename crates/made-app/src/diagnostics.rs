@@ -900,7 +900,7 @@ pub fn remote_grok_row(
         return RemoteGrokReport {
             pill: DiagnosticsPill::Degraded,
             sentence: format!(
-                "The remote Grok Build session failed: {}",
+                "The remote session failed: {}",
                 sanitize_display(&redact_hex_secrets(detail), 400)
             ),
         };
@@ -988,6 +988,10 @@ fn remote_error_code_label(code: made_remote::protocol::ErrorCode) -> &'static s
     }
 }
 
+/// Reason codes of a remote tab whose SSH session is not usable.
+const SSH_SESSION_FAILED: &str = "ssh_session_failed";
+const SSH_DISCONNECTED: &str = "ssh_disconnected";
+
 /// What the owning remote tab knows about OpenCode besides its session state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RemoteOpenCodeSignals {
@@ -1023,7 +1027,7 @@ pub fn remote_opencode_report(
     };
     // SSH session and transport states are neutral for every launch target.
     if let Some(detail) = failed_detail {
-        return report(Degraded, "ssh_session_failed", detail);
+        return report(Degraded, SSH_SESSION_FAILED, detail);
     }
     if !attached {
         return report(
@@ -1039,7 +1043,7 @@ pub fn remote_opencode_report(
     match (transport, integration) {
         (RemoteConnectionState::Disconnected, _) => report(
             Degraded,
-            "ssh_disconnected",
+            SSH_DISCONNECTED,
             "The SSH connection was lost; the remote session state is unknown until it reconnects.",
         ),
         (_, RemoteIntegrationState::Connected) => report(
@@ -1164,6 +1168,12 @@ impl DiagnosticsSnapshot {
         self.status_label = report.status.label().to_owned();
         self.reason_code = report.code;
         self.reason = sanitize_log_text(&redact_hex_secrets(&report.reason));
+    }
+
+    /// Whether the tab's SSH session failed or lost its connection, which the
+    /// primary reason then says without naming a program.
+    pub(crate) fn ssh_session_down(&self) -> bool {
+        [SSH_SESSION_FAILED, SSH_DISCONNECTED].contains(&self.reason_code)
     }
 
     /// Record the owning remote tab's remote-only Claude Code reason in the

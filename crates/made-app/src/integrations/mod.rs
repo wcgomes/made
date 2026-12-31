@@ -224,8 +224,14 @@ pub trait Integration: Sync + 'static {
     }
 
     /// Whether `reason_code`, this integration's primary reason, only says
-    /// that the program is absent (not installed or not on PATH).
+    /// that the program is absent (not installed, not on PATH or ended).
     fn reason_is_absence(&self, _reason_code: &str) -> bool {
+        false
+    }
+
+    /// Whether `sentence`, of this integration's diagnostics row, asks the
+    /// user to do something.
+    fn waits_for_user(&self, _sentence: &str) -> bool {
         false
     }
 }

@@ -269,15 +269,15 @@ The `+` control MUST keep its tab-strip placement with the tooltip and accessibl
 
 ### Requirement: Grok Build diagnostics row
 
-When About diagnostics are revealed, Made MUST show exactly one Grok Build row for the workspace whose diagnostics are revealed, directly with the existing OpenCode status pill, using that same pill-plus-sentence treatment, and not in the sectioned connection, session, worktree, version, metrics, or log detail. The OpenCode row's visible pill label and reason sentence MUST follow the OpenCode diagnostics wording requirement. The Grok row MUST stay hidden until the user activates `Show diagnostics`. Its pill and sentence MUST be absent from the normal workspace chrome, including the header, workspace tabs, explorer, and terminal, and this MUST NOT change the Grok Build tab label or menu row. The inactive pill MUST use the existing inactive pill treatment, the degraded pill MUST use the existing degraded pill treatment, and the ready pill MUST use the success tone. The copied diagnostics report MUST include the same Grok sentence the revealed row shows and MUST include the OpenCode sentence shown on the OpenCode row.
+The copied diagnostics report MUST have exactly one Grok Build row for the workspace whose diagnostics are copied: its pill label under `grok status` and its sentence under `grok`. The report MUST also have the OpenCode sentence. The About card MUST show the row, with that same pill and sentence, only as the integration notice of `Diagnostics Presentation` in `specs/made-ui-ux.md`, above the sectioned detail. The pill and sentence MUST be absent from the normal workspace chrome, including the header, workspace tabs, explorer, and terminal, and this MUST NOT change the Grok Build tab label or menu row. When shown, the degraded pill MUST use the existing degraded pill treatment.
 
-The row MUST show exactly one of these states. While PATH detection is still running, the pill MUST be inactive and the sentence MUST be `Checking for Grok Build.` That in-progress detection MUST NOT be shown as not on PATH. When detection has finished and grok is not on PATH, or an explicit catalog omits Grok and detection is not running, the pill MUST be inactive and the sentence MUST be `Grok Build is not on PATH.` When grok was detected and the shipped-plugin install is still running, the pill MUST be inactive and the sentence MUST be `Installing the Grok Build plugin.` Still running is the period after grok was detected until the install succeeds, the installed version is already current, or the install fails. When the install succeeded, or the installed version is already current, and Grok is running in this workspace, the pill MUST be ready in the success tone and the sentence MUST be `Grok Build session follow is ready.` Already current means the installed version is equal to or newer than the shipped version. Grok is running in this workspace when either this workspace's terminal target is Grok and that process is still alive, or this workspace's shell has at least one open Grok session. OpenCode owning the tab label MUST NOT by itself count as Grok not running. Grok running only in another workspace MUST NOT make this row ready. When the install succeeded, or the installed version is already current, and Grok is not running in this workspace, the pill MUST be inactive and the sentence MUST be `Grok Build is not running.` The sentences `Grok Build session follow is ready.` and `Grok Build is not running.` MUST NOT replace checking, not on PATH, installing, hooks unavailable, or the explicit-catalog sentence. When the install failed, the pill MUST be degraded and the sentence MUST be `Grok Build session-status hooks are unavailable.` When an explicit catalog includes Grok and PATH detection did not run, the pill MUST be inactive and the sentence MUST be `Grok Build plugin was not installed for this launch.` That state MUST NOT claim the plugin is ready and MUST NOT claim an install is running.
+The row MUST have exactly one of these states. While PATH detection is still running, the pill MUST be inactive and the sentence MUST be `Checking for Grok Build.` That in-progress detection MUST NOT be shown as not on PATH. When detection has finished and grok is not on PATH, or an explicit catalog omits Grok and detection is not running, the pill MUST be inactive and the sentence MUST be `Grok Build is not on PATH.` When grok was detected and the shipped-plugin install is still running, the pill MUST be inactive and the sentence MUST be `Installing the Grok Build plugin.` Still running is the period after grok was detected until the install succeeds, the installed version is already current, or the install fails. When the install succeeded, or the installed version is already current, and Grok is running in this workspace, the pill MUST be ready and the sentence MUST be `Grok Build session follow is ready.` Already current means the installed version is equal to or newer than the shipped version. Grok is running in this workspace when either this workspace's terminal target is Grok and that process is still alive, or this workspace's shell has at least one open Grok session. OpenCode owning the tab label MUST NOT by itself count as Grok not running. Grok running only in another workspace MUST NOT make this row ready. When the install succeeded, or the installed version is already current, and Grok is not running in this workspace, the pill MUST be inactive and the sentence MUST be `Grok Build is not running.` The sentences `Grok Build session follow is ready.` and `Grok Build is not running.` MUST NOT replace checking, not on PATH, installing, hooks unavailable, or the explicit-catalog sentence. When the install failed, the pill MUST be degraded and the sentence MUST be `Grok Build session-status hooks are unavailable.` When an explicit catalog includes Grok and PATH detection did not run, the pill MUST be inactive and the sentence MUST be `Grok Build plugin was not installed for this launch.` That state MUST NOT claim the plugin is ready and MUST NOT claim an install is running.
 
 #### Scenario: Grok diagnostics stay hidden until revealed
 
 - Given a workspace
 - When the user opens About and has not activated `Show diagnostics`
-- Then the Grok row is not shown and the OpenCode status pill is not shown
+- Then no Grok or OpenCode pill or sentence is shown
 
 #### Scenario: Grok diagnostics stay out of workspace chrome
 
@@ -288,105 +288,105 @@ The row MUST show exactly one of these states. While PATH detection is still run
 #### Scenario: Checking for Grok Build
 
 - Given PATH detection is still running
-- When the user reveals About diagnostics
-- Then exactly one Grok row appears directly with the OpenCode status pill, its pill is inactive, its sentence is `Checking for Grok Build.`, and it is not shown as not on PATH
+- When the user copies the diagnostics report
+- Then exactly one Grok row is in the report, its pill is inactive, its sentence is `Checking for Grok Build.`, and it is not shown as not on PATH
 
 #### Scenario: Grok Build is not on PATH
 
 - Given PATH detection has finished and grok is not on PATH, or an explicit catalog omits Grok and detection is not running
-- When the user reveals About diagnostics
+- When the user copies the diagnostics report
 - Then the Grok row's pill is inactive and its sentence is `Grok Build is not on PATH.`
 
 #### Scenario: Installing the Grok Build plugin
 
 - Given grok was detected and the shipped-plugin install is still running
-- When the user reveals About diagnostics
+- When the user copies the diagnostics report
 - Then the Grok row's pill is inactive and its sentence is `Installing the Grok Build plugin.`
 
 #### Scenario: Grok session follow is ready
 
 - Given the shipped plugin install succeeded or the installed version is already current, and either this workspace's terminal target is Grok and that process is still alive or this workspace's shell has at least one open Grok session
-- When the user reveals About diagnostics
-- Then the Grok row's pill is ready in the success tone and its sentence is `Grok Build session follow is ready.`
+- When the user copies the diagnostics report
+- Then the Grok row's pill is ready and its sentence is `Grok Build session follow is ready.`
 
 #### Scenario: OpenCode label does not hide a running Grok
 
 - Given the shipped plugin install succeeded or the installed version is already current, OpenCode owns this workspace's tab label, and either this workspace's terminal target is Grok and that process is still alive or this workspace's shell has at least one open Grok session
-- When the user reveals About diagnostics
-- Then the Grok row's pill is ready in the success tone and its sentence is `Grok Build session follow is ready.`
+- When the user copies the diagnostics report
+- Then the Grok row's pill is ready and its sentence is `Grok Build session follow is ready.`
 
 #### Scenario: Grok Build is not running
 
 - Given the shipped plugin install succeeded or the installed version is already current, this workspace's terminal target is not a living Grok process, and this workspace's shell has no open Grok session
-- When the user reveals About diagnostics
+- When the user copies the diagnostics report
 - Then the Grok row's pill is inactive and its sentence is `Grok Build is not running.`
 
 #### Scenario: Another workspace's Grok does not ready this row
 
 - Given the shipped plugin install succeeded or the installed version is already current, Grok is running in another workspace, and this workspace's terminal target is not a living Grok process and this workspace's shell has no open Grok session
-- When the user reveals this workspace's About diagnostics
+- When the user copies this workspace's diagnostics report
 - Then this Grok row's pill is inactive and its sentence is `Grok Build is not running.`
 
 #### Scenario: Grok row shows hooks unavailable
 
 - Given the install failed
-- When the user reveals About diagnostics
+- When the user copies the diagnostics report
 - Then the Grok row's pill is degraded and its sentence is `Grok Build session-status hooks are unavailable.`
 
 #### Scenario: Grok plugin was not installed for this launch
 
 - Given an explicit catalog includes Grok and PATH detection did not run
-- When the user reveals About diagnostics
+- When the user copies the diagnostics report
 - Then the Grok row's pill is inactive, its sentence is `Grok Build plugin was not installed for this launch.`, and the row does not claim the plugin is ready or that an install is running
 
-#### Scenario: Copied diagnostics include the Grok sentence
+#### Scenario: Only a Grok problem is shown
 
 - Given About diagnostics are revealed in any Grok row state
-- When the user copies the diagnostics report
-- Then the copied report includes the same Grok sentence shown in the row and includes the OpenCode sentence shown on the OpenCode row
+- When the user looks at the card and copies the diagnostics report
+- Then the card shows the Grok pill and sentence only while the hooks are unavailable, and the report has the Grok sentence and the OpenCode sentence in every state
 
 ### Requirement: OpenCode diagnostics wording
 
-The OpenCode diagnostics row MUST use the same visible wording pattern as the Grok Build row for the not-running, ready, and not-on-PATH cases. While OpenCode session follow is not connected and no other OpenCode reason applies, the OpenCode pill MUST stay inactive and its sentence MUST be `OpenCode is not running.` While OpenCode session follow is connected, including after a reconnect, the visible pill MUST say `ready` in the existing success tone and the sentence MUST be `OpenCode session follow is ready.` The machine-readable status code MAY stay `connected`, and that code is what connected status means in Diagnostics. When OpenCode is not on PATH, the sentence MUST be `OpenCode is not on PATH.` and the pill MUST stay the existing degraded or unsupported treatment that already applies to that reason. The focus-unavailable sentence, wherever it is shown (the session-map focus notice and the diagnostics row), MUST be `Focus is unavailable: OpenCode is not connected.` Every other OpenCode reason sentence MUST stay as it is, including heartbeat, protocol, and directory messages. Every Grok Build sentence required above MUST stay as stated. The OpenCode row MUST NOT show `Optional OpenCode integration is inactive.` This wording MUST NOT change OpenCode launch, follow, or dots, and MUST NOT change the Grok Build tab label or menu row.
+The OpenCode row of the copied diagnostics report, shown in the About card only as the integration notice of `Diagnostics Presentation` in `specs/made-ui-ux.md`, MUST use the same visible wording pattern as the Grok Build row for the not-running, ready, and not-on-PATH cases. While OpenCode session follow is not connected and no other OpenCode reason applies, the OpenCode pill MUST stay inactive and its sentence MUST be `OpenCode is not running.` While OpenCode session follow is connected, including after a reconnect, the sentence MUST be `OpenCode session follow is ready.` The machine-readable status code MAY stay `connected`, and that code is what connected status means in Diagnostics. When OpenCode is not on PATH, the sentence MUST be `OpenCode is not on PATH.` and the pill MUST stay the existing degraded or unsupported treatment that already applies to that reason. The focus-unavailable sentence, wherever it is shown (the session-map focus notice and the diagnostics report), MUST be `Focus is unavailable: OpenCode is not connected.` Every other OpenCode reason sentence MUST stay as it is, including heartbeat, protocol, and directory messages. Every Grok Build sentence required above MUST stay as stated. The OpenCode row MUST NOT show `Optional OpenCode integration is inactive.` This wording MUST NOT change OpenCode launch, follow, or dots, and MUST NOT change the Grok Build tab label or menu row.
 
 #### Scenario: OpenCode is not running
 
 - Given OpenCode session follow is not connected and no other OpenCode reason applies
-- When the user reveals About diagnostics
+- When the user copies the diagnostics report
 - Then the OpenCode pill stays inactive and its sentence is `OpenCode is not running.`
 
 #### Scenario: OpenCode session follow is ready
 
 - Given OpenCode session follow is connected
-- When the user reveals About diagnostics
-- Then the visible pill says `ready` in the existing success tone, the sentence is `OpenCode session follow is ready.`, and the machine-readable status code may still be `connected`
+- When the user copies the diagnostics report
+- Then the sentence is `OpenCode session follow is ready.`, and the machine-readable status code may still be `connected`
 
 #### Scenario: OpenCode session follow is ready after a reconnect
 
 - Given OpenCode session follow has reconnected
-- When the user reveals About diagnostics
-- Then the visible pill says `ready` in the existing success tone, the sentence is `OpenCode session follow is ready.`, and the machine-readable status code may still be `connected`
+- When the user copies the diagnostics report
+- Then the sentence is `OpenCode session follow is ready.`, and the machine-readable status code may still be `connected`
 
 #### Scenario: OpenCode is not on PATH
 
 - Given OpenCode is not on PATH
-- When the user reveals About diagnostics
+- When the user copies the diagnostics report
 - Then the sentence is `OpenCode is not on PATH.` and the pill stays the existing degraded or unsupported treatment that already applies to that reason
 
 #### Scenario: Other OpenCode reason sentences stay
 
 - Given OpenCode diagnostics are showing a heartbeat, protocol, or directory reason, or any other OpenCode reason that is not the not-running, ready, or not-on-PATH case
-- When the user reveals About diagnostics
+- When the user copies the diagnostics report
 - Then that reason sentence stays as it is
 
 #### Scenario: Grok sentences stay
 
 - Given the OpenCode row is showing any of its wording cases
-- When the user reveals About diagnostics
+- When the user copies the diagnostics report
 - Then each Grok sentence stays the one already required for that Grok state
 
 #### Scenario: Focus unavailable names OpenCode
 
 - Given OpenCode is not connected in the tab and the session map still lists a session
-- When the user activates that session in the map and then reveals About diagnostics
+- When the user activates that session in the map and then copies the diagnostics report
 - Then the focus notice and the diagnostics reason both read `Focus is unavailable: OpenCode is not connected.`

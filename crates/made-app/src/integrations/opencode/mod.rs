@@ -113,7 +113,13 @@ impl Integration for OpenCode {
     }
 
     fn reason_is_absence(&self, reason_code: &str) -> bool {
-        reason_code == crate::integration_status::ReasonCode::OpenCodeMissing.code()
+        use crate::integration_status::ReasonCode::{
+            BridgeClosed, OpenCodeExited, OpenCodeMissing,
+        };
+        // The connection of an OpenCode that ends closes with it.
+        [OpenCodeMissing, OpenCodeExited, BridgeClosed]
+            .iter()
+            .any(|reason| reason.code() == reason_code)
     }
 }
 

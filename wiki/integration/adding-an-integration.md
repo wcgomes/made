@@ -65,7 +65,7 @@ A report is checked against the session channel first, then against higher-ranke
 
 ## Diagnostics
 
-`diagnostics` returns `None`, `Primary` (the OpenCode-style primary status; at most one entry) or `Row(RowDecl)`. A row declares its copied-report keys (`status_key`, `sentence_key`) and its `initial` pill and sentence before detection; the tab state's `row` answers afterwards. Rows, About rows and copied-report lines follow list order.
+`diagnostics` returns `None`, `Primary` (the OpenCode-style primary status; at most one entry) or `Row(RowDecl)`. A row declares its copied-report keys (`status_key`, `sentence_key`) and its `initial` pill and sentence before detection; the tab state's `row` answers afterwards. Rows and copied-report lines follow list order. About shows a row only while it is degraded, or when `waits_for_user` says that its sentence asks the user to act.
 
 ## Add an integration
 
@@ -89,6 +89,6 @@ Adding an integration needs no edit to another integration's module or the core,
 
 ## How the extension property is proved
 
-[`fake_integration.rs`](../../crates/made-app/tests/fake_integration.rs) defines `FakeAgent` only in test code, absent from `PRODUCT`, and plugs it in through an injected `IntegrationList` at two ranks (one above Claude Code). It appears in every seam without a production edit: launch buttons, detection reaction, launch arguments and variables, app and tab state, polling and teardown, follow ranking, tab presentation, diagnostics and About rows, copied report lines and smoke markers. Companion tests run each seam over the product list, the list plus the fake and the list without Claude Code and assert that the output is exactly the list's entries, so a seam that stops iterating the list fails a committed test. Copy this file's `FakeAgent` as the template for a new integration's tests.
+[`fake_integration.rs`](../../crates/made-app/tests/fake_integration.rs) defines `FakeAgent` only in test code, absent from `PRODUCT`, and plugs it in through an injected `IntegrationList` at two ranks (one above Claude Code). It appears in every seam without a production edit: launch buttons, detection reaction, launch arguments and variables, app and tab state, polling and teardown, follow ranking, tab presentation, diagnostics rows, copied report lines and smoke markers. Companion tests run each seam over the product list, the list plus the fake and the list without Claude Code and assert that the output is exactly the list's entries, so a seam that stops iterating the list fails a committed test. Copy this file's `FakeAgent` as the template for a new integration's tests.
 
 Related: [ADR 0009](../decisions/0009-static-integration-modules.md), [Architecture](../architecture.md), [Terminal-first runtime](../runtime/terminal-first.md#root-precedence).

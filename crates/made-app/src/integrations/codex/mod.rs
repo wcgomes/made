@@ -29,6 +29,9 @@ use crate::wake::{AppWake, WakingSender};
 
 pub(super) struct Codex;
 
+/// The user has to approve the hooks before they report anything.
+const APPROVE_HOOKS: &str = "Waiting for Codex activity. Approve the Made plugin hooks in /hooks.";
+
 static DESCRIPTOR: Descriptor = Descriptor {
     key: "codex",
     program: "codex",
@@ -130,6 +133,10 @@ impl Integration for Codex {
             sentence_key: "codex",
             initial: NOT_DETECTED,
         })
+    }
+
+    fn waits_for_user(&self, sentence: &str) -> bool {
+        sentence == APPROVE_HOOKS
     }
 }
 
@@ -514,10 +521,7 @@ impl TabState for CodexTabState {
                 CodexSetup::Unavailable => {
                     RowReport::new(Degraded, "Codex session-status hooks are unavailable.")
                 }
-                CodexSetup::Available if running => RowReport::new(
-                    Inactive,
-                    "Waiting for Codex activity. Approve the Made plugin hooks in /hooks.",
-                ),
+                CodexSetup::Available if running => RowReport::new(Inactive, APPROVE_HOOKS),
                 _ if self.detected.is_none() && !running => {
                     RowReport::new(Inactive, "Checking for Codex.")
                 }

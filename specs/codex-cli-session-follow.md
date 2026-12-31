@@ -20,7 +20,7 @@ Made MUST offer Codex when the selected host exposes the `codex` executable. In 
 
 ### Requirement: Codex session presentation and follow
 
-Made MUST use the white OpenAI Blossom from the official Codex lockup as the catalog and tab mark. Made MUST show session state and available session title for an owned session launched from the workspace picker or its shell. After confirmation of a usable directory, the explorer and Git view MUST follow the owning session under the integration precedence rules. The TUI MUST remain usable while hook setup or approval is pending. Diagnostics MUST distinguish confirmed working hooks from pending or unavailable status.
+Made MUST use the white OpenAI Blossom from the official Codex lockup as the catalog and tab mark. Made MUST show session state and available session title for an owned session launched from the workspace picker or its shell. After confirmation of a usable directory, the explorer and Git view MUST follow the owning session under the integration precedence rules. The TUI MUST remain usable while hook setup or approval is pending. The copied diagnostics MUST distinguish confirmed working hooks from pending or unavailable status, and the About card MUST show the pending approval and the unavailable status as the integration notice of `Diagnostics Presentation` in `specs/made-ui-ux.md`.
 
 #### Scenario: Launch before hook approval
 
