@@ -247,8 +247,13 @@ impl Bench {
     fn another_made(&mut self) {
         let root = self.temp.path().join("remote/runtime");
         let limit = Instant::now() + LIMIT;
+        // The server answers a Made that attaches just before it writes that
+        // down. What it wrote before then leads nowhere.
+        let remote = self.tab.remote.as_ref().unwrap();
+        let last = remote.attached_once.then_some(remote.client_epoch);
         let kept = loop {
-            if let Some(kept) = made_remote::kept::read_kept(&root).sessions.pop() {
+            let kept = made_remote::kept::read_kept(&root).sessions.pop();
+            if let Some(kept) = kept.filter(|kept| Some(kept.epoch) >= last) {
                 break kept;
             }
             assert!(Instant::now() < limit, "the server kept nothing");
