@@ -41,6 +41,7 @@ fn a_browser_leaves_no_process_behind_dead_or_alive() {
     let places = Places {
         data: temp.path().join("data"),
         run: temp.path().join("run"),
+        former_run: temp.path().join("former"),
         chrome: || Some("/chrome".into()),
         home: temp.path().join("home"),
     };

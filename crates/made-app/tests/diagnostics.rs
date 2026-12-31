@@ -2499,124 +2499,129 @@ fn remote_tabs_without_opencode_never_mention_opencode() {
     }
 }
 
-/// The About headline summarizes every integration row: the most severe
-/// actionable row (catalog order breaks ties), else the active program's
-/// row, else the neutral inactive sentence. OpenCode is an ordinary row.
+/// About shows one state of the integrations, and only when the user has
+/// something to fix or to do.
 #[test]
-fn about_headline_summarizes_every_integration_row() {
-    use made_app::diagnostics::DiagnosticsPill;
-    use made_app::integrations::RowReport;
-    use made_app::integrations::{CLAUDE_CODE, OPENCODE, PRODUCT};
-    use made_app::ui::{about_integrations, AboutPill, NO_PROGRAM_INTEGRATION};
+fn about_shows_only_a_problem_or_what_waits_for_the_user() {
+    use made_app::diagnostics::{DiagnosticsPill, DiagnosticsSnapshot};
+    use made_app::integrations::{IntegrationRef, RowReport};
+    use made_app::integrations::{CLAUDE_CODE, CODEX, GROK, OPENCODE, PRODUCT};
+    use made_app::ui::about_notice;
 
-    let diagnostics = Diagnostics::new("/tmp/made.log");
-    let mut view = diagnostics.snapshot(
-        &IntegrationState::new(None, PathBuf::from("/workspace")),
-        None,
-        None,
-        None,
-    );
-    // A plain shell: nothing active, nothing actionable.
-    let about = about_integrations(&view, PRODUCT, None);
-    assert_eq!(about.headline.sentence, NO_PROGRAM_INTEGRATION);
-    assert_eq!(
-        about.headline.pill,
-        AboutPill::Row(DiagnosticsPill::Inactive)
-    );
-    assert_eq!(about.headline.entry, None);
-    let entries: Vec<_> = about.rows.iter().filter_map(|row| row.entry).collect();
-    assert_eq!(
-        entries, PRODUCT,
-        "About entries match the integrated product catalog"
-    );
-    assert_eq!(
-        entries[0].descriptor().key,
-        made_app::integrations::ANTIGRAVITY.descriptor().key
-    );
-    assert_eq!(entries[4].descriptor().key, OPENCODE.descriptor().key);
-    assert_eq!(about.rows[0].sentence, "Antigravity is not on PATH.");
-    assert_eq!(about.rows[2].sentence, "Codex is not on PATH.");
-    assert_eq!(about.rows[4].sentence, "OpenCode is not running.");
+    fn shown(view: &DiagnosticsSnapshot, active: Option<IntegrationRef>) -> Option<&str> {
+        about_notice(view, PRODUCT, active, false).map(|notice| notice.sentence)
+    }
+    let view = || {
+        Diagnostics::new("/tmp/made.log").snapshot(
+            &IntegrationState::new(None, PathBuf::from("/workspace")),
+            None,
+            None,
+            None,
+        )
+    };
+    let set = |view: &mut DiagnosticsSnapshot, key: &str, pill, sentence: &'static str| {
+        view.set_row(key, RowReport::new(pill, sentence));
+    };
 
-    // A local Claude Code tab: its row heads the card, never OpenCode's.
-    view.set_row(
-        "claude status",
-        RowReport::new(
+    // Nothing runs, the active program is still coming up, or all is well.
+    let mut quiet = view();
+    assert_eq!(shown(&quiet, None), None);
+    for (pill, sentence) in [
+        (DiagnosticsPill::Inactive, "Checking for Claude Code."),
+        (DiagnosticsPill::Inactive, "Claude Code is not running."),
+        (
             DiagnosticsPill::Ready,
             "Claude Code session follow is ready.",
         ),
-    );
-    let about = about_integrations(&view, PRODUCT, Some(CLAUDE_CODE));
-    assert_eq!(
-        about.headline.sentence,
-        "Claude Code session follow is ready."
-    );
-    assert_ne!(about.headline.sentence, "OpenCode is not running.");
-    // Not ready yet: still the active program's current sentence.
-    view.set_row(
-        "claude status",
-        RowReport::new(DiagnosticsPill::Inactive, "Checking for Claude Code."),
-    );
-    let about = about_integrations(&view, PRODUCT, Some(CLAUDE_CODE));
-    assert_eq!(about.headline.sentence, "Checking for Claude Code.");
+    ] {
+        set(&mut quiet, "claude status", pill, sentence);
+        assert_eq!(shown(&quiet, Some(CLAUDE_CODE)), None, "{sentence}");
+    }
 
-    // Degraded rows win over the active program; catalog order breaks ties.
-    view.set_row(
+    // The hooks of Codex wait for the user, and yield to a problem.
+    let approve = "Codex has not reported its status yet. If the Made plugin hooks wait for approval, approve them in /hooks.";
+    let mut waiting = view();
+    set(
+        &mut waiting,
+        "codex status",
+        DiagnosticsPill::Inactive,
+        approve,
+    );
+    assert_eq!(shown(&waiting, Some(CODEX)), Some(approve));
+    let hooks = "Grok Build hooks failed.";
+    set(
+        &mut waiting,
         "grok status",
-        RowReport::new(DiagnosticsPill::Degraded, "Grok Build hooks failed."),
+        DiagnosticsPill::Degraded,
+        hooks,
     );
-    view.set_row(
-        "claude status",
-        RowReport::new(DiagnosticsPill::Degraded, "Claude Code hooks failed."),
-    );
-    let about = about_integrations(&view, PRODUCT, Some(CLAUDE_CODE));
-    assert_eq!(about.headline.sentence, "Claude Code hooks failed.");
-    assert_eq!(about.headline.entry, Some(CLAUDE_CODE));
+    assert_eq!(shown(&waiting, Some(CODEX)), Some(hooks));
 
-    // A program that is merely absent is not actionable unless it is the
-    // tab's active program; it stays in the list.
-    let mut absent = diagnostics.snapshot(
-        &IntegrationState::new(None, PathBuf::from("/workspace")),
-        None,
-        None,
-        None,
-    );
-    absent.status = IntegrationStatus::Unsupported;
-    absent.reason_code = "opencode_missing";
-    absent.reason = "OpenCode is not on PATH.".to_owned();
-    absent.set_row(
+    // The order of the catalog breaks ties.
+    set(
+        &mut waiting,
         "claude status",
-        RowReport::new(
-            DiagnosticsPill::Ready,
-            "Claude Code session follow is ready.",
+        DiagnosticsPill::Degraded,
+        "Claude Code hooks failed.",
+    );
+    let notice = about_notice(&waiting, PRODUCT, None, false).unwrap();
+    assert_eq!(notice.entry, CLAUDE_CODE);
+    // A chat uses none of those channels.
+    assert_eq!(about_notice(&waiting, PRODUCT, Some(CODEX), true), None);
+
+    // An OpenCode that is absent is a problem only while it is the program of
+    // the tab, one that ended is none, and one whose connection broke always.
+    // One that is incompatible comes before the rest.
+    let absent = "opencode_missing";
+    for (status, code, elsewhere, in_its_tab) in [
+        (IntegrationStatus::Unsupported, absent, None, Some(absent)),
+        (IntegrationStatus::Inactive, "opencode_exited", None, None),
+        (
+            IntegrationStatus::Degraded,
+            "bridge_closed",
+            Some("bridge_closed"),
+            Some("bridge_closed"),
         ),
-    );
-    let about = about_integrations(&absent, PRODUCT, Some(CLAUDE_CODE));
-    assert_eq!(
-        about.headline.sentence,
-        "Claude Code session follow is ready."
-    );
-    assert!(about
-        .rows
-        .iter()
-        .any(|row| row.sentence == "OpenCode is not on PATH."));
-    let about = about_integrations(&absent, PRODUCT, Some(OPENCODE));
-    assert_eq!(about.headline.sentence, "OpenCode is not on PATH.");
-    let about = about_integrations(&absent, PRODUCT, None);
-    assert_eq!(about.headline.sentence, NO_PROGRAM_INTEGRATION);
+    ] {
+        let mut state = view();
+        state.status = status;
+        state.reason_code = code;
+        state.reason = code.to_owned();
+        assert_eq!(shown(&state, None), elsewhere);
+        assert_eq!(shown(&state, Some(CLAUDE_CODE)), elsewhere);
+        assert_eq!(shown(&state, Some(OPENCODE)), in_its_tab);
+    }
+    waiting.status = IntegrationStatus::Unsupported;
+    waiting.reason_code = "protocol_mismatch";
+    waiting.reason = "The Made plugin protocol is incompatible with this app.".to_owned();
+    assert_eq!(shown(&waiting, None), Some(waiting.reason.as_str()));
 
-    // An unsupported OpenCode outranks every degraded row.
-    view.status = IntegrationStatus::Unsupported;
-    view.reason = "The Made plugin protocol is incompatible with this app.".to_owned();
-    let about = about_integrations(&view, PRODUCT, Some(CLAUDE_CODE));
-    assert_eq!(
-        about.headline.sentence,
-        "The Made plugin protocol is incompatible with this app."
-    );
-    assert_eq!(
-        about.headline.pill,
-        AboutPill::Status(IntegrationStatus::Unsupported)
-    );
+    // A connection that is down is no fault of an agent, in a chat too.
+    for (code, reason) in [
+        ("ssh_session_failed", "ssh connection failed"),
+        ("ssh_disconnected", "The SSH connection was lost."),
+    ] {
+        let mut down = view();
+        down.status = IntegrationStatus::Degraded;
+        down.reason_code = code;
+        down.reason = reason.to_owned();
+        down.set_remote_grok(made_app::diagnostics::remote_grok_row(
+            true,
+            false,
+            (code == "ssh_session_failed").then_some(reason),
+            true,
+            None,
+            false,
+        ));
+        for chat in [false, true] {
+            let notice = about_notice(&down, PRODUCT, Some(GROK), chat).unwrap();
+            assert_eq!(notice.sentence, reason);
+        }
+        if code == "ssh_session_failed" {
+            let row = &down.row("grok status").unwrap().sentence;
+            assert_eq!(row, "The remote session failed: ssh connection failed");
+        }
+    }
 }
 
 /// The OpenCode-only copy keys name OpenCode.

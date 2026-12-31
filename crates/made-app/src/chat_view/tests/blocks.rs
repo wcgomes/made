@@ -409,6 +409,203 @@ fn the_line_stands_still_while_calls_take_turns() {
     assert!(bench.view.thread.is_following());
 }
 
+/// Where the texts that begin with `words` are from the left and the top.
+fn places(bench: &Bench, words: &str) -> Vec<egui::Pos2> {
+    let texts = bench.texts.iter();
+    let found = texts.filter(|item| item.text.starts_with(words));
+    found.map(|item| item.rect.min).collect()
+}
+
+fn numbers(bench: &Bench) -> Vec<&str> {
+    let texts = bench.texts.iter().map(|item| item.text.as_str());
+    texts.filter(|text| text.parse::<usize>().is_ok()).collect()
+}
+
+#[test]
+fn a_call_goes_up_into_the_line_that_counts_it() {
+    let mut bench = working(["a", "b", "c"].map(|id| ran(id, ItemState::Done)).into());
+    let (first, second) = (places(&bench, "make a")[0], places(&bench, "make b")[0]);
+    bench.say(Event::Item(ran("d", ItemState::Done)));
+    bench.frames(3);
+    // Nobody can press the one that goes.
+    assert!(bench.control("Ran make a").is_none());
+    let (gone, next) = (places(&bench, "make a")[0], places(&bench, "make b")[0]);
+    assert!(gone.y < first.y && gone.y > first.y - 30.0);
+    assert!(next.y < second.y && next.y > first.y);
+    assert_eq!(numbers(&bench), ["3", "4"]);
+    bench.wait(0.2);
+    assert_eq!(places(&bench, "make b"), [first]);
+    assert_eq!(shown(&bench), ["b", "c", "d"]);
+    assert_eq!(numbers(&bench), ["4"]);
+    // Something else that is done for the first time comes from the left.
+    bench.say(Event::Item(page("p", "a\n", "b\n")));
+    bench.frames(2);
+    let early = places(&bench, " edited")[0];
+    bench.wait(0.2);
+    let there = places(&bench, " edited")[0];
+    assert!(early.x < there.x && early.y == there.y);
+    bench.say(Event::Activity(Activity::Idle(Outcome::Completed)));
+    bench.assert_idle();
+    assert!(shown(&bench).is_empty());
+}
+
+#[test]
+fn nothing_goes_up_without_motion_or_where_a_text_takes_the_place() {
+    let calls = || ["a", "b", "c"].map(|id| ran(id, ItemState::Done)).into();
+    let mut bench = working(calls());
+    bench.ctx.all_styles_mut(|style| style.animation_time = 0.0);
+    bench.frames(2);
+    bench.say(Event::Item(ran("d", ItemState::Done)));
+    bench.frames(1);
+    assert_eq!(shown(&bench), ["b", "c", "d"]);
+    assert_eq!(numbers(&bench), ["4"]);
+
+    let mut bench = working(calls());
+    bench.say(Event::Item(answer("z", "It works", ItemState::Done)));
+    bench.frames(1);
+    assert!(bench.has("It works") && shown(&bench).is_empty());
+}
+
+#[test]
+fn a_line_that_comes_into_view_stands_still() {
+    let mut items = vec![user("u", "Go")];
+    items.extend(["a", "b", "c"].map(|id| ran(id, ItemState::Done)));
+    items.extend((0..60).map(|at| answer(&format!("x{at}"), "Then", ItemState::Done)));
+    let mut bench = Bench::with(items);
+    assert!(!bench.has(" commands"));
+    bench.view.thread.scroll(Scroll::Start);
+    bench.frames(1);
+    let there = places(&bench, " commands");
+    assert_eq!((there.len(), numbers(&bench)), (1, vec!["3"]));
+    bench.wait(0.3);
+    assert_eq!(places(&bench, " commands"), there);
+}
+
+/// How strong the text is that begins with `words`, from 0 to 255.
+fn strength(bench: &Bench, words: &str) -> u8 {
+    fn find(shape: &egui::Shape, words: &str) -> Option<u8> {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, words)),
+            egui::Shape::Text(text) if text.galley.job.text.starts_with(words) => {
+                let mesh = &text.galley.rows[0].visuals.mesh;
+                mesh.vertices.iter().map(|vertex| vertex.color.a()).max()
+            }
+            _ => None,
+        }
+    }
+    let shapes = bench.drawing.as_ref().unwrap().iter();
+    let mut found = shapes.filter_map(|clipped| find(&clipped.shape, words));
+    found.next().unwrap()
+}
+
+#[test]
+fn a_conversation_that_opens_stands_still() {
+    for activity in [Activity::Working, Activity::Idle(Outcome::Completed)] {
+        let mut bench = Bench::new();
+        bench.say(Event::Activity(activity));
+        bench.say(Event::Item(user("u", "Go")));
+        for id in ["a", "b", "c", "d"] {
+            bench.say(Event::Item(ran(id, ItemState::Done)));
+        }
+        bench.frames(1);
+        let there = places(&bench, " commands");
+        let calls = places(&bench, "make d");
+        assert_eq!(there.len(), 1);
+        bench.wait(0.3);
+        assert_eq!(places(&bench, " commands")[0].x, there[0].x);
+        assert_eq!(places(&bench, "make d").len(), calls.len());
+        for (now, before) in places(&bench, "make d").iter().zip(&calls) {
+            let line = places(&bench, " commands")[0].y;
+            assert_eq!(now.y - line, before.y - there[0].y);
+        }
+    }
+}
+
+#[test]
+fn what_came_while_the_tab_was_hidden_does_not_move() {
+    let mut bench = working(["a", "b", "c"].map(|id| ran(id, ItemState::Done)).into());
+    for id in ["d", "e", "f", "g", "h"] {
+        bench.say(Event::Item(ran(id, ItemState::Done)));
+    }
+    bench.wait(600.0);
+    assert_eq!(shown(&bench), ["f", "g", "h"]);
+    assert_eq!(numbers(&bench), ["8"]);
+    let there = places(&bench, "make");
+    bench.wait(0.3);
+    assert_eq!(places(&bench, "make"), there);
+}
+
+#[test]
+fn what_came_out_of_sight_does_not_move() {
+    let before = (0..40).map(|at| answer(&format!("x{at}"), "Then", ItemState::Done));
+    let mut bench = Bench::with(before.collect());
+    bench.say(Event::Activity(Activity::Working));
+    for id in ["a", "b", "c"] {
+        bench.say(Event::Item(ran(id, ItemState::Done)));
+    }
+    bench.settle_text();
+    bench.view.thread.scroll(Scroll::Start);
+    bench.settle_text();
+    for id in ["d", "e", "f"] {
+        bench.say(Event::Item(ran(id, ItemState::Done)));
+    }
+    bench.settle_text();
+    bench.wait(30.0);
+    bench.drawing = Some(Vec::new());
+    bench.view.thread.scroll(Scroll::End);
+    let mut frames = 0;
+    while !bench.has("make f") {
+        bench.frames(1);
+        frames += 1;
+        assert!(frames < 60, "they never show");
+    }
+    assert_eq!(numbers(&bench), ["6"]);
+    assert_eq!(shown(&bench), ["d", "e", "f"]);
+    let early = ["make d", "make f"].map(|words| strength(&bench, words));
+    bench.wait(0.3);
+    assert_eq!(
+        early,
+        ["make d", "make f"].map(|words| strength(&bench, words))
+    );
+}
+
+#[test]
+fn calls_that_come_fast_go_on_from_where_they_are() {
+    let mut bench = working(["a", "b", "c"].map(|id| ran(id, ItemState::Done)).into());
+    bench.drawing = Some(Vec::new());
+    bench.say(Event::Item(ran("d", ItemState::Done)));
+    bench.frames(3);
+    let (place, early) = (places(&bench, "make d")[0], strength(&bench, "make d"));
+    bench.say(Event::Item(ran("e", ItemState::Done)));
+    bench.frames(1);
+    let (now, later) = (places(&bench, "make d")[0], strength(&bench, "make d"));
+    assert!((now.y - place.y).abs() < 2.0, "{place:?} {now:?}");
+    assert!(later.abs_diff(early) < 10, "{early} {later}");
+    bench.wait(0.2);
+    assert!(strength(&bench, "make d") > later);
+}
+
+#[test]
+fn an_open_call_does_not_go_up() {
+    let mut long = command("make a");
+    for line in 0..12 {
+        long.output.push(&format!("out {line}\n"));
+    }
+    let mut items = vec![call("a", long, ItemState::Done)];
+    items.extend(["b", "c"].map(|id| ran(id, ItemState::Done)));
+    let mut bench = working(items);
+    bench.press("3 commands");
+    bench.settle_text();
+    bench.press("Ran make a");
+    bench.settle_text();
+    bench.press("3 commands");
+    bench.settle_text();
+    assert!(bench.has("out 3"));
+    bench.say(Event::Item(ran("d", ItemState::Done)));
+    bench.frames(2);
+    assert!(!bench.has("out 3") && !shown(&bench).contains(&"a".to_owned()));
+}
+
 #[test]
 fn a_block_closes_at_the_next_text_though_a_call_still_runs() {
     let mut items = vec![ran("bg", ItemState::Running)];

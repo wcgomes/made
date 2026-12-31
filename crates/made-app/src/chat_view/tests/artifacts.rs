@@ -525,30 +525,29 @@ fn the_search_tells_when_messages_are_missing() {
 // ── What failed ─────────────────────────────────────────────────────────────
 
 #[test]
-fn a_task_that_failed_says_so_until_it_was_seen() {
+fn a_task_that_failed_stays_only_in_its_list() {
     let mut bench = Bench::new();
     let mut task = Task::new("t", TaskKind::Command("npm run dev".into()), "Server");
     task.background = true;
     bench.say(Event::Task(task.clone()));
-    bench.frames(3);
-    assert!(!bench.has("failed"));
+    bench.settle();
+    assert!(bench.control("Command: Server").is_some());
     task.state = made_chat::TaskState::Failed;
-    bench.say(Event::Task(task.clone()));
+    task.ended = Some(std::time::SystemTime::now());
+    bench.say(Event::Task(task));
     bench.settle();
-    assert!(bench.has("failed"));
+    // The agent sees to it, so nothing waits for the user.
+    assert!(!bench.has("failed"));
+    assert!(bench.control("Command: Server").is_none());
     bench.assert_idle();
-    bench.press("Command: npm run dev failed");
+    bench.press("All commands, 1");
     bench.settle();
-    bench.key(Key::Escape);
-    bench.settle();
-    assert!(bench.control("Command: npm run dev failed").is_none());
-
-    // One that failed before the chat was opened is no news.
-    let mut old = Bench::new();
-    task.ended = Some(std::time::SystemTime::UNIX_EPOCH);
-    old.say(Event::Task(task));
-    old.settle();
-    assert!(old.control("Command: npm run dev failed").is_none());
+    let mut controls = bench.controls.iter();
+    assert!(
+        controls.any(|it| it.name.starts_with("Command: Server") && it.name.contains("failed")),
+        "{:?}",
+        bench.controls
+    );
 }
 
 // ── The context in use ──────────────────────────────────────────────────────

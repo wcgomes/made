@@ -1385,14 +1385,6 @@ fn nine_commands(bench: &mut Bench) {
     bench.settle_text();
 }
 
-fn fail(bench: &mut Bench, id: &str) {
-    let mut task = bench.chat.task(&id.into()).unwrap().clone();
-    task.state = made_chat::TaskState::Failed;
-    task.ended = Some(std::time::SystemTime::now());
-    bench.say(Event::Task(task));
-    bench.frames(3);
-}
-
 #[test]
 fn a_panel_that_is_closed_stays_closed_under_a_resting_pointer() {
     let mut bench = Bench::with(vec![user("u", "Go")]);
@@ -1425,66 +1417,6 @@ fn a_panel_that_is_closed_stays_closed_under_a_resting_pointer() {
     away(&mut bench);
     rest(&mut bench, "9 commands");
     assert!(open(&bench));
-}
-
-#[test]
-fn several_failures_open_their_panel_and_are_then_seen() {
-    let mut bench = Bench::with(vec![user("u", "Go")]);
-    for id in ["f1", "f2"] {
-        // The conversation names them, so no pill would.
-        let mut tool = command("make");
-        tool.task = Some(id.into());
-        bench.say(Event::Item(call(&format!("i{id}"), tool, ItemState::Done)));
-        bench.say(server(id, &format!("serve {id}")));
-    }
-    bench.settle_text();
-    fail(&mut bench, "f1");
-    fail(&mut bench, "f2");
-    let pill = "Command: serve f2 and 1 more failed";
-    assert!(bench.control(pill).is_some(), "{:?}", bench.controls);
-    bench.press(pill);
-    bench.settle_text();
-    let rows = |bench: &Bench| {
-        let names = bench.controls.iter().map(|control| control.name.as_str());
-        let row = |name: &&str| name.starts_with("Command: serve") && *name != pill;
-        names
-            .filter(row)
-            .filter(|name| name.contains("failed,") || name.contains(", failed"))
-            .count()
-    };
-    assert!(rows(&bench) >= 2, "{:?}", bench.controls);
-    bench.key(Key::Escape);
-    bench.frames(4);
-    assert!(bench.control("Command: serve f2 and").is_none());
-    // Nothing opens by itself later.
-    away(&mut bench);
-    bench.wait(30.0);
-    bench.say(server("s", "npm run dev"));
-    bench.settle_text();
-    assert!(!bench.has("ready on 5173"));
-}
-
-#[test]
-fn a_look_at_what_runs_keeps_the_news_of_a_failure() {
-    let mut bench = Bench::with(vec![user("u", "Go")]);
-    bench.say(server("s1", "npm run dev"));
-    bench.say(server("s2", "cargo watch"));
-    bench.settle_text();
-    fail(&mut bench, "s2");
-    let news = "Command: cargo watch failed";
-    assert!(bench.control(news).is_some());
-    let place = bench.place("Command: npm run dev");
-    rest(&mut bench, "Command: npm run dev");
-    bench.wait(1.0);
-    bench.frames(3);
-    assert!(bench.has("ready on 5173"));
-    // The row of the panel has the same name.
-    let mut controls = bench.controls.iter();
-    assert!(controls.any(|control| {
-        control.name.starts_with("Command: npm run dev") && control.rect.center() == place
-    }));
-    away(&mut bench);
-    assert!(bench.control(news).is_some());
 }
 
 #[test]
@@ -1557,48 +1489,41 @@ fn a_key_that_is_held_does_not_confirm_a_stop() {
 }
 
 #[test]
-fn step_failure_and_tasks_fit_in_a_narrow_window() {
+fn step_and_tasks_fit_in_a_narrow_window() {
     for width in [360.0, 420.0, 500.0, 600.0, 1000.0] {
-        for failures in [1, 2] {
-            let mut items = vec![user("u", "Go"), plan("p")];
-            items.extend(long(40));
-            let mut bench = Bench::with(items);
-            bench.size.x = width;
-            bench.say(Event::Activity(Activity::Working));
-            for index in 0..3 + failures {
-                bench.say(server(&format!("c{index}"), &format!("watch {index}")));
-            }
-            for index in 0..3 {
-                subagent(&mut bench, &format!("agent{index}"), |task| {
-                    task.background = true;
-                });
-            }
-            bench.settle_text();
-            for index in 0..failures {
-                fail(&mut bench, &format!("c{index}"));
-            }
-            bench.settle_text();
-            let case = format!("{width} {failures}");
-            assert!(bench.control("Task at work").is_some(), "{case}");
-            let line = bench.control("Task at work").unwrap().rect.center().y;
-            let on_line = |control: &&Control| (control.rect.center().y - line).abs() < 1.0;
-            let mut pills: Vec<Rect> = bench
-                .controls
-                .iter()
-                .filter(on_line)
-                .map(|c| c.rect)
-                .collect();
-            pills.sort_by(|a, b| a.left().total_cmp(&b.left()));
-            assert!(pills.len() >= 4, "{case}: {pills:?}");
-            assert!(
-                pills.iter().all(|pill| pill.right() <= width),
-                "{case}: {pills:?}"
-            );
-            let apart = pills
-                .windows(2)
-                .all(|pair| pair[0].right() <= pair[1].left());
-            assert!(apart, "{case}: {pills:?}");
+        let mut items = vec![user("u", "Go"), plan("p")];
+        items.extend(long(40));
+        let mut bench = Bench::with(items);
+        bench.size.x = width;
+        bench.say(Event::Activity(Activity::Working));
+        for index in 0..3 {
+            bench.say(server(&format!("c{index}"), &format!("watch {index}")));
         }
+        for index in 0..3 {
+            subagent(&mut bench, &format!("agent{index}"), |task| {
+                task.background = true;
+            });
+        }
+        bench.settle_text();
+        assert!(bench.control("Task at work").is_some(), "{width}");
+        let line = bench.control("Task at work").unwrap().rect.center().y;
+        let on_line = |control: &&Control| (control.rect.center().y - line).abs() < 1.0;
+        let mut pills: Vec<Rect> = bench
+            .controls
+            .iter()
+            .filter(on_line)
+            .map(|c| c.rect)
+            .collect();
+        pills.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        assert!(pills.len() >= 3, "{width}: {pills:?}");
+        assert!(
+            pills.iter().all(|pill| pill.right() <= width),
+            "{width}: {pills:?}"
+        );
+        let apart = pills
+            .windows(2)
+            .all(|pair| pair[0].right() <= pair[1].left());
+        assert!(apart, "{width}: {pills:?}");
     }
 }
 

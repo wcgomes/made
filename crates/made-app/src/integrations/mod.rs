@@ -228,6 +228,12 @@ pub trait Integration: Sync + 'static {
     fn reason_is_absence(&self, _reason_code: &str) -> bool {
         false
     }
+
+    /// Whether `sentence`, of this integration's diagnostics row, asks the
+    /// user to check or do something.
+    fn waits_for_user(&self, _sentence: &str) -> bool {
+        false
+    }
 }
 
 /// Opens a connection to the agent. What it reports goes to the sender.

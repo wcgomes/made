@@ -4274,7 +4274,7 @@ pub fn workspace_tab_summaries(model: &AppModel) -> Vec<TabSummary> {
         .collect()
 }
 
-/// The pill of one About integration row: the primary integration keeps its
+/// The pill of an integration's state: the primary integration keeps its
 /// status pill; declared rows keep their row pill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AboutPill {
@@ -4293,80 +4293,88 @@ impl AboutPill {
     }
 }
 
-/// One integration row of the About card.
+/// An integration's state as the About card shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AboutRow<'a> {
-    /// The integration the row belongs to; `None` for the neutral headline.
-    pub entry: Option<IntegrationRef>,
+    /// The integration the state belongs to.
+    pub entry: IntegrationRef,
     pub pill: AboutPill,
     pub sentence: &'a str,
 }
 
-/// The About card's integration rows and headline.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AboutIntegrations<'a> {
-    /// The tab's overall state: the most severe actionable row (catalog order
-    /// breaks ties), else the active program's row, else a neutral inactive
-    /// sentence.
-    pub headline: AboutRow<'a>,
-    /// Every integration of `list` with diagnostics, as ordinary rows in list
-    /// order.
-    pub rows: Vec<AboutRow<'a>>,
-}
-
-/// Sentence of the headline when no program integration is active.
-pub const NO_PROGRAM_INTEGRATION: &str = "No program integration is active.";
-
-/// Build the About rows and headline of `snapshot` for a tab over `list`
-/// whose active program is `active`.
-pub fn about_integrations<'a>(
+/// What the About card says about the integrations of a tab over `list` whose
+/// active program is `active`: a failed or lost SSH session, else the most
+/// severe problem (catalog order breaks ties), else what waits for the user.
+/// `None` when there is nothing to say. A `chat` uses none of the terminal's
+/// channels, so only its SSH session counts.
+pub fn about_notice<'a>(
     snapshot: &'a DiagnosticsSnapshot,
     list: IntegrationList,
     active: Option<IntegrationRef>,
-) -> AboutIntegrations<'a> {
+    chat: bool,
+) -> Option<AboutRow<'a>> {
     use crate::integrations::DiagnosticsDecl;
     let rows: Vec<AboutRow<'a>> = list
         .iter()
         .filter_map(|entry| match entry.diagnostics() {
             DiagnosticsDecl::Primary => Some(AboutRow {
-                entry: Some(*entry),
+                entry: *entry,
                 pill: AboutPill::Status(snapshot.status),
                 sentence: snapshot.reason.as_str(),
             }),
             DiagnosticsDecl::Row(decl) => snapshot.row(decl.status_key).map(|row| AboutRow {
-                entry: Some(*entry),
+                entry: *entry,
                 pill: AboutPill::Row(row.pill),
                 sentence: row.sentence.as_str(),
             }),
             DiagnosticsDecl::None => None,
         })
         .collect();
-    // A program that is merely absent is actionable only as the active one.
-    let severity = |row: &AboutRow<'_>| match row.entry {
-        Some(entry)
-            if row.entry != active
-                && matches!(row.pill, AboutPill::Status(_))
-                && entry.reason_is_absence(snapshot.reason_code) =>
-        {
+    // No agent is to blame for the connection, so none is named. A tab that
+    // is still attaching, or attaches again, has no problem yet.
+    if snapshot.ssh_out_of_reach() {
+        return rows
+            .iter()
+            .find(|row| matches!(row.pill, AboutPill::Status(_)) && row.pill.severity() > 0)
+            .copied();
+    }
+    if chat {
+        return None;
+    }
+    // A program that is merely absent is a problem only as the active one.
+    let severity = |row: &AboutRow<'_>| {
+        let absent = Some(row.entry) != active
+            && matches!(row.pill, AboutPill::Status(_))
+            && row.entry.reason_is_absence(snapshot.reason_code);
+        if absent {
             0
+        } else {
+            row.pill.severity()
         }
-        _ => row.pill.severity(),
     };
     let worst = rows.iter().map(severity).max().unwrap_or(0);
-    let headline = rows
-        .iter()
-        .find(|row| worst > 0 && severity(row) == worst)
-        .or_else(|| {
-            rows.iter()
-                .find(|row| active.is_some() && row.entry == active)
+    rows.iter()
+        .find(|row| {
+            if worst > 0 {
+                severity(row) == worst
+            } else {
+                row.entry.waits_for_user(row.sentence)
+            }
         })
         .copied()
-        .unwrap_or(AboutRow {
-            entry: None,
-            pill: AboutPill::Row(DiagnosticsPill::Inactive),
-            sentence: NO_PROGRAM_INTEGRATION,
-        });
-    AboutIntegrations { headline, rows }
+}
+
+/// [`about_notice`] for the tab of `workbench`.
+pub(crate) fn tab_notice<'a>(
+    workbench: &Workbench,
+    snapshot: &'a DiagnosticsSnapshot,
+) -> Option<AboutRow<'a>> {
+    about_notice(
+        snapshot,
+        workbench.integrations(),
+        tab_brand(workbench).map(|(entry, _)| entry),
+        workbench.mode() == TabMode::Chat,
+    )
 }
 
 /// A section that carries only the session-channel owner's bridge data.
@@ -4374,38 +4382,6 @@ fn owner_section(owner: Option<&str>, section: &str) -> String {
     match owner {
         Some(owner) => format!("{} {section}", owner.to_uppercase()),
         None => section.to_owned(),
-    }
-}
-
-/// The About rows and headline of `workbench`, whose active program is the
-/// integration branding the tab.
-fn workbench_about<'a>(
-    workbench: &Workbench,
-    snapshot: &'a DiagnosticsSnapshot,
-) -> AboutIntegrations<'a> {
-    about_integrations(
-        snapshot,
-        workbench.integrations(),
-        tab_brand(workbench).map(|(entry, _)| entry),
-    )
-}
-
-/// The About card headline sentence of `workbench`.
-pub fn about_headline(workbench: &Workbench) -> String {
-    let snapshot = workbench.diagnostics_snapshot();
-    workbench_about(workbench, &snapshot)
-        .headline
-        .sentence
-        .to_owned()
-}
-
-/// The integration rows under the headline; the headline row is shown once.
-fn about_rows_ui(ui: &mut Ui, about: &AboutIntegrations<'_>, layout: &Layout) {
-    for row in about.rows.iter().filter(|row| **row != about.headline) {
-        ui.horizontal(|ui| {
-            about_pill_ui(ui, row, layout);
-            cut_label(ui, theme::micro(row.sentence), row.sentence);
-        });
     }
 }
 
@@ -8354,9 +8330,7 @@ impl Workbench {
         let log_write_issue = self.log_write_issue.clone();
         let log_path = cache.log_path.as_str();
         let pane_id = self.pane_id().to_owned();
-        let about = workbench_about(self, snapshot);
-        let reason_full = about.headline.sentence.to_owned();
-        let reason = sanitize_display(&reason_full, 320);
+        let notice = tab_notice(self, snapshot);
         let owner = crate::integrations::session_channel_label(self.integrations());
         let content = ctx.content_rect();
         let width = (content.width() - 64.0).clamp(440.0, 680.0);
@@ -8449,7 +8423,9 @@ impl Workbench {
                 ui.multiply_opacity(reveal);
                 ui.separator();
                 ui.horizontal(|ui| {
-                    about_pill_ui(ui, &about.headline, layout);
+                    if let Some(notice) = &notice {
+                        about_pill_ui(ui, notice, layout);
+                    }
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         let copy_action = theme::secondary_action(
                             ui,
@@ -8465,16 +8441,14 @@ impl Workbench {
                         if copy_action.activated {
                             copy_requested = true;
                         }
-                        ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
-                            cut_label(ui, theme::micro(&reason), &reason_full);
-                        });
+                        if let Some(notice) = &notice {
+                            let sentence = sanitize_display(notice.sentence, 320);
+                            ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                                cut_label(ui, theme::micro(&sentence), notice.sentence);
+                            });
+                        }
                     });
                 });
-                // Compact cards scroll the rows with the detail so the log
-                // footer stays inside the window.
-                if !layout.compact {
-                    about_rows_ui(ui, &about, layout);
-                }
                 if let Some(failure) = &config_failure {
                     notice_strip(
                         ui,
@@ -8508,9 +8482,6 @@ impl Workbench {
                     .auto_shrink([false, false])
                     .max_height(detail_height)
                     .show(ui, |ui| {
-                        if layout.compact {
-                            about_rows_ui(ui, &about, layout);
-                        }
                         diagnostics_section(ui, "WORKSPACE");
                         diagnostics_rows(
                             ui,

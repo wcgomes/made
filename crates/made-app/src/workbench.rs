@@ -13355,6 +13355,7 @@ mod tests {
                 cli: temp.path().join("agent-browser"),
             }),
             run: temp.path().join("run"),
+            former_run: temp.path().join("former"),
             notes: temp.path().join("notes"),
             home: temp.path().join("home"),
         };
@@ -21205,6 +21206,39 @@ mod tests {
                 .workbench
                 .set_remote_grok_row(GrokDiagnosticsRow::REMOTE_INSTALL_PENDING);
             assert_eq!(bench.workbench.grok_row(), GrokDiagnosticsRow::READY);
+        }
+
+        /// The app gives every remote tab the Grok Build row, which says that
+        /// the connection is down in each of these states.
+        #[test]
+        fn a_connection_that_is_down_is_never_said_to_be_an_agents_problem() {
+            if crate::isolated_home::isolated("workbench::tests::unsolicited_remote_snapshots::a_connection_that_is_down_is_never_said_to_be_an_agents_problem") {
+                return;
+            }
+            let mut bench = remote_bench();
+            let shown = |bench: &mut RemoteBench| {
+                let workbench = &mut bench.workbench;
+                workbench.set_remote_grok_row(GrokDiagnosticsRow::REMOTE_TRANSPORT_DOWN);
+                [TabMode::Terminal, TabMode::Chat].map(|mode| {
+                    workbench.modes.show_for_test(mode);
+                    let snapshot = workbench.diagnostics_snapshot();
+                    let notice = crate::ui::tab_notice(workbench, &snapshot);
+                    notice.map(|notice| notice.sentence.to_owned())
+                })
+            };
+
+            // Attaching again, by itself or when asked, is no problem yet.
+            bench.workbench.hold_lost_session();
+            assert_eq!(shown(&mut bench), [None, None]);
+            let remote = bench.workbench.remote.as_mut().unwrap();
+            remote.phase = RemotePhase::NeedsHostApproval;
+            assert_eq!(shown(&mut bench), [None, None]);
+
+            let remote = bench.workbench.remote.as_mut().unwrap();
+            remote.phase = RemotePhase::Failed;
+            remote.detail = "ssh connection failed".to_owned();
+            let failed = Some("ssh connection failed".to_owned());
+            assert_eq!(shown(&mut bench), [failed.clone(), failed]);
         }
 
         #[test]

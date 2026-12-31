@@ -474,10 +474,7 @@ impl ChatView {
                     let steps = self.thread.steps();
                     let steps = steps.filter(|_| self.tasks.is_empty());
                     let now = steps.and_then(|index| Now::of(items, index, working));
-                    let thread = &self.thread;
-                    let opened = self.tasks.last().map(|open| &open.id);
-                    self.strip
-                        .show(ui, base, now.as_ref(), thread, opened, &mut cx);
+                    self.strip.show(ui, base, now.as_ref(), &mut cx);
                     // What is asked for gets the room that the controls leave:
                     // they must be in sight with it.
                     let rest = self.dock - self.requests.content_height();

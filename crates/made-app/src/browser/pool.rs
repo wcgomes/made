@@ -140,6 +140,9 @@ pub(crate) struct Places {
     pub(crate) tools: Option<BrowserTools>,
     /// One folder per browser goes here.
     pub(crate) run: PathBuf,
+    /// Where they went before [`run_folder`] could choose another place. A Made
+    /// that was killed may have left some there.
+    pub(crate) former_run: PathBuf,
     pub(crate) notes: PathBuf,
     pub(crate) home: PathBuf,
 }
@@ -191,6 +194,7 @@ impl Pool {
                 .name("made-browser-cleanup".to_owned())
                 .spawn(move || {
                     Folder::discard_left(&places.run, &tools.cli);
+                    Folder::discard_left(&places.former_run, &tools.cli);
                     places.chrome(&tools).remove_old();
                 });
         }
@@ -327,7 +331,8 @@ impl Pool {
         let pool = shared.clone().or_else(|| {
             let places = Places {
                 tools: BrowserTools::packaged(),
-                run: paths.temp_dir.join(TOOLS_DIR),
+                run: run_folder(&paths.temp_dir),
+                former_run: paths.temp_dir.join(TOOLS_DIR),
                 notes: paths.data_dir.join(TOOLS_DIR),
                 home: std::env::home_dir().unwrap_or_default(),
             };

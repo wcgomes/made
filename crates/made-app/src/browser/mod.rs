@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime};
 use base64::Engine as _;
 use eframe::egui;
 use made_platform::browser_endpoint::Tool;
-use made_platform::browser_folder::Folder;
+use made_platform::browser_folder::{run_folder, Folder};
 use made_platform::{AppPaths, PlatformFamily};
 use made_remote::browser_link::{BrowserInfo, Door, PanelLink};
 use made_remote::protocol::RemotePath;
@@ -154,7 +154,7 @@ pub(crate) fn ask_again(paths: &AppPaths) -> Result<(), String> {
     chrome::ask_again(
         &std::env::home_dir().unwrap_or_default(),
         &paths.data_dir.join(TOOLS_DIR),
-        &paths.temp_dir.join(TOOLS_DIR),
+        &run_folder(&paths.temp_dir),
     )
 }
 
@@ -163,7 +163,7 @@ pub(crate) fn uninstall(paths: &AppPaths) -> Result<(), String> {
     chrome::uninstall(
         &std::env::home_dir().unwrap_or_default(),
         &paths.data_dir.join(TOOLS_DIR),
-        &paths.temp_dir.join(TOOLS_DIR),
+        &run_folder(&paths.temp_dir),
     )
 }
 
@@ -1326,6 +1326,7 @@ mod tests {
         let places = pool::Places {
             tools: BrowserTools::in_dir(&build_dir().join(TOOLS_DIR)),
             run: run.to_path_buf(),
+            former_run: run.with_extension("former"),
             notes: home.join("notes"),
             home: home.to_path_buf(),
         };
@@ -2720,6 +2721,7 @@ mod tests {
                 cli: folder.join("agent-browser"),
             }),
             run: folder.join("run"),
+            former_run: folder.join("former"),
             notes: folder.join("notes"),
             home: folder.join("home"),
         }
@@ -3010,6 +3012,7 @@ mod tests {
             chrome: pool::Places {
                 tools: Some(BrowserTools { cli: "cli".into() }),
                 run: "run".into(),
+                former_run: "former".into(),
                 notes: "notes".into(),
                 home: "home".into(),
             }
@@ -3279,6 +3282,7 @@ mod tests {
             let places = made_remote::browser_host::Places {
                 data: temp.path().join("data"),
                 run: temp.path().join("run"),
+                former_run: temp.path().join("former"),
                 chrome,
                 home: temp.path().join("home"),
             };

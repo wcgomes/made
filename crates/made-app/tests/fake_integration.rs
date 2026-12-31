@@ -4,7 +4,7 @@
 //! `FakeAgent` appears in every seam the requirement lists without a
 //! production code edit: menu rows, detection reaction, launch arguments and
 //! variables, app-wide and per-tab state, polling and teardown, follow ranking,
-//! tab presentation, diagnostics rows, About rows, copied report lines and
+//! tab presentation, diagnostics rows, copied report lines and
 //! smoke markers. A second variant ranks above Claude Code. The fake holds the
 //! explorer root and brands a tab from a directory its tab state reports
 //! through a real tab. The list-variation
@@ -43,7 +43,7 @@ use made_app::integrations::{
 };
 use made_app::session_follow::{RootSource, SessionFollowCoordinator};
 use made_app::session_map::SessionActivity;
-use made_app::ui::{about_integrations, workspace_tab_summaries, TabSummary};
+use made_app::ui::{about_notice, workspace_tab_summaries, TabSummary};
 use made_app::workspace::{LaunchPlan, WorkspaceSource};
 use made_app::{TerminalTarget, Workbench};
 use made_terminal::PtyOptions;
@@ -246,10 +246,16 @@ impl Integration for FakeAgent {
         })
     }
 
+    fn waits_for_user(&self, sentence: &str) -> bool {
+        sentence == FAKE_WAITS
+    }
+
     fn configures_launch(&self, contribution: &EnvContribution) -> bool {
         self.configures && contribution.set.iter().any(|(name, _)| name == FAKE_ENV)
     }
 }
+
+const FAKE_WAITS: &str = "Fake Agent waits for the user.";
 
 struct FakeApp {
     descriptor: &'static Descriptor,
@@ -1458,11 +1464,11 @@ fn a_fake_at_rank_150_brands_a_tab_over_claude_code() {
     assert_eq!(tab(&model).label, "Claude Code");
 }
 
-// ---- Diagnostics, About, report and smoke markers ----
+// ---- Diagnostics, report and smoke markers ----
 
 #[test]
-fn rows_about_report_and_markers_follow_the_list() {
-    if isolated("rows_about_report_and_markers_follow_the_list") {
+fn rows_report_and_markers_follow_the_list() {
+    if isolated("rows_report_and_markers_follow_the_list") {
         return;
     }
     // Rows before detection: the fake's declared initial row, after claude.
@@ -1474,15 +1480,6 @@ fn rows_about_report_and_markers_follow_the_list() {
         (fake.pill, fake.sentence.as_str()),
         (DiagnosticsPill::Inactive, "Fake Agent is not on PATH.")
     );
-    // OpenCode is an ordinary About row first, then the declared rows.
-    let about: Vec<_> = about_integrations(&snapshot, WITH_FAKE, None)
-        .rows
-        .into_iter()
-        .map(|row| row.sentence.to_owned())
-        .collect();
-    assert_eq!(about.len(), 4);
-    assert_eq!(about[0], "OpenCode is not running.");
-    assert_eq!(about[3], "Fake Agent is not on PATH.");
     let report = snapshot.to_text();
     let position = |needle: &str| report.find(needle).unwrap_or_else(|| panic!("{needle}"));
     assert!(position("grok status:") < position("claude status:"));
@@ -1614,6 +1611,17 @@ fn rows_about_report_and_markers_are_exactly_the_lists_entries() {
     if isolated("rows_about_report_and_markers_are_exactly_the_lists_entries") {
         return;
     }
+    // The notice of About speaks only for the entries of the list.
+    for (pill, sentence) in [
+        (DiagnosticsPill::Degraded, "Fake Agent hooks failed."),
+        (DiagnosticsPill::Inactive, FAKE_WAITS),
+    ] {
+        let mut snapshot = snapshot_over(WITH_FAKE);
+        snapshot.set_row("fake status", RowReport::new(pill, sentence));
+        let notice = about_notice(&snapshot, WITH_FAKE, None, false);
+        assert_eq!(notice.map(|notice| notice.sentence), Some(sentence));
+        assert_eq!(about_notice(&snapshot, PRODUCT, None, false), None);
+    }
     let declared = |list: IntegrationList| -> Vec<&'static str> {
         list.iter()
             .filter_map(|entry| match entry.diagnostics() {
@@ -1626,10 +1634,6 @@ fn rows_about_report_and_markers_are_exactly_the_lists_entries() {
         let snapshot = snapshot_over(list);
         let rows: Vec<_> = snapshot.rows.iter().map(|row| row.status_key).collect();
         assert_eq!(rows, declared(list));
-        assert_eq!(
-            about_integrations(&snapshot, list, None).rows.len(),
-            rows.len() + 1
-        );
         let text = snapshot.to_text();
         for key in ["grok status", "claude status", "fake status"] {
             assert_eq!(

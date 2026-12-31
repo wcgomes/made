@@ -15,7 +15,7 @@ use eframe::egui::{
 };
 use made_chat::{Activity, Item, ItemId, ItemKind, Older, StepState, TaskId, TaskState};
 
-use super::block::{self, Summary, TOGETHER};
+use super::block::{self, Summary, Tally, TOGETHER};
 use super::item::{
     estimate, gap, row_button, small_button, Body, Cx, Extent, Kept, Target, HEAD, INDENT,
 };
@@ -47,6 +47,10 @@ const SHINE: f64 = 1.4;
 /// Items at the end that are looked at in every frame. Those before change no
 /// more.
 const LAST: usize = 64;
+/// How far a call goes up into the line of its block, and from how far below a
+/// new one comes.
+const RISE: f32 = 22.0;
+const COME: f32 = 28.0;
 /// Time in one frame to compare the changes that the lines of blocks add up.
 const COMPARE: Duration = Duration::from_millis(4);
 
@@ -87,6 +91,45 @@ struct Row {
     kept: Option<Box<Kept>>,
     /// The lines that its item added and removed, for one of its revisions.
     changed: Option<(u64, Option<(usize, usize)>)>,
+    /// What the line of the block that begins here showed.
+    tally: Option<Box<Tally>>,
+    look: Option<Look>,
+    turn: Turn,
+    /// When it was drawn last on screen.
+    drawn: f64,
+}
+
+/// How a call below the line of its block was drawn last, which is all that is
+/// left of it when it goes.
+struct Look {
+    shapes: Vec<egui::Shape>,
+    /// Where the line was.
+    line: Pos2,
+    /// How far below it the call was, and how much of it showed.
+    below: f32,
+    shown: f32,
+}
+
+/// The way of a call to its place below the line.
+enum Turn {
+    Still,
+    /// Others came or went, or it did. Off screen its time passes too.
+    Begins {
+        since: f64,
+    },
+    Runs {
+        from: f32,
+        /// How much of it showed when this began.
+        shown: f32,
+        since: f64,
+    },
+}
+
+/// A call that goes up into the line of its block.
+struct Leaving {
+    block: ItemId,
+    look: Look,
+    since: f64,
 }
 
 /// Where a row stands: alone, or in a block under one line.
@@ -141,6 +184,10 @@ impl Row {
             held: false,
             kept: None,
             changed: None,
+            tally: None,
+            look: None,
+            turn: Turn::Still,
+            drawn: f64::NEG_INFINITY,
         }
     }
 
@@ -215,6 +262,29 @@ impl Row {
             Place::Within if self.hidden() => 0.0,
             Place::Within => gap(before, item),
         }
+    }
+}
+
+impl Row {
+    /// How far from its place `below` the line the call is now, and how much of
+    /// it shows.
+    fn turn(&mut self, below: f32, now: f64) -> (f32, f32) {
+        if let Turn::Begins { since } = self.turn {
+            let (from, shown) = match &self.look {
+                Some(look) => (look.below - below, look.shown),
+                // It stood alone until now.
+                None if block::in_sight(self.drawn, now) => (0.0, 1.0),
+                None => (COME, 0.0),
+            };
+            self.turn = Turn::Runs { from, shown, since };
+        }
+        if let Turn::Runs { from, shown, since } = self.turn {
+            if let Some(share) = block::turned(since, now) {
+                return (from * (1.0 - share), shown + (1.0 - shown) * share);
+            }
+        }
+        self.turn = Turn::Still;
+        (0.0, 1.0)
     }
 }
 
@@ -326,6 +396,7 @@ pub(super) struct Thread {
     /// A short end may leave room below: the user opened or closed something.
     loose: bool,
     opened: Option<Opened>,
+    leaving: Vec<Leaving>,
     /// The end was on screen in the last frame.
     at_end: bool,
     glide: Option<Glide>,
@@ -364,6 +435,7 @@ impl Default for Thread {
             follow: true,
             loose: false,
             opened: None,
+            leaving: Vec::new(),
             at_end: true,
             glide: None,
             last: None,
@@ -446,7 +518,7 @@ impl Thread {
     }
 
     /// Whether the call that started the task is in the conversation.
-    pub(super) fn names(&self, task: &TaskId) -> bool {
+    fn names(&self, task: &TaskId) -> bool {
         self.named.contains(task)
     }
 
@@ -545,7 +617,7 @@ impl Thread {
             let held = older && range.contains(&self.anchor);
             let below = self.anchor..range.end;
             let before = held.then(|| heights(self.rows.range(below.clone())));
-            self.group(items, range, works, folder);
+            self.group(items, range, works, folder, cx.now);
             if let Some(before) = before {
                 self.offset += before - heights(self.rows.range(below));
             }
@@ -563,11 +635,20 @@ impl Thread {
         row.place = Place::Alone;
         row.shown = false;
         row.kept = None;
+        row.tally = None;
+        row.look = None;
         self.size(items, index, was);
     }
 
     /// Makes one block of the rows in `range`.
-    fn group(&mut self, items: &VecDeque<Item>, range: Range<usize>, works: bool, folder: &Path) {
+    fn group(
+        &mut self,
+        items: &VecDeque<Item>,
+        range: Range<usize>,
+        works: bool,
+        folder: &Path,
+        now: f64,
+    ) {
         let first = range.start;
         let count = range.len();
         let of = || items.range(range.clone());
@@ -587,6 +668,16 @@ impl Thread {
         };
         let made = block::Made::of(of());
         let mut kept = (!made.is_empty()).then(|| Box::new(Kept::new(made, folder)));
+        let row = &mut self.rows[first];
+        if live && row.place == Place::Alone && block::in_sight(row.drawn, now) {
+            row.tally = Some(Box::new(Tally::new(row.drawn)));
+        }
+        // What changed while nobody saw the block does not move.
+        let in_sight = row.tally.as_ref().is_some_and(|tally| tally.in_sight(now));
+        let block = self.rows[first].id.clone();
+        // What follows a block that closes takes the place of its calls.
+        let is_last = range.end == items.len();
+        let mut turns = false;
         for index in range.clone() {
             let row = &mut self.rows[index];
             let was = row.room();
@@ -603,9 +694,34 @@ impl Thread {
                     whole: false,
                 })
             } else {
+                row.tally = None;
                 Place::Within
             };
+            turns |= row.latest && !block::in_sight(row.drawn, now);
+            if row.hidden() {
+                row.drawn = f64::NEG_INFINITY;
+                row.turn = Turn::Still;
+                if let Some(look) = row.look.take() {
+                    turns = true;
+                    // One that is open is too tall to go into a line.
+                    if in_sight && is_last && !row.fold.open {
+                        self.leaving.push(Leaving {
+                            block: block.clone(),
+                            look,
+                            since: now,
+                        });
+                    }
+                }
+            }
             self.size(items, index, was);
+        }
+        for row in self.rows.range_mut(range) {
+            if !in_sight {
+                row.look = None;
+                row.turn = Turn::Still;
+            } else if turns && row.latest && !row.shown {
+                row.turn = Turn::Begins { since: now };
+            }
         }
     }
 
@@ -1257,6 +1373,12 @@ impl Thread {
         let mut closed = None;
         let mut focus = None;
         let until = Instant::now() + COMPARE;
+        let moves = motion(ui.ctx());
+        // Where the line of the block is that the next rows are in.
+        let mut line_at = None;
+        self.leaving
+            .retain(|leaving| moves && block::turned(leaving.since, cx.now).is_some());
+        let mut turns = false;
         let by_key =
             ui.input(|input| input.key_pressed(Key::Enter) || input.key_pressed(Key::Space));
         for Placed { index, top } in placed {
@@ -1272,14 +1394,24 @@ impl Thread {
                 if super::item::near(ui, rect) && !self.tell(source.items, *index, until) {
                     ui.ctx().request_repaint();
                 }
-                let row = &self.rows[*index];
+                line_at = Some(at);
+                for leaving in self.leaving.iter().filter(|it| it.block == item.id) {
+                    leaving.paint(ui, at, cx.now);
+                    turns = true;
+                }
+                let row = &mut self.rows[*index];
                 let id = line_id(cx.serial, &item.id);
                 if let Place::First(Block {
                     line: Some(line), ..
                 }) = &row.place
                 {
-                    if super::item::near(ui, rect) && line.paint(ui, rect, id, row.shown, cx) {
-                        turned = Some(*index);
+                    if super::item::near(ui, rect) {
+                        let tally = row.tally.get_or_insert_default();
+                        tally.take(line, cx.now, moves);
+                        turns |= tally.turns();
+                        if line.paint(ui, rect, id, row.shown, tally, cx) {
+                            turned = Some(*index);
+                        }
                     }
                 }
             }
@@ -1305,8 +1437,18 @@ impl Thread {
             };
             // What moves from frame to frame moves by whole points: text
             // stays sharp.
-            let origin = column + egui::vec2(inset, (top + above).round());
+            let mut origin = column + egui::vec2(inset, (top + above).round());
             let open = row.fold.open;
+            let below = line_at.map(|line| (line, column.y + top + above - line.y));
+            let mut below = below.filter(|_| moves && row.latest && row.is_brief());
+            let mut shows = 1.0;
+            if let Some((_, below)) = &mut below {
+                let (away, share) = row.turn(*below, cx.now);
+                *below += away;
+                turns |= !matches!(row.turn, Turn::Still);
+                origin.y = (origin.y + away).round();
+                shows = share;
+            }
             let Some(body) = row.body.as_mut() else {
                 continue;
             };
@@ -1324,7 +1466,21 @@ impl Thread {
                     }
                 }
             }
+            let opacity = ui.opacity();
+            ui.multiply_opacity(shows);
+            let first = below.map(|_| shapes_in(ui));
             let toggled = body.paint(ui, item, origin, open, cx);
+            ui.set_opacity(opacity);
+            row.look = below.zip(first).map(|((line, below), first)| Look {
+                shapes: shapes_from(ui, first),
+                line,
+                below,
+                shown: shows,
+            });
+            let size = egui::vec2(self.width, row.height - row.above);
+            if super::item::near(ui, Rect::from_min_size(origin, size)) {
+                row.drawn = cx.now;
+            }
             if let (Some(seek), Some(place)) = (seek, cx.sought.take()) {
                 seek.found += 1;
                 if let Target::Thing(_) = seek.target {
@@ -1380,6 +1536,9 @@ impl Thread {
             }
         }
         cx.seek = None;
+        if turns {
+            ui.ctx().request_repaint();
+        }
         if self.seek.is_some() {
             ui.ctx().request_repaint();
         }
@@ -1636,6 +1795,42 @@ impl Thread {
             }
         }
     }
+}
+
+impl Leaving {
+    /// Draws the call on its way up, below the line at `line`.
+    fn paint(&self, ui: &Ui, line: Pos2, now: f64) {
+        let Some(share) = block::turned(self.since, now) else {
+            return;
+        };
+        let up = egui::vec2(0.0, (RISE * share).round());
+        let mut painter = ui.painter().clone();
+        painter.multiply_opacity((1.0 - share).powi(2));
+        painter.extend(self.look.shapes.iter().map(|shape| {
+            let mut shape = shape.clone();
+            shape.translate(line - self.look.line - up);
+            shape
+        }));
+    }
+}
+
+/// How many shapes were drawn so far where `ui` draws.
+fn shapes_in(ui: &Ui) -> usize {
+    let layer = ui.layer_id();
+    let count = |layers: &egui::layers::GraphicLayers| layers.get(layer).map(|it| it.next_idx().0);
+    ui.ctx().graphics(count).unwrap_or_default()
+}
+
+/// Those drawn since there were `first`.
+fn shapes_from(ui: &Ui, first: usize) -> Vec<egui::Shape> {
+    let layer = ui.layer_id();
+    ui.ctx().graphics(|layers| {
+        let shapes = layers
+            .get(layer)
+            .into_iter()
+            .flat_map(|it| it.all_entries());
+        shapes.skip(first).map(|it| it.shape.clone()).collect()
+    })
 }
 
 /// Lets a place shine for a moment. Returns whether it still does.

@@ -506,7 +506,10 @@ pub fn libraries_command(cli: &Path) -> Option<String> {
 /// Whether a browser other than `own` runs, of Made or of another program.
 fn in_use(home: &Path, run: &Path, own: Option<&Path>) -> bool {
     let files = |folder: &Path| std::fs::read_dir(folder).into_iter().flatten().flatten();
-    let own_folders = files(run).map(|entry| entry.path());
+    let own_folders = crate::browser_folder::is_own(run)
+        .then(|| files(run).map(|entry| entry.path()))
+        .into_iter()
+        .flatten();
     own_folders
         .chain([home.join(".agent-browser")])
         .flat_map(|folder| files(&folder).collect::<Vec<_>>())

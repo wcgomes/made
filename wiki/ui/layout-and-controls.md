@@ -113,11 +113,11 @@ One card replaces the former folder picker, the `+` menu and the SSH server wind
 ## About and diagnostics
 
 - About is an opaque, fixed, centered, non-resizable, non-movable floating card opened from the header `MADE` wordmark while a workspace is active. It shows the MADE wordmark, the Made name and version, and the product description, with a `Show diagnostics` button; the button reveals the diagnostics detail, becomes `Hide diagnostics`, and uses the active accent treatment while open; closing/reopening About returns to the default view. While hidden the card stays compact; revealing diagnostics fades and grows it over about 220 ms to use the available height below the title-bar band, with the diagnostic body taking the remaining space.
-- The revealed diagnostics detail is the existing opaque card with a status pill, reason, copy actions, sectioned connection/session/worktree/version/metrics/log detail, a bounded log block, and a path/copy footer.
+- The revealed diagnostics detail is the existing opaque card with copy actions, a notice when an integration has a problem, sectioned connection/session/worktree/version/metrics/log detail, a bounded log block, and a path/copy footer.
 - Technical state belongs here: workspace identity, latest shell cwd, cwd reporting capability/reason, effective root/source, integration status/reason, versions, revisions, heartbeat, metrics, and redacted logs.
 - Inactive optional integration is not a degraded workspace. There is no routine status bar, banner, or empty session strip.
 - OpenCode session detection remains in each workspace's headless state, but the UI renders no session action, session strip, session tabs, or session path line. The optional session map was removed on 2026-12-22 pending a dedicated all-TUI sessions screen.
-- The diagnostics headline summarizes every integration row rather than OpenCode alone; the rule is `Headline summarizes every integration row` in the [UI spec](../../specs/made-ui-ux.md). Generic flows (SSH, launch errors, restart/update) name no program: `Program-neutral wording` in the same spec.
+- The card does not list the integrations: the list was removed on 2026-12-31, because it only spoke of the selected tab and of the terminal's channels, so agents in other tabs or in a chat read as not running. One notice remains for a problem or for what waits for the user; the rule is `Diagnostics Presentation` in the [UI spec](../../specs/made-ui-ux.md). The state of every integration is in the copied report. Generic flows (SSH, launch errors, restart/update) name no program: `Program-neutral wording` in the same spec.
 
 ## Interaction and accessibility
 
