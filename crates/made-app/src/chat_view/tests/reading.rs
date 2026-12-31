@@ -1729,15 +1729,15 @@ fn the_marks_of_what_works_ask_for_few_frames() {
         bench.step = step;
         frames
     };
-    // Four for a blink and fifteen for a glow, ten times.
+    // Ten for a blink and fifteen for a glow, ten times.
     for (agents, commands, least, most) in [
-        (1, 0, 40, 60),
-        (4, 0, 40, 100),
-        (3, 2, 150, 240),
-        (4, 2, 150, 240),
-        (20, 0, 40, 60),
+        (1, 0, 90, 120),
+        (4, 0, 90, 220),
+        (3, 2, 150, 360),
+        (4, 2, 150, 360),
+        (20, 0, 90, 220),
         (0, 1, 150, 175),
-        (20, 8, 150, 230),
+        (20, 8, 150, 360),
     ] {
         let frames = frames(agents, commands);
         let what = format!("{agents} and {commands}: {frames}");
@@ -1940,7 +1940,7 @@ fn the_marks_of_what_works_in_the_background_move() {
         let mut texts = bench.texts.iter().filter(|it| it.text == words);
         let words = texts.next_back().expect(words).rect;
         let place = Rect::from_min_max(
-            Pos2::new(words.left() - 26.0, words.center().y - 11.0),
+            Pos2::new(words.left() - 27.0, words.center().y - 11.0),
             Pos2::new(words.left() - 1.0, words.center().y + 11.0),
         );
         let drawn = bench.drawing.take().unwrap().into_iter();
@@ -1972,8 +1972,14 @@ fn the_marks_of_what_works_in_the_background_move() {
         colors.collect()
     };
     let agent = looks(&mut bench, "builder");
-    assert_eq!(agent.len(), 3, "open, half open and closed");
-    assert_eq!(colors(&agent).len(), 1, "its color stays");
+    assert_eq!(
+        agent.len(),
+        4,
+        "at rest, then wide open, half open and closed"
+    );
+    let lit = colors(&agent);
+    assert!(lit.contains(&egui::Color32::WHITE), "its eyes light up");
+    assert_eq!(lit.len(), 2, "the rest keeps its color");
     let command = looks(&mut bench, "npm run dev");
     let shades = colors(&command);
     assert!(shades.len() > 5, "{shades:?}");

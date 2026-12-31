@@ -1429,9 +1429,11 @@ pub(crate) enum LineIcon {
     Slash,
     /// The head of a robot: a subagent.
     Agent,
-    /// The same as it blinks, with its eyes half open and closed.
-    AgentBlinks,
-    AgentBlinked,
+    /// The same without its eyes, and those alone: open, half open and closed.
+    AgentHead,
+    EyesOpen,
+    EyesHalf,
+    EyesClosed,
     /// A speech bubble with a question mark.
     Ask,
     Clock,
@@ -1567,17 +1569,21 @@ impl LineIcon {
                 Line(&[(9.5, 12.6), (9.5, 14.6)]),
                 Line(&[(14.5, 12.6), (14.5, 14.6)]),
             ],
-            Self::AgentBlinks => &[
+            Self::AgentHead => &[
                 Panel([5.0, 8.0, 19.0, 19.0], 3.5),
                 Line(&[(12.0, 8.0), (12.0, 4.5)]),
-                Line(&[(9.5, 13.4), (9.5, 14.4)]),
-                Line(&[(14.5, 13.4), (14.5, 14.4)]),
             ],
-            Self::AgentBlinked => &[
-                Panel([5.0, 8.0, 19.0, 19.0], 3.5),
-                Line(&[(12.0, 8.0), (12.0, 4.5)]),
-                Line(&[(8.4, 14.2), (10.6, 14.2)]),
-                Line(&[(13.4, 14.2), (15.6, 14.2)]),
+            Self::EyesOpen => &[
+                Line(&[(9.5, 11.8), (9.5, 15.2)]),
+                Line(&[(14.5, 11.8), (14.5, 15.2)]),
+            ],
+            Self::EyesHalf => &[
+                Line(&[(9.5, 13.2), (9.5, 14.6)]),
+                Line(&[(14.5, 13.2), (14.5, 14.6)]),
+            ],
+            Self::EyesClosed => &[
+                Line(&[(8.0, 14.0), (11.0, 14.0)]),
+                Line(&[(13.0, 14.0), (16.0, 14.0)]),
             ],
             Self::Ask => &[
                 Closed(&[

@@ -262,13 +262,22 @@ pub(super) fn pulsing_icon(ui: &Ui, center: Pos2, icon: LineIcon, color: Color32
 /// What works in the background may do so for hours beside an idle chat: its
 /// mark moves for a moment, and rests until this time is over.
 const ROUND: f64 = 4.0;
-/// What is seen of the eyes of a subagent from when on.
-const BLINK: [(f64, LineIcon); 4] = [
-    (0.0, LineIcon::AgentBlinks),
-    (0.05, LineIcon::AgentBlinked),
-    (0.15, LineIcon::AgentBlinks),
-    (0.2, LineIcon::Agent),
+/// The eyes of a subagent from when on. They light up, blink twice and go back
+/// to the color of the rest.
+const BLINK: [(f64, Option<LineIcon>); 10] = [
+    (0.0, Some(LineIcon::EyesOpen)),
+    (0.3, Some(LineIcon::EyesHalf)),
+    (0.36, Some(LineIcon::EyesClosed)),
+    (0.52, Some(LineIcon::EyesHalf)),
+    (0.58, Some(LineIcon::EyesOpen)),
+    (0.8, Some(LineIcon::EyesHalf)),
+    (0.86, Some(LineIcon::EyesClosed)),
+    (1.02, Some(LineIcon::EyesHalf)),
+    (1.08, Some(LineIcon::EyesOpen)),
+    (1.5, None),
 ];
+/// The side of the mark of a subagent that works; its eyes need the room.
+const AGENT_SIDE: f32 = 19.0;
 /// The steps in which a command turns green and back, and how long each takes.
 const GLOW: usize = 14;
 const GLOW_STEP: f64 = 0.12;
@@ -276,11 +285,12 @@ const GLOW_STEP: f64 = 0.12;
 /// The mark of a task that runs: a subagent blinks, a command turns from `color`
 /// to green and back. Not all subagents blink at once; `which` tells them apart.
 pub(super) fn working_icon(ui: &Ui, center: Pos2, icon: LineIcon, color: Color32, which: Id) {
-    let paint = |icon, color| paint_line_icon(ui.painter(), center, 16.0, icon, color);
+    let blinks = icon == LineIcon::Agent;
+    let side = if blinks { AGENT_SIDE } else { 16.0 };
+    let paint = |icon, color| paint_line_icon(ui.painter(), center, side, icon, color);
     if !super::motion(ui.ctx()) || !ui.clip_rect().contains(center) {
         return paint(icon, color);
     }
-    let blinks = icon == LineIcon::Agent;
     // Two places in time, so that many of them need few frames.
     let turn = if blinks { which.value() % 2 } else { 0 };
     let turn = turn as f64 * ROUND / 2.0;
@@ -290,7 +300,13 @@ pub(super) fn working_icon(ui: &Ui, center: Pos2, icon: LineIcon, color: Color32
     let next = if blinks {
         let step = BLINK.iter().rposition(|(from, _)| gone >= *from);
         let step = step.unwrap_or_default();
-        paint(BLINK[step].1, color);
+        match BLINK[step].1 {
+            Some(eyes) => {
+                paint(LineIcon::AgentHead, color);
+                paint(eyes, Color32::WHITE);
+            }
+            None => paint(icon, color),
+        }
         BLINK.get(step + 1).map_or(ROUND, |(from, _)| *from)
     } else {
         let step = ((gone / GLOW_STEP) as usize).min(GLOW);
