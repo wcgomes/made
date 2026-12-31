@@ -43,7 +43,7 @@ use made_app::integrations::{
 };
 use made_app::session_follow::{RootSource, SessionFollowCoordinator};
 use made_app::session_map::SessionActivity;
-use made_app::ui::{workspace_tab_summaries, TabSummary};
+use made_app::ui::{about_notice, workspace_tab_summaries, TabSummary};
 use made_app::workspace::{LaunchPlan, WorkspaceSource};
 use made_app::{TerminalTarget, Workbench};
 use made_terminal::PtyOptions;
@@ -246,10 +246,16 @@ impl Integration for FakeAgent {
         })
     }
 
+    fn waits_for_user(&self, sentence: &str) -> bool {
+        sentence == FAKE_WAITS
+    }
+
     fn configures_launch(&self, contribution: &EnvContribution) -> bool {
         self.configures && contribution.set.iter().any(|(name, _)| name == FAKE_ENV)
     }
 }
+
+const FAKE_WAITS: &str = "Fake Agent waits for the user.";
 
 struct FakeApp {
     descriptor: &'static Descriptor,
@@ -1604,6 +1610,17 @@ fn presentation_is_exactly_the_lists_entries() {
 fn rows_about_report_and_markers_are_exactly_the_lists_entries() {
     if isolated("rows_about_report_and_markers_are_exactly_the_lists_entries") {
         return;
+    }
+    // The notice of About speaks only for the entries of the list.
+    for (pill, sentence) in [
+        (DiagnosticsPill::Degraded, "Fake Agent hooks failed."),
+        (DiagnosticsPill::Inactive, FAKE_WAITS),
+    ] {
+        let mut snapshot = snapshot_over(WITH_FAKE);
+        snapshot.set_row("fake status", RowReport::new(pill, sentence));
+        let notice = about_notice(&snapshot, WITH_FAKE, None, false);
+        assert_eq!(notice.map(|notice| notice.sentence), Some(sentence));
+        assert_eq!(about_notice(&snapshot, PRODUCT, None, false), None);
     }
     let declared = |list: IntegrationList| -> Vec<&'static str> {
         list.iter()

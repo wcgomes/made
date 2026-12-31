@@ -473,6 +473,11 @@ impl Modes {
         self.mode
     }
 
+    #[cfg(test)]
+    pub(super) fn show_for_test(&mut self, mode: TabMode) {
+        self.mode = mode;
+    }
+
     /// Model, effort and permission mode for the program in the terminal.
     pub(super) fn carried(&self) -> impl Iterator<Item = &(OptionKind, ValueId)> {
         self.carried.iter()

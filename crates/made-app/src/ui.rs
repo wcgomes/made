@@ -4330,11 +4330,12 @@ pub fn about_notice<'a>(
             DiagnosticsDecl::None => None,
         })
         .collect();
-    // No agent is to blame for the connection, so none is named.
-    if snapshot.ssh_session_down() {
+    // No agent is to blame for the connection, so none is named. A tab that
+    // is still attaching, or attaches again, has no problem yet.
+    if snapshot.ssh_out_of_reach() {
         return rows
             .iter()
-            .find(|row| matches!(row.pill, AboutPill::Status(_)))
+            .find(|row| matches!(row.pill, AboutPill::Status(_)) && row.pill.severity() > 0)
             .copied();
     }
     if chat {
@@ -4361,6 +4362,19 @@ pub fn about_notice<'a>(
             }
         })
         .copied()
+}
+
+/// [`about_notice`] for the tab of `workbench`.
+pub(crate) fn tab_notice<'a>(
+    workbench: &Workbench,
+    snapshot: &'a DiagnosticsSnapshot,
+) -> Option<AboutRow<'a>> {
+    about_notice(
+        snapshot,
+        workbench.integrations(),
+        tab_brand(workbench).map(|(entry, _)| entry),
+        workbench.mode() == TabMode::Chat,
+    )
 }
 
 /// A section that carries only the session-channel owner's bridge data.
@@ -8316,12 +8330,7 @@ impl Workbench {
         let log_write_issue = self.log_write_issue.clone();
         let log_path = cache.log_path.as_str();
         let pane_id = self.pane_id().to_owned();
-        let notice = about_notice(
-            snapshot,
-            self.integrations(),
-            tab_brand(self).map(|(entry, _)| entry),
-            self.mode() == TabMode::Chat,
-        );
+        let notice = tab_notice(self, snapshot);
         let owner = crate::integrations::session_channel_label(self.integrations());
         let content = ctx.content_rect();
         let width = (content.width() - 64.0).clamp(440.0, 680.0);

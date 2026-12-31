@@ -989,6 +989,7 @@ fn remote_error_code_label(code: made_remote::protocol::ErrorCode) -> &'static s
 }
 
 /// Reason codes of a remote tab whose SSH session is not usable.
+const SSH_NOT_ATTACHED: &str = "ssh_not_attached";
 const SSH_SESSION_FAILED: &str = "ssh_session_failed";
 const SSH_DISCONNECTED: &str = "ssh_disconnected";
 
@@ -1032,7 +1033,7 @@ pub fn remote_opencode_report(
     if !attached {
         return report(
             Inactive,
-            "ssh_not_attached",
+            SSH_NOT_ATTACHED,
             "The SSH session is not attached.",
         );
     }
@@ -1170,10 +1171,11 @@ impl DiagnosticsSnapshot {
         self.reason = sanitize_log_text(&redact_hex_secrets(&report.reason));
     }
 
-    /// Whether the tab's SSH session failed or lost its connection, which the
-    /// primary reason then says without naming a program.
-    pub(crate) fn ssh_session_down(&self) -> bool {
-        [SSH_SESSION_FAILED, SSH_DISCONNECTED].contains(&self.reason_code)
+    /// Whether the tab's SSH session is out of reach, because it failed, was
+    /// lost or is still being attached. The primary reason then says so without
+    /// naming a program.
+    pub(crate) fn ssh_out_of_reach(&self) -> bool {
+        [SSH_NOT_ATTACHED, SSH_SESSION_FAILED, SSH_DISCONNECTED].contains(&self.reason_code)
     }
 
     /// Record the owning remote tab's remote-only Claude Code reason in the

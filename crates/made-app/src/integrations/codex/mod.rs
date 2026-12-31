@@ -29,8 +29,9 @@ use crate::wake::{AppWake, WakingSender};
 
 pub(super) struct Codex;
 
-/// The user has to approve the hooks before they report anything.
-const APPROVE_HOOKS: &str = "Waiting for Codex activity. Approve the Made plugin hooks in /hooks.";
+/// Made cannot tell hooks that wait for approval from those that run apart
+/// from the tab, so this only says what the user can check.
+const APPROVE_HOOKS: &str = "Codex has not reported its status yet. If the Made plugin hooks wait for approval, approve them in /hooks.";
 
 static DESCRIPTOR: Descriptor = Descriptor {
     key: "codex",

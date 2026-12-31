@@ -2539,7 +2539,7 @@ fn about_shows_only_a_problem_or_what_waits_for_the_user() {
     }
 
     // The hooks of Codex wait for the user, and yield to a problem.
-    let approve = "Waiting for Codex activity. Approve the Made plugin hooks in /hooks.";
+    let approve = "Codex has not reported its status yet. If the Made plugin hooks wait for approval, approve them in /hooks.";
     let mut waiting = view();
     set(
         &mut waiting,
@@ -2569,20 +2569,27 @@ fn about_shows_only_a_problem_or_what_waits_for_the_user() {
     // A chat uses none of those channels.
     assert_eq!(about_notice(&waiting, PRODUCT, Some(CODEX), true), None);
 
-    // An OpenCode that is absent or ended is a problem only while it is the
-    // program of the tab. One that is incompatible comes before the rest.
-    for (status, code) in [
-        (IntegrationStatus::Unsupported, "opencode_missing"),
-        (IntegrationStatus::Degraded, "opencode_exited"),
-        (IntegrationStatus::Degraded, "bridge_closed"),
+    // An OpenCode that is absent is a problem only while it is the program of
+    // the tab, one that ended is none, and one whose connection broke always.
+    // One that is incompatible comes before the rest.
+    let absent = "opencode_missing";
+    for (status, code, elsewhere, in_its_tab) in [
+        (IntegrationStatus::Unsupported, absent, None, Some(absent)),
+        (IntegrationStatus::Inactive, "opencode_exited", None, None),
+        (
+            IntegrationStatus::Degraded,
+            "bridge_closed",
+            Some("bridge_closed"),
+            Some("bridge_closed"),
+        ),
     ] {
-        let mut absent = view();
-        absent.status = status;
-        absent.reason_code = code;
-        absent.reason = code.to_owned();
-        assert_eq!(shown(&absent, None), None);
-        assert_eq!(shown(&absent, Some(CLAUDE_CODE)), None);
-        assert_eq!(shown(&absent, Some(OPENCODE)), Some(code));
+        let mut state = view();
+        state.status = status;
+        state.reason_code = code;
+        state.reason = code.to_owned();
+        assert_eq!(shown(&state, None), elsewhere);
+        assert_eq!(shown(&state, Some(CLAUDE_CODE)), elsewhere);
+        assert_eq!(shown(&state, Some(OPENCODE)), in_its_tab);
     }
     waiting.status = IntegrationStatus::Unsupported;
     waiting.reason_code = "protocol_mismatch";
