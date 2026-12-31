@@ -19,6 +19,7 @@ use made_remote::sessions::{
     MAX_SESSIONS,
 };
 
+use crate::app::WorkspaceId;
 use crate::integrations::{IntegrationList, IntegrationRef};
 use crate::open_workspace::HostId;
 use crate::sanitize::sanitize_display;
@@ -86,6 +87,26 @@ pub struct SessionKey {
     pub program: SessionProgram,
     /// Its identifier there.
     pub id: String,
+}
+
+/// Begins the key of a tab whose session has no identifier yet. No program
+/// makes one like it.
+const TAB_KEY: &str = "made-tab:";
+
+impl SessionKey {
+    /// Stands for the session of `tab` until its program tells which it is.
+    pub(crate) fn of_tab(program: SessionProgram, tab: WorkspaceId) -> Self {
+        Self {
+            program,
+            id: format!("{TAB_KEY}{}", tab.get()),
+        }
+    }
+
+    /// The tab that the key stands for, when it names no session.
+    pub(crate) fn tab(&self) -> Option<WorkspaceId> {
+        let tab = self.id.strip_prefix(TAB_KEY)?;
+        tab.parse().ok().map(WorkspaceId)
+    }
 }
 
 /// How an active session stands.
@@ -225,9 +246,12 @@ impl SessionRow {
 
     /// Whether Made can delete the session, stopping it first if it runs.
     pub fn can_delete(&self) -> bool {
-        self.active
-            .as_ref()
-            .is_none_or(|active| active.in_tab || active.background)
+        // A session without an identifier cannot be named to its program.
+        self.key.tab().is_none()
+            && self
+                .active
+                .as_ref()
+                .is_none_or(|active| active.in_tab || active.background)
     }
 
     /// The word at the right end of an active row, or of one that just ended.

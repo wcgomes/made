@@ -5067,12 +5067,6 @@ pub fn workspace_strip(model: &mut AppModel, ui: &mut Ui, chrome: &ChromeLayout)
     if let Some(id) = frame.close {
         model.close_workspace(id);
     }
-    let closing = model.close_question().and_then(|id| {
-        let index = model.tab_strip_slot(id)?;
-        let close = tab_slot_close_id(&model.tab_slots()[index]);
-        ui.ctx().read_response(close).map(|response| response.rect)
-    });
-    crate::close_question_ui::show(model, ui.ctx(), closing);
     if let Some(notice) = model.remote_close_notice() {
         // A floating notice in the window's bottom-left corner, never a label
         // in the strip's layout flow.

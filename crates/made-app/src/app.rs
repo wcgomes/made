@@ -412,15 +412,6 @@ fn load_ssh_registry() -> Result<ServerRegistry<PrivateMetadataStorage>, String>
     })
 }
 
-/// The answer to closing a tab whose agent works.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CloseAnswer {
-    /// The tab goes and the agent works on.
-    KeepRunning,
-    Stop,
-    Cancel,
-}
-
 /// How long an agent in the background is at rest before its tab ends.
 const BACKGROUND_REST: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -433,8 +424,6 @@ pub struct AppModel {
     /// Those of [`Self::workspaces`] whose tab was closed while their agent
     /// works on, with the time since when it rests. They are not in the strip.
     background: Vec<(WorkspaceId, Option<Instant>)>,
-    /// The tab whose closing waits for the user's answer.
-    closing: Option<WorkspaceId>,
     /// Strip order and groups of the open workspaces; `workspaces` keeps
     /// creation order.
     tab_strip: TabStrip,
@@ -657,7 +646,6 @@ impl AppModel {
             launch,
             workspaces: Vec::new(),
             background: Vec::new(),
-            closing: None,
             tab_strip: TabStrip::default(),
             group_origin: None,
             chrome_family: PlatformFamily::current(),
@@ -806,11 +794,6 @@ impl AppModel {
     /// The tabs of the strip in order: plain workspaces and groups.
     pub fn tab_slots(&self) -> &[Slot] {
         self.tab_strip.slots()
-    }
-
-    /// The place of workspace `id` in the strip.
-    pub(crate) fn tab_strip_slot(&self, id: WorkspaceId) -> Option<usize> {
-        self.tab_strip.slot_of_workspace(id)
     }
 
     /// Move the tab at `slot` before the tab at `before` (`tab_slots().len()`
@@ -2504,49 +2487,30 @@ impl AppModel {
         true
     }
 
-    /// Close this tab. A document with unsaved edits is asked about first:
-    /// the tab is brought forward and its own unsaved-changes dialog opens, and
-    /// the tab closes only once the user's choice allows it. Returns whether
-    /// the tab closed now.
+    /// Close this tab. One whose agent works leaves the strip, and the agent
+    /// works on in the background. A document with unsaved edits is asked about
+    /// first: the tab is brought forward and its own unsaved-changes dialog
+    /// opens, and the tab closes only once the user's choice allows it. Returns
+    /// whether the tab closed now.
     pub fn close_workspace(&mut self, id: WorkspaceId) -> bool {
         let Some(workbench) = self.workspace_mut(id) else {
             return false;
         };
-        workbench.forget_leaving();
-        if workbench.works() {
-            self.closing = Some(id);
-            return false;
-        }
         if workbench.has_unsaved_edits() {
             workbench.request_close_tab();
             self.switch_workspace(id);
             return false;
         }
+        self.leave_workspace(id)
+    }
+
+    /// Close tab `id`, or let its agent work on without it.
+    fn leave_workspace(&mut self, id: WorkspaceId) -> bool {
+        if self.workspace(id).is_some_and(Workbench::works) {
+            self.hide_workspace(id);
+            return true;
+        }
         self.force_close_workspace(id)
-    }
-
-    /// The tab whose closing waits for an answer, because its agent works.
-    pub fn close_question(&self) -> Option<WorkspaceId> {
-        self.closing.filter(|id| self.workspace(*id).is_some())
-    }
-
-    /// Answer [`Self::close_question`].
-    pub fn answer_close(&mut self, answer: CloseAnswer) {
-        let Some(id) = self.close_question() else {
-            return;
-        };
-        self.closing = None;
-        let Some(workbench) = self.workspace_mut(id) else {
-            return;
-        };
-        match answer {
-            CloseAnswer::Cancel => return,
-            CloseAnswer::KeepRunning => workbench.leave_tab(true),
-            CloseAnswer::Stop => workbench.leave_tab(false),
-        }
-        if workbench.has_unsaved_edits() {
-            self.switch_workspace(id);
-        }
     }
 
     /// Take tab `id` out of the strip while its agent works on. Opening its
@@ -2555,7 +2519,6 @@ impl AppModel {
         let Some(workbench) = self.workspace_mut(id) else {
             return;
         };
-        workbench.forget_leaving();
         workbench.set_visible(false);
         self.background.push((id, None));
         let outcome = self.tab_strip.close(id);
@@ -3152,25 +3115,9 @@ impl AppModel {
             .filter_map(|(id, workbench)| workbench.take_close_tab_ready().then_some(*id))
             .collect();
         for id in ready {
-            let keeps = self.workspace(id).is_some_and(|tab| tab.keeps_running());
-            if keeps {
-                self.hide_workspace(id);
-            } else {
-                self.force_close_workspace(id);
-            }
+            self.leave_workspace(id);
         }
         self.end_finished_background(ctx);
-        // The agent may finish, or the tab close, while the question is open.
-        if let Some(id) = self.closing {
-            match self.workspace(id) {
-                None => self.closing = None,
-                Some(workbench) if !workbench.works() => {
-                    self.closing = None;
-                    self.close_workspace(id);
-                }
-                Some(_) => {}
-            }
-        }
         self.push_integration_diagnostics();
         self.poll_updates(ctx);
         self.poll_quit(ctx);
@@ -5306,9 +5253,29 @@ impl AppModel {
     /// The sessions the tabs of `host` have open.
     fn tab_sessions(&self, host: HostId) -> Vec<TabSession> {
         let mut found: Vec<TabSession> = Vec::new();
-        for (_, workbench) in &self.workspaces {
+        for (tab, workbench) in &self.workspaces {
             if workbench.remote_authority() != authority_of(host) {
                 continue;
+            }
+            let directory = || {
+                workbench
+                    .remote_cwd_label()
+                    .unwrap_or_else(|| workbench.shell_cwd().display().to_string())
+            };
+            // The list is the only way back to a tab in the background.
+            let nameless = workbench.agent_program().filter(|program| {
+                workbench.open_session(*program).is_none()
+                    && self.background.iter().any(|(hidden, _)| hidden == tab)
+            });
+            if let Some(program) = nameless {
+                let (activity, title) = crate::ui::tab_session_state(workbench, program);
+                found.push(TabSession {
+                    key: SessionKey::of_tab(program, *tab),
+                    status: activity.map(ActiveStatus::from),
+                    attached: false,
+                    title: title.or_else(|| Some("New session".to_owned())),
+                    directory: directory(),
+                });
             }
             for program in self
                 .integrations
@@ -5329,9 +5296,7 @@ impl AppModel {
                     status: activity.map(ActiveStatus::from),
                     attached,
                     title,
-                    directory: workbench
-                        .remote_cwd_label()
-                        .unwrap_or_else(|| workbench.shell_cwd().display().to_string()),
+                    directory: directory(),
                 });
             }
         }
@@ -5794,6 +5759,10 @@ impl AppModel {
             return;
         }
         screen.launch_error = None;
+        if let Some(tab) = key.tab() {
+            self.switch_workspace(tab);
+            return;
+        }
         let session = ResumeSession {
             program: key.program,
             id: key.id.clone(),

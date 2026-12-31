@@ -362,6 +362,9 @@ impl CodexTabState {
 
 impl TabState for CodexTabState {
     fn reported_session(&self) -> Option<String> {
+        if let Some(remote) = &self.remote {
+            return remote.session_id.clone();
+        }
         self.tracker.as_ref()?.session_id().map(str::to_owned)
     }
 
@@ -565,6 +568,20 @@ pub(crate) fn tab_state_mut(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tab_on_a_server_reports_the_session_the_server_names() {
+        let tab = CodexTabState {
+            remote: Some(CodexSessionSnapshot {
+                revision: 1,
+                setup: CodexSetup::Unknown,
+                session: None,
+                session_id: Some("thread".to_owned()),
+            }),
+            ..CodexTabState::default()
+        };
+        assert_eq!(tab.reported_session().as_deref(), Some("thread"));
+    }
 
     #[test]
     fn direct_codex_tab_shows_idle_then_server_activity() {

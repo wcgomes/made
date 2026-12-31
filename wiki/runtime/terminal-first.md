@@ -110,7 +110,7 @@ The root model distinguishes effective path, display name, source, git/worktree 
 
 Switching tabs marks the previous workbench invisible and the target visible, resets terminal focus/composition state, and never stops either process. Hidden workspaces continue bounded polling/output consumption and bridge liveness, but they do not paint grids. Preview input is isolated from its hidden terminal.
 
-Closing a tab terminates/reaps only that workbench's process group, stops its listener/watchers, cancels pending loads, and releases its token/bootstrap state. Late callbacks are rejected by workspace id and generation. Closing the last tab shows the Open workspace screen and starts no shell or TUI. Window close shuts down all workbenches. There is no tab persistence across restart.
+A tab whose agent works is not closed but leaves the strip and works on in the background until its work ends (CV-15 in [`chat-view.md`](../../specs/chat-view.md)). Closing any other tab terminates/reaps only that workbench's process group, stops its listener/watchers, cancels pending loads, and releases its token/bootstrap state. Late callbacks are rejected by workspace id and generation. Closing the last tab shows the Open workspace screen and starts no shell or TUI. Window close shuts down all workbenches. There is no tab persistence across restart.
 
 Process cleanup lives in `made-platform`:
 

@@ -447,7 +447,7 @@ An idle chat MUST run no frames, under the terms of RE-01, and MUST NOT poll. A 
 
 On the reference machine, with a conversation of 2,000 messages: drawing an arriving answer SHOULD use no more CPU than 1.2 times what Made's terminal uses for the same text at the same frame limit; 95% of the frames while scrolling, and while an answer arrives, SHOULD take less than 8 ms of work and none more than 16 ms; and the conversation SHOULD add less than 40 MB of memory without images. Memory for images and for tool output MUST be bounded.
 
-In chat mode Made MUST start no more than one lasting process of its own choice per tab for the agent, besides those that the agent starts and short commands of the agent about its MCP servers (CV-18). That process and those it started MUST have ended 5 seconds after the tab closes, also when they do not react, unless the user let the agent work on in the background (CV-15); then this counts from the end of that work.
+In chat mode Made MUST start no more than one lasting process of its own choice per tab for the agent, besides those that the agent starts and short commands of the agent about its MCP servers (CV-18). That process and those it started MUST have ended 5 seconds after the tab closes, also when they do not react, unless the agent works on in the background (CV-15); then this counts from the end of that work.
 
 #### Scenario: Idle chat
 - Given a chat with 2,000 messages, visible and idle for one second
@@ -465,7 +465,7 @@ In chat mode Made MUST start no more than one lasting process of its own choice 
 - Then no frame is run for its text, the tab's status is right, and showing the tab shows the whole answer at once
 
 #### Scenario: Closing
-- Given a chat whose agent process does not react
+- Given a chat at rest whose agent process does not react
 - When the user closes the tab
 - Then the tab closes at once and the process and its children have ended within 5 seconds
 
@@ -487,11 +487,9 @@ Conversation content, message text not yet sent, and credentials of an agent's c
 
 ### Requirement: The rest of the tab in chat mode (CV-15)
 
-In chat mode the tab's name, mark and status, the explorer's root and following, the Git view, the browser and its panel, page feedback, the session list, groups, closing questions and restart MUST work for the conversation as they do in terminal mode, from what the connection reports. `Add to message` of AB-14 MUST put the image and text into the chat's message field without sending. Links opened by an agent process that Made started MUST reach the question of `URL Open Confirmation Card`; those of a shared service, which outlives the tab and serves other windows, open as that service opens them. The agent MUST be able to use the conversation's browser as AB-10 and AB-11 define, and MUST be told of it also where that is done today by a plugin inside the agent's own interface. Closing an agent tab is defined below. Every control of the chat MUST follow `Keyboard Focus and Accessibility`, and the chat MUST remain usable at 720×480 and with the browser beside it.
+In chat mode the tab's name, mark and status, the explorer's root and following, the Git view, the browser and its panel, page feedback, the session list, groups, closing and restart MUST work for the conversation as they do in terminal mode, from what the connection reports. `Add to message` of AB-14 MUST put the image and text into the chat's message field without sending. Links opened by an agent process that Made started MUST reach the question of `URL Open Confirmation Card`; those of a shared service, which outlives the tab and serves other windows, open as that service opens them. The agent MUST be able to use the conversation's browser as AB-10 and AB-11 define, and MUST be told of it also where that is done today by a plugin inside the agent's own interface. Closing an agent tab is defined below. Every control of the chat MUST follow `Keyboard Focus and Accessibility`, and the chat MUST remain usable at 720×480 and with the browser beside it.
 
-Closing a tab whose agent works, in either mode, or whose chat has background work, MUST ask in a popover that hangs from the tab, with `Keep running in background`, `Stop and close` and `Cancel`. Escape and a click elsewhere cancel. The popover MUST have the keyboard, and MUST say when quitting Made would stop the work. An agent at rest closes without a question, also when it comes to rest while the question is open, and also after an error. Work that a switch is taking to the other mode, and messages that wait for the agent there, count as work. With `Keep running in background` the tab MUST leave the strip and the agent MUST go on; opening its conversation MUST bring the same tab back, and otherwise it MUST end soon after the work has finished. With `Stop and close` the work MUST stop, also where a service of the agent does it. Quitting Made ends what works in the background, except in such a service.
-
-The popover of the closing question MUST be small, with one line for each answer, and MUST show a focus ring only after the keyboard moved the choice.
+Closing a tab whose agent works, in either mode, or whose chat has background work, MUST NOT ask: the tab MUST leave the strip at once and the agent MUST go on in the background. An agent at rest ends with its tab, also after an error. Work that a switch is taking to the other mode, and messages that wait for the agent there, count as work. Until then the session list of its host MUST show it among the active sessions, also while the agent has not named the conversation, and opening it there MUST bring the same tab back; otherwise it MUST end soon after the work has finished. Quitting Made ends what works in the background, except in a service of the agent, which outlives Made. Unsaved edits of the tab's file view are asked about first, as everywhere.
 
 #### Scenario: Explorer follows
 - Given a chat whose agent changes to another worktree in a way Made follows in terminal mode
@@ -513,10 +511,10 @@ The popover of the closing question MUST be small, with one line for each answer
 - When the user works with the keyboard alone at 720×480
 - Then the request, the message field, the switch and an opened tool call can each be reached, used and left, with visible focus
 
-#### Scenario: Small question
+#### Scenario: Closing a tab whose agent works
 - Given a tab whose agent works
-- When the user closes it with the pointer
-- Then the popover is no wider than 240 points and no higher than 140, no ring is shown, and Enter keeps the agent running
+- When the user closes it, and later opens its conversation from the session list
+- Then no question is shown, the tab leaves the strip and the agent works on, and the same tab comes back with everything that happened meanwhile
 
 ### Requirement: Taking back messages and branching (CV-16)
 
@@ -683,7 +681,7 @@ Files, images and artifacts that the chat names MUST be those of the server, rea
 
 While the connection is lost, the conversation MUST stay readable, sending and answering MUST be unavailable, what the user writes MUST be kept, and the agent MUST go on with its answer. After the reconnect the chat MUST show everything that happened meanwhile, each item once and in order; what is more than the server keeps for it (32 MB) MUST be told, and shown once the agent is at rest. A request that still waits MUST be answerable. An answer to a request, a message or a stop MUST reach the agent at most once. When the session on the server is gone, the chat MUST say so and offer to open the stored conversation again.
 
-A switch in an SSH tab MUST keep the tab's connection, and MUST follow CV-03. Closing with `Keep running in background` MUST keep the tab connected until the work has finished; `Stop and close` and quitting Made MUST end the agent on the server as SSH-07 requires. Quitting without a connection leaves it to the lease of SSH-07.
+A switch in an SSH tab MUST keep the tab's connection, and MUST follow CV-03. Closing it while the agent works MUST keep the tab connected in the background until the work has finished; closing it at rest and quitting Made MUST end the agent on the server as SSH-07 requires. Quitting without a connection leaves it to the lease of SSH-07.
 
 #### Scenario: Conversation on a server
 - Given a server with a signed-in agent
@@ -721,8 +719,8 @@ A switch in an SSH tab MUST keep the tab's connection, and MUST follow CV-03. Cl
 - Then it opens in the terminal, and the switch is disabled and says why
 
 #### Scenario: Closing
-- Given an SSH chat whose agent process does not react
-- When the user stops and closes it while connected
+- Given an SSH chat at rest whose agent process does not react
+- When the user closes it while connected
 - Then that process and its children have ended on the server within 5 seconds, and other tabs of the server go on
 
 ### Requirement: Name of a chat without a title

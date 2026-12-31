@@ -532,6 +532,24 @@ fn a_tab_on_a_server_opens_in_the_chat_once_its_folder_is_trusted() {
     bench.close();
 }
 
+/// A message that waits for the user's trust is no work to go on with.
+#[test]
+fn a_chat_that_is_not_trusted_yet_is_not_at_work() {
+    if runs_elsewhere("a_chat_that_is_not_trusted_yet_is_not_at_work") {
+        return;
+    }
+    let mut bench = Bench::new(TabMode::Chat, None);
+    bench.send("Build it");
+    assert!(bench.tab.works(), "it goes out once the chat is open");
+    bench.until("the question", |tab| tab.tab_card().is_some());
+    assert!(!bench.tab.works());
+    bench.trust();
+    assert!(bench.tab.works());
+    bench.agent_opens(1, "c1");
+    bench.agent_takes_message();
+    bench.close();
+}
+
 /// CV-20, `Switch on a server`: the work of the chat goes to the terminal.
 #[test]
 fn a_switch_takes_the_conversation_to_the_terminal_and_back() {
@@ -1360,8 +1378,6 @@ fn a_tab_that_keeps_running_stays_connected_until_it_is_closed() {
     let mut bench = Bench::chatting();
     bench.agent.say(Event::Activity(Activity::Working));
     bench.until("the work", Workbench::works);
-    bench.tab.leave_tab(true);
-    assert!(bench.tab.take_close_tab_ready() && bench.tab.keeps_running());
     bench.tab.set_visible(false);
     bench.settle();
     assert!(bench.tab.chat_reaches_agent() && bench.tab.works());

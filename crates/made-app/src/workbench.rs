@@ -3485,7 +3485,6 @@ impl Workbench {
             .as_mut()
             .is_some_and(ExplorerPane::take_close_tab_ready)
             || std::mem::take(&mut self.remote_close_tab_ready)
-            || self.take_chat_close()
     }
 
     /// Start saving the document with unsaved edits for the quit prompt.
