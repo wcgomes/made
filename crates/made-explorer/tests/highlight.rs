@@ -807,7 +807,9 @@ fn a_json_file_of_long_lines_is_fully_highlighted() {
 /// itself reads a real clock, so slow work is cut off in real time.
 #[test]
 fn highlighting_reads_a_real_clock() {
-    let highlighter = Highlighter::new();
+    // Shorter than Made's own limit, which a fast computer does not reach.
+    let limit = Duration::from_millis(300);
+    let highlighter = Highlighter::new().with_time_limit(limit);
     // Lines within the line limit that backtrack over their whole length.
     let line = "a".repeat(HIGHLIGHT_LINE_LIMIT);
     let text = format!("{line}\n").repeat(250);
@@ -816,16 +818,13 @@ fn highlighting_reads_a_real_clock() {
     let took = started.elapsed();
     let parsed_all = result.parsed_bytes >= line.len() * 250;
     assert!(
-        !parsed_all || took <= HIGHLIGHT_TIME_LIMIT + Duration::from_secs(1),
+        !parsed_all || took <= limit + Duration::from_secs(1),
         "all of it after {took:?}"
     );
-    assert!(
-        took < HIGHLIGHT_TIME_LIMIT + Duration::from_secs(10),
-        "{took:?}"
-    );
+    assert!(took < limit + Duration::from_secs(10), "{took:?}");
     if cfg!(debug_assertions) {
         assert!(!parsed_all, "slow work is cut off, after {took:?}");
-        assert!(took >= HIGHLIGHT_TIME_LIMIT, "and not before, {took:?}");
+        assert!(took >= limit, "and not before, {took:?}");
     }
     assert_eq!(result.lines.len(), 250, "nothing is lost");
 }

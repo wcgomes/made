@@ -8,6 +8,7 @@ mod support;
 use std::fs;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -303,6 +304,10 @@ struct Headless {
     commands: Vec<egui::ViewportCommand>,
 }
 
+/// The screen no longer waits for the name of this computer, which is read once
+/// in a process.
+static HOST_NAMED: AtomicBool = AtomicBool::new(false);
+
 impl Headless {
     fn new(model: AppModel, width: f32, height: f32) -> Self {
         let ctx = egui::Context::default();
@@ -355,6 +360,25 @@ impl Headless {
     }
 
     fn render(&mut self) -> egui::FullOutput {
+        let mut output = self.render_once();
+        if HOST_NAMED.load(Ordering::Relaxed) || self.model.open_workspace().is_none() {
+            return output;
+        }
+        // The name of this computer comes from a thread and makes its button
+        // wider, which moves those beside it. That must not happen between
+        // finding a button and pressing it.
+        let started = Instant::now();
+        while output_text(&output).contains("This computer")
+            && started.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::sleep(Duration::from_millis(2));
+            output = self.render_once();
+        }
+        HOST_NAMED.store(true, Ordering::Relaxed);
+        output
+    }
+
+    fn render_once(&mut self) -> egui::FullOutput {
         self.model.logic(&self.ctx);
         let raw = self.raw(Vec::new());
         let mut output = self.ctx.run_ui(raw, |ui| self.model.ui(ui));
@@ -9041,9 +9065,9 @@ fn picker_virtualizes_thousands_of_entries() {
         fs::create_dir(temp.path().join(format!("folder-{index:04}"))).unwrap();
     }
     let mut headless = picker_headless(temp.path(), 720.0, 480.0);
-    let first = headless.render();
+    let first = headless.render_once();
     let first_time = headless.started.elapsed();
-    let second = headless.render();
+    let second = headless.render_once();
     let second_time = headless.started.elapsed().saturating_sub(first_time);
     assert!(
         text_shape_count(&first) < 100,

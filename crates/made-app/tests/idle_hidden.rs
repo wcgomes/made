@@ -75,18 +75,21 @@ fn a_busy_hidden_local_tab_does_not_drive_the_window() {
     app.window_focused = Some(false);
     let busy = app.open_workspace(busy_root.path());
     app.wait_ready(busy);
-    // Prints for twelve seconds (longer than the measured window), then
-    // marks the end. Backpressure may slow it; nothing here depends on how
-    // many lines it manages.
-    shell(
-        &mut app,
-        busy,
-        "end=$(( $(date +%s) + 12 )); i=0; while [ $(date +%s) -lt $end ]; do i=$((i+1)); echo line $i; done; echo HIDDEN-END-MARK",
-    );
     let idle = app.open_workspace(idle_root.path());
     app.wait_ready(idle);
     assert!(app.model.workspace(busy).is_some_and(|w| !w.is_visible()));
     let mut app = IdleApp::new(app);
+    // The frames of opening the tabs are not those of the hidden output.
+    assert!(app.settle(Duration::from_secs(1), Duration::from_secs(30)));
+    // Prints for twelve seconds (longer than the measured window), then
+    // marks the end. Backpressure may slow it; nothing here depends on how
+    // many lines it manages.
+    shell(
+        &mut app.app,
+        busy,
+        "end=$(( $(date +%s) + 12 )); i=0; while [ $(date +%s) -lt $end ]; do i=$((i+1)); echo line $i; done; echo HIDDEN-END-MARK",
+    );
+    app.run_idle(DRAIN_WINDOW);
     let paints_before = grid_paints(&app, busy);
 
     let mut frames = 0;
