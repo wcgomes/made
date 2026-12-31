@@ -78,6 +78,7 @@ Distilled from the 2026-10-27/28 cross-platform CI stabilization. These are non-
 ## Windows watched-root deletion
 
 - Recursive deletion can fail with a sharing violation while a watcher handle is open even though `notify` uses `FILE_SHARE_DELETE`. The unavailable-root test renames the root on Windows and deletes recursively on Unix; this simulates loss of the watched path without weakening product cleanup.
+- `notify` before 8.2.2 could hang the program: a stopped watch read again through its closed handle, whose number Windows had given to another open folder, and both threads waited for ever. A hung child whose threads are all in `Wait Executive` or `Wait Unknown`, with no process below it, looks like this; `cdb` on the runner (`Windows Kits\10\Debuggers\x64`) shows the stacks.
 - Test: [`workspace_tabs.rs`](../../crates/made-app/tests/workspace_tabs.rs).
 
 ## Windows CRLF checkouts
