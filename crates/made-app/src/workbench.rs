@@ -13528,6 +13528,7 @@ mod tests {
             ..crate::browser::PageTab::empty()
         };
         crate::browser::Pretend {
+            pointer: egui::CursorIcon::Default,
             page: crate::browser::PageState {
                 running: true,
                 url: "https://example.com/".to_owned(),
@@ -15738,6 +15739,14 @@ mod tests {
             .find(|event| event["eventType"] == "mousePressed");
         let at = |side: &str| pressed.expect("no click")[side].as_f64().unwrap();
         assert!((at("x") - 300.0).abs() < 2.0 && (at("y") - 450.0).abs() < 2.0);
+        // The pointer has the page's shape over the page, and only there.
+        let pretend = panel.bench.browser_mut().pretend.as_mut().unwrap();
+        pretend.pointer = egui::CursorIcon::Grab;
+        let over = panel.on_page(50.0, 50.0);
+        let output = panel.frame(vec![egui::Event::PointerMoved(over)]);
+        assert_eq!(output.platform_output.cursor_icon, egui::CursorIcon::Grab);
+        let output = panel.frame(vec![egui::Event::PointerMoved(egui::pos2(2.0, 2.0))]);
+        assert_ne!(output.platform_output.cursor_icon, egui::CursorIcon::Grab);
         panel.press("terminal");
         panel.press("open");
         assert_eq!(panel.obeyed(), (600, 900));

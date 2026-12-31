@@ -35,6 +35,7 @@ mod commands;
 mod feedback;
 mod feedback_view;
 mod pages;
+mod pointer_shape;
 mod pool;
 mod scheme;
 mod server;
@@ -264,6 +265,8 @@ struct Shared {
     page: Mutex<PageState>,
     frame: Mutex<Frame>,
     copied: Mutex<Option<String>>,
+    /// The shape of the pointer over the page.
+    pointer: Mutex<egui::CursorIcon>,
     /// The elements of the page, for the question of that number.
     elements: Mutex<Option<Answer>>,
     /// How many tabs have it on screen.
@@ -402,6 +405,7 @@ pub(crate) struct Pretend {
     pub(crate) system: Option<SystemTheme>,
     /// The looks that the page was given.
     pub(crate) looks: Mutex<Vec<SystemTheme>>,
+    pub(crate) pointer: egui::CursorIcon,
     /// What the page was sent.
     pub(crate) input: Mutex<Vec<Value>>,
     pub(crate) question: Option<ServerQuestion>,
@@ -916,6 +920,16 @@ impl PaneBrowser {
             browser.task(Task::Scheme(look));
         }
         look.err()
+    }
+
+    /// The shape that the page gives the pointer over it.
+    pub(crate) fn pointer(&self) -> egui::CursorIcon {
+        #[cfg(test)]
+        if let Some(pretend) = &self.pretend {
+            return pretend.pointer;
+        }
+        let browser = self.browser();
+        browser.map_or_else(Default::default, |browser| *lock(&browser.shared.pointer))
     }
 
     /// Send a pointer or keyboard event to the page.
@@ -1719,6 +1733,7 @@ mod tests {
         // Which finds the question that nobody reported.
         until("the question again", || pane.page().dialog.map(|_| ()));
         pane.dismiss_dialog();
+        until("the answer", || pane.page().dialog.is_none().then_some(()));
         shows(other);
         assert_eq!(browser.launcher.process(), process);
         pane.set_watching(false);
@@ -1876,6 +1891,110 @@ mod tests {
             choose(&pane, SizeChoice::Fixed((820, 600)));
             settles(&pane, (640.0, 480.0), (820, 600), false);
         }
+        drop(browser);
+        pool.end_all();
+    }
+
+    #[test]
+    #[ignore = "needs the staged agent-browser and an installed Chrome"]
+    fn live_pointer_takes_the_shape_that_the_page_gives_it() {
+        use egui::CursorIcon as Icon;
+        const PAGE: &str = r#"data:text/html,<body style="margin:0">
+            <style>body > * {position:absolute;left:0;width:200px;height:30px;margin:0}</style>
+            <a href="about:blank" style="top:0">A link to follow</a>
+            <p style="top:40px">Some text to select here</p>
+            <input style="top:80px">
+            <div style="top:120px;cursor:url(x.png) 2 2, col-resize"></div>
+            <div id="host" style="top:160px"></div>
+            <iframe style="top:200px;border:5px solid;padding:5px"
+                srcdoc="<body style='margin:0'><div style='height:30px;cursor:grab'>"></iframe>
+            <div style="top:260px" onmousemove="setTimeout(() => this.style.cursor='wait', 100)"></div>
+            <button style="top:300px" onclick="const end = Date.now() + 6000;
+                while (Date.now() < end);">Hang</button>
+            <script>host.attachShadow({mode:'open'}).innerHTML =
+                '<div style="height:30px;cursor:help">Words in here</div>'</script>
+            <textarea style="top:340px;height:60px;overflow-y:scroll;resize:none"></textarea>
+            <div style="top:420px;height:60px;cursor:pointer;overflow-y:scroll"></div>
+            <pre style="top:500px;height:60px;overflow:hidden" id="long"></pre>
+            <script>long.textContent = 'a line of a log\n'.repeat(200000)</script>"#;
+        let temp = short_temp();
+        std::fs::create_dir(temp.path().join("notes")).unwrap();
+        std::fs::write(temp.path().join("notes/choice"), "installed").unwrap();
+        let pool = live_pool(temp.path(), temp.path());
+        let mut pane = pane(&pool);
+        pane.show(talk("pointer"));
+        let (_, tab) = pane.joined.as_ref().unwrap();
+        let browser = pool.obtain(*tab).unwrap();
+        assert!(browser.start().wait_ready(&|| true));
+        command(&browser, &["open", &PAGE.replace('\n', " ")]);
+        until("presence", || pane.page().running.then_some(()));
+        pane.show(talk("pointer"));
+        pane.set_watching(true);
+        until("a frame", || pane.take_frame());
+        let mouse = |kind: &str, x: i32, y: i32, button: &str| {
+            pane.input(json!({"type": "input_mouse", "eventType": kind,
+                "x": x, "y": y, "button": button, "clickCount": 1}));
+        };
+        for (x, y, shape) in [
+            (20, 10, Icon::PointingHand),
+            (20, 50, Icon::Text),
+            (190, 65, Icon::Default),
+            (20, 90, Icon::Text),
+            (20, 130, Icon::ResizeColumn),
+            (20, 170, Icon::Help),
+            (20, 215, Icon::Grab),
+            (20, 310, Icon::Default),
+            (20, 360, Icon::Text),
+            (192, 360, Icon::Default),
+            (20, 440, Icon::PointingHand),
+            (192, 440, Icon::Default),
+            (20, 510, Icon::Text),
+            (180, 510, Icon::Default),
+            // It changes after the last move.
+            (20, 270, Icon::Wait),
+        ] {
+            mouse("mouseMoved", x, y, "none");
+            until(&format!("{shape:?} at {x},{y}"), || {
+                (pane.pointer() == shape).then_some(())
+            });
+        }
+        // Another tab has shapes of its own.
+        let first = pane.page().tabs[0].id.clone();
+        command(
+            &browser,
+            &[
+                "tab",
+                "new",
+                "data:text/html,<body style='cursor:move;height:90vh'>",
+            ],
+        );
+        until("the new tab", || {
+            let tabs = pane.page().tabs;
+            (tabs.len() == 2 && tabs[1].active).then_some(())
+        });
+        // The pointer rests: the page under it changed.
+        until("the new tab's", || {
+            (pane.pointer() == Icon::Move).then_some(())
+        });
+        pane.select_tab(&first);
+        until("the first tab", || pane.page().tabs[0].active.then_some(()));
+        until("the first tab's", || {
+            (pane.pointer() == Icon::Wait).then_some(())
+        });
+        // A page that hangs tells nothing, and is asked again once it answers.
+        mouse("mousePressed", 20, 310, "left");
+        mouse("mouseReleased", 20, 310, "left");
+        std::thread::sleep(Duration::from_millis(500));
+        mouse("mouseMoved", 22, 10, "none");
+        until("no shape", || {
+            (pane.pointer() == Icon::Default).then_some(())
+        });
+        std::thread::sleep(Duration::from_secs(6));
+        mouse("mouseMoved", 23, 10, "none");
+        until("the link's again", || {
+            (pane.pointer() == Icon::PointingHand).then_some(())
+        });
+        assert_eq!(pane.page().tabs.len(), 2);
         drop(browser);
         pool.end_all();
     }

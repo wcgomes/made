@@ -1092,6 +1092,10 @@ impl Workbench {
                 _ => {}
             }
         }
+        // Not while something else is dragged over the page.
+        if response.hovered() || self.browser().view.held.is_some() {
+            ui.set_cursor_icon(self.browser().pointer());
+        }
     }
 
     /// Take text from input methods and dead keys while the page has the

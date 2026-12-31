@@ -197,6 +197,12 @@ A tab whose terminal runs an agent directly MUST show a globe button in the top 
 
 The page MUST respond to the user as in a desktop browser: click, double click, drag, wheel and trackpad scrolling, text entry including dead keys and input methods, keyboard shortcuts of the page, select, copy, cut and paste through the system clipboard, and the pointer shape. A `confirm` or `prompt` that the user's click or Enter caused MUST be shown in the panel and answered there. `alert` and the question before leaving a page are accepted at once, so that they never stop the agent. The address field MUST accept an address without a scheme, choosing `http` for local hosts and `https` otherwise, and MUST support selecting text and select-all, with the first click selecting everything. Only `http` and `https` addresses entered there MUST open. F6 MUST move the keyboard from the page to the terminal when it is visible, and otherwise to the address field; AB-13 defines both for its mode, in which the page gets no input. Every control of the panel MUST be reachable by keyboard, with a visible focus ring and an accessible name. The panel MUST be usable at 720×480.
 
+#### Scenario: Pointer shape
+- Given a page with a link, a paragraph and a part that gives the pointer a shape of its own
+- When the user moves the pointer over each of them
+- Then it becomes a hand, a text cursor and that shape, and has its usual shape again outside the page
+- And a page that hangs is not lost by it, nor do the agent's commands wait for it
+
 #### Scenario: Accented text
 - Given a text field in a page and a keyboard layout with dead keys
 - When the user types `ação` and pastes `café`
